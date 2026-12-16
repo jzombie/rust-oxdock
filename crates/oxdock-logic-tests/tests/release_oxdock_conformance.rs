@@ -125,10 +125,7 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
         }),
         "template resolve must declare the full contract with no manifest"
     );
-    let notes = std::fs::read_to_string(
-        std::path::Path::new(&runner_tmp).join("oxdock-release/release-notes.md"),
-    )
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let notes = read_runner_notes(&root)?;
     assert!(
         notes.contains("Release 0.1.0.") && notes.contains("template commit"),
         "template resolve writes version plus commit notes: {notes}"
@@ -466,14 +463,7 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
         run.manager.calls().is_empty(),
         "resolve shells out for nothing"
     );
-    let runner_tmp = run
-        .io
-        .inherit_env_value("RUNNER_TEMP")
-        .context("RUNNER_TEMP missing")?;
-    let notes = std::fs::read_to_string(
-        std::path::Path::new(runner_tmp).join("oxdock-release/release-notes.md"),
-    )
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let notes = read_runner_notes(&run.root)?;
     assert!(
         notes.contains("[9.9.9-t]") && notes.contains("Thing."),
         "resolve writes the changelog section verbatim: {notes}"
@@ -628,12 +618,37 @@ impl LibRun {
     }
 }
 
+/// Runner-temp release notes via the guarded fs: the file
+/// DO_RESOLVE writes, read without raw std::fs. Every harness stages
+/// RUNNER_TEMP under the fixture root, so the path is single-owned
+/// here instead of restated per test.
+fn read_runner_notes(root: &GuardedPath) -> Result<String> {
+    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+    reader
+        .read_to_string(
+            &root
+                .join("runner-tmp")?
+                .join("oxdock-release/release-notes.md")?,
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
 fn str_value(s: &str) -> oxdock_core::Value {
     oxdock_core::Value::string(s.to_string())
 }
 
 fn list_value(items: &[&str]) -> oxdock_core::Value {
     oxdock_core::Value::list(items.iter().map(|s| str_value(s)).collect())
+}
+
+/// Forward slashes for engine inputs that GLOB or exact path
+/// comparisons consume. GLOB returns forward slashes, so sweep
+/// staging dirs and pick expectations normalize to match; call args
+/// stay native (verbatim binding preserves backslashes, and Windows
+/// CI must exercise the real `D:\a\_temp/...` shapes production
+/// passes). Rust-side assertions keep native GuardedPaths.
+fn engine_path(path: &GuardedPath) -> String {
+    to_forward_slashes(&path.as_path().display().to_string())
 }
 
 /// Minimal manifest value carrying just metadata.oxdock overrides
@@ -1342,12 +1357,10 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.create_dir_all(&root.join("release/helpers")?)?;
-    for name in ["release-helpers.oxfile"] {
-        setup.write_file(
-            &root.join(&format!("release/helpers/{name}"))?,
-            load_helper_file(name)?.as_bytes(),
-        )?;
-    }
+    setup.write_file(
+        &root.join("release/helpers/release-helpers.oxfile")?,
+        load_helper_file("release-helpers.oxfile")?.as_bytes(),
+    )?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", input.plan);
@@ -1500,7 +1513,7 @@ fn notes_gate_rejects_unknown_version() -> Result<()> {
         "unknown version exits the extraction gate: {rendered}"
     );
     assert!(
-        std::fs::read_to_string(&run.out()).is_err(),
+        run.read_notes().is_err(),
         "failed gate writes no notes file"
     );
     Ok(())
@@ -1598,10 +1611,7 @@ fn notes_setter_rejects_empty_text() -> Result<()> {
         stderr.contains("empty"),
         "empty text names the reason: {stderr}"
     );
-    assert!(
-        std::fs::read_to_string(&run.out()).is_err(),
-        "failed set writes no notes file"
-    );
+    assert!(run.read_notes().is_err(), "failed set writes no notes file");
     Ok(())
 }
 
@@ -1713,7 +1723,11 @@ struct SweepRun {
     stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
-fn sweep_harness(matrix_json: &str, legs: &[(&str, &[(&str, &[u8])])]) -> Result<SweepRun> {
+/// One staged leg: its name plus (filename, bytes) files. The alias
+/// keeps the harness signature under the complexity lint.
+type StagedLeg<'a> = (&'a str, &'a [(&'a str, &'a [u8])]);
+
+fn sweep_harness(matrix_json: &str, legs: &[StagedLeg]) -> Result<SweepRun> {
     let text = load_script("gha-release-sweep.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-sweep.oxfile failed to parse: {err}"))?;
@@ -1736,15 +1750,9 @@ fn sweep_harness(matrix_json: &str, legs: &[(&str, &[(&str, &[u8])])]) -> Result
     let list = root.join("swept-assets.txt")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_MATRIX_JSON", matrix_json);
-    io.insert_inherit_env(
-        "BY_LEG_DIR",
-        root.join("by-leg")?.as_path().display().to_string(),
-    );
-    io.insert_inherit_env(
-        "ARTIFACT_DIR",
-        root.join("artifacts")?.as_path().display().to_string(),
-    );
-    io.insert_inherit_env("SWEEP_LIST", list.as_path().display().to_string());
+    io.insert_inherit_env("BY_LEG_DIR", engine_path(&root.join("by-leg")?));
+    io.insert_inherit_env("ARTIFACT_DIR", engine_path(&root.join("artifacts")?));
+    io.insert_inherit_env("SWEEP_LIST", engine_path(&list));
     let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     io.set_stderr(Some(stderr.clone()));
     Ok(SweepRun {
@@ -1988,9 +1996,13 @@ fn pick_defaults_to_oxdock_release() -> Result<()> {
         run.execute(empty)?;
         let expected = format!(
             "path={}/.github/scripts/release/oxdock-release.oxfile\n",
-            run.pipe.as_path().display()
+            engine_path(&run.pipe)
         );
-        assert_eq!(run.outputs()?, expected, "empty input selects the default");
+        assert_eq!(
+            to_forward_slashes(&run.outputs()?),
+            expected,
+            "empty input selects the default"
+        );
     }
     Ok(())
 }
@@ -2002,8 +2014,8 @@ fn pick_defaults_to_oxdock_release() -> Result<()> {
 fn pick_accepts_workspace_relative_path() -> Result<()> {
     let run = pick_harness(&[("custom.oxfile", b"x"), ("sub/deep.oxfile", b"x")])?;
     run.execute("sub/deep.oxfile")?;
-    let expected = format!("path={}/sub/deep.oxfile\n", run.root.as_path().display());
-    assert_eq!(run.outputs()?, expected);
+    let expected = format!("path={}/sub/deep.oxfile\n", engine_path(&run.root));
+    assert_eq!(to_forward_slashes(&run.outputs()?), expected);
     Ok(())
 }
 
@@ -2047,18 +2059,12 @@ fn pick_rejects_symlinks() -> Result<()> {
     let run = pick_harness(&[])?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.write_file(&run.root.join("real.oxfile")?, b"x")?;
+    let real = run.root.join("real.oxfile")?;
+    let link = run.root.join("link.oxfile")?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        run.root.join("real.oxfile")?.as_path().to_path_buf(),
-        run.root.join("link.oxfile")?.as_path().to_path_buf(),
-    )
-    .context("link fixture")?;
+    std::os::unix::fs::symlink(real.as_path(), link.as_path()).context("link fixture")?;
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file(
-        run.root.join("real.oxfile")?.as_path().to_path_buf(),
-        run.root.join("link.oxfile")?.as_path().to_path_buf(),
-    )
-    .context("link fixture")?;
+    std::os::windows::fs::symlink_file(real.as_path(), link.as_path()).context("link fixture")?;
     let err = run.execute("link.oxfile").expect_err("symlink must fail");
     assert!(
         format!("{err:#}").contains("EXIT requested with code 1"),
@@ -2106,20 +2112,15 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
 fn rel_write_release_notes_writes_fixed_path() -> Result<()> {
     let run = rel_lib_harness()?;
     run.call("WRITE_RELEASE_NOTES", vec![str_value("Hello.\n")])?;
-    let runner_tmp = run
-        .io
-        .inherit_env_value("RUNNER_TEMP")
-        .context("RUNNER_TEMP missing")?;
-    let out = std::path::Path::new(&runner_tmp).join("oxdock-release/release-notes.md");
     assert_eq!(
-        std::fs::read_to_string(&out).map_err(|err| anyhow::anyhow!("{err}"))?,
+        read_runner_notes(&run.root)?,
         "Hello.\n",
         "writer persists verbatim"
     );
     let composed = format!("{}\n\n{}", "Changelog body.", "Extra note.");
     run.call("WRITE_RELEASE_NOTES", vec![str_value(&composed)])?;
     assert_eq!(
-        std::fs::read_to_string(&out).map_err(|err| anyhow::anyhow!("{err}"))?,
+        read_runner_notes(&run.root)?,
         composed,
         "interpolation composes arbitrarily"
     );
@@ -2333,19 +2334,18 @@ fn notes_lib_harness(changelog: &str) -> Result<NotesRun> {
 
 #[cfg(feature = "markdown")]
 impl NotesRun {
-    fn notes_out(&self) -> String {
-        let runner_tmp = self
-            .io
-            .inherit_env_value("RUNNER_TEMP")
-            .expect("RUNNER_TEMP");
-        std::path::Path::new(runner_tmp)
-            .join("oxdock-release/release-notes.md")
-            .display()
-            .to_string()
+    fn notes_file(&self) -> Result<GuardedPath> {
+        Ok(self
+            .root
+            .join("runner-tmp")?
+            .join("oxdock-release/release-notes.md")?)
     }
 
-    fn out(&self) -> String {
-        self.notes_out()
+    fn read_notes(&self) -> Result<String> {
+        let reader = PathResolver::new_guarded(self.root.clone(), self.root.clone())?;
+        reader
+            .read_to_string(&self.notes_file()?)
+            .context("read notes")
     }
 
     fn pre(&self, io: ExecIo, markdown: bool) -> oxdock_core::PreRun<RecordingManager> {
@@ -2417,7 +2417,7 @@ impl NotesRun {
             self.io.clone(),
         )
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
-        Ok(std::fs::read_to_string(&self.notes_out()).map_err(|err| anyhow::anyhow!("{err}"))?)
+        self.read_notes()
     }
 
     fn call_extra(&self, version: &str, _confirm: &str, extra: &str) -> Result<String> {
@@ -2429,7 +2429,7 @@ impl NotesRun {
             self.io.clone(),
         )
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
-        Ok(std::fs::read_to_string(&self.notes_out()).map_err(|err| anyhow::anyhow!("{err}"))?)
+        self.read_notes()
     }
 
     fn call_err(&self, version: &str, _confirm: &str) -> (String, String) {
@@ -2467,7 +2467,7 @@ impl NotesRun {
             self.io.clone(),
         )
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
-        Ok(std::fs::read_to_string(&self.notes_out()).map_err(|err| anyhow::anyhow!("{err}"))?)
+        self.read_notes()
     }
 }
 
@@ -2630,12 +2630,10 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.create_dir_all(&run.root.join("release/helpers")?)?;
-    for name in ["release-helpers.oxfile"] {
-        setup.write_file(
-            &run.root.join(&format!("release/helpers/{name}"))?,
-            load_helper_file(name)?.as_bytes(),
-        )?;
-    }
+    setup.write_file(
+        &run.root.join("release/helpers/release-helpers.oxfile")?,
+        load_helper_file("release-helpers.oxfile")?.as_bytes(),
+    )?;
     let out = run.root.join("contract_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", run.plan.to_string());
@@ -2898,8 +2896,10 @@ fn module_top_level_env_reaches_imported_funcs() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_resolve_against_real_manifest() -> Result<()> {
     let repo = repo_root()?;
-    let real =
-        std::fs::read_to_string(format!("{repo}/Cargo.toml")).context("read real Cargo.toml")?;
+    let guard = GuardedPath::new_root_from_str(&repo)?;
+    let real = PathResolver::new_guarded(guard.clone(), guard.clone())?
+        .read_to_string(&guard.join("Cargo.toml")?)
+        .context("read real Cargo.toml")?;
     let run = oxdock_harness(&real)?;
     let manifest_version = real
         .lines()
@@ -3309,8 +3309,8 @@ fn stage_bundle(run: &LibRun, notes: &[u8], assets: &[(&str, &[u8])]) -> Result<
     setup.write_file(&staging.join("swept-assets.txt")?, list.as_bytes())?;
     setup.write_file(&staging.join("SHA256SUMS")?, sums.as_bytes())?;
     Ok(BundlePaths {
-        staging: staging.as_path().display().to_string(),
-        artifacts: artifacts.as_path().display().to_string(),
+        staging: engine_path(&staging),
+        artifacts: engine_path(&artifacts),
     })
 }
 
@@ -3394,7 +3394,7 @@ fn finalize_create_release_notes_only_attaches_nothing() -> Result<()> {
     let staging = run.root.join("staging")?;
     setup.create_dir_all(&staging)?;
     setup.write_file(&staging.join("release-notes.md")?, b"notes\n")?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     run.call(
         "CREATE_RELEASE",
         vec![
@@ -3453,7 +3453,7 @@ fn finalize_create_release_rejects_bad_lists() -> Result<()> {
         setup.write_file(&staging.join("release-notes.md")?, b"notes\n")?;
         setup.write_file(&artifacts.join("a.tar.gz")?, b"A")?;
         setup.write_file(&staging.join("swept-assets.txt")?, list.as_bytes())?;
-        let dir = staging.as_path().display().to_string();
+        let dir = engine_path(&staging);
         let (_, stderr) = run.call_err(
             "CREATE_RELEASE",
             vec![
@@ -3526,7 +3526,7 @@ fn finalize_verify_bundle_notes_only_skips_artifacts() -> Result<()> {
         &staging.join("release-notes.sha256")?,
         sha256_hex(b"notes\n").as_bytes(),
     )?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     let ghost = format!("{dir}/artifacts");
     run.call(
         "VERIFY_BUNDLE",
@@ -3553,7 +3553,7 @@ fn finalize_verify_bundle_rejects_missing_notes() -> Result<()> {
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     let staging = run.root.join("staging")?;
     setup.create_dir_all(&staging)?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     let stderr = verify_err(&run, &dir, &format!("{dir}/artifacts"), true);
     assert!(
         stderr.contains("release-notes.md missing"),
@@ -3602,7 +3602,7 @@ fn finalize_verify_bundle_rejects_missing_digest() -> Result<()> {
     let artifacts = run.root.join("staging/artifacts")?;
     setup.create_dir_all(&artifacts)?;
     setup.write_file(&staging.join("release-notes.md")?, b"notes\n")?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     let stderr = verify_err(&run, &dir, &format!("{dir}/artifacts"), true);
     assert!(
         stderr.contains("release-notes.sha256 missing"),
@@ -3634,7 +3634,7 @@ fn finalize_verify_bundle_rejects_missing_asset_list() -> Result<()> {
         sha256_hex(b"notes\n").as_bytes(),
     )?;
     setup.write_file(&artifacts.join("a.tar.gz")?, b"A")?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     let stderr = verify_err(&run, &dir, &format!("{dir}/artifacts"), true);
     assert!(
         stderr.contains("swept-assets.txt missing"),
@@ -3847,7 +3847,7 @@ fn finalize_verify_bundle_notes_only_rejects_strays() -> Result<()> {
         sha256_hex(b"notes\n").as_bytes(),
     )?;
     setup.write_file(&artifacts.join("rogue.tar.gz")?, b"R")?;
-    let dir = staging.as_path().display().to_string();
+    let dir = engine_path(&staging);
     let stderr = verify_err(&run, &dir, &format!("{dir}/artifacts"), false);
     assert!(
         stderr.contains("not empty"),

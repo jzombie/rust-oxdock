@@ -313,6 +313,88 @@ mod tests {
     }
 
     #[test]
+    fn call_once_binds_host_string_args_verbatim() {
+        // Host strings are data, never DSL source: backslash escapes
+        // (`\r`, `\t`) and `{{ }}` placeholders inside caller data
+        // (such as Windows paths) must survive entry binding
+        // byte-identical instead of unescaping or interpolating.
+        // HOME is inherited and populated so the assertion is not
+        // vacuous: any regression to template expansion would render
+        // `/secret-home` and fail the match.
+        let script = "IMPORT [STD]\nINHERIT_ENV [HOME]\nFUNC ECHO_ARG($path: STRING): STRING {\n  RETURN $path\n}\nEXPORT [FUNC ECHO_ARG]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        let host = "C:\\Temp\\oxdock-X\\target\\runner {{ env:HOME }} \\n literal";
+        let fs = oxdock_fs::MockFs::new();
+        let mut io = ExecIo::new();
+        io.insert_inherit_env("HOME", "/secret-home");
+        let (value, _) = super::super::call_once(super::super::CallOnceInput {
+            fs: Box::new(fs),
+            process: oxdock_process::MockProcessManager::default(),
+            pre: super::super::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: None,
+            },
+            parsed: &parsed,
+            func: "ECHO_ARG",
+            args: vec![super::Value::string(host.to_string())],
+        })
+        .expect("call ok");
+        assert_eq!(
+            value.as_str(),
+            Some(host),
+            "host arg must round-trip verbatim"
+        );
+    }
+
+    #[test]
+    fn call_once_binds_compound_json_args_verbatim() {
+        // The compound branch of `call_exported_func` JSON-decodes
+        // string args for MAP/LIST params (the path `DO_BUILD` takes
+        // for `matrix.leg`): decoded fields must bind verbatim, never
+        // expanding `{{ }}` or unescaping backslashes. HOME is
+        // inherited and populated so expansion would be visible.
+        let script = "IMPORT [STD]\nINHERIT_ENV [HOME]\nFUNC ECHO_MAP($m: MAP<ANY>): ANY {\n  RETURN $m.tpl\n}\nFUNC ECHO_PATH($m: MAP<ANY>): ANY {\n  RETURN $m.path\n}\nEXPORT [FUNC ECHO_MAP, FUNC ECHO_PATH]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        let host_json =
+            "{\"path\":\"C:\\\\Temp\\\\oxdock-X\\\\target\",\"tpl\":\"{{ env:HOME }}\"}";
+        for (func, want) in [
+            ("ECHO_MAP", "{{ env:HOME }}"),
+            ("ECHO_PATH", "C:\\Temp\\oxdock-X\\target"),
+        ] {
+            let fs = oxdock_fs::MockFs::new();
+            let mut io = ExecIo::new();
+            io.insert_inherit_env("HOME", "/secret-home");
+            let (value, _) = super::super::call_once(super::super::CallOnceInput {
+                fs: Box::new(fs),
+                process: oxdock_process::MockProcessManager::default(),
+                pre: super::super::PreRun {
+                    io,
+                    modules: Vec::new(),
+                    entry_file: None,
+                },
+                parsed: &parsed,
+                func,
+                args: vec![super::Value::string(host_json.to_string())],
+            })
+            .expect("call ok");
+            assert_eq!(
+                value.as_str(),
+                Some(want),
+                "decoded {func} field must bind verbatim"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_and_call_share_the_gate() {
         let exports = exports_with(&["SHOWN"]);
         assert!(super::super::resolve_exported_func(&exports, "HIDDEN").is_none());

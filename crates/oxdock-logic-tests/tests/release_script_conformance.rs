@@ -1153,8 +1153,8 @@ fn release_run_blocks_take_no_interpolations() -> Result<()> {
                     "{path}: interpolated expression inside run:: {body:.200}"
                 );
             }
-            if trimmed.starts_with("run:") {
-                let rest = trimmed["run:".len()..].trim_start();
+            if let Some(rest) = trimmed.strip_prefix("run:") {
+                let rest = rest.trim_start();
                 if rest.starts_with('|') || rest.starts_with('>') || rest.is_empty() {
                     // Block scalar (`|`, `>`) or a plain multiline
                     // scalar: the body rides on the deeper-indented

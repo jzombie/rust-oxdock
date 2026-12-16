@@ -3054,6 +3054,23 @@ pub(crate) fn gate_call<P: ProcessManager>(
     Ok(())
 }
 
+/// Host-value sibling of [`call_func_value`]: entry-point calls whose
+/// arguments arrive from outside the DSL (`--call`, MCP, tests).
+/// Host strings are data, never source text, so they bind verbatim:
+/// routing them through [`evaluate_expr`](super::args::evaluate_expr)
+/// would unescape `\r`/`\t` and expand `{{ }}` inside caller data
+/// (such as Windows paths). Script-source calls keep using
+/// [`call_func_value`], where literals need template expansion.
+pub(crate) fn call_func_value_verbatim<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    name: &str,
+    arg_vals: Vec<Value>,
+) -> DiagnosticResult<Value> {
+    let entry = resolve_call_entry(cx, name)?;
+    gate_call(cx, name, &entry, arg_vals.len())?;
+    execute_call_entry(cx, name, entry, arg_vals, false)
+}
+
 pub(crate) fn call_func_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     name: &str,

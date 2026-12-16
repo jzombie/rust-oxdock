@@ -910,22 +910,16 @@ pub fn call_exported_func<P: ProcessManager>(
             .get(idx)
             .and_then(|tag| tag.as_ref())
             .is_some_and(wants_json_arg);
-        if compound {
-            if let Some(text) = value.as_str() {
-                let text = text.to_string();
-                values.push(self::args::parse_json_from_value(Value::string(text))?);
-                continue;
-            }
+        if compound && let Some(text) = value.as_str() {
+            let text = text.to_string();
+            values.push(self::args::parse_json_from_value(Value::string(text))?);
+            continue;
         }
         values.push(value);
     }
-    let exprs: Vec<self::type_binder::BoundExpr> = values
-        .into_iter()
-        .map(self::type_binder::BoundExpr::Literal)
-        .collect();
     let (stdin, out, err) = build_stream_handles(state, hook);
     let mut ctx = self::steps::StepCtx::for_mcp(state, process, stdin, out, err);
-    self::handlers::call_func_value(&mut ctx, &qualified, &exprs)
+    self::handlers::call_func_value_verbatim(&mut ctx, &qualified, values)
 }
 
 /// Single-shot `--call` entry: build state once via

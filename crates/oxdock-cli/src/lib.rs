@@ -144,11 +144,11 @@ fn prepare_execution(
         register_remote_runners(&mut io, &inventory);
         let modules = cli_host_modules_with(Some(&registry));
         let entry_file = entry_file_of(script_source);
-        return Ok(PreRun {
+        Ok(PreRun {
             io,
             modules,
             entry_file,
-        });
+        })
     }
     #[cfg(not(feature = "net"))]
     {

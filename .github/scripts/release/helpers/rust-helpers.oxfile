@@ -138,7 +138,7 @@ FUNC ENSURE_TOOLCHAIN(): STRING {
   WORKSPACE SYSTEM
   [not(os:windows)] RUN 'if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi'
   [os:windows] {
-    RUN 'where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_ARM64%" -o "%TEMP%\rustup-init.exe") else (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_X64%" -o "%TEMP%\rustup-init.exe")) && "%TEMP%\rustup-init.exe" -y --profile minimal --default-toolchain stable)'
+    RUN 'where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_ARM64%" -o "%TEMP%\\rustup-init.exe") else (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_X64%" -o "%TEMP%\\rustup-init.exe")) && "%TEMP%\\rustup-init.exe" -y --profile minimal --default-toolchain stable)'
   }
   RETURN "ok"
 }
