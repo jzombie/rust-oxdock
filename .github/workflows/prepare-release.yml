@@ -233,15 +233,17 @@ jobs:
       # caller checkout; else OxDock's own release file from the
       # pipeline checkout. A set-but-missing (or escaping) path
       # fails here naming the file instead of silently substituting.
-      # Single owner: pick-release-script.sh (whitespace trim,
-      # backslash/newline rejection, realpath confinement).
+      # Single owner: pick-release-script.oxfile (whitespace trim,
+      # backslash/newline rejection, symlink refusal). Runs on the
+      # pinned engine like every other pipeline script.
       - name: Pick the release script
         id: script
         shell: bash
         env:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
+        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
 
       # Resolve declares the release: version, build legs, and
       # staging branch. The entry returns its plan as JSON on
@@ -483,8 +485,9 @@ jobs:
         shell: bash
         env:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
+        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
 
       # One leg in, final release files out: the phase writes
       # target-qualified files into the staging dir (outside the

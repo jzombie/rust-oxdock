@@ -1608,6 +1608,173 @@ fn sweep_accepts_tilde_inside_asset_names() -> Result<()> {
     Ok(())
 }
 
+/// Pick harness: caller checkout plus pipeline dir, running the
+/// linear pick script the way prepare does. Stderr is captured:
+/// FAIL diagnostics print there, so assertions pin the reason.
+struct PickRun {
+    _temp: oxdock_fs::GuardedTempDir,
+    root: GuardedPath,
+    pipe: GuardedPath,
+    out: GuardedPath,
+    steps: Vec<oxdock_parser::Step>,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+fn pick_harness(files: &[(&str, &[u8])]) -> Result<PickRun> {
+    let text = load_script("pick-release-script.oxfile")?;
+    let steps = oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("pick-release-script.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    for (name, bytes) in files {
+        let path = root.join(name)?;
+        setup.create_dir_all(&path.parent().context("parent")?)?;
+        setup.write_file(&path, bytes)?;
+    }
+    let pipe = root.join("pipeline")?;
+    let out = root.join("github_output")?;
+    Ok(PickRun {
+        _temp: temp,
+        root,
+        pipe,
+        out,
+        steps,
+        stderr: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    })
+}
+
+impl PickRun {
+    fn execute(&self, release_oxfile: &str) -> Result<()> {
+        let mut io = ExecIo::new();
+        io.insert_inherit_env("RELEASE_OXFILE", release_oxfile);
+        io.insert_inherit_env(
+            "GITHUB_WORKSPACE",
+            self.root.as_path().display().to_string(),
+        );
+        io.insert_inherit_env(
+            "PIPELINE_DIR",
+            self.pipe.as_path().display().to_string(),
+        );
+        io.insert_inherit_env("GITHUB_OUTPUT", self.out.as_path().display().to_string());
+        io.set_stderr(Some(self.stderr.clone()));
+        oxdock_core::run_steps_with_lazy_snapshot_and_modules_and_entry(
+            &self.root,
+            &self.steps,
+            io,
+            Vec::new(),
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn outputs(&self) -> Result<String> {
+        let reader = PathResolver::new_guarded(self.root.clone(), self.root.clone())?;
+        reader.read_to_string(&self.out).context("read outputs")
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+}
+
+/// Empty input selects OxDock's own release file from the pipeline
+/// checkout: the default path needs no caller file at all.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pick_defaults_to_oxdock_release() -> Result<()> {
+    for empty in ["", "   "] {
+        let run = pick_harness(&[])?;
+        run.execute(empty)?;
+        let expected = format!(
+            "path={}/.github/scripts/oxdock-release.oxfile\n",
+            run.pipe.as_path().display()
+        );
+        assert_eq!(run.outputs()?, expected, "empty input selects the default");
+    }
+    Ok(())
+}
+
+/// A present workspace-relative script resolves against the caller
+/// checkout, including nested paths.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pick_accepts_workspace_relative_path() -> Result<()> {
+    let run = pick_harness(&[("custom.oxfile", b"x"), ("sub/deep.oxfile", b"x")])?;
+    run.execute("sub/deep.oxfile")?;
+    let expected = format!(
+        "path={}/sub/deep.oxfile\n",
+        run.root.as_path().display()
+    );
+    assert_eq!(run.outputs()?, expected);
+    Ok(())
+}
+
+/// Missing, absolute, drive-letter, parent-escape, backslash, and
+/// newline inputs fail naming the rule instead of resolving.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pick_rejects_bad_inputs() -> Result<()> {
+    for (bad, needle) in [
+        ("nope.oxfile", "not found in the caller checkout"),
+        ("/tmp/x.oxfile", "workspace-relative"),
+        ("C:\\x.oxfile", "without backslashes"),
+        ("a\\b.oxfile", "without backslashes"),
+        ("sub/../x.oxfile", "without '..'"),
+        ("..\\x.oxfile", "without backslashes"),
+        ("a\nb.oxfile", "single line without newlines"),
+    ] {
+        let run = pick_harness(&[("sub/x.oxfile", b"x")])?;
+        let err = run.execute(bad).expect_err("bad input must fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("EXIT requested with code 1"),
+            "input {bad:?} exits closed: {rendered}"
+        );
+        assert!(
+            run.stderr().contains(needle),
+            "input {bad:?} names the rule ({needle}): {}",
+            run.stderr()
+        );
+    }
+    Ok(())
+}
+
+/// Symlinks fail closed instead of resolving: a committed symlink
+/// pointing outside the checkout must never execute, and without
+/// a resolver the script cannot tell inside from outside, so every
+/// symlink is refused with a message naming the fix.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pick_rejects_symlinks() -> Result<()> {
+    let run = pick_harness(&[])?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(&run.root.join("real.oxfile")?, b"x")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        run.root.join("real.oxfile")?.as_path().to_path_buf(),
+        run.root.join("link.oxfile")?.as_path().to_path_buf(),
+    )
+    .context("link fixture")?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(
+        run.root.join("real.oxfile")?.as_path().to_path_buf(),
+        run.root.join("link.oxfile")?.as_path().to_path_buf(),
+    )
+    .context("link fixture")?;
+    let err = run.execute("link.oxfile").expect_err("symlink must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "symlink exits closed: {err:#}"
+    );
+    assert!(
+        run.stderr().contains("not a symlink"),
+        "symlink names the fix: {}",
+        run.stderr()
+    );
+    Ok(())
+}
+
 /// Single-crate manifests resolve through [package.metadata.oxdock]:
 /// the metadata lookup checks the package table when no workspace
 /// table exists.

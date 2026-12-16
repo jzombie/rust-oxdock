@@ -518,9 +518,10 @@ fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
     Ok(())
 }
 
-/// Script picking is one file: the triplicated inline block
-/// drifted, so pick-release-script.sh owns trimming, backslash
-/// and newline rejection, and realpath confinement.
+/// Script picking is one file: the pipeline-owned oxfile owns
+/// trimming, backslash and newline rejection, and symlink refusal.
+/// It runs on the pinned engine like every other pipeline script,
+/// so there is no shell flavor split.
 #[test]
 #[cfg_attr(
     miri,
@@ -530,14 +531,14 @@ fn release_pick_script_is_single_owner() -> Result<()> {
     let prepare = read_repo(".github/workflows/prepare-release.yml")?;
     assert_eq!(
         prepare
-            .matches("run: bash \"$PIPELINE_DIR/.github/scripts/pick-release-script.sh\"")
+            .matches("run: oxdock \"$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile\"")
             .count(),
         2,
-        "resolve and build must both call the pick script"
+        "resolve and build must both call the pick script on the pinned engine"
     );
     assert!(
-        !prepare.contains("release_oxfile must be a workspace-relative path"),
-        "the inline pick block must not survive beside the script"
+        !prepare.contains("pick-release-script.sh"),
+        "no bash pick script may survive beside the oxfile"
     );
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
@@ -545,24 +546,22 @@ fn release_pick_script_is_single_owner() -> Result<()> {
     let script = resolver.read_to_string(
         &resolver
             .root()
-            .join(".github/scripts/pick-release-script.sh")?,
+            .join(".github/scripts/pick-release-script.oxfile")?,
     )?;
     for required in [
-        "realpath -e",
-        "escapes the caller checkout",
         "without backslashes",
-        "newlines",
+        "without newlines",
+        "not a symlink",
+        "not found in the caller checkout",
         "oxdock-release.oxfile",
     ] {
         assert!(
             script.contains(required),
-            "pick-release-script.sh must handle {required}"
+            "pick-release-script.oxfile must handle {required}"
         );
     }
-    assert!(
-        !script.contains("is_preset"),
-        "the pick script must not track preset-ness"
-    );
+    oxdock_core::parse_script(&script)
+        .map_err(|err| anyhow::anyhow!("pick-release-script.oxfile failed to parse: {err}"))?;
     Ok(())
 }
 
