@@ -1,0 +1,28 @@
+WORKSPACE LOCAL
+IMPORT STD
+
+LET $out: PIPE
+
+WITH_IO [stdout=$out] {
+	ASYNC  {
+	    ECHO_STDERR "This should echo next"
+
+		FOR $x: INT IN [0,1,2,3,4,5] {
+			ECHO $x
+			SLEEP 1
+		}
+	}
+}
+
+ECHO_STDERR "This should echo immediately"
+
+LET $running: BOOL = true
+WHILE $running {
+	WITH_IO [stdin=$out] READ_LINE $line
+
+	ECHO_STDERR Interpolated $line
+
+	IF EOF($out) {
+		$running = false
+	}
+}
