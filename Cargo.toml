@@ -43,8 +43,26 @@ license = "Apache-2.0"
 repository = "https://github.com/jzombie/rust-oxdock"
 publish = true
 
-# Release inputs. Target to runner mapping lives in
-# .github/scripts/release/helpers/rust-helpers.oxfile.
+# Release inputs: the whole reusable release pipeline configures
+# from this table. Target to runner mapping lives in
+# .github/scripts/release/helpers/rust-helpers.oxfile; every key
+# below is optional for downstream repos (defaults in parens):
+#   release_branch: staging branch real publishes dispatch from
+#     (default "pre-release"; dispatch input wins)
+#   release_bins: products to build (required when shipping bins)
+#   release_targets: triples or triple@os specs (default five)
+#   release_artifacts: "tarball" and/or "raw" per leg
+#     (default ["tarball"])
+#   release_build_args: extra cargo build flags
+#     (default ["--all-features"] in oxdock-release.oxfile)
+#   release_first_leg_assets: workspace-relative files staged on
+#     the first leg only, beside its artifacts (default none;
+#     requires non-empty release_bins)
+#   release_publish_crates_io: cargo publish in finalize
+#     (default false; opt-in so repos never publish by accident)
+#   release_github_release: tag and GitHub Release in finalize
+#     (default true; false is registry-only. Both toggles false
+#     fails at resolve: nothing would publish or release)
 [workspace.metadata.oxdock]
 release_branch = "pre-release"
 release_bins = ["oxdock", "oxdock-render"]
@@ -55,6 +73,11 @@ release_targets = [
   "x86_64-pc-windows-msvc",
   "aarch64-pc-windows-msvc",
 ]
+release_artifacts = ["tarball"]
+release_build_args = ["--all-features"]
+release_first_leg_assets = ["install.sh", "install.ps1", "install.oxfile"]
+release_publish_crates_io = true
+release_github_release = true
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = ["rand_core"] }

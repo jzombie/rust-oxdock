@@ -606,10 +606,21 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "finalize must attach the swept set, never named installer files"
     );
     let own = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
+    assert!(
+        own.contains("STAGE_FIRST_LEG_ASSETS"),
+        "OxDock's own release must stage manifest assets through the shared primitive"
+    );
+    assert!(
+        !own.contains("install.sh")
+            && !own.contains("install.ps1")
+            && !own.contains("install.oxfile"),
+        "installer filenames must not be hardcoded in the release script: the manifest list owns them"
+    );
+    let manifest = read_repo("Cargo.toml")?;
     for stub in ["install.sh", "install.ps1", "install.oxfile"] {
         assert!(
-            own.contains(stub),
-            "OxDock's own release must stage {stub} itself"
+            manifest.contains(stub),
+            "the manifest first-leg asset list must carry {stub}"
         );
     }
     Ok(())
@@ -921,6 +932,122 @@ fn release_publish_receives_artifacts_and_version() -> Result<()> {
     assert!(
         !body.contains("OXDOCK_"),
         "the publish phase must not read magic env: args carry everything"
+    );
+    Ok(())
+}
+
+/// One YAML step section, matched by its `- name: <step>` header
+/// (never a bare phrase a comment could mention) and bounded by
+/// the next step header at either workflow indent.
+fn yaml_step_section<'a>(text: &'a str, step: &str) -> Option<&'a str> {
+    let header = format!("- name: {step}");
+    let start = text.find(&header)?;
+    let after = start + header.len();
+    let mut end = text.len();
+    for marker in ["\n    - name:", "\n      - name:"] {
+        if let Some(rel) = text[after..].find(marker) {
+            end = end.min(after + rel);
+        }
+    }
+    Some(&text[start..end])
+}
+
+/// The GitHub-release toggle threads manifest to finalize:
+/// prepare exposes the contract gate's github_release output,
+/// finalize validates it strictly and gates every tag/release
+/// step on it (registry publish still runs when false), and this
+/// repo's caller passes the prepare output through. The validate
+/// job's pre-matrix tag check skips too: no tag will be pushed.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
+)]
+fn finalize_gates_github_release_toggle() -> Result<()> {
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    let input_at = finalize
+        .find("\n  github_release:\n")
+        .context("finalize must declare the github_release input")?;
+    // Bound the block at the next two-space YAML key (a key line,
+    // not a four-space description indent), never a byte count.
+    let mut input_end = finalize.len();
+    let mut scan = input_at + 1;
+    while scan + 3 < finalize.len() {
+        let bytes = finalize.as_bytes();
+        if bytes[scan] == b'\n'
+            && bytes[scan + 1] == b' '
+            && bytes[scan + 2] == b' '
+            && bytes[scan + 3] != b' '
+        {
+            input_end = scan;
+            break;
+        }
+        scan += 1;
+    }
+    let input_block = &finalize[input_at..input_end];
+    assert!(
+        input_block.contains("default: \"true\""),
+        "github_release must default true for existing callers: {input_block}"
+    );
+    assert!(
+        finalize.contains("github_release must be 'true' or 'false'"),
+        "finalize must validate the toggle strictly, like dry_run"
+    );
+    for step in [
+        "Check the tag identity",
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        let body =
+            yaml_step_section(&finalize, step).with_context(|| format!("finalize step {step}"))?;
+        assert!(
+            body.contains("inputs.github_release == 'true'"),
+            "finalize step {step} must gate on github_release"
+        );
+    }
+    for step in [
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        let body =
+            yaml_step_section(&finalize, step).with_context(|| format!("finalize step {step}"))?;
+        assert!(
+            body.contains("inputs.dry_run != 'true' && inputs.github_release == 'true'"),
+            "finalize step {step} must require both live run and toggle on"
+        );
+    }
+    let publish_section =
+        yaml_step_section(&finalize, "Run the publish phase").context("publish phase")?;
+    assert!(
+        !publish_section.contains("github_release"),
+        "the publish phase itself must not gate on github_release (DO_PUBLISH owns the crates.io toggle)"
+    );
+
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("github_release: ${{ steps.contract.outputs.github_release }}"),
+        "resolve job must expose the contract gate toggle"
+    );
+    assert!(
+        prepare.contains("value: ${{ jobs.resolve.outputs.github_release }}"),
+        "prepare workflow outputs must carry the toggle to callers"
+    );
+    let validate_at = prepare.find("name: validate").context("validate job")?;
+    let build_at = prepare.find("name: build").context("build job")?;
+    let validate = &prepare[validate_at..build_at];
+    let tag_body =
+        yaml_step_section(validate, "Check the tag identity").context("validate tag check")?;
+    assert!(
+        tag_body.contains("needs.resolve.outputs.github_release == 'true'"),
+        "validate tag check must skip when github_release is false"
+    );
+
+    let release = read_repo(".github/workflows/release.yml")?;
+    assert!(
+        release.contains("github_release: ${{ needs.prepare.outputs.github_release }}"),
+        "this repo caller must pass the prepare toggle into finalize"
     );
     Ok(())
 }

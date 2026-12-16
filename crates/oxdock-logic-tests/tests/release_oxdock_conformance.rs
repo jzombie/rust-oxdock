@@ -117,6 +117,7 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
         serde_json::json!({
             "version": "0.1.0",
             "staging_branch": "pre-release",
+            "github_release": true,
             "legs": [
                 {"name": "example-ubuntu", "os": "ubuntu-latest"},
                 {"name": "example-macos", "os": "macos-latest"},
@@ -456,6 +457,7 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
         serde_json::json!({
             "version": "9.9.9-t",
             "staging_branch": "pre-release",
+            "github_release": true,
             "legs": expected_legs,
         }),
     );
@@ -467,6 +469,128 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
     assert!(
         notes.contains("[9.9.9-t]") && notes.contains("Thing."),
         "resolve writes the changelog section verbatim: {notes}"
+    );
+    Ok(())
+}
+
+/// OxDock's resolve reads the whole manifest surface: raw-only
+/// formats pass the single-binary raw check at resolve, and
+/// release_github_release=false rides the plan to the contract
+/// gate (finalize then skips tag and release creation).
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"raw\"]\nrelease_github_release = false\nrelease_publish_crates_io = true\n";
+    let run = oxdock_harness(manifest)?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let plan = run.execute()?;
+    let expected_legs: serde_json::Value = serde_json::from_str(&default_matrix(&["demo"]))?;
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "version": "9.9.9-t",
+            "staging_branch": "pre-release",
+            "github_release": false,
+            "legs": expected_legs,
+        }),
+    );
+    Ok(())
+}
+
+#[cfg(feature = "markdown")]
+fn oxdock_manifest(extra: &str) -> String {
+    format!(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\n{extra}"
+    )
+}
+
+/// Library-only repos resolve through OxDock's own file with no
+/// script edits: no release_bins key means zero legs, and the
+/// notes-only plan still carries version, branch, and toggle.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_library_only_has_no_legs() -> Result<()> {
+    let run = oxdock_harness(&oxdock_manifest("release_publish_crates_io = true\n"))?;
+    let plan = run.execute()?;
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "version": "9.9.9-t",
+            "staging_branch": "pre-release",
+            "github_release": true,
+            "legs": [],
+        }),
+    );
+    Ok(())
+}
+
+/// The whole manifest surface validates at resolve, before any
+/// matrix leg exists: both toggles false is a green no-op release
+/// and fails, first-leg assets need a leg to ride and a regular
+/// file on disk, and bad build args or an unconvertible publish
+/// toggle fail here instead of mid-build or inside finalize.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
+    for extra in [
+        "release_bins = [\"demo\"]\nrelease_github_release = false\nrelease_publish_crates_io = false\n",
+        "release_bins = [\"demo\"]\nrelease_github_release = false\n",
+    ] {
+        let run = oxdock_harness(&oxdock_manifest(extra))?;
+        let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains("cannot both be false"),
+            "both toggles false must fail at resolve: {rendered}"
+        );
+    }
+    let run = oxdock_harness(&oxdock_manifest(
+        "release_publish_crates_io = true\nrelease_first_leg_assets = [\"install.sh\"]\n",
+    ))?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("requires non-empty release_bins"),
+        "assets without bins must fail at resolve: {rendered}"
+    );
+    for directory in [false, true] {
+        let run = oxdock_harness(&oxdock_manifest(
+            "release_bins = [\"demo\"]\nrelease_publish_crates_io = true\nrelease_first_leg_assets = [\"install.sh\"]\n",
+        ))?;
+        if directory {
+            let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+            setup.create_dir_all(&run.root.join("install.sh")?)?;
+        }
+        let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains("must exist as a regular file"),
+            "missing or non-regular asset must fail at resolve: {rendered}"
+        );
+    }
+    let run = oxdock_harness(&oxdock_manifest(
+        "release_bins = [\"demo\"]\nrelease_publish_crates_io = true\nrelease_build_args = [\"not-a-flag\"]\n",
+    ))?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("invalid build arg"),
+        "bad build args must fail at resolve: {rendered}"
+    );
+    let run = oxdock_harness(&oxdock_manifest(
+        "release_bins = [\"demo\"]\nrelease_publish_crates_io = \"maybe\"\n",
+    ))?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("BOOL") || rendered.contains("EXIT requested"),
+        "unconvertible publish toggle must fail at resolve: {rendered}"
     );
     Ok(())
 }
@@ -812,6 +936,306 @@ fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
     Ok(())
 }
 
+/// Build args resolve from the manifest list when the key is
+/// present (explicit empty means none), else the caller default;
+/// deduplicated and validated as single shell-safe tokens.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let args = run.call(
+        "RESOLVE_BUILD_ARGS",
+        vec![
+            manifest_value(true, vec![]),
+            list_value(&["--all-features"]),
+        ],
+    )?;
+    assert_eq!(
+        args,
+        serde_json::json!(["--all-features"]),
+        "absent key falls back to the caller default"
+    );
+    let args = run.call(
+        "RESOLVE_BUILD_ARGS",
+        vec![
+            manifest_value(
+                true,
+                vec![("release_build_args", list_value(&["--no-default-features"]))],
+            ),
+            list_value(&["--all-features"]),
+        ],
+    )?;
+    assert_eq!(
+        args,
+        serde_json::json!(["--no-default-features"]),
+        "manifest list wins over the default"
+    );
+    let args = run.call(
+        "RESOLVE_BUILD_ARGS",
+        vec![
+            manifest_value(
+                true,
+                vec![("release_build_args", oxdock_core::Value::list(vec![]))],
+            ),
+            list_value(&["--all-features"]),
+        ],
+    )?;
+    assert_eq!(
+        args,
+        serde_json::json!([]),
+        "explicit empty list means no extra flags, not the default"
+    );
+    let args = run.call(
+        "RESOLVE_BUILD_ARGS",
+        vec![
+            manifest_value(true, vec![]),
+            list_value(&["--all-features", "--all-features"]),
+        ],
+    )?;
+    assert_eq!(
+        args,
+        serde_json::json!(["--all-features"]),
+        "duplicate flags collapse"
+    );
+    for bad in ["all-features", "--features=x;rm -rf", "-"] {
+        let (_, stderr) = run.call_err(
+            "RESOLVE_BUILD_ARGS",
+            vec![
+                manifest_value(true, vec![("release_build_args", list_value(&[bad]))]),
+                list_value(&[]),
+            ],
+        );
+        assert!(
+            stderr.contains("invalid build arg"),
+            "bad token {bad:?} must fail closed: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Want-bins derives from the manifest alone: absent or empty
+/// release_bins means library-only (false), a declared product
+/// means true, and a non-list value fails closed at the binding.
+/// Both manifest shapes answer identically.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_want_bins_derives_from_manifest() -> Result<()> {
+    let run = rust_lib_harness()?;
+    for workspace in [true, false] {
+        let got = run.call("RESOLVE_WANT_BINS", vec![manifest_value(workspace, vec![])])?;
+        assert_eq!(got, serde_json::json!(false), "absent release_bins");
+        let got = run.call(
+            "RESOLVE_WANT_BINS",
+            vec![manifest_value(
+                workspace,
+                vec![("release_bins", oxdock_core::Value::list(vec![]))],
+            )],
+        )?;
+        assert_eq!(got, serde_json::json!(false), "empty release_bins");
+        let got = run.call(
+            "RESOLVE_WANT_BINS",
+            vec![manifest_value(
+                workspace,
+                vec![("release_bins", list_value(&["demo"]))],
+            )],
+        )?;
+        assert_eq!(got, serde_json::json!(true), "declared release_bins");
+        let (chain, stderr) = run.call_err(
+            "RESOLVE_WANT_BINS",
+            vec![manifest_value(
+                workspace,
+                vec![("release_bins", str_value("demo"))],
+            )],
+        );
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains("LIST") || rendered.contains("EXIT requested"),
+            "non-list release_bins must fail closed: {rendered}"
+        );
+    }
+    Ok(())
+}
+
+/// First-leg assets resolve from the manifest list, else none;
+/// traversal, absolute, and backslash paths fail closed, and two
+/// paths sharing one basename fail (staging flattens names). The
+/// first-leg name derives from the same lists BUILD_LEGS consumes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let assets = run.call(
+        "RESOLVE_FIRST_LEG_ASSETS",
+        vec![manifest_value(true, vec![])],
+    )?;
+    assert_eq!(assets, serde_json::json!([]), "absent key stages nothing");
+    let assets = run.call(
+        "RESOLVE_FIRST_LEG_ASSETS",
+        vec![manifest_value(
+            true,
+            vec![(
+                "release_first_leg_assets",
+                list_value(&["install.sh", "extras/NOTICE.txt"]),
+            )],
+        )],
+    )?;
+    assert_eq!(
+        assets,
+        serde_json::json!(["install.sh", "extras/NOTICE.txt"])
+    );
+    for bad in [
+        "../evil.sh",
+        "/abs.sh",
+        "a\\b.sh",
+        ".hidden.sh",
+        "",
+        "a//b.sh",
+        "a/../b.sh",
+    ] {
+        let (_, stderr) = run.call_err(
+            "RESOLVE_FIRST_LEG_ASSETS",
+            vec![manifest_value(
+                true,
+                vec![("release_first_leg_assets", list_value(&[bad]))],
+            )],
+        );
+        assert!(
+            stderr.contains("invalid first-leg asset path"),
+            "bad path {bad:?} must fail closed: {stderr}"
+        );
+    }
+    // Basenames re-validate through the sweep's single-owner name
+    // rule at resolve: reserved and ".."-holding names fail here.
+    for (bad, needle) in [
+        ("SHA256SUMS", "reserved filename"),
+        ("extras/SHA256SUMS", "reserved filename"),
+        ("extras/foo..bar", "non-bare filename"),
+    ] {
+        let (_, stderr) = run.call_err(
+            "RESOLVE_FIRST_LEG_ASSETS",
+            vec![manifest_value(
+                true,
+                vec![("release_first_leg_assets", list_value(&[bad]))],
+            )],
+        );
+        assert!(
+            stderr.contains(needle),
+            "reserved or traversal basename {bad:?} must fail closed: {stderr}"
+        );
+    }
+    let (_, stderr) = run.call_err(
+        "RESOLVE_FIRST_LEG_ASSETS",
+        vec![manifest_value(
+            true,
+            vec![(
+                "release_first_leg_assets",
+                list_value(&["a/NOTICE", "b/NOTICE"]),
+            )],
+        )],
+    );
+    assert!(
+        stderr.contains("duplicate first-leg asset basename"),
+        "colliding basenames must fail closed: {stderr}"
+    );
+    let first = run.call(
+        "FIRST_LEG_NAME",
+        vec![
+            list_value(&["demo", "demo-two"]),
+            list_value(&[
+                "x86_64-unknown-linux-musl@ubuntu-latest",
+                "aarch64-apple-darwin@macos-latest",
+            ]),
+        ],
+    )?;
+    assert_eq!(first, serde_json::json!("demo-x86_64-unknown-linux-musl"));
+    Ok(())
+}
+
+/// Publish is opt-in (absent key means off, so a repo that never
+/// set it can never publish by accident); the GitHub release is
+/// on by default. Values ride the engine BOOL binding: string
+/// spellings convert, unconvertible values fail closed there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let publish_off = run.call(
+        "RESOLVE_PUBLISH_CRATES_IO",
+        vec![manifest_value(true, vec![])],
+    )?;
+    assert_eq!(
+        publish_off,
+        serde_json::json!(false),
+        "absent publish key defaults off"
+    );
+    for (given, want) in [(true, true), (false, false)] {
+        let got = run.call(
+            "RESOLVE_PUBLISH_CRATES_IO",
+            vec![manifest_value(
+                true,
+                vec![("release_publish_crates_io", oxdock_core::Value::bool(given))],
+            )],
+        )?;
+        assert_eq!(got, serde_json::json!(want), "explicit publish={given}");
+    }
+    let release_on = run.call("RESOLVE_GITHUB_RELEASE", vec![manifest_value(true, vec![])])?;
+    assert_eq!(
+        release_on,
+        serde_json::json!(true),
+        "absent github_release key defaults on"
+    );
+    for (given, want) in [(true, true), (false, false)] {
+        let got = run.call(
+            "RESOLVE_GITHUB_RELEASE",
+            vec![manifest_value(
+                true,
+                vec![("release_github_release", oxdock_core::Value::bool(given))],
+            )],
+        )?;
+        assert_eq!(
+            got,
+            serde_json::json!(want),
+            "explicit github_release={given}"
+        );
+    }
+    // String spellings ride the same engine BOOL binding every
+    // typed BOOL parameter uses; unconvertible values fail there.
+    for (func, key, given, want) in [
+        (
+            "RESOLVE_PUBLISH_CRATES_IO",
+            "release_publish_crates_io",
+            "true",
+            true,
+        ),
+        (
+            "RESOLVE_GITHUB_RELEASE",
+            "release_github_release",
+            "false",
+            false,
+        ),
+    ] {
+        let got = run.call(
+            func,
+            vec![manifest_value(true, vec![(key, str_value(given))])],
+        )?;
+        assert_eq!(
+            got,
+            serde_json::json!(want),
+            "{func} string {given:?} converts through the BOOL binding"
+        );
+        let (chain, stderr) = run.call_err(
+            func,
+            vec![manifest_value(true, vec![(key, str_value("maybe"))])],
+        );
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains("BOOL") || rendered.contains("EXIT requested"),
+            "{func} with an unconvertible value must fail closed: {rendered}"
+        );
+    }
+    Ok(())
+}
+
 /// Raw with a multi-binary product fails at resolve, before the
 /// matrix burns any time: raw names one file per binary.
 #[test]
@@ -954,7 +1378,9 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
-    let run = oxdock_harness(&manifest_with_bins("\"oxdock\", \"oxdock-render\""))?;
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_first_leg_assets = [\"install.sh\", \"install.ps1\", \"install.oxfile\"]\n",
+    )?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("install.sh")?, b"sh")?;
@@ -1006,6 +1432,190 @@ fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Manifest formats and build args drive DO_BUILD: tarball and
+/// raw both stage, the configured flags reach cargo, and the
+/// configured first-leg assets (including a subdirectory path,
+/// staged by basename) ride only the first leg.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_build_stages_both_formats_and_configured_assets() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"tarball\", \"raw\"]\nrelease_build_args = [\"--no-default-features\"]\nrelease_first_leg_assets = [\"install.sh\", \"extras/NOTICE\"]\n";
+    let run = oxdock_harness(manifest)?;
+    let root = run.root.clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("install.sh")?, b"sh")?;
+    setup.create_dir_all(&root.join("extras")?)?;
+    setup.write_file(&root.join("extras/NOTICE")?, b"notice")?;
+    for target in ["x86_64-unknown-linux-musl", "aarch64-apple-darwin"] {
+        let bin_path = root.join(&format!("target/{target}/release/demo"))?;
+        setup.create_dir_all(&bin_path.parent().context("parent")?)?;
+        setup.write_file(&bin_path, b"bin-a")?;
+    }
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+    for (leg, target, assets) in [
+        (
+            "{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
+            "x86_64-unknown-linux-musl",
+            true,
+        ),
+        (
+            "{\"name\":\"demo-aarch64-apple-darwin\",\"os\":\"macos-latest\",\"bin\":\"demo\",\"target\":\"aarch64-apple-darwin\",\"exe\":\"\"}",
+            "aarch64-apple-darwin",
+            false,
+        ),
+    ] {
+        let out = root.join(&format!(
+            "target/artifacts-{}",
+            if assets { "first" } else { "other" }
+        ))?;
+        run.execute_call(
+            "DO_BUILD",
+            vec![
+                oxdock_core::Value::string(leg.to_string()),
+                oxdock_core::Value::string(out.as_path().display().to_string()),
+            ],
+        )?;
+        let packed = reader.read_file(&out.join(&format!("demo-{target}.tar.gz"))?)?;
+        assert!(!packed.is_empty(), "leg {target} must pack its tarball");
+        let raw = reader.read_file(&out.join(&format!("demo-{target}"))?)?;
+        assert_eq!(raw, b"bin-a", "leg {target} must stage its raw binary");
+        for asset in ["install.sh", "NOTICE"] {
+            assert_eq!(
+                reader.exists(&out.join(asset)?),
+                assets,
+                "leg {target} {} {asset}",
+                if assets {
+                    "must stage"
+                } else {
+                    "must not stage"
+                }
+            );
+        }
+    }
+    let shells: Vec<String> = run
+        .manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Shell(script) => Some(script.clone()),
+            Call::Argv(_) => None,
+        })
+        .collect();
+    assert!(
+        shells.iter().any(|s| s
+            == "cargo build --release --target x86_64-unknown-linux-musl -p demo --no-default-features"),
+        "manifest build args reach cargo verbatim: {shells:?}"
+    );
+    Ok(())
+}
+
+/// Without release_first_leg_assets in the manifest, no leg stages
+/// installer stubs even when the files sit in the checkout: the
+/// asset list is manifest-driven, never hardcoded per repo.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_build_without_configured_assets_stages_none() -> Result<()> {
+    let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
+    let root = run.root.clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("install.sh")?, b"sh")?;
+    let target = "x86_64-unknown-linux-musl";
+    let bin_path = root.join(&format!("target/{target}/release/demo"))?;
+    setup.create_dir_all(&bin_path.parent().context("parent")?)?;
+    setup.write_file(&bin_path, b"bin-a")?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let out = root.join("target/artifacts")?;
+    run.execute_call(
+        "DO_BUILD",
+        vec![
+            oxdock_core::Value::string("{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}".to_string()),
+            oxdock_core::Value::string(out.as_path().display().to_string()),
+        ],
+    )?;
+    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+    assert!(
+        reader
+            .read_file(&out.join("demo-x86_64-unknown-linux-musl.tar.gz")?)
+            .map(|packed| !packed.is_empty())
+            .unwrap_or(false),
+        "the leg still packs its default tarball"
+    );
+    assert!(
+        !reader.exists(&out.join("install.sh")?),
+        "unconfigured installer stubs must not stage"
+    );
+    Ok(())
+}
+
+/// Staging must never overwrite a same-leg artifact: PACK_ARTIFACTS
+/// runs first into the same out dir, and the sweep only detects
+/// cross-leg collisions. A colliding basename fails with the
+/// built file untouched, and a non-regular source fails before
+/// any copy.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_stage_first_leg_assets_rejects_collisions_and_nonfiles() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(&run.root.join("install.sh")?, b"asset")?;
+    let out = run.root.join("out")?;
+    setup.create_dir_all(&out)?;
+    setup.write_file(&out.join("install.sh")?, b"built")?;
+    let out_arg = out.as_path().display().to_string();
+    let leg = "demo-x86_64-unknown-linux-musl";
+    let (chain, stderr) = run.call_err(
+        "STAGE_FIRST_LEG_ASSETS",
+        vec![
+            str_value(leg),
+            str_value(leg),
+            list_value(&["install.sh"]),
+            str_value(&out_arg),
+        ],
+    );
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("collides with an existing staged file"),
+        "same-leg collision must fail closed: {rendered}"
+    );
+    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    assert_eq!(
+        reader.read_file(&out.join("install.sh")?)?,
+        b"built",
+        "a colliding asset must not overwrite the built artifact"
+    );
+    setup.create_dir_all(&run.root.join("assetdir")?)?;
+    let empty_out = run.root.join("out-empty")?;
+    setup.create_dir_all(&empty_out)?;
+    let (chain, stderr) = run.call_err(
+        "STAGE_FIRST_LEG_ASSETS",
+        vec![
+            str_value(leg),
+            str_value(leg),
+            list_value(&["assetdir"]),
+            str_value(empty_out.as_path().display().to_string().as_str()),
+        ],
+    );
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("must exist as a regular file"),
+        "a directory asset must fail closed: {rendered}"
+    );
+    assert!(
+        !reader.exists(&empty_out.join("assetdir")?),
+        "a non-regular asset must never stage"
+    );
     Ok(())
 }
 
@@ -1134,7 +1744,9 @@ fn oxdock_build_raw_names_binary_not_package() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_publish_dry_run_probes_only() -> Result<()> {
-    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = true\n",
+    )?;
     run.execute_call(
         "DO_PUBLISH",
         vec![
@@ -1160,6 +1772,35 @@ fn oxdock_publish_dry_run_probes_only() -> Result<()> {
         ],
         "one combined toolchain probe, then exactly one dry-run publish"
     );
+    Ok(())
+}
+
+/// With the crates.io toggle off (absent or explicit false), the
+/// publish phase stops after the version check: no toolchain
+/// probe, no registry call. Publishing is opt-in so a downstream
+/// repo that never set the key can never publish by accident.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_publish_skips_when_crates_io_disabled() -> Result<()> {
+    for manifest in [
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = false\n",
+    ] {
+        let run = oxdock_harness(manifest)?;
+        run.execute_call(
+            "DO_PUBLISH",
+            vec![
+                oxdock_core::Value::string("9.9.9-t".to_string()),
+                oxdock_core::Value::string("/tmp/artifacts".to_string()),
+                oxdock_core::Value::bool(false),
+            ],
+        )?;
+        assert!(
+            run.manager.calls().is_empty(),
+            "disabled publish must not probe the toolchain or the registry"
+        );
+    }
     Ok(())
 }
 
@@ -1199,7 +1840,9 @@ fn oxdock_publish_rejects_version_mismatch() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
-    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = true\n",
+    )?;
     run.manager.respond(
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}, {\"name\": \"demo-b\", \"version\": \"9.9.9-t\"}]}",
@@ -1407,7 +2050,7 @@ fn contract_accepts_well_formed_resolve() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\n",
+        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\ngithub_release=true\n",
     );
     Ok(())
 }
@@ -1423,8 +2066,42 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=true\n",
     );
+    Ok(())
+}
+
+/// The plan github_release key defaults true when absent and
+/// rides through when false. String spellings convert through
+/// the engine BOOL binding like every typed BOOL parameter;
+/// unconvertible values fail closed there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_github_release_toggle() -> Result<()> {
+    let off = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"github_release\":false,\"legs\":[]}",
+        ..Default::default()
+    })?;
+    off.execute()?;
+    assert_eq!(
+        off.outputs()?,
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=false\n",
+    );
+    let spelled = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"github_release\":\"false\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    spelled.execute()?;
+    assert!(
+        spelled.outputs()?.contains("github_release=false\n"),
+        "string spelling converts through the BOOL binding"
+    );
+    let bad = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"github_release\":\"maybe\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    bad.execute()
+        .expect_err("unconvertible github_release must fail closed");
     Ok(())
 }
 
@@ -1660,7 +2337,7 @@ fn contract_flattens_multiline_matrix_json() -> Result<()> {
     run.execute()?;
     let out = run.outputs()?;
     assert!(
-        out.lines().count() == 4,
+        out.lines().count() == 5,
         "contract outputs stay single-line: {out:?}"
     );
     assert!(
@@ -2897,7 +3574,8 @@ fn module_top_level_env_reaches_imported_funcs() -> Result<()> {
 fn oxdock_resolve_against_real_manifest() -> Result<()> {
     let repo = repo_root()?;
     let guard = GuardedPath::new_root_from_str(&repo)?;
-    let real = PathResolver::new_guarded(guard.clone(), guard.clone())?
+    let repo_resolver = PathResolver::new_guarded(guard.clone(), guard.clone())?;
+    let real = repo_resolver
         .read_to_string(&guard.join("Cargo.toml")?)
         .context("read real Cargo.toml")?;
     let run = oxdock_harness(&real)?;
@@ -2917,6 +3595,13 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
         format!("# Changelog\n\n## [{manifest_version}] - 2026-12-15\n\n### Added\n\n- Thing.\n")
             .as_bytes(),
     )?;
+    // DO_RESOLVE verifies the real manifest's declared first-leg
+    // assets exist as regular files: stage the checked-in
+    // installers beside the fixture manifest.
+    for name in ["install.sh", "install.ps1", "install.oxfile"] {
+        let bytes = repo_resolver.read_to_string(&guard.join(name)?)?;
+        setup.write_file(&run.root.join(name)?, bytes.as_bytes())?;
+    }
     let plan = run.execute()?;
     let version = plan
         .get("version")
@@ -3041,7 +3726,7 @@ fn rust_build_guards_reject_bad_slugs_and_flags() -> Result<()> {
             ],
         );
         assert!(
-            stderr.contains("invalid extra arg"),
+            stderr.contains("invalid build arg"),
             "extra arg {bad_flag:?} must fail closed: {stderr}"
         );
     }

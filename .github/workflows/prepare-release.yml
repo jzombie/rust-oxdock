@@ -33,7 +33,9 @@
 # extraction) while the downstream `release_oxfile` owns ecosystem
 # logic through two strictly typed exported entries invoked via
 # `oxdock --call`:
-# - DO_RESOLVE(): returns {version, staging_branch, legs}. Legs is
+# - DO_RESOLVE(): returns {version, staging_branch, legs}, plus an
+#   optional github_release BOOL (absent defaults true; false skips
+#   tagging and GitHub Release creation in finalize). Legs is
 #   an array of build legs, each {name, os, ...} with a unique
 #   slug-safe name and a single-label GitHub runner OS; the build
 #   job fans out over them. staging_branch is the branch real
@@ -172,6 +174,9 @@ on:
       has_artifacts:
         description: "Whether the bundle carries build artifacts"
         value: ${{ jobs.resolve.outputs.has_artifacts }}
+      github_release:
+        description: "Whether finalize tags and creates the GitHub release"
+        value: ${{ jobs.resolve.outputs.github_release }}
       pipeline_ref:
         description: "Pipeline ref for the engine bootstrap (tag name for release lookup)"
         value: ${{ jobs.resolve.outputs.pipeline_ref }}
@@ -193,6 +198,7 @@ jobs:
       matrix_json: ${{ steps.contract.outputs.matrix_json }}
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
+      github_release: ${{ steps.contract.outputs.github_release }}
       pipeline_ref: ${{ steps.pin.outputs.ref }}
       pipeline_sha: ${{ steps.pin-sha.outputs.sha }}
       commit_sha: ${{ github.sha }}
@@ -358,11 +364,13 @@ jobs:
           RELEASE_MATRIX_JSON: ${{ steps.contract.outputs.matrix_json }}
           RELEASE_STAGING_BRANCH: ${{ steps.contract.outputs.staging_branch }}
           RELEASE_HAS_ARTIFACTS: ${{ steps.contract.outputs.has_artifacts }}
+          RELEASE_GITHUB_RELEASE: ${{ steps.contract.outputs.github_release }}
         run: |
           set -euo pipefail
           echo "version: $RELEASE_VERSION"
           echo "staging branch: $RELEASE_STAGING_BRANCH"
           echo "has artifacts: $RELEASE_HAS_ARTIFACTS"
+          echo "github release: $RELEASE_GITHUB_RELEASE"
           echo "matrix: $RELEASE_MATRIX_JSON"
           echo "assets: swept from the build legs (no pre-declared list)"
           {
@@ -371,6 +379,7 @@ jobs:
             echo "- version: $RELEASE_VERSION"
             echo "- staging branch: $RELEASE_STAGING_BRANCH"
             echo "- has artifacts: $RELEASE_HAS_ARTIFACTS"
+            echo "- github release: $RELEASE_GITHUB_RELEASE"
             echo "- matrix: $RELEASE_MATRIX_JSON"
             echo "- assets: swept from the build legs (no pre-declared list)"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -440,8 +449,10 @@ jobs:
       # after publishing, so fail here before the matrix burns time
       # or any registry is touched. Single owner:
       # CHECK_TAG_IDENTITY in gha-finalize.oxfile (finalize calls
-      # the same entry before publishing).
+      # the same entry before publishing). Skipped when the plan
+      # declared github_release false: no tag will ever be pushed.
       - name: Check the tag identity
+        if: ${{ needs.resolve.outputs.github_release == 'true' }}
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}

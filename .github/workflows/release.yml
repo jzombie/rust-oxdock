@@ -1,5 +1,5 @@
 # OxDock's own release: the caller-side workflow. Dispatches the
-# reusable `prepare-release.yml` (resolve, verify, build, sweep,
+# reusable `prepare-release.yml` (resolve, validate, build,
 # stage), then finalizes in its own job under the `release`
 # environment: download the bundle, `cargo publish`, tag, and
 # create the GitHub release.
@@ -61,6 +61,7 @@ jobs:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
           has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
           dry_run: ${{ inputs.dry_run }}
           release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
           pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}

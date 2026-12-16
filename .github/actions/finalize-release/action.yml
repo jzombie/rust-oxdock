@@ -27,6 +27,7 @@
 #         version: ${{ needs.prepare.outputs.version }}
 #         staging_branch: ${{ needs.prepare.outputs.staging_branch }}
 #         has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+#         github_release: ${{ needs.prepare.outputs.github_release }}
 #         dry_run: ${{ inputs.dry_run }}
 #         release_oxfile: ${{ inputs.release_oxfile }}
 #         pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
@@ -45,6 +46,10 @@ inputs:
   has_artifacts:
     description: "Whether the bundle carries build artifacts (prepare outputs.has_artifacts)"
     required: true
+  github_release:
+    description: "Cut the tag and GitHub release (prepare outputs.github_release; false is registry-only)"
+    required: false
+    default: "true"
   dry_run:
     description: "Dry run only (no publish, tag, or release)"
     required: false
@@ -79,6 +84,7 @@ runs:
       env:
         DRY_RUN: ${{ inputs.dry_run }}
         HAS_ARTIFACTS: ${{ inputs.has_artifacts }}
+        GITHUB_RELEASE: ${{ inputs.github_release }}
         RELEASE_VERSION: ${{ inputs.version }}
         EXPECTED_SHA: ${{ inputs.commit_sha }}
         WANT_BRANCH: ${{ inputs.staging_branch }}
@@ -92,6 +98,10 @@ runs:
         fi
         if [ "$HAS_ARTIFACTS" != "true" ] && [ "$HAS_ARTIFACTS" != "false" ]; then
           echo "has_artifacts must be 'true' or 'false': got '$HAS_ARTIFACTS'" >&2
+          exit 1
+        fi
+        if [ "$GITHUB_RELEASE" != "true" ] && [ "$GITHUB_RELEASE" != "false" ]; then
+          echo "github_release must be 'true' or 'false': got '$GITHUB_RELEASE'" >&2
           exit 1
         fi
         if [ -z "$PIN_REF" ]; then
@@ -229,6 +239,7 @@ runs:
     # calls the same entry). Version rides as a typed call arg
     # through env only, never through expression interpolation.
     - name: Check the tag identity
+      if: ${{ inputs.github_release == 'true' }}
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}
@@ -278,7 +289,7 @@ runs:
     # fails closed at push time. Runs through TAG_RELEASE in
     # gha-finalize.oxfile.
     - name: Tag the release
-      if: ${{ inputs.dry_run != 'true' }}
+      if: ${{ inputs.dry_run != 'true' && inputs.github_release == 'true' }}
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}
@@ -291,7 +302,7 @@ runs:
     # old tag. Runs through CONFIRM_TAG_IDENTITY in
     # gha-finalize.oxfile.
     - name: Confirm the tag identity
-      if: ${{ inputs.dry_run != 'true' }}
+      if: ${{ inputs.dry_run != 'true' && inputs.github_release == 'true' }}
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}
@@ -310,7 +321,7 @@ runs:
     # globbing): notes-only runs attach nothing and artifact runs
     # attach exactly the swept set.
     - name: Create the GitHub release
-      if: ${{ inputs.dry_run != 'true' }}
+      if: ${{ inputs.dry_run != 'true' && inputs.github_release == 'true' }}
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}

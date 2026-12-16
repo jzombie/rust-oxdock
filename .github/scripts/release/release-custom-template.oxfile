@@ -6,8 +6,10 @@
 # The pipeline owns engine bootstrap, branch guard, tag identity,
 # matrix fan-out, sweep, SHA256SUMS, tagging, gh release create.
 # This file owns WHAT/HOW/WHERE plus the notes text.
-# DO_RESOLVE answers version, legs, staging branch and writes
-# the notes file. DO_BUILD stages one leg. DO_PUBLISH publishes.
+# DO_RESOLVE answers version, legs, staging branch, the optional
+# github_release toggle (false skips tagging and GitHub Release
+# creation in finalize), and writes the notes file. DO_BUILD
+# stages one leg. DO_PUBLISH publishes.
 # Invoked once per step via oxdock --call. GITHUB_OUTPUT stays
 # pipeline-owned via the contract gate, so no output plumbing here.
 # Links:
@@ -20,7 +22,7 @@ EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
 # Pipeline shapes, declared locally so this file stands alone.
 TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<RELEASE_LEG>>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>>
 
 WORKSPACE SYSTEM
 
@@ -33,6 +35,10 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   RETURN {
     version: $version,
     staging_branch: "pre-release",
+    # CUSTOMIZE: false for registry-only releases (no tag, no
+    # GitHub Release); the contract gate defaults true when a
+    # script omits the key entirely.
+    github_release: true,
     legs: [
       {name: "example-ubuntu", os: "ubuntu-latest"},
       {name: "example-macos", os: "macos-latest"},

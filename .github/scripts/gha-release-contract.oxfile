@@ -4,10 +4,12 @@
 # gate proves the shape before anything builds, publishes, or tags,
 # so a malformed declaration fails here instead of crashing a
 # later job mid-release. Emits the canonical version,
-# matrix_json, staging_branch, and has_artifacts ("true" when the
-# legs list is non-empty). has_artifacts is the pipeline's only
-# build/release switch: workflow conditions and bash gates read it
-# through env, never by interpolating matrix_json into shell.
+# matrix_json, staging_branch, has_artifacts ("true" when the
+# legs list is non-empty), and github_release ("false" only when
+# the plan declares it; absent defaults true). has_artifacts and
+# github_release are the pipeline's build/release switches:
+# workflow conditions and bash gates read them through env, never
+# by interpolating matrix_json into shell.
 INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
 IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL_HELPERS]
 
@@ -96,8 +98,23 @@ LET $plan_branch: STRING = $plan.staging_branch
 LET $plan_checked: STRING = REL_HELPERS::VALIDATE_STAGING_BRANCH($plan_branch)
 LET $branch: STRING = REL_HELPERS::RESOLVE_STAGING_BRANCH($plan_checked, $input_branch)
 
+# GitHub release toggle: an optional BOOL plan key. Absent means
+# cut the tag and release (backwards compatible for scripts that
+# declare only the core three keys). Present rides the engine
+# BOOL binding (the single owner every typed BOOL parameter
+# uses): real bools pass through, string spellings convert, and
+# unconvertible values fail closed at the binding.
+LET $gh_release: STRING = "true"
+IF HAS_KEY($plan, "github_release") {
+  LET $want_release: BOOL = $plan.github_release
+  IF !$want_release {
+    $gh_release = "false"
+  }
+}
+
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
 APPEND_LINE $gh_out "staging_branch={{ $branch }}"
 APPEND_LINE $gh_out "has_artifacts={{ $has }}"
+APPEND_LINE $gh_out "github_release={{ $gh_release }}"
