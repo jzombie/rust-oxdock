@@ -41,7 +41,7 @@ FOR $leg: MAP<ANY> IN $legs {
   LIST_APPEND $expected "leg-{{ $lname }}"
 }
 MKDIR $art_dir
-LET $by_rel: STRING = STD::TEXT_REPLACE_REGEX($by_leg, "^/+", "")
+LET $by_base: STRING = PATH_BASE($by_leg)
 LET $all_star: LIST<STRING> = GLOB("{{ $by_leg }}/*")
 LET $all_dot: LIST<STRING> = GLOB("{{ $by_leg }}/.*")
 LET $all: LIST<STRING> = []
@@ -54,7 +54,7 @@ FOR $e: STRING IN $all_dot {
   } ELSE {
     IF $b == ".." {
     } ELSE {
-      IF $e == $by_rel {
+      IF $b == $by_base {
       } ELSE {
         LET $dup: BOOL = false
         FOR $s: STRING IN $all {
@@ -67,6 +67,13 @@ FOR $e: STRING IN $all_dot {
         }
       }
     }
+  }
+}
+IF TEXT_MATCH($by_base, "^\\.") {
+  LET $same_dot: STRING = PATH_JOIN($by_leg, $by_base)
+  LET $same_kind: STRING = PATH_TYPE($same_dot)
+  IF $same_kind != "absent" {
+    LIST_APPEND $all $same_dot
   }
 }
 FOR $entry: STRING IN $all {
@@ -89,7 +96,7 @@ LET $seen: LIST<STRING> = []
 FOR $leg: MAP<ANY> IN $legs {
   LET $lname: STRING = $leg.name
   LET $ldir: STRING = "{{ $by_leg }}/leg-{{ $lname }}"
-  LET $ldir_rel: STRING = STD::TEXT_REPLACE_REGEX($ldir, "^/+", "")
+  LET $ldir_base: STRING = PATH_BASE($ldir)
   LET $ldir_type: STRING = PATH_TYPE($ldir)
   IF $ldir_type != "dir" {
     FAIL "leg is missing: 'leg-{{ $lname }}' (every matrix leg must upload)"
@@ -106,7 +113,7 @@ FOR $leg: MAP<ANY> IN $legs {
     } ELSE {
       IF $b == ".." {
       } ELSE {
-        IF $e == $ldir_rel {
+        IF $b == $ldir_base {
         } ELSE {
           LET $dup: BOOL = false
           FOR $s: STRING IN $files {

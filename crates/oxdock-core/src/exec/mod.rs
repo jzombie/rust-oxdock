@@ -695,7 +695,7 @@ pub struct CallOnceInput<'a, P: ProcessManager> {
 /// re-exports like `ALIAS::FUNC` answer under their base name).
 /// Anything else — unexported top-level `FUNC`s, child-module `FUNC`s
 /// the entry never re-exported, unknown names — resolves to `None`
-/// and every caller fails closed through [`call_unknown_export`].
+/// and every caller fails closed through [`diagnostics::call_unknown_export`].
 pub fn resolve_exported_func(exports: &oxdock_parser::Exports, base: &str) -> Option<String> {
     if exports.funcs.iter().any(|e| e == base) {
         return Some(oxdock_parser::qualify(

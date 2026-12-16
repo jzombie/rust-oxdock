@@ -3411,7 +3411,7 @@ fn finalize_create_release_notes_only_attaches_nothing() -> Result<()> {
         "notes-only never reads the asset list: {calls:?}"
     );
     let argv = oxdock_logic_tests::recording::argv_calls(&calls);
-    let notes = format!("{dir}/release-notes.md");
+    let notes = oxdock_fs::join_native(&dir, "release-notes.md");
     assert!(
         argv.iter().any(|v| v
             == &vec![
@@ -3819,6 +3819,60 @@ fn finalize_verify_bundle_rejects_extra_files_on_disk() -> Result<()> {
     assert!(
         stderr.contains("outside the swept set") || stderr.contains("unexpected file"),
         "extra files must fail closed: {stderr}"
+    );
+
+    // A dot-named artifact dir: the dot-glob self-entry filter must
+    // not mask a stray child sharing the directory basename. The
+    // clean bundle verifies; the same-named stray fails closed.
+    let run = finalize_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    let staging = run.root.join("staging")?;
+    let artifacts = run.root.join("staging/.artifacts")?;
+    setup.create_dir_all(&artifacts)?;
+    setup.write_file(&staging.join("release-notes.md")?, b"notes\n")?;
+    setup.write_file(
+        &staging.join("release-notes.sha256")?,
+        sha256_hex(b"notes\n").as_bytes(),
+    )?;
+    setup.write_file(&artifacts.join("a.tar.gz")?, b"A")?;
+    setup.write_file(&staging.join("swept-assets.txt")?, b"a.tar.gz\n")?;
+    setup.write_file(
+        &staging.join("SHA256SUMS")?,
+        format!("{}  a.tar.gz\n", sha256_hex(b"A")).as_bytes(),
+    )?;
+    let dir = engine_path(&staging);
+    let dot_artifacts = format!("{dir}/.artifacts");
+    verify_ok(
+        &run,
+        &BundlePaths {
+            staging: dir.clone(),
+            artifacts: dot_artifacts.clone(),
+        },
+        true,
+    )?;
+
+    let run = finalize_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    let staging = run.root.join("staging")?;
+    let artifacts = run.root.join("staging/.artifacts")?;
+    setup.create_dir_all(&artifacts)?;
+    setup.write_file(&staging.join("release-notes.md")?, b"notes\n")?;
+    setup.write_file(
+        &staging.join("release-notes.sha256")?,
+        sha256_hex(b"notes\n").as_bytes(),
+    )?;
+    setup.write_file(&artifacts.join("a.tar.gz")?, b"A")?;
+    setup.write_file(&artifacts.join(".artifacts")?, b"R")?;
+    setup.write_file(&staging.join("swept-assets.txt")?, b"a.tar.gz\n")?;
+    setup.write_file(
+        &staging.join("SHA256SUMS")?,
+        format!("{}  a.tar.gz\n", sha256_hex(b"A")).as_bytes(),
+    )?;
+    let dir = engine_path(&staging);
+    let stderr = verify_err(&run, &dir, &format!("{dir}/.artifacts"), true);
+    assert!(
+        stderr.contains("outside the swept set") || stderr.contains("unexpected file"),
+        "same-named stray in a dot-named dir must fail closed: {stderr}"
     );
     Ok(())
 }
