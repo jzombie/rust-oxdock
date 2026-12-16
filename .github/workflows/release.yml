@@ -39,33 +39,30 @@
 # validation, matrix fan-out, artifact verification, SHA256SUMS,
 # git tagging, `gh release create`) while the downstream
 # `release_oxfile` owns ecosystem logic through three strictly
-# typed entrypoints selected by OXDOCK_RELEASE_PHASE:
-# - resolve: writes version, matrix_json, expected_assets, and
-#   staging_branch to GITHUB_OUTPUT. matrix_json is an array of
-#   build legs, each {name, os, ...} with a unique slug-safe name
-#   and a single-label GitHub runner OS; the build job fans out
-#   over them. expected_assets lists exact bare filenames the
-#   release job must find before anything publishes or tags.
+# typed exported entries invoked via `oxdock --call`:
+# - DO_RESOLVE: writes version, matrix_json, and staging_branch to
+#   GITHUB_OUTPUT. matrix_json is an array of build legs, each
+#   {name, os, ...} with a unique slug-safe name and a single-label
+#   GitHub runner OS; the build job fans out over them.
 #   staging_branch is the branch real publishes must dispatch
 #   from (the dispatch input wins over it).
-# - build: runs once per matrix leg with OXDOCK_MATRIX_JSON (the
+# - DO_BUILD: runs once per matrix leg with OXDOCK_MATRIX_JSON (the
 #   leg object) and OXDOCK_ARTIFACT_OUT (a per-leg directory); it
 #   compiles, packs, and writes final release files there. The
 #   toolchain, SDK, and pack steps live here: the workflow installs
 #   no language toolchain on build runners.
-# - publish: runs once in the release job after the pipeline
-#   verifies every expected asset exists on disk and before git
-#   tagging; it performs registry publishing
-#   (cargo publish, npm publish, PyPI, or no-op) honoring
-#   RELEASE_DRY_RUN ("true" skips, "false" publishes).
+# - DO_PUBLISH: runs once in the release job after the pipeline
+#   sweeps every leg's staged files and before git tagging; it
+#   performs registry publishing (cargo publish, npm publish, PyPI,
+#   or no-op) honoring RELEASE_DRY_RUN ("true" skips, "false"
+#   publishes).
 # If a repo sets no `release_oxfile`, the built-in Rust preset
 # implements the same three phases (Cargo metadata, cargo
 # build --all-features per leg, cargo publish convergence);
 # `bins`, `artifacts`, `targets`, and `binaries` tune that preset
 # and are ignored by custom scripts. The contract validator pins
-# the shape (plain version, leg schema, bare-filename assets, real
-# branch) so a malformed declaration fails in resolve, never
-# mid-release.
+# the shape (plain version, leg schema, real branch) so a malformed
+# declaration fails in resolve, never mid-release.
 #
 # Staging branch (issue #214):
 # - Real publishes dispatch from the resolved staging branch.
@@ -92,6 +89,9 @@
 #   checkout, default "") names the downstream three-phase script.
 #   Empty selects the Rust preset; set-but-missing (or escaping the
 #   checkout) fails naming the file instead of silently building Rust.
+#   Non-Rust repos copy `.github/scripts/release-custom-template.oxfile`
+#   from `jzombie/rust-oxdock` and replace the example values with
+#   their own.
 # - `bins` (space-separated) selects the Rust preset's release
 #   products, defaulting to the workspace metadata list
 #   (`workspace.metadata.oxdock` `release_bins` in the root
@@ -234,7 +234,6 @@ jobs:
     outputs:
       version: ${{ steps.contract.outputs.version }}
       matrix_json: ${{ steps.contract.outputs.matrix_json }}
-      expected_assets: ${{ steps.contract.outputs.expected_assets }}
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
       allow_preset_installers: ${{ steps.contract.outputs.allow_preset_installers }}
@@ -309,14 +308,13 @@ jobs:
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
-      # Resolve declares the release: version, build legs, and exact
-      # expected assets. Bins, artifacts, targets, and binaries tune
+      # Resolve declares the release: version, build legs, and
+      # staging branch. Bins, artifacts, targets, and binaries tune
       # the Rust preset and are ignored by custom scripts.
       - name: Run the resolve phase
         id: phases
         shell: bash
         env:
-          OXDOCK_RELEASE_PHASE: resolve
           OXDOCK_BINS_INPUT: ${{ inputs.bins }}
           OXDOCK_BINARIES: ${{ inputs.binaries }}
           OXDOCK_ARTIFACTS_INPUT: ${{ inputs.artifacts }}
@@ -324,10 +322,10 @@ jobs:
           STAGING_BRANCH: ${{ inputs.staging_branch }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
-        run: oxdock "$SCRIPT_PATH"
+        run: oxdock --call DO_RESOLVE "$SCRIPT_PATH"
 
       # The contract gate proves the resolve shape (plain version,
-      # leg schema, bare-filename assets, real branch) before the
+      # leg schema, real branch) before the
       # matrix fans out, so a malformed declaration fails here
       # instead of crashing a later job mid-release.
       - name: Validate the resolve contract
@@ -336,7 +334,6 @@ jobs:
         env:
           RESOLVE_VERSION: ${{ steps.phases.outputs.version }}
           RESOLVE_MATRIX_JSON: ${{ steps.phases.outputs.matrix_json }}
-          RESOLVE_EXPECTED_ASSETS: ${{ steps.phases.outputs.expected_assets }}
           RESOLVE_STAGING_BRANCH: ${{ steps.phases.outputs.staging_branch }}
           INPUTS_STAGING_BRANCH: ${{ inputs.staging_branch }}
           IS_PRESET: ${{ steps.script.outputs.is_preset }}
@@ -344,6 +341,33 @@ jobs:
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
         run: oxdock "$SCRIPT_PATH"
+
+      # Plan summary: the whole release on one screen before the
+      # matrix burns any time. Same output on dry runs and real
+      # publishes; only the publish step differs.
+      - name: Preview the plan
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.contract.outputs.version }}
+          RELEASE_MATRIX_JSON: ${{ steps.contract.outputs.matrix_json }}
+          RELEASE_STAGING_BRANCH: ${{ steps.contract.outputs.staging_branch }}
+          RELEASE_HAS_ARTIFACTS: ${{ steps.contract.outputs.has_artifacts }}
+        run: |
+          set -euo pipefail
+          echo "version: $RELEASE_VERSION"
+          echo "staging branch: $RELEASE_STAGING_BRANCH"
+          echo "has artifacts: $RELEASE_HAS_ARTIFACTS"
+          echo "matrix: $RELEASE_MATRIX_JSON"
+          echo "assets: swept from the build legs (no pre-declared list)"
+          {
+            echo "## Release plan"
+            echo ""
+            echo "- version: $RELEASE_VERSION"
+            echo "- staging branch: $RELEASE_STAGING_BRANCH"
+            echo "- has artifacts: $RELEASE_HAS_ARTIFACTS"
+            echo "- matrix: $RELEASE_MATRIX_JSON"
+            echo "- assets: swept from the build legs (no pre-declared list)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   validate:
     name: validate
@@ -370,7 +394,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
           # Stale release staging from a previous run on a persistent
           # self-hosted runner must never leak into this one (stale
-          # artifacts would upload here or trip the unattached check).
+          # artifacts would upload here or trip the sweep).
           rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
@@ -448,6 +472,29 @@ jobs:
           NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
         run: oxdock "$NOTES_SCRIPT"
 
+      # Early changelog preview: the notes gate already passed, so
+      # reviewers can read exactly what the GitHub release will say
+      # before the matrix burns any time.
+      - name: Preview the release notes
+        shell: bash
+        env:
+          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
+        run: |
+          set -euo pipefail
+          cat "$RELEASE_NOTES_OUT"
+          {
+            echo "## Release notes"
+            echo ""
+            cat "$RELEASE_NOTES_OUT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release notes preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/oxdock-release/release-notes.md
+          if-no-files-found: error
+
   build:
     name: build ${{ matrix.leg.name }}
     if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
@@ -478,7 +525,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
           # Stale release staging from a previous run on a persistent
           # self-hosted runner must never leak into this one (stale
-          # artifacts would upload here or trip the unattached check).
+          # artifacts would upload here or trip the sweep).
           rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
@@ -511,13 +558,12 @@ jobs:
       - name: Run the build phase
         shell: bash
         env:
-          OXDOCK_RELEASE_PHASE: build
           OXDOCK_MATRIX_JSON: ${{ toJson(matrix.leg) }}
           OXDOCK_ARTIFACT_OUT: ${{ runner.temp }}/oxdock-release/artifacts
           OXDOCK_ARTIFACTS: ${{ needs.resolve.outputs.artifacts_space }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
-        run: oxdock "$SCRIPT_PATH"
+        run: oxdock --call DO_BUILD "$SCRIPT_PATH"
 
       - name: Upload the leg artifacts
         uses: actions/upload-artifact@v4
@@ -579,7 +625,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
           # Stale release staging from a previous run on a persistent
           # self-hosted runner must never leak into this one (stale
-          # artifacts would upload here or trip the unattached check).
+          # artifacts would upload here or trip the sweep).
           rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
@@ -590,44 +636,56 @@ jobs:
         with:
           # Leg uploads are namespaced (leg-<name>), so a workspace
           # crate with an exotic name can never collide with the
-          # download glob.
+          # download glob. Kept per-leg (no merge) so the sweep can
+          # prove every leg arrived and catch filename collisions.
           pattern: "leg-*"
-          merge-multiple: true
-          path: ${{ runner.temp }}/oxdock-release/artifacts
+          merge-multiple: false
+          path: ${{ runner.temp }}/oxdock-release/by-leg
+          if-no-files-found: error
 
-      # Every expected asset must exist before anything publishes
-      # or tags: exact-name match, not substring, so a partial
-      # matrix fails here instead of shipping a partial release.
-      # Globbing stays off: asset names never expand. ARTIFACT_DIR
-      # rides the staging dir outside the checkout.
-      - name: Verify the expected assets
+      # Same pre-DSL kernel as resolve: pipeline provenance, per-OS
+      # asset, RUNNER_TEMP paths, authenticated download. Runs before
+      # the sweep so the sweep script executes on the pinned engine.
+      - name: Setup pipeline engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+
+      # Sweep the staged artifacts: every leg named in the matrix must
+      # have arrived as a directory with at least one regular file,
+      # every filename must be a bare attachable name, and no two
+      # legs may share one. The sweep script owns these checks
+      # (pipeline-owned, tested in `cargo test`); the swept list is
+      # the attached set, so a partial matrix or a colliding build
+      # fails here instead of shipping a partial release.
+      - name: Sweep the staged artifacts
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
-          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          RESOLVE_MATRIX_JSON: ${{ needs.resolve.outputs.matrix_json }}
+          BY_LEG_DIR: ${{ runner.temp }}/oxdock-release/by-leg
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
+          SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
+          ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
+          SWEEP_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-sweep.oxfile
         run: |
           set -euo pipefail
-          set -f
-          missing=0
-          for a in $EXPECTED_ASSETS; do
-            if [ ! -f "$ARTIFACT_DIR/$a" ]; then
-              echo "missing expected asset: $a" >&2
-              missing=1
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
-            exit 1
-          fi
-          ls "$ARTIFACT_DIR"
+          oxdock "$SWEEP_SCRIPT"
+          # Deterministic attach order: the DSL has no string sort
+          # (ordering comparisons require Int/Float), so the swept
+          # list leaves in matrix order and the shell sorts it here.
+          LC_ALL=C sort -u -o "$SWEEP_LIST" "$SWEEP_LIST"
 
       # Installer files ride the Rust tarball release beside the
       # binaries so a bootstrap can run logic matching its engine
       # version: the stubs hand off to these copies when the
       # checksums list them. Only the Rust preset with tarballs
-      # enabled stages them: custom scripts declare everything via
-      # expected_assets, and raw-only releases ship no archives for
-      # tarball-expecting stubs to unpack. Staged outside the
+      # enabled stages them: legs must not emit these names (the
+      # sweep fails them), and raw-only releases ship no archives
+      # for tarball-expecting stubs to unpack. Staged outside the
       # checkout with everything else.
       - name: Stage installer files
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' && needs.resolve.outputs.allow_preset_installers == 'true' }}
@@ -645,94 +703,36 @@ jobs:
       # SHA256SUMS rides alongside the artifacts so installers and
       # direct downloaders can pin supply chain, not just transit.
       # Written here (staging-dir working file, never checked in)
-      # over exactly the attached set — expected assets plus, only
-      # when the Rust preset stages them (ALLOW_PRESET_INSTALLERS),
-      # present installer stubs — with bare filenames (no ./ prefix),
-      # LC_ALL=C sorted, NUL-delimited end to end so whitespace in
-      # names can never split an entry. `--` keeps a leading-hyphen
-      # asset from parsing as a sha256sum flag. An empty set fails
-      # instead of writing an empty checksums file with exit 0.
+      # over exactly the swept set plus, only when the Rust preset
+      # stages them (ALLOW_PRESET_INSTALLERS), present installer
+      # stubs — with bare filenames (no ./ prefix), LC_ALL=C sorted,
+      # NUL-delimited end to end so whitespace in names can never
+      # split an entry. `--` keeps a leading-hyphen asset from
+      # parsing as a sha256sum flag. An empty set fails instead of
+      # writing an empty checksums file with exit 0.
       - name: Write checksums file
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
-          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
           ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
-          set -f
-          files=""
-          for a in $EXPECTED_ASSETS; do
-            files="$files $a"
-          done
+          tmp="$(mktemp)"
+          cat "$SWEEP_LIST" > "$tmp"
           if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
             for f in install.sh install.ps1 install.oxfile; do
-              [ -f "$ARTIFACT_DIR/$f" ] && files="$files $f"
+              [ -f "$ARTIFACT_DIR/$f" ] && echo "$f" >> "$tmp"
             done
           fi
-          if [ -z "$files" ]; then
+          if [ ! -s "$tmp" ]; then
             echo "refusing to write an empty SHA256SUMS: no assets present" >&2
             exit 1
           fi
-          (cd "$ARTIFACT_DIR" && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
+          (cd "$ARTIFACT_DIR" && LC_ALL=C sort -u "$tmp" | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
           cat "$ARTIFACT_DIR/SHA256SUMS"
-
-      # No stragglers: every file in the staging dir must belong to
-      # the attached set (expected assets, SHA256SUMS, plus present
-      # installer stubs only when the Rust preset stages them).
-      # Custom builds declare everything via expected_assets: a
-      # custom build writing auxiliary files fails here instead of
-      # hashing phantom entries into SHA256SUMS that
-      # `gh release create` never attaches. Uses find, not shell
-      # globbing, so dotfiles and subdirectories cannot slip past
-      # (a `set -f` + `$ARTIFACT_DIR/*` loop would never expand
-      # and would check nothing).
-      - name: Check for unattached files
-        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
-        shell: bash
-        env:
-          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
-          ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
-          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
-        run: |
-          set -euo pipefail
-          allowed=" SHA256SUMS "
-          if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
-            allowed="$allowed install.sh install.ps1 install.oxfile "
-          fi
-          for a in $EXPECTED_ASSETS; do
-            allowed="$allowed $a "
-          done
-          fail=0
-          while IFS= read -r -d '' entry; do
-            if [ ! -f "$entry" ] || [ -L "$entry" ]; then
-              echo "unexpected non-regular entry in staging dir: $entry" >&2
-              fail=1
-              continue
-            fi
-            base="${entry##*/}"
-            case "$allowed" in
-              *" $base "*) ;;
-              *)
-                echo "unattached file in staging dir: $base" >&2
-                fail=1
-                ;;
-            esac
-          done < <(find "$ARTIFACT_DIR" -mindepth 1 -print0)
-          if [ "$fail" -ne 0 ]; then
-            exit 1
-          fi
-
-      # Same pre-DSL kernel as resolve: pipeline provenance, per-OS
-      # asset, RUNNER_TEMP paths, authenticated download.
-      - name: Setup pipeline engine
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
-          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+          rm -f "$tmp"
 
       - name: Pick the release script
         id: script
@@ -761,12 +761,18 @@ jobs:
         if: ${{ inputs.dry_run }}
         shell: bash
         env:
-          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
           RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
         run: |
           set -euo pipefail
           cat "$RELEASE_NOTES_OUT"
-          echo "--- expected assets: $EXPECTED_ASSETS"
+          if [ "$HAS_ARTIFACTS" = "true" ]; then
+            echo "--- staged assets:"
+            ls "$ARTIFACT_DIR"
+          else
+            echo "--- staged assets: (none)"
+          fi
 
       # Tag identity before publish: if v<version> already exists on
       # origin at a non-HEAD commit, publishing now would orphan a
@@ -806,13 +812,12 @@ jobs:
       # OIDC works when the caller grants `id-token: write`. The
       # publish script also receives OXDOCK_RELEASE_VERSION (the
       # resolved version) and OXDOCK_ARTIFACT_DIR (the staging dir
-      # holding every verified expected asset), so non-Rust
+      # holding every swept artifact), so non-Rust
       # publishers upload prebuilt matrix artifacts without
       # hardcoding pipeline internals.
       - name: Run the publish phase
         shell: bash
         env:
-          OXDOCK_RELEASE_PHASE: publish
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
           OXDOCK_RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           OXDOCK_ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
@@ -824,7 +829,7 @@ jobs:
           PUBLISH_SECRETS_JSON: ${{ secrets.PUBLISH_SECRETS_JSON }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
-        run: oxdock "$SCRIPT_PATH"
+        run: oxdock --call DO_PUBLISH "$SCRIPT_PATH"
 
       # Tag creation force-points the tag at HEAD: `Check the tag
       # identity` just verified origin either lacks v<version> or
@@ -864,17 +869,15 @@ jobs:
       # creation unconditional: first runs delete nothing, resumed
       # runs replace the partial release with a fresh one from
       # current notes. `|| cd .` swallows the delete when nothing
-      # exists (cmd has no `true`). Expected assets carry the whole
-      # custom-script attachment set; installer stubs ride along
-      # only when the Rust preset stages them (ALLOW_PRESET_INSTALLERS),
-      # so a custom install.sh declared in expected_assets attaches
-      # exactly once instead of twice.
+      # exists (cmd has no `true`). The swept asset list carries the
+      # whole attachment set; installer stubs ride along only when
+      # the Rust preset stages them (ALLOW_PRESET_INSTALLERS).
       - name: Create the GitHub release
         if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
           HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
           ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
@@ -885,11 +888,11 @@ jobs:
           set -f
           gh release delete "v$RELEASE_VERSION" --yes || cd .
           if [ "$HAS_ARTIFACTS" = "true" ]; then
-            assets=()
-            for a in $EXPECTED_ASSETS; do
-              assets+=("$ARTIFACT_DIR/$a")
-            done
-            assets+=("$ARTIFACT_DIR/SHA256SUMS")
+            assets=("$ARTIFACT_DIR/SHA256SUMS")
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              assets+=("$ARTIFACT_DIR/$name")
+            done < "$SWEEP_LIST"
             if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
               for f in install.sh install.ps1 install.oxfile; do
                 [ -f "$ARTIFACT_DIR/$f" ] && assets+=("$ARTIFACT_DIR/$f")

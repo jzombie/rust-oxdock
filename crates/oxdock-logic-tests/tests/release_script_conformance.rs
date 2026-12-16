@@ -352,52 +352,78 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     Ok(())
 }
 
-/// The unattached-file check scans with find, never shell globs,
-/// over the staging dir outside the checkout: a `set -f` +
-/// `$ARTIFACT_DIR/*` loop never expands and checks nothing,
-/// silently passing stragglers, and `target/` in the workspace
-/// would dirty clean-tree publishers.
+/// The sweep is pipeline-owned DSL, not inline bash: the workflow
+/// invokes `gha-release-sweep.oxfile` via `oxdock`, then sorts the
+/// swept list for determinism. The script itself owns leg arrival,
+/// dotfile, collision, and bare-name checks.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
-fn release_unattached_check_uses_find_not_glob() -> Result<()> {
+fn release_sweep_uses_find_not_glob() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let at = text
-        .find("Check for unattached files")
-        .context("unattached check step")?;
+        .find("- name: Sweep the staged artifacts")
+        .context("sweep step")?;
     let section = &text[at..];
-    let end = section.find("- name:").unwrap_or(section.len());
+    let end = section[1..]
+        .find("- name:")
+        .map(|i| i + 1)
+        .unwrap_or(section.len());
     let body = &section[..end];
     assert!(
-        body.contains("find \"$ARTIFACT_DIR\" -mindepth 1 -print0"),
-        "the check must enumerate the staging dir with find (dotfiles and subdirs included)"
+        body.contains("gha-release-sweep.oxfile"),
+        "the sweep must invoke the pipeline-owned sweep script"
+    );
+    assert!(
+        body.contains("oxdock \"$SWEEP_SCRIPT\""),
+        "the sweep must run through oxdock, not inline bash"
+    );
+    assert!(
+        body.contains("LC_ALL=C sort -u"),
+        "the sweep must sort the swept list for determinism"
     );
     assert!(
         !body.contains("target/artifacts"),
-        "the check must not touch the workspace: {body:.200}"
+        "the sweep must not touch the workspace: {body:.200}"
+    );
+    // Script-owned checks live in the oxfile, not the YAML.
+    let sweep_path = resolver
+        .root()
+        .join(".github/scripts/gha-release-sweep.oxfile")?;
+    let sweep = resolver.read_to_string(&sweep_path)?;
+    for needle in [
+        "filename collision across legs",
+        "unexpected entry under by-leg",
+        "leg staged no files",
+        "unattachable filename",
+    ] {
+        assert!(
+            sweep.contains(needle),
+            "sweep script must fail closed on {needle:?}"
+        );
+    }
+    assert!(
+        sweep.contains("/.*"),
+        "sweep script must enumerate dotfiles explicitly"
     );
     assert!(
-        !body.contains("$ARTIFACT_DIR/*"),
-        "the check must not glob: {body:.200}"
-    );
-    assert!(
-        !body.contains("set -f"),
-        "the check must not disable globbing around a glob loop"
+        !sweep.contains("WORKDIR \"{{ env:BY_LEG_DIR }}\""),
+        "sweep must not rebase WORKDIR into BY_LEG_DIR"
     );
     Ok(())
 }
 
-/// Installer ownership is one flag: checksums, the unattached
-/// check, and release creation include install.sh/ps1/oxfile only
-/// when the Rust preset stages them, so custom scripts never
-/// double-attach. sha256sum takes `--` so leading-hyphen names
-/// parse as files, not flags.
+/// Installer ownership is one flag: checksums, the sweep, and
+/// release creation include install.sh/ps1/oxfile only when the
+/// Rust preset stages them, so custom scripts never double-attach.
+/// sha256sum takes `--` so leading-hyphen names parse as files,
+/// not flags.
 #[test]
 #[cfg_attr(
     miri,
@@ -410,13 +436,16 @@ fn release_installer_ownership_is_one_flag() -> Result<()> {
     let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     for step in [
-        "Write checksums file",
-        "Check for unattached files",
-        "Create the GitHub release",
+        "- name: Write checksums file",
+        "- name: Sweep the staged artifacts",
+        "- name: Create the GitHub release",
     ] {
         let at = text.find(step).context(format!("{step} step"))?;
         let section = &text[at..];
-        let end = section.find("- name:").unwrap_or(section.len());
+        let end = section[1..]
+            .find("- name:")
+            .map(|i| i + 1)
+            .unwrap_or(section.len());
         let body = &section[..end];
         assert!(
             body.contains("ALLOW_PRESET_INSTALLERS"),
@@ -438,6 +467,37 @@ fn release_installer_ownership_is_one_flag() -> Result<()> {
     assert!(
         text.contains("IS_PRESET: ${{ steps.script.outputs.is_preset }}"),
         "the contract must derive preset-ness from the pick step"
+    );
+    Ok(())
+}
+
+/// The pipeline invokes exactly one exported entry per step via
+/// `oxdock --call`: resolve, build, and publish each name their
+/// FUNC explicitly, never via phase env dispatch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_uses_call_for_phases() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    for entry in [
+        "oxdock --call DO_RESOLVE",
+        "oxdock --call DO_BUILD",
+        "oxdock --call DO_PUBLISH",
+    ] {
+        assert!(
+            text.contains(entry),
+            "workflow must invoke {entry:?} via --call"
+        );
+    }
+    assert!(
+        !text.contains("OXDOCK_RELEASE_PHASE"),
+        "workflow must not dispatch via OXDOCK_RELEASE_PHASE"
     );
     Ok(())
 }

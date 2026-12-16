@@ -666,3 +666,247 @@ fn finish_run<P: ProcessManager>(
         }
     }
 }
+
+/// Pre-run wiring: owned IO, owned host modules, and the entry file.
+/// Built once per execution (linear runs and `--call` alike) so the
+/// `net` / lean module setup lives in exactly one place. Nested into
+/// [`CallOnceInput`] rather than re-listed there.
+pub struct PreRun<P: ProcessManager> {
+    pub io: ExecIo,
+    pub modules: Vec<HostModule<P>>,
+    pub entry_file: Option<GuardedPath>,
+}
+
+/// Single-shot `--call` input: everything [`call_once`] needs in one
+/// value, so the entry point stays a single-parameter function.
+pub struct CallOnceInput<'a, P: ProcessManager> {
+    pub fs: Box<dyn WorkspaceFs>,
+    pub process: P,
+    pub pre: PreRun<P>,
+    pub parsed: &'a oxdock_parser::ParsedScript,
+    pub func: &'a str,
+    pub args: Vec<Value>,
+}
+
+/// Single owner for export-visibility: map a bare `--call` / tool
+/// name to its qualified export, or `None` when the entry script did
+/// not `EXPORT` it. Exact matches qualify under the entry module;
+/// otherwise the first export with the same base name wins (qualified
+/// re-exports like `ALIAS::FUNC` answer under their base name).
+/// Anything else — unexported top-level `FUNC`s, child-module `FUNC`s
+/// the entry never re-exported, unknown names — resolves to `None`
+/// and every caller fails closed through [`call_unknown_export`].
+pub fn resolve_exported_func(
+    exports: &oxdock_parser::Exports,
+    base: &str,
+) -> Option<String> {
+    if exports.funcs.iter().any(|e| e == base) {
+        return Some(oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            base,
+        ));
+    }
+    exports
+        .funcs
+        .iter()
+        .find(|e| oxdock_parser::base_name(e) == base)
+        .cloned()
+}
+
+/// Single owner for `(stdin, stdout, stderr)` handles: linear runs
+/// and single-shot calls share this so `ASSERT_CONTAINS stderr`,
+/// piped stdin, and capture sinks behave identically. A capture sink,
+/// a live stderr window, or a statically present stderr observer
+/// needs the tee; otherwise `None` so child `RUN` processes inherit
+/// the OS stderr descriptor (isatty stays true). `hook` is the MCP
+/// live-stream tap (`None` on the CLI path).
+fn build_stream_handles<P: ProcessManager>(
+    state: &ExecState<P>,
+    hook: Option<StreamHook>,
+) -> (
+    oxdock_process::CommandStdin,
+    Option<StreamHandle>,
+    Option<StreamHandle>,
+) {
+    let assert_windows = Arc::clone(&state.assert_windows);
+    let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
+    let exact_stdout = Arc::clone(&state.exact_stdout);
+    let stdin = state.io.stdin().into();
+    let out = Some(StreamHandle::Stream(teed_stdout(
+        state.io.stdout(),
+        assert_windows,
+        exact_stdout,
+        hook.clone(),
+    )));
+    // Static scan for stderr observers across every compiled unit:
+    // pre-registration has not run yet, so the live window map is
+    // always empty here and cannot answer whether the tee is needed.
+    let needs_stderr_tee = state
+        .closure
+        .steps
+        .values()
+        .any(|unit| self::steps::bound_tree_observes_stderr(unit));
+    let err = match state.io.stderr() {
+        Some(sink) => Some(StreamHandle::Stream(teed_stderr(
+            Some(sink),
+            Arc::clone(&assert_windows_stderr),
+            hook,
+        ))),
+        None => match assert_windows_stderr.lock() {
+            Ok(windows) if !windows.is_empty() || needs_stderr_tee => {
+                Some(StreamHandle::Stream(teed_stderr(
+                    None,
+                    Arc::clone(&assert_windows_stderr),
+                    hook,
+                )))
+            }
+            _ => None,
+        },
+    };
+    (stdin, out, err)
+}
+
+/// Single owner for the entry top-level run: the compiled entry-unit
+/// steps drive execution through the shared bound driver, then stray
+/// flow signals map to core boundary errors. Linear runs, `--call`,
+/// and MCP share this path so setup behaves identically.
+pub fn run_top_level_setup<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    process: &mut P,
+) -> DiagnosticResult<()> {
+    let retained = Arc::clone(&state.closure);
+    let bound = retained.steps.get(self::import::ENTRY_UNIT).ok_or_else(|| {
+        self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT)
+    })?;
+    let (stdin, out, err) = build_stream_handles(state, None);
+    let flow = execute_bound_program(BoundProgramArgs {
+        state,
+        process,
+        bound,
+        stdin,
+        expose_stdin: false,
+        out,
+        err,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
+    match flow {
+        self::steps::Flow::Done => Ok(()),
+        self::steps::Flow::Break { idx } => Err(self::diagnostics::check_flow_outside_loop(
+            idx + 1,
+            KEYWORD_BREAK,
+        )),
+        self::steps::Flow::Continue { idx } => {
+            Err(self::diagnostics::check_flow_outside_loop(
+                idx + 1,
+                KEYWORD_CONTINUE,
+            ))
+        }
+        self::steps::Flow::Return { idx, .. } => {
+            Err(self::diagnostics::check_return_outside(idx + 1))
+        }
+    }
+}
+
+/// Single owner for single-shot state build: fresh state, entry file,
+/// pre-run module checks, module registration, script docs, closure
+/// validation, entry top-level, then `EXPORT` validation (funcs plus
+/// the entry `TYPE` gate). Both `--call` and MCP init funnel through
+/// here so neither maintains a shadow copy.
+pub fn build_call_state<P: ProcessManager>(
+    fs: Box<dyn WorkspaceFs>,
+    process: P,
+    pre: PreRun<P>,
+    parsed: &oxdock_parser::ParsedScript,
+) -> DiagnosticResult<(ExecState<P>, P)> {
+    let PreRun {
+        io,
+        modules,
+        entry_file,
+    } = pre;
+    let mut state = new_state(fs, io)?;
+    state.entry_file = entry_file;
+    for module in &modules {
+        module.check_pre_run(&parsed.steps)?;
+    }
+    for module in modules {
+        state.register_module(module);
+    }
+    state.functions.set_script_docs(&parsed.func_docs);
+    let closure_type_exports = validate_closure_for_run(&mut state, &parsed.steps)?;
+    {
+        use oxdock_parser::StepKind;
+        let mut local = std::collections::HashSet::new();
+        for step in &parsed.steps {
+            if let StepKind::TypeAlias { name, .. } = &step.kind {
+                local.insert(name.clone());
+            }
+        }
+        let mut exported_available = std::collections::HashSet::new();
+        for name in &closure_type_exports {
+            exported_available.insert(name.clone());
+        }
+        for name in &parsed.exports.types {
+            if !local.contains(name) && !exported_available.contains(name) {
+                return Err(self::diagnostics::mcp_export_type_unknown(name));
+            }
+        }
+    }
+    let mut process = process;
+    run_top_level_setup(&mut state, &mut process)?;
+    state.functions.exported_metas(
+        &parsed.exports.funcs,
+        &self::import::active_unit_alias_targets(&state),
+    )?;
+    Ok((state, process))
+}
+
+/// Single owner for exported-function invocation: resolve through
+/// [`resolve_exported_func`], build args as bound literals, share the
+/// stream builder, and dispatch through the normal call path with
+/// standard safe borrows. Fails closed with
+/// `dsl.call.unknown_export` when `base` is not exported.
+pub fn call_exported_func<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    process: &mut P,
+    exports: &oxdock_parser::Exports,
+    base: &str,
+    args: Vec<Value>,
+    hook: Option<StreamHook>,
+) -> DiagnosticResult<Value> {
+    let Some(qualified) = resolve_exported_func(exports, base) else {
+        return Err(self::diagnostics::call_unknown_export(base));
+    };
+    let exprs: Vec<self::type_binder::BoundExpr> = args
+        .into_iter()
+        .map(self::type_binder::BoundExpr::Literal)
+        .collect();
+    let (stdin, out, err) = build_stream_handles(state, hook);
+    let mut ctx = self::steps::StepCtx::for_mcp(state, process, stdin, out, err);
+    self::handlers::call_func_value(&mut ctx, &qualified, &exprs)
+}
+
+/// Single-shot `--call` entry: build state once via
+/// [`build_call_state`], then dispatch exactly one `EXPORT`ed `FUNC`
+/// by bare base name. Unlike the persistent MCP session, the caller
+/// supplies the full [`ExecIo`] (script args, stdin, stdout/stderr
+/// sinks, remote runners), so CLI output streams directly instead of
+/// draining into tail rings.
+pub fn call_once<P: ProcessManager>(
+    input: CallOnceInput<'_, P>,
+) -> DiagnosticResult<(Value, GuardedPath)> {
+    let CallOnceInput {
+        fs,
+        process,
+        pre,
+        parsed,
+        func: base,
+        args,
+    } = input;
+    let exports = parsed.exports.clone();
+    let (mut state, mut process) = build_call_state(fs, process, pre, parsed)?;
+    let value = call_exported_func(&mut state, &mut process, &exports, base, args, None)?;
+    let final_cwd = state.cwd.clone();
+    Ok((value, final_cwd))
+}

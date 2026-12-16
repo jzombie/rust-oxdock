@@ -1,15 +1,15 @@
 # Release contract validator, pipeline-owned: runs right after
 # the resolve phase and before the matrix fans out. The downstream
 # script (or the Rust preset) declares version, matrix_json,
-# expected_assets, and staging_branch; this gate proves the shape
-# before anything builds, publishes, or tags, so a malformed
-# declaration fails here instead of crashing a later job
-# mid-release. Emits the canonical version, matrix_json,
-# expected_assets, staging_branch, plus has_artifacts ("true" when
-# the matrix is non-empty). has_artifacts is the pipeline's only
+# and staging_branch; this gate proves the shape before anything
+# builds, publishes, or tags, so a malformed declaration fails here
+# instead of crashing a later job mid-release. Emits the canonical
+# version, matrix_json, staging_branch, plus has_artifacts ("true"
+# when the matrix is non-empty). has_artifacts is the
+# pipeline's only
 # build/release switch: workflow conditions and bash gates read it
 # through env, never by interpolating matrix_json into shell.
-INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_VERSION, RESOLVE_MATRIX_JSON, RESOLVE_EXPECTED_ASSETS, RESOLVE_STAGING_BRANCH, INPUTS_STAGING_BRANCH, IS_PRESET, HAS_TARBALL]
+INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_VERSION, RESOLVE_MATRIX_JSON, RESOLVE_STAGING_BRANCH, INPUTS_STAGING_BRANCH, IS_PRESET, HAS_TARBALL]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 WORKSPACE SYSTEM
@@ -67,26 +67,6 @@ IF LEN($legs) > 0 {
   $has = "true"
 }
 
-# Assets are bare filenames, exact-match verified before anything
-# publishes. Each rule below fails the contract with its own
-# message:
-# - Shape: one allow-list, `^[A-Za-z0-9][A-Za-z0-9._+~-]*$`.
-#   Blocks leading `-` (sha256sum flag injection via xargs),
-#   leading `.` (dotfiles, `.`), `/` and `\` (path escapes),
-#   whitespace, control characters, and glob metacharacters.
-#   `~` stays legal past the first character for Debian
-#   pre-release `.deb` names (`tool_1.2.0~rc1_amd64.deb`).
-# - `..` is rejected even mid-name.
-# - `SHA256SUMS` is reserved for the pipeline checksum manifest.
-# - Installer stubs (`install.sh`, `install.ps1`, `install.oxfile`)
-#   are rejected when the pipeline stages them itself
-#   (`$allow_preset_installers`): listing them would attach them
-#   twice in `gh release create`.
-# - Duplicates fail: they survive `sort -u` in the checksums step
-#   and then pass duplicate paths to `gh release create`.
-# - A non-empty matrix with no assets would ship an empty release;
-#   an empty matrix with assets would attach files nothing built.
-#
 # Installer ownership is one flag derived once, here, from the
 # pick result (preset vs custom script) and the resolved formats
 # (tarball vs raw-only): every downstream consumer gates on the
@@ -99,8 +79,8 @@ IF $is_preset_raw != "true" {
     FAIL "IS_PRESET must be 'true' or 'false' (got '{{ $is_preset_raw }}'): the pick step must name the script kind"
   }
 }
-# Custom scripts only owe version, matrix_json, expected_assets,
-# and staging_branch: they never emit the preset-internal
+# Custom scripts only owe version, matrix_json, and staging_branch:
+# they never emit the preset-internal
 # has_tarball key, so an empty HAS_TARBALL passes here and keeps
 # installers off. The preset always emits it (validated below).
 LET $has_tarball_raw: STRING = TEXT_TRIM("{{ env:HAS_TARBALL }}")
@@ -117,47 +97,10 @@ IF $is_preset_raw == "true" {
     $allow_preset_installers = "true"
   }
 }
-LET $assets: LIST<STRING> = TEXT_FIELDS("{{ env:RESOLVE_EXPECTED_ASSETS }}")
-IF $has == "true" {
-  IF LEN($assets) == 0 {
-    FAIL "non-empty matrix with empty expected_assets: the resolve phase must name every file the release attaches"
-  }
-} ELSE {
-  IF LEN($assets) != 0 {
-    FAIL "empty matrix with non-empty expected_assets: notes-only releases attach nothing"
-  }
-}
-LET $allow_installers: STRING = $allow_preset_installers
-LET $seen_assets: LIST<STRING> = []
-FOR $a: STRING IN $assets {
-  IF !TEXT_MATCH($a, "^[A-Za-z0-9][A-Za-z0-9._+~-]*$") {
-    FAIL "expected asset '{{ $a }}' must match ^[A-Za-z0-9][A-Za-z0-9._+~-]*$ (bare filename: no leading - or ., no /, no \\, no whitespace, no glob characters)"
-  }
-  IF CONTAINS($a, "..") {
-    FAIL "expected asset '{{ $a }}' must be a bare filename (no ..)"
-  }
-  IF $a == "SHA256SUMS" {
-    FAIL "expected asset '{{ $a }}' is reserved for the pipeline checksum manifest"
-  }
-  IF $allow_installers == "true" {
-    IF $a == "install.sh" {
-      FAIL "expected asset '{{ $a }}' is staged by the pipeline when preset installers apply: remove it from expected_assets"
-    }
-    IF $a == "install.ps1" {
-      FAIL "expected asset '{{ $a }}' is staged by the pipeline when preset installers apply: remove it from expected_assets"
-    }
-    IF $a == "install.oxfile" {
-      FAIL "expected asset '{{ $a }}' is staged by the pipeline when preset installers apply: remove it from expected_assets"
-    }
-  }
-  FOR $s: STRING IN $seen_assets {
-    IF $s == $a {
-      FAIL "duplicate expected asset '{{ $a }}': each file attaches once"
-    }
-  }
-  LIST_APPEND $seen_assets $a
-}
-LET $canon_assets: STRING = TEXT_JOIN($assets, " ")
+# Attached files are swept from the build legs, not pre-declared:
+# the sweep step fails a leg that staged nothing, a filename two
+# legs share, and names outside the bare-filename allow-list, so no
+# script ever spells an artifact filename in two places.
 
 # Staging branch: the dispatch input wins, else the resolve output,
 # else pre-release. Validated through the shared helper, so custom
@@ -172,7 +115,6 @@ LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($empty_manifest, $chosen)
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
-APPEND_LINE $gh_out "expected_assets={{ $canon_assets }}"
 APPEND_LINE $gh_out "staging_branch={{ $branch }}"
 APPEND_LINE $gh_out "has_artifacts={{ $has }}"
 APPEND_LINE $gh_out "allow_preset_installers={{ $allow_preset_installers }}"

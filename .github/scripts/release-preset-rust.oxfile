@@ -7,28 +7,28 @@
 # tagging, `gh release create`); this file owns Rust specifics
 # (Cargo metadata, cargo build, cargo publish) and nothing else.
 #
-# Contract: OXDOCK_RELEASE_PHASE selects the entrypoint.
-# - resolve: writes version, matrix_json, expected_assets,
-#   bins_space, bins_json, artifacts_space, and staging_branch to
-#   GITHUB_OUTPUT. matrix_json is an array of build legs, each
-#   {name, os, bin, target, exe}; the build job fans out over them.
-#   expected_assets lists exact filenames the release job must find
-#   before anything publishes or tags. bins/artifacts ride along for
+# Contract: the pipeline invokes one exported entry per step via
+# `oxdock --call` (no phase env dispatch, no bottom IF chain).
+# - DO_RESOLVE: writes version, matrix_json, bins_space, bins_json,
+#   artifacts_space, and staging_branch to GITHUB_OUTPUT. matrix_json
+#   is an array of build legs, each {name, os, bin, target, exe};
+#   the build job fans out over them. Attached files are swept from
+#   the legs, never pre-declared. bins/artifacts ride along for
 #   back-compat; targets resolve input, else the manifest
 #   release_targets list, else the default five.
-# - build: reads one OXDOCK_MATRIX_JSON leg, compiles it with all
+# - DO_BUILD: reads one OXDOCK_MATRIX_JSON leg, compiles it with all
 #   features, and writes final release files into
 #   OXDOCK_ARTIFACT_OUT/ (tarballs and/or target-qualified raw
 #   binaries per the resolved formats). Toolchain, target, and musl
 #   setup happen here: the workflow installs no language toolchain.
-# - publish: runs once in the release job after the pipeline
-#   verifies every expected asset exists on disk and before git
-#   tagging; converges `cargo publish`. Honors RELEASE_DRY_RUN:
-#   "true" dry-runs only, anything else fails closed via the shared
-#   strict parser instead of guessing.
+# - DO_PUBLISH: runs once in the release job after the pipeline
+#   sweeps every leg and before git tagging; converges
+#   `cargo publish`. Honors RELEASE_DRY_RUN: "true" dry-runs only,
+#   anything else fails closed via the shared strict parser.
 
-INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_RELEASE_PHASE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH]
+INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
+EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: resolve, legs, and assets all split specs
@@ -109,8 +109,6 @@ FUNC RUST_TOOLCHAIN(): STRING {
 WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 
-LET $phase: STRING = "{{ env:OXDOCK_RELEASE_PHASE }}"
-
 # Resolve: products, formats, and targets settle before the matrix
 # exists. An empty product list with binaries on fails here, so a
 # bad resolution can never leave a pushed tag with no release
@@ -119,7 +117,7 @@ LET $phase: STRING = "{{ env:OXDOCK_RELEASE_PHASE }}"
 # (else manifest release_artifacts, else tarball); targets via the
 # shared helper (input, else manifest release_targets, else the
 # default five). Unknown names fail naming the allowed set.
-IF $phase == "resolve" {
+FUNC DO_RESOLVE(): VOID {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
   LET $version: STRING = CI_HELPERS::MANIFEST_VERSION()
   # Blank input counts as unset (falls through to the manifest),
@@ -239,13 +237,9 @@ IF $phase == "resolve" {
   }
   LET $leg_sep: STRING = ","
   LET $matrix: STRING = "[{{ STD::TEXT_JOIN($legs, $leg_sep) }}]"
-  # Expected assets: exact filenames the release job must find
-  # before anything publishes or tags. Tarball attaches one
-  # <product>-<target>.tar.gz per leg holding all of the product
-  # package's binaries (sidecars ride along). Raw attaches one
-  # <binary>-<target>[.exe] per leg for single-binary products;
-  # multi-binary packages must use the tarball and fail here,
-  # before the matrix burns any time.
+  # Raw still fails fast here when a product is not single-binary:
+  # the build legs cannot know what to stage, so a multi-binary
+  # product must use the tarball format instead.
   LET $want_tarball: BOOL = false
   LET $want_raw: BOOL = false
   FOR $fl: STRING IN $format_parts {
@@ -257,16 +251,7 @@ IF $phase == "resolve" {
       }
     }
   }
-  LET $assets: LIST<STRING> = []
   IF $want {
-    IF $want_tarball {
-      FOR $p: STRING IN $parts {
-        FOR $s: STRING IN $targets {
-          LET $t: STRING = RUST_SPEC_TRIPLE($s)
-          LIST_APPEND $assets "{{ $p }}-{{ $t }}.tar.gz"
-        }
-      }
-    }
     IF $want_raw {
       # Bare self-hosted runners may lack cargo entirely (the engine
       # bootstrap only installs it when it must source-build): the
@@ -275,7 +260,6 @@ IF $phase == "resolve" {
       RUST_TOOLCHAIN()
       LET $allpkgs: LIST<MAP<ANY>> = CI_HELPERS::WORKSPACE_PACKAGES()
       FOR $p: STRING IN $parts {
-        LET $sole: STRING = ""
         LET $nbin: INT = 0
         FOR $pkg: MAP<ANY> IN $allpkgs {
           LET $pname: STRING = $pkg.name
@@ -285,7 +269,6 @@ IF $phase == "resolve" {
               LET $kinds: LIST<STRING> = $entry.kind
               FOR $kd: STRING IN $kinds {
                 IF $kd == "bin" {
-                  $sole = $entry.name
                   $nbin = $nbin + 1
                 }
               }
@@ -295,15 +278,9 @@ IF $phase == "resolve" {
         IF $nbin != 1 {
           FAIL "raw artifacts need exactly one binary in product {{ $p }} (found {{ $nbin }}): use the tarball format"
         }
-        FOR $s: STRING IN $targets {
-          LET $t: STRING = RUST_SPEC_TRIPLE($s)
-          LET $exe: STRING = RUST_LEG_EXE($t)
-          LIST_APPEND $assets "{{ $sole }}-{{ $t }}{{ $exe }}"
-        }
       }
     }
   }
-  LET $expected: STRING = TEXT_JOIN($assets, $flat_sep)
   LET $has_tarball: STRING = "false"
   IF $want {
     IF $want_tarball {
@@ -311,15 +288,26 @@ IF $phase == "resolve" {
     }
   }
   LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}")
-  LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
-  APPEND_LINE $gh_out "version={{ $version }}"
-  APPEND_LINE $gh_out "matrix_json={{ $matrix }}"
-  APPEND_LINE $gh_out "expected_assets={{ $expected }}"
-  APPEND_LINE $gh_out "bins_space={{ $canon }}"
-  APPEND_LINE $gh_out "bins_json={{ $json }}"
-  APPEND_LINE $gh_out "artifacts_space={{ $format_canon }}"
-  APPEND_LINE $gh_out "has_tarball={{ $has_tarball }}"
-  APPEND_LINE $gh_out "staging_branch={{ $branch }}"
+  LET $gh_out: STRING = TEXT_TRIM("{{ env:GITHUB_OUTPUT }}")
+  PRESET_EMIT($gh_out, "version={{ $version }}")
+  PRESET_EMIT($gh_out, "matrix_json={{ $matrix }}")
+  PRESET_EMIT($gh_out, "bins_space={{ $canon }}")
+  PRESET_EMIT($gh_out, "bins_json={{ $json }}")
+  PRESET_EMIT($gh_out, "artifacts_space={{ $format_canon }}")
+  PRESET_EMIT($gh_out, "has_tarball={{ $has_tarball }}")
+  PRESET_EMIT($gh_out, "staging_branch={{ $branch }}")
+}
+
+# Output guard mirroring the custom template: print the plan to
+# stdout when GITHUB_OUTPUT is unset so local
+# `oxdock --call DO_RESOLVE` previews instead of appending to an
+# empty path.
+FUNC PRESET_EMIT($gh_out: STRING, $line: STRING): VOID {
+  IF $gh_out == "" {
+    ECHO "{{ $line }}"
+  } ELSE {
+    APPEND_LINE $gh_out "{{ $line }}"
+  }
 }
 
 # Build: one matrix leg in, final release files out. The leg's
@@ -328,7 +316,7 @@ IF $phase == "resolve" {
 # features so the release binary carries every module. Staged
 # binaries pack into OXDOCK_ARTIFACT_OUT/ with target-qualified
 # names, so all legs flatten into one directory without colliding.
-IF $phase == "build" {
+FUNC DO_BUILD(): VOID {
   LET $leg: MAP<ANY> = PARSE_JSON(env:OXDOCK_MATRIX_JSON)
   LET $bin: STRING = $leg.bin
   LET $target: STRING = $leg.target
@@ -427,11 +415,11 @@ IF $phase == "build" {
   REMOVE --recursive $stage
 }
 
-# Publish: registry convergence once, after the pipeline verifies
-# every expected asset and before tagging. Strict dry-run polarity:
+# Publish: registry convergence once, after the pipeline sweeps
+# the legs and before tagging. Strict dry-run polarity:
 # "true" dry-runs only, "false" publishes, anything else fails
 # instead of guessing.
-IF $phase == "publish" {
+FUNC DO_PUBLISH(): VOID {
   # Toolchain, same as the build phase: one call into
   # RUST_TOOLCHAIN (PATH already carries the cargo bin dir).
   RUST_TOOLCHAIN()
@@ -491,13 +479,5 @@ IF $phase == "publish" {
     }
   } ELSE {
     ECHO "Dry run complete: registry publish skipped."
-  }
-}
-
-IF $phase != "resolve" {
-  IF $phase != "build" {
-    IF $phase != "publish" {
-      FAIL "unknown OXDOCK_RELEASE_PHASE '{{ $phase }}' (want resolve, build, or publish)"
-    }
   }
 }

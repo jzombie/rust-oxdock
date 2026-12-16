@@ -28,6 +28,7 @@ fn facade_execute_with_result_runs_script() {
         script: ScriptSource::Path(script_path),
         shell: false,
         dry_run: false,
+        call: None,
         endpoints: EndpointFlags::default(),
         remote_serve: false,
         mcp: false,

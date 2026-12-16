@@ -5,20 +5,20 @@ use oxdock_fs::{
 };
 #[cfg(windows)]
 use oxdock_process::CommandBuilder;
-use oxdock_process::{DefaultProcessManager, SharedInput};
+use oxdock_process::{DefaultProcessManager, SharedInput, default_process_manager};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
-use oxdock_core::ExecIo;
 pub use oxdock_core::{
-    DryRunInput, Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam,
-    HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink,
-    StepCtx, TypeDescriptor, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
-    exit_code_of_diag, parse_script, parse_script_with_modules, run_steps, run_steps_with_context,
-    run_steps_with_context_result, run_steps_with_lazy_snapshot_and_modules_and_entry,
-    run_steps_with_manager_with_modules, run_steps_with_manager_with_modules_and_entry,
-    run_steps_without_snapshot,
+    DryRunInput, Engine, EngineOutput, ExecIo, ExecState, ExitRequest, FuncKind, FuncMeta,
+    FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PreRun, PureFn,
+    PushManifestSink, StepCtx, TypeDescriptor, Value, call_once, enrich_lazy_error,
+    CallOnceInput, compile_graph_with_fs_modules_and_entry, dry_run_listing, exit_code_of_diag,
+    parse_script, parse_script_with_modules, parse_script_with_modules_and_exports, run_steps,
+    run_steps_with_context, run_steps_with_context_result,
+    run_steps_with_lazy_snapshot_and_modules_and_entry, run_steps_with_manager_with_modules,
+    run_steps_with_manager_with_modules_and_entry, run_steps_without_snapshot,
 };
 pub use oxdock_parser::{Guard, Step, StepKind};
 pub use oxdock_process::shell_program;
@@ -110,23 +110,106 @@ fn cli_host_modules_with(
 /// lazy-snapshot runner, so the net/non-net module wiring lives here
 /// instead of at every call site. Host types ride inside their modules
 /// (`HostModule.types`), never as standalone globals. Callers differ
-/// only in IO setup (stdin handling, remote runners) and what they do
-/// with the output.
-fn run_cli_steps(
-    workspace_root: &GuardedPath,
+/// Pre-run wiring for linear runs and `--call` alike: endpoint
+/// binding, `REMOTE` inventory validation, IO setup (stdin, script
+/// args, remote runners), host modules, and the entry file. Built
+/// once here so the `net` / lean `#[cfg]` branches live in exactly
+/// one place instead of being pasted into every execution path.
+/// Returns core's [`PreRun`]: one definition of the (io, modules,
+/// entry-file) triple. `steps` is the parsed linear plan (or
+/// `parsed.steps` for `--call`) so `REMOTE` targets validate before
+/// anything executes. `report_publishes` mirrors the interactive-run
+/// log of ephemeral publishes; result-API runs pass `false`.
+fn prepare_execution(
+    opts: &Options,
     steps: &[Step],
-    io: ExecIo,
-    #[cfg(feature = "net")] registry: Option<&Arc<EndpointRegistry>>,
-    #[cfg(not(feature = "net"))] registry: Option<&Arc<()>>,
-    entry_file: Option<GuardedPath>,
-) -> DiagnosticResult<oxdock_core::exec::LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules_and_entry(
+    script_source: &ScriptSource,
+    stdin_handle: Option<SharedInput>,
+    report_publishes: bool,
+) -> DiagnosticResult<PreRun<DefaultProcessManager>> {
+    #[cfg(feature = "net")]
+    {
+        let registry = build_registry(&opts.endpoints)?;
+        let pairs = opts.remotes.clone();
+        let inventory = oxdock_net_plugin::RemoteInventory::build(pairs)?;
+        inventory.log_resolutions();
+        inventory.validate_script(steps)?;
+        if report_publishes {
+            report_ephemeral_publishes(&opts.endpoints, &registry);
+        }
+        let mut io = ExecIo::new();
+        io.set_stdin(stdin_handle);
+        io.set_script_args(opts.script_args.clone());
+        register_remote_runners(&mut io, &inventory);
+        let modules = cli_host_modules_with(Some(&registry));
+        let entry_file = entry_file_of(script_source);
+        return Ok(PreRun {
+            io,
+            modules,
+            entry_file,
+        });
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        let _ = report_publishes;
+        check_no_net_endpoints(&opts.endpoints)?;
+        check_no_net_remotes(&opts.remotes)?;
+        let mut io = ExecIo::new();
+        io.set_stdin(stdin_handle);
+        io.set_script_args(opts.script_args.clone());
+        let modules = cli_host_modules_with(None);
+        let entry_file = entry_file_of(script_source);
+        return Ok(PreRun {
+            io,
+            modules,
+            entry_file,
+        });
+    }
+}
+
+/// Single-shot `--call`: lazy snapshot setup mirroring the linear path,
+/// but dispatching one `EXPORT`ed `FUNC` instead of running steps.
+/// Fails closed with `cli.call_unknown_func` when `func` is not exported.
+struct RunCliCallInput<'a> {
+    workspace_root: &'a GuardedPath,
+    parsed: &'a oxdock_parser::ParsedScript,
+    execution: PreRun<DefaultProcessManager>,
+    func: &'a str,
+    args: Vec<Value>,
+}
+
+fn run_cli_call(
+    input: RunCliCallInput<'_>,
+) -> DiagnosticResult<(Value, GuardedPath, Arc<LazyGuardedTempDir>)> {
+    let RunCliCallInput {
         workspace_root,
-        steps,
-        io,
-        cli_host_modules_with(registry),
-        entry_file,
-    )
+        parsed,
+        execution,
+        func,
+        args,
+    } = input;
+    // No export check here: core [`call_once`] owns export-visibility
+    // through `resolve_exported_func`, so `--call` shares the core
+    // gate. Translate the core unknown-export key to the CLI surface;
+    // every other error enriches unchanged.
+    let mut resolver = PathResolver::new_lazy(workspace_root.clone())?;
+    resolver.set_workspace_root(workspace_root.clone());
+    let snapshot = resolver.snapshot_handle();
+    let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
+    match call_once(CallOnceInput {
+        fs,
+        process: default_process_manager(),
+        pre: execution,
+        parsed,
+        func,
+        args,
+    }) {
+        Ok((value, final_cwd)) => Ok((value, final_cwd, snapshot)),
+        Err(err) if err.key() == "dsl.call.unknown_export" => {
+            Err(errors::call_unknown_func(func))
+        }
+        Err(err) => Err(enrich_lazy_error(&snapshot, workspace_root, err)),
+    }
 }
 
 /// Parse a CLI script against STD plus any bundled host modules. Without
@@ -134,6 +217,17 @@ fn run_cli_steps(
 /// never changes.
 fn parse_cli_script(script: &str) -> DiagnosticResult<Vec<Step>> {
     parse_script_with_modules(script, cli_module_table()).map_err(|e| {
+        if let Some(unlinked) = unlinked_module_error(script) {
+            return unlinked;
+        }
+        e
+    })
+}
+
+fn parse_cli_script_with_exports(
+    script: &str,
+) -> DiagnosticResult<oxdock_parser::ParsedScript> {
+    parse_script_with_modules_and_exports(script, cli_module_table()).map_err(|e| {
         if let Some(unlinked) = unlinked_module_error(script) {
             return unlinked;
         }
@@ -331,6 +425,9 @@ pub fn run() -> DiagnosticResult<()> {
                     "--remote",
                 ]));
             }
+            if opts.call.is_some() {
+                return Err(errors::mcp_runs_alone(&["--call"]));
+            }
             if !opts.endpoints.listens.is_empty() || !opts.endpoints.publishes.is_empty() {
                 return Err(errors::mcp_runs_alone(&["--listen/-p"]));
             }
@@ -345,6 +442,17 @@ pub fn run() -> DiagnosticResult<()> {
         #[cfg(not(feature = "mcp"))]
         {
             return Err(errors::feature_required("--mcp", "mcp"));
+        }
+    }
+    if opts.call.is_some() {
+        if opts.shell {
+            return Err(errors::call_runs_alone(&["--shell"]));
+        }
+        if opts.remote_serve {
+            return Err(errors::call_runs_alone(&["--remote-serve"]));
+        }
+        if opts.dry_run {
+            return Err(errors::call_runs_alone(&["--dry-run"]));
         }
     }
     execute(opts, workspace_root)
@@ -382,6 +490,9 @@ pub struct Options {
     /// Print the transitive import closure (`file:line CMD`, #115) instead
     /// of executing. No handlers run, no processes spawn, no FS writes.
     pub dry_run: bool,
+    /// Invoke one `EXPORT`ed `FUNC` after top-level setup instead of
+    /// running linear steps. `None` runs the script normally.
+    pub call: Option<String>,
     pub endpoints: EndpointFlags,
     pub remote_serve: bool,
     /// Serve `EXPORT`ed FUNCs as MCP tools over stdio instead of running
@@ -407,6 +518,7 @@ impl Options {
         let mut script: Option<ScriptSource> = None;
         let mut shell = false;
         let mut dry_run = false;
+        let mut call: Option<String> = None;
         let mut endpoints = EndpointFlags::default();
         let mut remote_serve = false;
         let mut mcp = false;
@@ -473,6 +585,17 @@ impl Options {
                 }
                 Long("dry-run") => {
                     dry_run = true;
+                }
+                Long("call") => {
+                    let name = value_string(
+                        parser
+                            .value()
+                            .map_err(|_| errors::call_requires_func())?,
+                    )?;
+                    if name.is_empty() {
+                        return Err(errors::call_requires_func());
+                    }
+                    call = Some(name);
                 }
                 Long("listen") => {
                     let raw = value_string(
@@ -596,6 +719,7 @@ impl Options {
             script,
             shell,
             dry_run,
+            call,
             endpoints,
             remote_serve,
             mcp,
@@ -669,6 +793,33 @@ pub fn execute_with_result(
     let mut final_cwd = workspace_root.clone();
     let snapshot = Arc::new(LazyGuardedTempDir::new());
     if !script.trim().is_empty() {
+        if let Some(func) = opts.call.clone() {
+            let parsed = parse_cli_script_with_exports(&script)?;
+            let execution = prepare_execution(
+                &opts,
+                &parsed.steps,
+                &opts.script,
+                None,
+                false,
+            )?;
+            let call_args: Vec<Value> = opts
+                .script_args
+                .iter()
+                .map(|s| Value::string(s.clone()))
+                .collect();
+            let (_value, call_cwd, call_snapshot) = run_cli_call(RunCliCallInput {
+                workspace_root: &workspace_root,
+                parsed: &parsed,
+                execution,
+                func: &func,
+                args: call_args,
+            })?;
+            return Ok(ExecutionResult {
+                snapshot: call_snapshot,
+                final_cwd: call_cwd,
+                bindings: BTreeMap::new(),
+            });
+        }
         let steps = parse_cli_script(&script)?;
         // Dry-run previews the import closure without binding sockets,
         // remotes, or execution state.
@@ -680,43 +831,25 @@ pub fn execute_with_result(
                 bindings: BTreeMap::new(),
             });
         }
-        // Bind endpoint sockets before running: conflicts fail fast,
-        // never parse-then-fail-on-bind.
-        #[cfg(feature = "net")]
-        let registry = build_registry(&opts.endpoints)?;
-        #[cfg(not(feature = "net"))]
-        check_no_net_endpoints(&opts.endpoints)?;
-        #[cfg(not(feature = "net"))]
-        check_no_net_remotes(&opts.remotes)?;
-        // Validate REMOTE targets against inventory after parsing (targets
-        // live in AST nodes) and before execution: unknown targets fail
-        // here, never mid-run.
-        #[cfg(feature = "net")]
-        let inventory = {
-            let pairs = opts.remotes.clone();
-            let inventory = oxdock_net_plugin::RemoteInventory::build(pairs)?;
-            inventory.log_resolutions();
-            inventory.validate_script(&steps)?;
-            inventory
-        };
-        let entry_file = entry_file_of(&opts.script);
-        #[cfg(feature = "net")]
-        let io_cfg = {
-            let mut io_cfg = ExecIo::new();
-            io_cfg.set_script_args(opts.script_args.clone());
-            register_remote_runners(&mut io_cfg, &inventory);
-            io_cfg
-        };
-        #[cfg(not(feature = "net"))]
-        let io_cfg = {
-            let mut io_cfg = ExecIo::new();
-            io_cfg.set_script_args(opts.script_args.clone());
-            io_cfg
-        };
-        #[cfg(feature = "net")]
-        let output = run_cli_steps(&workspace_root, &steps, io_cfg, Some(&registry), entry_file)?;
-        #[cfg(not(feature = "net"))]
-        let output = run_cli_steps(&workspace_root, &steps, io_cfg, None, entry_file)?;
+        let execution = prepare_execution(
+            &opts,
+            &steps,
+            &opts.script,
+            None,
+            false,
+        )?;
+        let PreRun {
+            io: io_cfg,
+            modules,
+            entry_file,
+        } = execution;
+        let output = run_steps_with_lazy_snapshot_and_modules_and_entry(
+            &workspace_root,
+            &steps,
+            io_cfg,
+            modules,
+            entry_file,
+        )?;
         final_cwd = output.final_cwd;
         return Ok(ExecutionResult {
             snapshot: output.snapshot,
@@ -909,63 +1042,78 @@ where
     let mut snapshot = Arc::new(LazyGuardedTempDir::new());
     let mut fs: Option<Box<dyn WorkspaceFs>> = None;
     if !script.trim().is_empty() {
-        let steps = parse_cli_script(&script)?;
+        // Stdin is still available when the script came from a file;
+        // scripts read from stdin consume it, so there is nothing to share.
+        let mut stdin_handle: Option<SharedInput> = None;
+        if let ScriptSource::Path(_) = opts.script {
+            let stdin = io::stdin();
+            if !stdin.is_terminal() {
+                // Wrap stdin in SharedInput (Arc<Mutex<dyn Read + Send>>):
+                // `std::io::stdin()` returns `Stdin`, which implements
+                // `Read + Send`, so it can be shared directly.
+                stdin_handle = Some(Arc::new(Mutex::new(stdin)));
+            }
+        }
+        if let Some(func) = opts.call.clone() {
+            if opts.shell {
+                return Err(errors::call_runs_alone(&["--shell"]));
+            }
+            if opts.dry_run {
+                return Err(errors::call_runs_alone(&["--dry-run"]));
+            }
+            let parsed = parse_cli_script_with_exports(&script)?;
+            let execution = prepare_execution(
+                &opts,
+                &parsed.steps,
+                &opts.script,
+                stdin_handle,
+                true,
+            )?;
+            let call_args: Vec<Value> = opts
+                .script_args
+                .iter()
+                .map(|s| Value::string(s.clone()))
+                .collect();
+            let (_value, call_cwd, call_snapshot) = run_cli_call(RunCliCallInput {
+                workspace_root: &workspace_root,
+                parsed: &parsed,
+                execution,
+                func: &func,
+                args: call_args,
+            })?;
+            final_cwd = call_cwd;
+            snapshot = call_snapshot;
+        } else {
+            let steps = parse_cli_script(&script)?;
         // Dry-run previews the import closure without binding sockets,
         // remotes, or execution state.
         if opts.dry_run {
             print_dry_run(&steps, &opts.script, &workspace_root)?;
             return Ok(());
         }
-        // Bind endpoint sockets before running: conflicts fail fast,
-        // never parse-then-fail-on-bind.
-        #[cfg(feature = "net")]
-        let registry = build_registry(&opts.endpoints)?;
-        #[cfg(not(feature = "net"))]
-        check_no_net_endpoints(&opts.endpoints)?;
-        #[cfg(not(feature = "net"))]
-        check_no_net_remotes(&opts.remotes)?;
-        #[cfg(feature = "net")]
-        report_ephemeral_publishes(&opts.endpoints, &registry);
-        // Validate REMOTE targets against inventory after parsing (targets
-        // live in AST nodes) and before execution: unknown targets fail
-        // here, never mid-run.
-        #[cfg(feature = "net")]
-        let inventory = {
-            let inventory = oxdock_net_plugin::RemoteInventory::build(opts.remotes.clone())?;
-            inventory.log_resolutions();
-            inventory.validate_script(&steps)?;
-            inventory
-        };
-        // If we are running a script from a file, we might have stdin available for the script itself.
-        // If we read the script from stdin, then stdin is consumed.
-        // But if opts.script is ScriptSource::Path, stdin is still available.
-
-        let mut stdin_handle: Option<SharedInput> = None;
-        if let ScriptSource::Path(_) = opts.script {
-            let stdin = io::stdin();
-            if !stdin.is_terminal() {
-                // Wrap stdin in SharedInput (Arc<Mutex<dyn Read + Send>>)
-                // Note: std::io::Stdin is a handle, but we need an owned Read + Send.
-                // std::io::stdin() returns Stdin, which implements Read + Send.
-                // However, we need to be careful about locking.
-                // We can wrap the Stdin struct directly.
-                stdin_handle = Some(Arc::new(Mutex::new(stdin)));
-            }
-        }
-
-        let mut io_cfg = ExecIo::new();
-        io_cfg.set_stdin(stdin_handle);
-        io_cfg.set_script_args(opts.script_args.clone());
-        #[cfg(feature = "net")]
-        register_remote_runners(&mut io_cfg, &inventory);
-        let entry_file = entry_file_of(&opts.script);
-        #[cfg(feature = "net")]
-        let output = run_cli_steps(&workspace_root, &steps, io_cfg, Some(&registry), entry_file)?;
-        #[cfg(not(feature = "net"))]
-        let output = run_cli_steps(&workspace_root, &steps, io_cfg, None, entry_file)?;
+        let execution = prepare_execution(
+            &opts,
+            &steps,
+            &opts.script,
+            stdin_handle,
+            true,
+        )?;
+        let PreRun {
+            io: io_cfg,
+            modules,
+            entry_file,
+        } = execution;
+        let output = run_steps_with_lazy_snapshot_and_modules_and_entry(
+            &workspace_root,
+            &steps,
+            io_cfg,
+            modules,
+            entry_file,
+        )?;
         final_cwd = output.final_cwd;
         snapshot = output.snapshot;
         fs = Some(output.fs);
+        }
     }
 
     // If requested, drop into an interactive shell after running the script.
@@ -1149,6 +1297,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: true,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -1763,6 +1912,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -1846,6 +1996,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -1884,6 +2035,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -1913,6 +2065,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: true,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -1960,6 +2113,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags {
                 publishes: vec![(
                     std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -2000,6 +2154,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             // The port key is only a registry name here: the outer bind
             // is ephemeral, so no fixed host port is ever touched.
             endpoints: EndpointFlags {
@@ -2044,6 +2199,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags {
                 publishes: vec![(
                     std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -2100,6 +2256,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,
@@ -2167,6 +2324,7 @@ mod tests {
             script: ScriptSource::Path(script_path),
             shell: false,
             dry_run: false,
+            call: None,
             endpoints: EndpointFlags::default(),
             remote_serve: false,
             mcp: false,

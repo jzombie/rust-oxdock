@@ -1,0 +1,142 @@
+# Custom release script template: the minimal implementation of
+# the pipeline's three-entry contract, for any ecosystem with no
+# Cargo.toml (or any repo that outgrows the Rust preset). Copy this
+# file into the caller repo, point the caller's `release_oxfile:`
+# input at it, and fill in the three customize spots.
+#
+# The pipeline owns everything else (engine bootstrap, staging
+# branch guard, tag identity, CHANGELOG notes, matrix fan-out,
+# artifact sweep, SHA256SUMS, tagging, `gh release create`).
+# This file answers only three questions, one per exported entry:
+# - DO_RESOLVE: WHAT ships (version, legs, staging branch)?
+# - DO_BUILD: HOW is one leg built (once per leg)?
+# - DO_PUBLISH: WHERE does it go (registries, once, after the sweep)?
+# The pipeline invokes exactly one per step via `oxdock --call`.
+# Helpers below own the pipeline plumbing (output keys, JSON
+# encoding, environment names) so the three entries stay plain
+# values: version strings, leg lists, file copies.
+
+IMPORT [STD]
+EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
+
+INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, RELEASE_DRY_RUN, OXDOCK_RELEASE_VERSION, OXDOCK_ARTIFACT_DIR]
+
+WORKSPACE SYSTEM
+WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+# Output plumbing, pipeline-owned. Single owner for the three
+# GITHUB_OUTPUT keys (version, matrix_json, staging_branch) and
+# their encoding, so DO_RESOLVE stays plain values. Shape
+# validation lives in the contract gate, not here:
+# https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-contract.oxfile
+# All pipeline inputs (with: confirm_version, dry_run,
+# release_oxfile, bins, artifacts, targets, binaries,
+# staging_branch) are documented at:
+# https://github.com/jzombie/rust-oxdock/blob/main/.github/workflows/release.yml
+FUNC EMIT_OUTPUT($line: STRING): VOID {
+  LET $gh_out: STRING = TEXT_TRIM("{{ env:GITHUB_OUTPUT }}")
+  IF $gh_out == "" {
+    ECHO "{{ $line }}"
+  } ELSE {
+    APPEND_LINE $gh_out "{{ $line }}"
+  }
+}
+
+# One build leg: a unique slug-safe name plus one GitHub-hosted
+# runner label. Extra keys ride along untouched.
+# - name matches ^[A-Za-z0-9._-]+$ and must be unique across legs.
+# - os matches ^[A-Za-z0-9._-]+$: one bare runner label, never a
+#   list. Standard labels are documented at:
+#   https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners
+# The contract enforces both patterns and the sweep enforces the
+# rest (every leg uploads, filenames are bare and unique):
+# https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-sweep.oxfile
+FUNC LEG($name: STRING, $os: STRING): MAP<ANY> {
+  RETURN {name: $name, os: $os}
+}
+
+# Publish the resolve answer: version, legs, staging branch. Legs
+# are built with LEG above; the JSON encoding and output keys live
+# here, not in DO_RESOLVE. The matrix is flattened to one line
+# because the runner parses GITHUB_OUTPUT before the contract gate
+# runs, so an interior newline would abort the step as Invalid
+# format instead of failing closed in the validator.
+FUNC EMIT_RESOLVE($version: STRING, $legs: LIST<MAP<ANY>>, $branch: STRING): VOID {
+  LET $matrix: STRING = TEXT_TRIM(TO_JSON($legs))
+  LET $flat: STRING = TEXT_REPLACE_REGEX($matrix, "[\\r\\n]+", " ")
+  EMIT_OUTPUT("version={{ $version }}")
+  EMIT_OUTPUT("matrix_json={{ $flat }}")
+  EMIT_OUTPUT("staging_branch={{ $branch }}")
+}
+
+# The leg this build step must produce: one `{name, os, ...}` map
+# from the resolve legs. The pipeline fans out one runner per leg.
+FUNC BUILD_LEG(): ANY {
+  RETURN PARSE_JSON(env:OXDOCK_MATRIX_JSON)
+}
+
+# Directory this build step must drop finished files into.
+# Everything written here uploads as leg-<name> and attaches to
+# the release: one file per finished artifact, no names declared
+# anywhere else. Toolchain setup lives in DO_BUILD: the workflow
+# installs no language toolchain on build runners.
+FUNC ARTIFACT_DIR(): STRING {
+  LET $outdir: STRING = "{{ env:OXDOCK_ARTIFACT_OUT }}"
+  IF $outdir == "" {
+    FAIL "OXDOCK_ARTIFACT_OUT is empty: the pipeline must set the per-leg artifact directory"
+  }
+  RETURN $outdir
+}
+
+# True on dry runs, false on live publishes. Anything else fails
+# instead of guessing, so a mistyped value can never trigger a
+# live publish. A failed publish never leaves a pushed tag behind
+# because tagging happens after DO_PUBLISH.
+FUNC DRY_RUN(): BOOL {
+  LET $dry: STRING = "{{ env:RELEASE_DRY_RUN }}"
+  IF $dry != "true" {
+    IF $dry != "false" {
+      FAIL "RELEASE_DRY_RUN must be 'true' or 'false' (got '{{ $dry }}')"
+    }
+  }
+  IF $dry == "true" {
+    RETURN true
+  }
+  RETURN false
+}
+
+# Resolve: declare WHAT ships. Legs are plain `{name, os}` maps:
+# each needs a unique slug-safe name and a single-label GitHub
+# runner OS; the build job fans out over them. Staging branch is
+# where real publishes must dispatch from (the `staging_branch:`
+# input wins over it). Attached files are swept from what build
+# stages, never listed here.
+FUNC DO_RESOLVE(): VOID {
+  # CUSTOMIZE (1/3): set the version and the build legs.
+  EMIT_RESOLVE("0.1.0", [
+    LEG("example-ubuntu", "ubuntu-latest"),
+    LEG("example-macos", "macos-latest"),
+    LEG("example-windows", "windows-latest")
+  ], "pre-release")
+}
+
+# Build: HOW is one leg built. Runs once per leg, on the leg's
+# runner.
+FUNC DO_BUILD(): VOID {
+  # CUSTOMIZE (2/3): build one leg and stage finished files.
+  LET $leg: MAP<ANY> = BUILD_LEG()
+  LET $name: STRING = $leg.name
+  LET $outdir: STRING = ARTIFACT_DIR()
+  MKDIR $outdir
+  RUN ["make", "release"]
+  COPY "dist/{{ $name }}.tar.gz" "{{ $outdir }}/"
+}
+
+# Publish: WHERE does it go. Runs once, after the sweep, before
+# tagging.
+FUNC DO_PUBLISH(): VOID {
+  # CUSTOMIZE (3/3): publish the swept artifacts to the registry.
+  IF DRY_RUN() {
+    ECHO "dry run: would publish {{ env:OXDOCK_RELEASE_VERSION }} from {{ env:OXDOCK_ARTIFACT_DIR }}"
+  }
+}
