@@ -81,7 +81,7 @@ pub fn is_valid_remote_target(target: &str) -> bool {
 /// untouched (preserving `Arg::Expr`); all-`String` tails join exactly like the
 /// historical `join_args`; tails containing expressions become `Arg::Parts`
 /// with single-space separators so `$x` is never silently dropped.
-fn join_value(args: Vec<Arg>, cmd_name: &str) -> ParseResult<Arg> {
+pub fn join_value(args: Vec<Arg>, cmd_name: &str) -> ParseResult<Arg> {
     if args.is_empty() {
         return Err(ParseError::from_diagnostic(
             ParseErrorKind::Validation {
@@ -2200,7 +2200,7 @@ declare_commands! {
         syntax: "ECHO_STDERR <message>",
         summary: "Print to stderr.",
         description: "Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.",
-        args: &[ ArgSpec { name: "message", arg_type: ArgType::String, description: "Text", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        args: &[ ArgSpec { name: "message", arg_type: ArgType::Rest(&ArgType::String), description: "Text", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
         flags: &[],
         default_output: Some(Stream::Stderr),
         examples: &[
@@ -2212,7 +2212,8 @@ declare_commands! {
                 LET $x: STRING = "World"
                 ECHO_STDERR "braced:{{ $x }}"
                 ECHO_STDERR $x
-                ASSERT_CONTAINS stderr "braced:World\nWorld\n"
+                ECHO_STDERR hello dear $x
+                ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
             "#} },
         ],
         lower: |_flags, args| Ok(StepKind::EchoStderr(join_value(args, KEYWORD_ECHO_STDERR)?)),

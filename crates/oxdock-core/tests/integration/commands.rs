@@ -2625,6 +2625,28 @@ fn echo_stderr_does_not_touch_stdout() {
     );
 }
 
+#[test]
+fn echo_stderr_joins_multiword_message_like_echo() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let (res, out, err) = run_script_captured(
+        &root,
+        indoc! {r#"
+            LET $line: STRING = "here now"
+            ECHO_STDERR Interpolated madness $line
+        "#},
+    );
+    res.expect("multi-word ECHO_STDERR runs");
+    assert!(
+        err.contains("Interpolated madness here now\n"),
+        "ECHO_STDERR must join words and $line like ECHO, got: {err:?}"
+    );
+    assert!(
+        !out.contains("Interpolated"),
+        "ECHO_STDERR must not touch stdout, got: {out:?}"
+    );
+}
+
 /// A `FUNC` body asserting stderr sees it with no capture sink:
 /// nested bodies execute under later generations while inheriting
 /// the top-level handles, so the run boundary must scan whole

@@ -549,22 +549,25 @@ pub fn collect_env_references(steps: &[Step]) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxdock_parser::{Arg, Step, StepKind, parse_script};
+    use oxdock_parser::{
+        Arg, KEYWORD_COPY, KEYWORD_ECHO, KEYWORD_ENV, KEYWORD_RUN, KEYWORD_SYMLINK,
+        KEYWORD_WORKDIR, KEYWORD_WRITE, Step, StepKind, commands::join_value, parse_script,
+    };
 
     fn test_lower(name: &str, args: Vec<Arg>) -> oxdock_parser::ParseResult<StepKind> {
         match name {
-            "COPY" => {
+            KEYWORD_COPY => {
                 let from = args.first().cloned().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "COPY",
-                        "COPY requires source".to_string(),
+                        KEYWORD_COPY,
+                        format!("{KEYWORD_COPY} requires source"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
                 let to = args.get(1).cloned().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "COPY",
-                        "COPY requires destination".to_string(),
+                        KEYWORD_COPY,
+                        format!("{KEYWORD_COPY} requires destination"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
@@ -576,18 +579,18 @@ mod tests {
                     to,
                 })
             }
-            "SYMLINK" => {
+            KEYWORD_SYMLINK => {
                 let from = args.first().cloned().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "SYMLINK",
-                        "SYMLINK requires link".to_string(),
+                        KEYWORD_SYMLINK,
+                        format!("{KEYWORD_SYMLINK} requires link"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
                 let to = args.get(1).cloned().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "SYMLINK",
-                        "SYMLINK requires target".to_string(),
+                        KEYWORD_SYMLINK,
+                        format!("{KEYWORD_SYMLINK} requires target"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
@@ -597,48 +600,36 @@ mod tests {
                     to,
                 })
             }
-            "ENV" => Ok(oxdock_parser::commands::lower_env_assignment(args)?),
-            "WRITE" => {
-                let path = args.first().cloned().ok_or_else(|| {
+            KEYWORD_ENV => Ok(oxdock_parser::commands::lower_env_assignment(args)?),
+            KEYWORD_WRITE => {
+                let mut it = args.into_iter();
+                let path = it.next().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "WRITE",
-                        "WRITE requires path".to_string(),
+                        KEYWORD_WRITE,
+                        format!("{KEYWORD_WRITE} requires path"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
-                let contents = args.get(1).cloned();
+                let remaining: Vec<_> = it.collect();
+                let contents = if remaining.is_empty() {
+                    None
+                } else {
+                    Some(join_value(remaining, KEYWORD_WRITE)?)
+                };
                 Ok(StepKind::Write { path, contents })
             }
-            "RUN" => {
-                let cmd = args.into_iter().next().ok_or_else(|| {
-                    oxdock_parser::ParseError::validation(
-                        "RUN",
-                        "RUN requires command".to_string(),
-                        &oxdock_parser::SpanContext::line_only(0),
-                    )
-                })?;
-                Ok(StepKind::Run(cmd))
-            }
-            "WORKDIR" => {
+            KEYWORD_RUN => Ok(StepKind::Run(join_value(args, KEYWORD_RUN)?)),
+            KEYWORD_WORKDIR => {
                 let path = args.into_iter().next().ok_or_else(|| {
                     oxdock_parser::ParseError::validation(
-                        "WORKDIR",
-                        "WORKDIR requires path".to_string(),
+                        KEYWORD_WORKDIR,
+                        format!("{KEYWORD_WORKDIR} requires path"),
                         &oxdock_parser::SpanContext::line_only(0),
                     )
                 })?;
                 Ok(StepKind::Workdir(path))
             }
-            "ECHO" => {
-                let msg = args.into_iter().next().ok_or_else(|| {
-                    oxdock_parser::ParseError::validation(
-                        "ECHO",
-                        "ECHO requires message".to_string(),
-                        &oxdock_parser::SpanContext::line_only(0),
-                    )
-                })?;
-                Ok(StepKind::Echo(msg))
-            }
+            KEYWORD_ECHO => Ok(StepKind::Echo(join_value(args, KEYWORD_ECHO)?)),
             _ => Err(oxdock_parser::ParseError::unknown_command(
                 name,
                 format!("unknown command {name:?}"),

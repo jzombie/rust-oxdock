@@ -3433,7 +3433,7 @@ Outputs message to stderr. Diagnostics and warnings ride this stream so stdout s
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `message` | [`STRING`](#value-type-string) | yes | Text |
+| `message` | [`STRING...`](#value-type-string) | yes | Text |
 
 **Output:** Stderr
 
@@ -3452,7 +3452,8 @@ ASSERT_CONTAINS stderr "build-failed"
 LET $x: STRING = "World"
 ECHO_STDERR "braced:{{ $x }}"
 ECHO_STDERR $x
-ASSERT_CONTAINS stderr "braced:World\nWorld\n"
+ECHO_STDERR hello dear $x
+ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
 ```
 
 

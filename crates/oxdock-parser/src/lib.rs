@@ -73,7 +73,11 @@ pub use tok::{GroupDelim, LexError, Tok, TokKind, lex_str};
 pub mod test_lower_mock {
     use crate::diagnostics as dsl_diag;
     use crate::error::{ParseError, ParseErrorKind, SpanContext};
-    use crate::{Arg, ParseResult, StepKind, WorkspaceTarget};
+    use crate::{
+        Arg, KEYWORD_ARCHIVE, KEYWORD_COPY, KEYWORD_ECHO, KEYWORD_ECHO_STDERR, KEYWORD_ENV,
+        KEYWORD_INHERIT_ENV, KEYWORD_LS, KEYWORD_RUN, KEYWORD_UNARCHIVE, KEYWORD_WORKDIR,
+        KEYWORD_WORKSPACE, KEYWORD_WRITE, ParseResult, StepKind, WorkspaceTarget,
+    };
 
     fn invalid(command: &str, diagnostic: oxdock_diagnostics::Diagnostic) -> ParseError {
         ParseError::from_diagnostic(
@@ -87,35 +91,30 @@ pub mod test_lower_mock {
 
     pub fn lower(name: &str, args: Vec<Arg>) -> ParseResult<StepKind> {
         match name {
-            "LS" => Ok(StepKind::Ls(None)),
-            "WRITE" => {
+            KEYWORD_LS => Ok(StepKind::Ls(None)),
+            KEYWORD_WRITE => {
                 let mut it = args.into_iter();
                 let path = it
                     .next()
-                    .ok_or_else(|| invalid("WRITE", dsl_diag::write_requires_path()))?;
+                    .ok_or_else(|| invalid(KEYWORD_WRITE, dsl_diag::write_requires_path()))?;
                 let remaining: Vec<_> = it.collect();
                 let contents = if remaining.is_empty() {
                     None
                 } else {
-                    let joined = remaining
-                        .iter()
-                        .map(|a| a.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    Some(Arg::String(joined, false))
+                    Some(crate::commands::join_value(remaining, KEYWORD_WRITE)?)
                 };
                 Ok(StepKind::Write { path, contents })
             }
-            "ENV" => crate::commands::lower_env_assignment(args),
-            "WORKSPACE" => {
+            KEYWORD_ENV => crate::commands::lower_env_assignment(args),
+            KEYWORD_WORKSPACE => {
                 let mut it = args.into_iter();
-                let target = it
-                    .next()
-                    .ok_or_else(|| invalid("WORKSPACE", dsl_diag::workspace_requires_target()))?;
+                let target = it.next().ok_or_else(|| {
+                    invalid(KEYWORD_WORKSPACE, dsl_diag::workspace_requires_target())
+                })?;
                 let local = it.any(|a| a.as_str() == "--local");
                 match target.as_str() {
                     "SNAPSHOT" | "LOCAL" | "SYSTEM" if local => Err(invalid(
-                        "WORKSPACE",
+                        KEYWORD_WORKSPACE,
                         dsl_diag::workspace_local_needs_cache(),
                     )),
                     "SNAPSHOT" => Ok(StepKind::Workspace(WorkspaceTarget::Snapshot)),
@@ -123,44 +122,35 @@ pub mod test_lower_mock {
                     "CACHE" => Ok(StepKind::Workspace(WorkspaceTarget::Cache { local })),
                     "SYSTEM" => Ok(StepKind::Workspace(WorkspaceTarget::System)),
                     _ => Err(invalid(
-                        "WORKSPACE",
+                        KEYWORD_WORKSPACE,
                         dsl_diag::workspace_unknown_target(target.as_str()),
                     )),
                 }
             }
-            "INHERIT_ENV" => {
+            KEYWORD_INHERIT_ENV => {
                 let keys = args.into_iter().map(|a| a.as_str().to_string()).collect();
                 Ok(StepKind::InheritEnv { keys })
             }
-            "ECHO" => {
-                let msg = args
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| invalid("ECHO", dsl_diag::needs_value("ECHO")))?;
-                Ok(StepKind::Echo(msg))
-            }
-            "ECHO_STDERR" => {
-                let msg = args
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| invalid("ECHO_STDERR", dsl_diag::needs_value("ECHO_STDERR")))?;
-                Ok(StepKind::EchoStderr(msg))
-            }
-            "RUN" => {
-                let cmd = args
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| invalid("RUN", dsl_diag::needs_value("RUN")))?;
-                Ok(StepKind::Run(cmd))
-            }
-            "WORKDIR" => {
+            KEYWORD_ECHO => Ok(StepKind::Echo(crate::commands::join_value(
+                args,
+                KEYWORD_ECHO,
+            )?)),
+            KEYWORD_ECHO_STDERR => Ok(StepKind::EchoStderr(crate::commands::join_value(
+                args,
+                KEYWORD_ECHO_STDERR,
+            )?)),
+            KEYWORD_RUN => Ok(StepKind::Run(crate::commands::join_value(
+                args,
+                KEYWORD_RUN,
+            )?)),
+            KEYWORD_WORKDIR => {
                 let path = args
                     .into_iter()
                     .next()
-                    .ok_or_else(|| invalid("WORKDIR", dsl_diag::workdir_requires_path()))?;
+                    .ok_or_else(|| invalid(KEYWORD_WORKDIR, dsl_diag::workdir_requires_path()))?;
                 Ok(StepKind::Workdir(path))
             }
-            "COPY" => {
+            KEYWORD_COPY => {
                 // Mirror production flag handling for transfer tests:
                 // split leading --from-host/--to-host flags, enforce
                 // mutual exclusivity, require exactly two positionals.
@@ -175,15 +165,15 @@ pub mod test_lower_mock {
                     }
                 }
                 if from_host && to_host {
-                    return Err(invalid("COPY", dsl_diag::copy_host_exclusion()));
+                    return Err(invalid(KEYWORD_COPY, dsl_diag::copy_host_exclusion()));
                 }
                 let mut it = positional.into_iter();
                 let from = it
                     .next()
-                    .ok_or_else(|| invalid("COPY", dsl_diag::copy_requires_source()))?;
+                    .ok_or_else(|| invalid(KEYWORD_COPY, dsl_diag::copy_requires_source()))?;
                 let to = it
                     .next()
-                    .ok_or_else(|| invalid("COPY", dsl_diag::copy_requires_destination()))?;
+                    .ok_or_else(|| invalid(KEYWORD_COPY, dsl_diag::copy_requires_destination()))?;
                 Ok(StepKind::Copy {
                     from_workspace: None,
                     from_host,
@@ -192,20 +182,20 @@ pub mod test_lower_mock {
                     to,
                 })
             }
-            "ARCHIVE" => {
+            KEYWORD_ARCHIVE => {
                 let raw = args.iter().any(|a| a.as_str() == "--raw");
                 let positional: Vec<_> =
                     args.into_iter().filter(|a| a.as_str() != "--raw").collect();
                 let mut it = positional.into_iter();
                 let src = it
                     .next()
-                    .ok_or_else(|| invalid("ARCHIVE", dsl_diag::archive_requires_source()))?;
-                let dst = it
-                    .next()
-                    .ok_or_else(|| invalid("ARCHIVE", dsl_diag::archive_requires_destination()))?;
+                    .ok_or_else(|| invalid(KEYWORD_ARCHIVE, dsl_diag::archive_requires_source()))?;
+                let dst = it.next().ok_or_else(|| {
+                    invalid(KEYWORD_ARCHIVE, dsl_diag::archive_requires_destination())
+                })?;
                 Ok(StepKind::Archive { src, dst, raw })
             }
-            "UNARCHIVE" => {
+            KEYWORD_UNARCHIVE => {
                 let mut max_bytes = None;
                 let mut positional = Vec::new();
                 let mut iter = args.into_iter().peekable();
@@ -217,11 +207,14 @@ pub mod test_lower_mock {
                     }
                 }
                 let mut it = positional.into_iter();
-                let src = it
-                    .next()
-                    .ok_or_else(|| invalid("UNARCHIVE", dsl_diag::unarchive_requires_archive()))?;
+                let src = it.next().ok_or_else(|| {
+                    invalid(KEYWORD_UNARCHIVE, dsl_diag::unarchive_requires_archive())
+                })?;
                 let dst = it.next().ok_or_else(|| {
-                    invalid("UNARCHIVE", dsl_diag::unarchive_requires_destination())
+                    invalid(
+                        KEYWORD_UNARCHIVE,
+                        dsl_diag::unarchive_requires_destination(),
+                    )
                 })?;
                 Ok(StepKind::Unarchive {
                     src,
@@ -1992,6 +1985,46 @@ mod tests {
         assert!(matches!(&steps[0].kind, StepKind::EchoStderr(_)));
         let steps = parse_script("ECHO_STDERR $x", test_lower).expect("tight sigil parses");
         assert!(matches!(&steps[0].kind, StepKind::EchoStderr(_)));
+    }
+
+    #[test]
+    fn echo_stderr_multiword_message_matches_echo_through_production_lowering() {
+        // Production lowering, not the grammar mock: the mock once
+        // truncated both twins to one token, hiding that ECHO_STDERR
+        // declared a single String while ECHO declared Rest, so the
+        // central validator rejected multi-word messages outright.
+        let err_steps = parse_script("ECHO_STDERR Interpolated madness $line", lower_command)
+            .expect("multi-word ECHO_STDERR parses");
+        let out_steps = parse_script("ECHO Interpolated madness $line", lower_command)
+            .expect("multi-word ECHO parses");
+        let (StepKind::EchoStderr(err_msg), StepKind::Echo(out_msg)) =
+            (&err_steps[0].kind, &out_steps[0].kind)
+        else {
+            panic!(
+                "expected EchoStderr/Echo pair, got {:?} / {:?}",
+                err_steps[0].kind, out_steps[0].kind
+            )
+        };
+        assert_eq!(err_msg, out_msg, "twins join the same message");
+        assert!(
+            matches!(err_msg, Arg::Parts(_)),
+            "words and $line join into one message: {err_msg:?}"
+        );
+        parse_script("ECHO_STDERR", lower_command).expect_err("bare ECHO_STDERR must fail");
+        // Twin specs stay identical apart from name and stream.
+        let metas: Vec<_> = all_metadata()
+            .into_iter()
+            .filter(|m| m.name == KEYWORD_ECHO || m.name == KEYWORD_ECHO_STDERR)
+            .collect();
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].args.len(), metas[1].args.len());
+        for (a, b) in metas[0].args.iter().zip(metas[1].args.iter()) {
+            assert_eq!(
+                (a.name, a.arg_type, a.index, a.required),
+                (b.name, b.arg_type, b.index, b.required),
+                "ECHO/ECHO_STDERR arg specs must not drift"
+            );
+        }
     }
 
     #[test]
