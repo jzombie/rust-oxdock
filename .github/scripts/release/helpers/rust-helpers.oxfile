@@ -1,6 +1,10 @@
 # Rust release building blocks: composable, documented primitives
 # for any Rust repo's release script. No OxDock assumptions here:
-# no hardcoded products, targets, flags, or registries. The caller
+# no hardcoded products, targets, flags, or registries. Cargo
+# introspection (lockfile, compiler, metadata), manifest reads
+# (version, bins, formats, targets), toolchain bootstrap, and the
+# compile, stage, and publish rounds each live in exactly one
+# function below. The caller
 # (OxDock's own `.github/scripts/release/oxdock-release.oxfile`, or any
 # downstream Rust repo) wires these together in its three exported
 # entries and chooses its own bins, targets, flags, and publish
@@ -10,13 +14,14 @@
 # input precedence, matrix construction, target setup, compile
 # flags, staging, and publish convergence each live in exactly one
 # function below. Callers pass explicit parameters; nothing reads
-# workflow inputs directly.
+# workflow inputs directly. The `oxdock` manifest table itself is
+# read through `oxdock-helpers.oxfile` beside this file.
 #
 # Type alias names are UPPER_SNAKE by grammar (single owner in
 # parser.rs `is_upper_ident`); mixed case misses to unknown
 # command.
 INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN]
-IMPORT [STD, "ci-helpers.oxfile" AS CI]
+IMPORT [STD, "oxdock-helpers.oxfile" AS OX]
 
 # The cargo bin dir rides top-level PATH: ENV inside a FUNC stays
 # scoped to that call, so a FUNC cannot set it for later RUNs. A
@@ -42,6 +47,20 @@ TYPE LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRIN
 # staging_brach or a leg missing a field fails at bind time,
 # before the contract gate runs.
 TYPE PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<LEG>>
+
+# Known runner OS per well-known triple, the single owner behind
+# the default matrix. One row per triple; custom triples skip this
+# table entirely and name their runner inline as triple@os. Defined
+# once here with the other shared shapes; RELEASE_TARGETS reads it
+# instead of restating the rows.
+TYPE TRIPLE_OS = MAP<triple: STRING, os: STRING>
+CONST $KNOWN_TARGET_OS: LIST<TRIPLE_OS> = [
+  {triple: "x86_64-unknown-linux-musl", os: "ubuntu-latest"},
+  {triple: "aarch64-unknown-linux-musl", os: "ubuntu-26.04-arm"},
+  {triple: "aarch64-apple-darwin", os: "macos-latest"},
+  {triple: "x86_64-pc-windows-msvc", os: "windows-latest"},
+  {triple: "aarch64-pc-windows-msvc", os: "windows-11-arm"}
+]
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -103,6 +122,184 @@ FUNC ENSURE_TOOLCHAIN(): STRING {
   RETURN "ok"
 }
 
+# Lockfile hash for cache keys. Module calls never inherit caller
+# context: the workspace resets to the run-initial root, so reach the
+# checkout explicitly.
+FUNC LOCKFILE_HASH(): STRING {
+  WORKSPACE SYSTEM
+
+  RETURN HASH_SHA256(PATH_JOIN(env:GITHUB_WORKSPACE, "Cargo.lock"))
+}
+
+# Compiler commit hash for cache keys: parses `rustc -vV`. Pure
+# text surgery, so any caller reads it without a toolchain install.
+FUNC RUSTC_HASH($report: STRING): STRING {
+  LET $caps: LIST<STRING> = TEXT_EXTRACT($report, "(?m)^commit-hash: (\\S+)")
+  RETURN $caps.1
+}
+
+# Raw `cargo metadata` package entries (name, version, targets) in
+# workspace order. The shared primitive behind every Rust script
+# that walks the workspace: release publish rounds and the package
+# walks below. Reach the checkout explicitly and unconfined: module
+# calls never inherit the caller's WORKSPACE or WORKDIR, and cargo
+# metadata must resolve the real checkout (under LOCAL the module
+# directory falls outside the snapshot root).
+FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+  # Shell form, not argv: the recording test harness matches mock
+  # responses by command substring, which only exists for shell runs.
+  LET $meta_raw: STRING = RUN "cargo metadata --no-deps --format-version 1"
+  LET $meta: MAP<ANY> = PARSE_JSON($meta_raw)
+  LET $pkgs: LIST<MAP<ANY>> = $meta.packages
+  RETURN $pkgs
+}
+
+# Workspace package version for gates and tags. Same workspace
+# discipline as LOCKFILE_HASH above: reach the checkout explicitly so
+# file scripts importing this module resolve the manifest from the
+# checkout, not the module directory.
+FUNC MANIFEST_VERSION(): STRING {
+  WORKSPACE SYSTEM
+
+  LET $manifest: MAP<ANY> = LOAD_TOML(PATH_JOIN(env:GITHUB_WORKSPACE, "Cargo.toml"))
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "package") {
+      LET $v: STRING = $manifest.workspace.package.version
+      RETURN $v
+    } ELSE {
+      LET $v: STRING = $manifest.package.version
+      RETURN $v
+    }
+  } ELSE {
+    LET $v: STRING = $manifest.package.version
+    RETURN $v
+  }
+}
+EXPORT MANIFEST_VERSION
+
+# Default release targets, the single owner behind the shared
+# Rust blocks' platform list. The resolve phase expands these five when
+# nothing else is configured; a new default platform lands here
+# once and every phase follows.
+FUNC DEFAULT_RELEASE_TARGETS(): LIST<STRING> {
+  RETURN ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+}
+EXPORT DEFAULT_RELEASE_TARGETS
+
+# Runner lookup over the table at the top of this file: present triples return their
+# runner, anything else returns "" so the caller fails closed
+# naming the triple. The table stays the single owner; this FUNC is
+# only its typed reader.
+#
+# Examples:
+# KNOWN_TARGET_OS("aarch64-apple-darwin") is "macos-latest".
+FUNC KNOWN_TARGET_OS($target: STRING): STRING {
+  FOR $row: TRIPLE_OS IN $KNOWN_TARGET_OS {
+    IF $row.triple == $target {
+      RETURN $row.os
+    }
+  }
+  RETURN ""
+}
+
+# Release target resolution, the single owner behind every Rust
+# Rust-block phase. $override is the targets input (blank means unset);
+# $manifest is the already-loaded root Cargo.toml. Precedence:
+# override, else workspace.metadata.oxdock.release_targets, else the
+# default five. Each entry is a triple or triple@os: the five
+# well-known triples infer their runner, anything else must name
+# its runner inline (so a Rust release is never capped at five
+# archs). Duplicates collapse preserving order. An explicit empty
+# list returns empty (the caller fails closed when binaries are on),
+# while nothing configured returns the default five as specs.
+# Returns canonical triple@os specs, the only shape the Rust blocks'
+# matrix legs and asset names parse.
+FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
+  LET $trimmed: STRING = TEXT_TRIM($override)
+  LET $picked: LIST<STRING> = []
+  LET $explicit: BOOL = false
+  IF $trimmed != "" {
+    $picked = TEXT_FIELDS($trimmed)
+    $explicit = true
+  } ELSE {
+    LET $ox: MAP<ANY> = OX::OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox, "release_targets") {
+      LET $rt: LIST<STRING> = $ox.release_targets
+      $picked = $rt
+      $explicit = true
+    }
+  }
+  IF !$explicit {
+    LET $defs: LIST<STRING> = DEFAULT_RELEASE_TARGETS()
+    LET $defaults: LIST<STRING> = []
+    FOR $d: STRING IN $defs {
+      LET $dos: STRING = KNOWN_TARGET_OS($d)
+      LIST_APPEND $defaults "{{ $d }}@{{ $dos }}"
+    }
+    RETURN $defaults
+  }
+  LET $out: LIST<STRING> = []
+  FOR $token: STRING IN $picked {
+    LET $triple: STRING = ""
+    LET $os: STRING = ""
+    IF CONTAINS($token, "@") {
+      LET $caps: LIST<STRING> = TEXT_EXTRACT($token, "^([^@]+)@([^@]+)$")
+      IF LEN($caps) != 3 {
+        FAIL "malformed release target {{ $token }} (want triple or triple@os with no extra @)"
+      }
+      $triple = TEXT_TRIM($caps.1)
+      $os = TEXT_TRIM($caps.2)
+      IF $triple == "" {
+        FAIL "malformed release target {{ $token }} (empty triple before @)"
+      }
+      IF $os == "" {
+        FAIL "malformed release target {{ $token }} (empty runner after @)"
+      }
+    } ELSE {
+      $triple = TEXT_TRIM($token)
+      $os = KNOWN_TARGET_OS($triple)
+      IF $os == "" {
+        FAIL "unknown release target {{ $triple }} (the shared resolver knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
+      }
+    }
+    IF !TEXT_MATCH($triple, "^[A-Za-z0-9._-]+$") {
+      FAIL "release target triple '{{ $triple }}' must match ^[A-Za-z0-9._-]+$ (bare slug: no spaces, quotes, slashes, or backslashes)"
+    }
+    IF !TEXT_MATCH($os, "^[A-Za-z0-9._-]+$") {
+      FAIL "release target runner '{{ $os }}' must match ^[A-Za-z0-9._-]+$ (bare label: no spaces, quotes, slashes, or shell metacharacters)"
+    }
+    # One triple, one runner: the same triple on two runners would
+    # emit duplicate leg names and colliding asset filenames.
+    # Identical triple@os repeats still collapse below.
+    LET $spec: STRING = "{{ $triple }}@{{ $os }}"
+    FOR $have: STRING IN $out {
+      LET $have_caps: LIST<STRING> = TEXT_EXTRACT($have, "^([^@]+)@")
+      IF LEN($have_caps) == 2 {
+        IF $have_caps.1 == $triple {
+          IF $have != $spec {
+            FAIL "duplicate release target triple '{{ $triple }}' (already mapped to '{{ $have }}'): one triple names one runner"
+          }
+        }
+      }
+    }
+    LET $seen: BOOL = false
+    FOR $o: STRING IN $out {
+      IF $o == $spec {
+        $seen = true
+      }
+    }
+    IF !$seen {
+      LIST_APPEND $out $spec
+    }
+  }
+  RETURN $out
+}
+EXPORT RELEASE_TARGETS
+
 # Binary names for one workspace package: the [[bin]] target names
 # `cargo metadata` reports. Pure: no RUN, so resolve and build
 # share it with no duplicated metadata loop. May be empty; callers
@@ -139,7 +336,7 @@ FUNC PACKAGE_BINS($packages: LIST<MAP<ANY>>, $pkg: STRING): LIST<STRING> {
 FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STRING> {
   LET $space: STRING = TEXT_TRIM($override)
   IF $space == "" {
-    LET $ox_bins: MAP<ANY> = CI::OXDOCK_METADATA($manifest)
+    LET $ox_bins: MAP<ANY> = OX::OXDOCK_METADATA($manifest)
     IF HAS_KEY($ox_bins, "release_bins") {
       LET $rb: LIST<STRING> = $ox_bins.release_bins
       $space = TEXT_JOIN($rb, " ")
@@ -183,7 +380,7 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
     $raw = $formats_in
     $explicit = true
   } ELSE {
-    LET $ox_art: MAP<ANY> = CI::OXDOCK_METADATA($manifest)
+    LET $ox_art: MAP<ANY> = OX::OXDOCK_METADATA($manifest)
     IF HAS_KEY($ox_art, "release_artifacts") {
       LET $ra: LIST<STRING> = $ox_art.release_artifacts
       $raw = TEXT_JOIN($ra, " ")
@@ -240,7 +437,7 @@ FUNC ASSERT_RAW_COMPATIBLE($bins: LIST<STRING>, $formats: LIST<STRING>, $want: B
   IF $want {
     IF $want_raw {
       ENSURE_TOOLCHAIN()
-      LET $allpkgs: LIST<MAP<ANY>> = CI::WORKSPACE_PACKAGES()
+      LET $allpkgs: LIST<MAP<ANY>> = WORKSPACE_PACKAGES()
       FOR $p: STRING IN $bins {
         LET $nbin: INT = LEN(PACKAGE_BINS($allpkgs, $p))
         IF $nbin != 1 {
@@ -421,7 +618,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
     IF $probedir == "" {
       $probedir = "/tmp"
     }
-    LET $packages: LIST<MAP<ANY>> = CI::WORKSPACE_PACKAGES()
+    LET $packages: LIST<MAP<ANY>> = WORKSPACE_PACKAGES()
     LET $round: INT = 0
     LET $landed: BOOL = false
     WHILE !$landed {
@@ -464,5 +661,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE]
+EXPORT [FUNC ENSURE_TOOLCHAIN, FUNC LOCKFILE_HASH, FUNC RUSTC_HASH, FUNC WORKSPACE_PACKAGES, FUNC PACKAGE_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE]
 EXPORT [TYPE LEG, TYPE PLAN]

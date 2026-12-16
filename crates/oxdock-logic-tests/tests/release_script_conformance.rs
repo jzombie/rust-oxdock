@@ -346,7 +346,11 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
         b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n",
     )?;
     setup.create_dir_all(&fixture.join("helpers")?)?;
-    for name in ["ci-helpers.oxfile", "rust-release.oxfile"] {
+    for name in [
+        "oxdock-helpers.oxfile",
+        "release-helpers.oxfile",
+        "rust-helpers.oxfile",
+    ] {
         let source = resolver.read_to_string(
             &resolver
                 .root()

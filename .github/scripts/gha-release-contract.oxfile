@@ -9,7 +9,7 @@
 # build/release switch: workflow conditions and bash gates read it
 # through env, never by interpolating matrix_json into shell.
 INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
-IMPORT [STD, "release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL_HELPERS]
 
 WORKSPACE SYSTEM
 
@@ -92,7 +92,7 @@ IF $chosen == "" {
   $chosen = TEXT_TRIM("{{ $plan_branch }}")
 }
 LET $empty_manifest: MAP<ANY> = PARSE_JSON("{}")
-LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($empty_manifest, $chosen)
+LET $branch: STRING = REL_HELPERS::STAGING_BRANCH($empty_manifest, $chosen)
 
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"

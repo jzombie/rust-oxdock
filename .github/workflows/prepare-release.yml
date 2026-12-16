@@ -10,7 +10,7 @@
 #
 # Any ecosystem; OxDock's own release file
 # (`.github/scripts/release/oxdock-release.oxfile`, wired from the generic
-# Rust blocks in `helpers/rust-release.oxfile`) is the default
+# Rust blocks in `helpers/rust-helpers.oxfile`) is the default
 # `release_oxfile`.
 #
 # Permissions: prepare reads the caller checkout and uploads
@@ -51,7 +51,7 @@
 # real branch) so a malformed declaration fails in resolve, never
 # mid-release. OxDock's own release lives in
 # `.github/scripts/release/oxdock-release.oxfile` (wired from the generic
-# Rust blocks in `helpers/rust-release.oxfile`); any ecosystem
+# Rust blocks in `helpers/rust-helpers.oxfile`); any ecosystem
 # implements the same three entries in its own `release_oxfile`.
 #
 # Asset destinations (what ships where):

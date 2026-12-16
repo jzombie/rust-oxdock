@@ -1,0 +1,44 @@
+// OxDock manifest helpers: readers bound to the pipeline's
+// on-disk contract, the `metadata.oxdock` table downstream Cargo
+// manifests already declare. Nothing here knows versions, branches,
+// targets, or registries; it only extracts the table so the
+// policy helpers (branch, bins, targets) share one lookup. Pure
+// logic only: the import boundary reverts ENV/WORKDIR/WORKSPACE/LET,
+// so each caller keeps its own sandbox header. Declares its own STD
+// dependency: every file resolves its names against its own
+// imports. Prelude order matters: INHERIT leads, IMPORT follows.
+IMPORT [STD]
+
+# Release metadata table, the single owner behind manifest lookups:
+# $manifest.workspace.metadata.oxdock when present, else
+# $manifest.package.metadata.oxdock (single-crate repos have no
+# [workspace] table), else empty. The `oxdock` table name is the
+# on-disk contract downstream repos already declare; every release
+# script and the staging-branch helper read through here, so both
+# manifest shapes behave identically with no per-site fallback
+# restating.
+FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "metadata") {
+      LET $md: MAP<ANY> = $ws.metadata
+      IF HAS_KEY($md, "oxdock") {
+        LET $ox: MAP<ANY> = $md.oxdock
+        RETURN $ox
+      }
+    }
+  }
+  IF HAS_KEY($manifest, "package") {
+    LET $pkg: MAP<ANY> = $manifest.package
+    IF HAS_KEY($pkg, "metadata") {
+      LET $pmd: MAP<ANY> = $pkg.metadata
+      IF HAS_KEY($pmd, "oxdock") {
+        LET $pox: MAP<ANY> = $pmd.oxdock
+        RETURN $pox
+      }
+    }
+  }
+  LET $empty: MAP<ANY> = PARSE_JSON("{}")
+  RETURN $empty
+}
+EXPORT OXDOCK_METADATA

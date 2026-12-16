@@ -28,7 +28,7 @@ fn load_script(name: &str) -> Result<String> {
         .context("read script")
 }
 
-fn load_helpers_module() -> Result<String> {
+fn load_helper_file(name: &str) -> Result<String> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
@@ -36,7 +36,7 @@ fn load_helpers_module() -> Result<String> {
         .read_to_string(
             &resolver
                 .root()
-                .join(".github/scripts/release/helpers/ci-helpers.oxfile")?,
+                .join(format!(".github/scripts/release/helpers/{name}").as_str())?,
         )
         .context("read helpers")
 }
@@ -188,12 +188,12 @@ fn notes_script_parses() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/helpers/rust-release.oxfile from the repository checkout layout"
+    ignore = "reads release/helpers/rust-helpers.oxfile from the repository checkout layout"
 )]
 fn rust_release_lib_parses() -> Result<()> {
-    let text = load_script("release/helpers/rust-release.oxfile")?;
+    let text = load_script("release/helpers/rust-helpers.oxfile")?;
     oxdock_core::parse_script(&text)
-        .map_err(|err| anyhow::anyhow!("release/helpers/rust-release.oxfile failed to parse: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("release/helpers/rust-helpers.oxfile failed to parse: {err}"))?;
     Ok(())
 }
 
@@ -208,14 +208,16 @@ struct OxdockRun {
 
 fn copy_helpers(setup: &PathResolver, root: &GuardedPath) -> Result<()> {
     setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(
-        &root.join("helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
-    setup.write_file(
-        &root.join("helpers/rust-release.oxfile")?,
-        load_script("release/helpers/rust-release.oxfile")?.as_bytes(),
-    )?;
+    for name in [
+        "oxdock-helpers.oxfile",
+        "release-helpers.oxfile",
+        "rust-helpers.oxfile",
+    ] {
+        setup.write_file(
+            &root.join(&format!("helpers/{name}"))?,
+            load_helper_file(name)?.as_bytes(),
+        )?;
+    }
     Ok(())
 }
 
@@ -385,18 +387,18 @@ struct LibRun {
 }
 
 fn rust_lib_harness() -> Result<LibRun> {
-    let text = load_script("release/helpers/rust-release.oxfile")?;
+    let text = load_script("release/helpers/rust-helpers.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release/helpers/rust-release.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/helpers/rust-helpers.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join("helpers/rust-release.oxfile")?;
+    let entry = root.join("helpers/rust-helpers.oxfile")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     Ok(LibRun {
@@ -409,22 +411,22 @@ fn rust_lib_harness() -> Result<LibRun> {
     })
 }
 
-/// Shared-helper harness: direct calls into ci-helpers.oxfile for
-/// the manifest lookups and target resolution the Rust blocks
-/// consume through CI::.
-fn ci_lib_harness() -> Result<LibRun> {
-    let text = load_helpers_module()?;
+/// Release-helper harness: direct calls into release-helpers.oxfile
+/// for the staging-branch policy the contract gate and the entries
+/// share.
+fn rel_lib_harness() -> Result<LibRun> {
+    let text = load_helper_file("release-helpers.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release/helpers/ci-helpers.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/helpers/release-helpers.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join("helpers/ci-helpers.oxfile")?;
+    let entry = root.join("helpers/release-helpers.oxfile")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     Ok(LibRun {
@@ -829,7 +831,7 @@ fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_build_runs_on_fresh_checkout() -> Result<()> {
-    let lib = load_script("release/helpers/rust-release.oxfile")?;
+    let lib = load_script("release/helpers/rust-helpers.oxfile")?;
     let build_at: usize = lib.find("FUNC CARGO_BUILD(").context("build phase")?;
     let pack_at: usize = lib
         .find("FUNC PACK_ARTIFACTS(")
@@ -1161,10 +1163,12 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.create_dir_all(&root.join("release/helpers")?)?;
-    setup.write_file(
-        &root.join("release/helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
+    for name in ["oxdock-helpers.oxfile", "release-helpers.oxfile"] {
+        setup.write_file(
+            &root.join(&format!("release/helpers/{name}"))?,
+            load_helper_file(name)?.as_bytes(),
+        )?;
+    }
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", input.plan);
@@ -1974,7 +1978,7 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
         vec![manifest.clone(), str_value(""), oxdock_core::Value::bool(true)],
     )?;
     assert_eq!(bins, serde_json::json!(["solo"]));
-    let ci = ci_lib_harness()?;
+    let ci = rel_lib_harness()?;
     let manifest = manifest_value(
         false,
         vec![(
@@ -1992,7 +1996,7 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
-    let run = ci_lib_harness()?;
+    let run = rust_lib_harness()?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.write_file(
         &run.root.join("Cargo.toml")?,
@@ -2025,7 +2029,7 @@ fn oxdock_resolve_deduplicates_bins() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
-    let run = ci_lib_harness()?;
+    let run = rust_lib_harness()?;
     let defaults = run.call(
         "RELEASE_TARGETS",
         vec![manifest_value(true, vec![]), str_value("")],
@@ -2095,7 +2099,7 @@ fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_release_targets_rejects_bad_specs() -> Result<()> {
-    let run = ci_lib_harness()?;
+    let run = rust_lib_harness()?;
     for bad in [
         "mips-unknown-linux-gnu",
         "a@b@c",
@@ -2320,10 +2324,12 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.create_dir_all(&run.root.join("release/helpers")?)?;
-    setup.write_file(
-        &run.root.join("release/helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
+    for name in ["oxdock-helpers.oxfile", "release-helpers.oxfile"] {
+        setup.write_file(
+            &run.root.join(&format!("release/helpers/{name}"))?,
+            load_helper_file(name)?.as_bytes(),
+        )?;
+    }
     let out = run.root.join("contract_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", run.plan.to_string());
