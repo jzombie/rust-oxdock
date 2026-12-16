@@ -12,6 +12,11 @@
 # The caller checks out their repo first, then calls this action:
 #
 # ```yaml
+# prepare:
+#   uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@<tag-or-sha>
+#   with:
+#     pipeline_ref: <tag-or-sha>  # must match the uses pin
+#
 # release:
 #   needs: [prepare]
 #   runs-on: ubuntu-latest
@@ -90,6 +95,7 @@ runs:
         WANT_BRANCH: ${{ inputs.staging_branch }}
         PIN_REF: ${{ inputs.pipeline_ref }}
         PIPELINE_SHA: ${{ inputs.pipeline_sha }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
         if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
@@ -112,8 +118,16 @@ runs:
           echo "pipeline_ref must be a plain tag or branch name: got '$PIN_REF'" >&2
           exit 1
         fi
+        if [[ "$PIN_REF" == refs/tags/* || "$PIN_REF" == refs/heads/* ]]; then
+          echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$PIN_REF'" >&2
+          exit 1
+        fi
         if [[ ! "$PIPELINE_SHA" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
           echo "pipeline_sha must be a 40-char (or 64-char) commit SHA: got '$PIPELINE_SHA'" >&2
+          exit 1
+        fi
+        if [ -n "$ACTION_REF" ] && [ "$ACTION_REF" != "$PIN_REF" ] && [ "$ACTION_REF" != "$PIPELINE_SHA" ]; then
+          echo "finalize-release uses ref '$ACTION_REF' does not match prepare pipeline_ref '$PIN_REF' ($PIPELINE_SHA): keep uses pins and pipeline_ref in sync" >&2
           exit 1
         fi
         if [ -z "$WANT_BRANCH" ]; then

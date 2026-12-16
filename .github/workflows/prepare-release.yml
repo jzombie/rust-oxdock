@@ -97,9 +97,24 @@
 # - Tag creation is idempotent: a resumed run reuses the tag when it
 #   already points at HEAD instead of aborting on `tag already exists`.
 #
-# The pipeline pin derives from the call itself
-# (`github.workflow_ref` carries the `uses:` ref), resolved once in
-# `resolve` and consumed downstream as needs.resolve.outputs.pipeline_ref.
+# The pipeline pin is resolved once in `resolve` and consumed
+# downstream as needs.resolve.outputs.pipeline_ref. Cross-repo
+# callers MUST pass it explicitly via the `pipeline_ref` input
+# (the same tag, branch, or SHA their `uses:` line pins): for a
+# cross-repo call, `github.workflow_ref` carries the CALLER
+# workflow ref, not the `uses:` ref, and the standard caller
+# dispatch branches (`main`, `pre-release`) exist in this
+# repository too, so deriving the pin from it would silently
+# check out that moving branch tip instead of the pinned ref.
+# An empty input on a cross-repo call therefore fails closed.
+# The derivation remains only as the empty-input fallback for
+# same-repo calls (OxDock's own caller), where the caller branch
+# is the pipeline branch. Cross-repo caller shape:
+#
+#   prepare:
+#     uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@<tag-or-sha>
+#     with:
+#       pipeline_ref: <tag-or-sha>  # must match the uses pin
 #
 # Explicit behavior contract:
 # - `release_oxfile` (workspace-relative path in the caller
@@ -143,6 +158,11 @@ on:
         required: false
         default: ""
         type: string
+      pipeline_ref:
+        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       confirm_version:
@@ -161,6 +181,11 @@ on:
         type: string
       staging_branch:
         description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
+        required: false
+        default: ""
+        type: string
+      pipeline_ref:
+        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
         required: false
         default: ""
         type: string
@@ -206,17 +231,49 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      # The pipeline pin is the call itself: the ref this file was
-      # loaded at. Resolved once here; every later job consumes
+      # The pipeline pin: the explicit pipeline_ref input wins.
+      # Cross-repo callers MUST pass it matching their uses pin:
+      # their workflow ref names THEIR dispatch branch, and the
+      # standard names (main, pre-release) exist in this
+      # repository too, so deriving from it would silently check
+      # out that moving branch tip instead of the pinned uses
+      # ref. Derivation therefore runs only for same-repo calls
+      # (OxDock's own caller), where the caller branch IS the
+      # pipeline branch; an empty input cross-repo fails closed.
+      # The resolved ref is validated as a plain tag, branch, or
+      # SHA before it reaches GITHUB_OUTPUT or actions/checkout,
+      # under the same rules finalize enforces. Resolved once
+      # here; every later job consumes
       # needs.resolve.outputs.pipeline_ref.
       - name: Resolve pipeline ref
         id: pin
         shell: bash
+        env:
+          PIPELINE_REF_INPUT: ${{ inputs.pipeline_ref }}
+          CALLER_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          ref="${GITHUB_WORKFLOW_REF##*@}"
-          ref="${ref#refs/tags/}"
-          ref="${ref#refs/heads/}"
+          ref="$PIPELINE_REF_INPUT"
+          if [ -z "$ref" ]; then
+            if [ "$CALLER_REPO" != "jzombie/rust-oxdock" ]; then
+              echo "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin" >&2
+              exit 1
+            fi
+            ref="${GITHUB_WORKFLOW_REF##*@}"
+            ref="${ref#refs/tags/}"
+            ref="${ref#refs/heads/}"
+          elif [[ "$ref" == refs/tags/* || "$ref" == refs/heads/* ]]; then
+            echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$ref'" >&2
+            exit 1
+          fi
+          if [ -z "$ref" ]; then
+            echo "pipeline_ref resolved empty: refusing to check out an unpinned engine" >&2
+            exit 1
+          fi
+          if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* || "$ref" == *..* || "$ref" == *//* || "$ref" == -* || "$ref" == .* || "$ref" == /* || "$ref" == */ || "$ref" == *. || "$ref" == */.* || "$ref" == *./* || "$ref" =~ \.lock(/|$) || ! "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "pipeline_ref must be a plain tag, branch, or commit SHA: got '$ref'" >&2
+            exit 1
+          fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pipeline source
@@ -257,10 +314,10 @@ jobs:
       # points at the pinned SHA, else a source build from the
       # pipeline checkout.
       # Never the caller's checkout build. Why bash instead of
-      # `uses: jzombie/rust-oxdock@<pin>`: the pin is derived at
-      # runtime from GITHUB_WORKFLOW_REF and `uses:` takes no
-      # expressions, so a self-reference at the pin is not
-      # expressible. Everything after this step runs as DSL.
+      # `uses: jzombie/rust-oxdock@<pin>`: the pin is resolved at
+      # runtime in the pin step and `uses:` takes no expressions,
+      # so a self-reference at the pin is not expressible.
+      # Everything after this step runs as DSL.
       - name: Setup pipeline engine
         shell: bash
         env:

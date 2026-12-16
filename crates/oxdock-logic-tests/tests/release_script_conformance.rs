@@ -282,6 +282,81 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     Ok(())
 }
 
+/// Cross-repo callers cannot derive the pipeline pin from the
+/// caller workflow ref (that names the caller dispatch branch,
+/// and `main`/`pre-release` exist here too, so derivation would
+/// silently unpin to a moving branch tip): `pipeline_ref` is
+/// declared on both triggers, the empty-input fallback is
+/// guarded to same-repo calls, the resolved ref is validated
+/// before it reaches `GITHUB_OUTPUT`, and finalize checks its
+/// own `uses:` ref (`github.action_ref`) against the pin prepare
+/// recorded, so automated pin bumps cannot drift apart.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn pipeline_ref_input_fails_closed_cross_repo() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert_eq!(
+        prepare
+            .matches("description: \"Pipeline tag or branch in jzombie/rust-oxdock to check out")
+            .count(),
+        2,
+        "pipeline_ref must be declared under both workflow_dispatch and workflow_call"
+    );
+    assert!(
+        prepare.contains("CALLER_REPO: ${{ github.repository }}"),
+        "the pin step must know whether the caller is this repository"
+    );
+    assert!(
+        prepare.contains("\"$CALLER_REPO\" != \"jzombie/rust-oxdock\""),
+        "the workflow-ref fallback must be guarded to same-repo calls"
+    );
+    assert!(
+        prepare.contains(
+            "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin"
+        ),
+        "an empty cross-repo pipeline_ref must fail closed, never derive"
+    );
+    assert!(
+        prepare.contains("refs/tags/* || \"$ref\" == refs/heads/*"),
+        "explicit pipeline_ref values must reject refs/tags/ and refs/heads/ prefixes"
+    );
+    let validated_at = prepare
+        .find("pipeline_ref must be a plain tag, branch, or commit SHA")
+        .expect("the pin step must validate the resolved ref shape");
+    let written_at = prepare
+        .find("echo \"ref=$ref\" >> \"$GITHUB_OUTPUT\"")
+        .expect("the pin step must write the resolved ref");
+    assert!(
+        validated_at < written_at,
+        "ref validation must run before the GITHUB_OUTPUT write"
+    );
+    assert!(
+        prepare.contains("pipeline_ref: <tag-or-sha>"),
+        "the header caller example must show pipeline_ref matching the uses pin"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("ACTION_REF: ${{ github.action_ref }}"),
+        "finalize must receive its own uses ref for the parity check"
+    );
+    assert!(
+        finalize.contains("\"$PIN_REF\" == refs/tags/* || \"$PIN_REF\" == refs/heads/*"),
+        "finalize must reject refs/tags/ and refs/heads/ prefixed pipeline_ref values"
+    );
+    assert!(
+        finalize.contains("[ \"$ACTION_REF\" != \"$PIN_REF\" ]"),
+        "finalize must compare its uses ref against pipeline_ref"
+    );
+    assert!(
+        finalize.contains("[ \"$ACTION_REF\" != \"$PIPELINE_SHA\" ]"),
+        "finalize must allow a SHA-pinned uses ref equal to pipeline_sha"
+    );
+    Ok(())
+}
+
 /// Tag identity guards atomicity on both sides of the matrix, and
 /// again in finalize: validate predicts the conflict before any
 /// build, and finalize re-checks before the registry publish. Tag
