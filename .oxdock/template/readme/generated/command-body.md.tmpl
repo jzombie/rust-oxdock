@@ -2925,6 +2925,64 @@ LET $raw: STRING = RUN echo who
 ASSERT_CONTAINS $raw "who"
 ```
 
+**Example: run interpolation**
+
+```oxdock
+# DSL fills templates before the shell runs. The shell
+# expands only what DSL leaves behind.
+IMPORT [STD]
+ENV DEMO_MSG=from-env
+CONST $WHO: STRING = "world"
+
+# DSL variable: template and bare sigil read the same binding.
+LET $a: STRING = RUN echo "\{{ $WHO }}"
+ASSERT_CONTAINS $a "world"
+LET $b: STRING = RUN echo $WHO
+ASSERT_CONTAINS $b "world"
+
+# Embedded sigil expands too when a DSL var matches.
+LET $c: STRING = RUN echo hi-$WHO
+ASSERT_CONTAINS $c "hi-world"
+
+# DSL env: both template spellings read the script env above.
+LET $d: STRING = RUN echo "\{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $d "from-env"
+LET $e: STRING = RUN echo "\{{ script_env:DEMO_MSG }}"
+ASSERT_CONTAINS $e "from-env"
+
+# Expression read first, template second: same value either way.
+LET $v: STRING = env:DEMO_MSG
+LET $w: STRING = RUN echo "\{{ $v }}"
+ASSERT_CONTAINS $w "from-env"
+
+# Pure call inside a placeholder runs before the shell.
+LET $f: STRING = RUN echo '\{{ STD::TEXT_TO_UPPER("hi") }}'
+ASSERT_CONTAINS $f "HI"
+
+# Bare words pass through untouched and never resolve.
+LET $g: STRING = RUN echo who
+ASSERT_CONTAINS $g "who"
+
+# Escaped dollar skips DSL, so the shell reads the env.
+# Unix expands it, Windows cmd leaves dollars literal.
+LET $h: STRING = RUN echo \$DEMO_MSG
+[family:unix] ASSERT_CONTAINS $h "from-env"
+[family:windows] ASSERT_CONTAINS $h "$DEMO_MSG"
+
+# Escaped braces skip the template, so both shells print it.
+# The needle escapes too, or the assert would interpolate it.
+LET $i: STRING = RUN echo "\\\{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $i "\\\{{ env:DEMO_MSG }}"
+
+# Shell native reads: no DSL var by that name, so DSL leaves
+# the spelling and the child env expands it. Quoted dollar
+# on Unix, percent signs on Windows.
+[family:unix] LET $s: STRING = RUN echo serving on "$DEMO_MSG"
+[family:unix] ASSERT_CONTAINS $s "from-env"
+[family:windows] LET $s: STRING = RUN echo serving on %DEMO_MSG%
+[family:windows] ASSERT_CONTAINS $s "from-env"
+```
+
 
 ### COPY
 
