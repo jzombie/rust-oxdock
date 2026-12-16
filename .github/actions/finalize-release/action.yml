@@ -1,0 +1,216 @@
+# Finalize the release: download the verified `release-bundle`
+# artifact staged by `prepare-release.yml`, run the downstream
+# `DO_PUBLISH`, tag, and create the GitHub release.
+#
+# Runs in the CALLER's own job, under the caller's `environment:`
+# and `permissions:`. Composite `run:` steps inherit the job's
+# entire `env:` — including environment-scoped secrets — straight
+# into `oxdock --call DO_PUBLISH`, so custom scripts map whatever
+# secrets they need with zero pipeline changes. The pipeline names
+# no registry here.
+#
+# The caller checks out their repo first, then calls this action:
+#
+# ```yaml
+# release:
+#   needs: [prepare]
+#   runs-on: ubuntu-latest
+#   environment: release
+#   permissions:
+#     contents: write
+#   env:
+#     YOUR_REGISTRY_TOKEN: ${{ secrets.YOUR_REGISTRY_TOKEN }}
+#   steps:
+#     - uses: actions/checkout@v6
+#     - uses: jzombie/rust-oxdock/.github/actions/finalize-release@v0.25.0
+#       with:
+#         version: ${{ needs.prepare.outputs.version }}
+#         staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+#         has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+#         dry_run: ${{ inputs.dry_run }}
+# ```
+name: "Finalize the release"
+description: "Download the staged release bundle, publish, tag, and create the GitHub release"
+inputs:
+  version:
+    description: "Resolved version (prepare outputs.version)"
+    required: true
+  staging_branch:
+    description: "Resolved staging branch (prepare outputs.staging_branch)"
+    required: true
+  has_artifacts:
+    description: "Whether the bundle carries build artifacts (prepare outputs.has_artifacts)"
+    required: true
+  dry_run:
+    description: "Dry run only (no publish, tag, or release)"
+    required: false
+    default: "true"
+  release_oxfile:
+    description: "Downstream three-phase release script (workspace-relative in the caller checkout)"
+    required: false
+    default: ".github/scripts/oxdock-release.oxfile"
+  pipeline_ref:
+    description: "Pipeline pin for the engine bootstrap (prepare outputs.pipeline_ref)"
+    required: true
+runs:
+  using: "composite"
+  steps:
+    # Real publishes run from the resolved branch, so a bypassed
+    # or hand-triggered finalize still fails closed. Dry runs skip it.
+    - name: Enforce staging branch for real publishes
+      if: ${{ inputs.dry_run != 'true' }}
+      shell: bash
+      env:
+        WANT_BRANCH: ${{ inputs.staging_branch }}
+        ACTUAL_REF: ${{ github.ref }}
+      run: |
+        set -euo pipefail
+        if [ -z "$WANT_BRANCH" ]; then
+          echo "resolved staging branch is empty: refusing to guess" >&2
+          exit 1
+        fi
+        if [ "$ACTUAL_REF" != "refs/heads/$WANT_BRANCH" ]; then
+          echo "real publish must dispatch from staging branch '$WANT_BRANCH' (this run is on '$ACTUAL_REF')" >&2
+          exit 1
+        fi
+
+    # Engine provenance matches prepare: the published binary at the
+    # pin when the ref has a release, else a source build from the
+    # pipeline checkout. Composite actions take no `uses:` steps, so
+    # the checkout is a `git clone` plus a detached pin checkout.
+    - name: Setup pipeline engine
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PIN_REF: ${{ inputs.pipeline_ref }}
+      run: |
+        set -euo pipefail
+        rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+        git clone --depth 1 "https://github.com/jzombie/rust-oxdock" "$RUNNER_TEMP/oxdock-pipeline"
+        git -C "$RUNNER_TEMP/oxdock-pipeline" fetch --depth 1 origin "$PIN_REF"
+        git -C "$RUNNER_TEMP/oxdock-pipeline" checkout --detach FETCH_HEAD
+        GH_TOKEN="$GITHUB_TOKEN" bash "$RUNNER_TEMP/oxdock-pipeline/.github/scripts/bootstrap-engine.sh" "$RUNNER_TEMP/oxdock-pipeline" "$PIN_REF"
+        echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
+
+    # The verified bundle: swept artifacts, SHA256SUMS, and the
+    # approved notes, exactly as prepare staged them.
+    - name: Download the release bundle
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        rm -rf "$RUNNER_TEMP/oxdock-release"
+        mkdir -p "$RUNNER_TEMP/oxdock-release"
+        gh run download "$GITHUB_RUN_ID" -n release-bundle -D "$RUNNER_TEMP/oxdock-release"
+        ls "$RUNNER_TEMP/oxdock-release"
+
+    # Tag identity before publish: if v<version> already exists on
+    # origin at a non-HEAD commit, publishing now would orphan a
+    # registry release no tag or GitHub release could ever match,
+    # so fail before the publish phase runs. Same origin-first
+    # check as prepare's validate: transport/auth failures fail the
+    # step, and the local ref is force-updated before comparing.
+    - name: Check the tag identity
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        remote_tag=$(git ls-remote --tags origin "refs/tags/v$RELEASE_VERSION")
+        if [ -n "$remote_tag" ]; then
+          git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
+          head=$(git rev-parse HEAD)
+          tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
+          if [ "$head" != "$tagged" ]; then
+            echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
+            exit 1
+          fi
+        else
+          # No tag on origin, but a persistent self-hosted runner
+          # can retain an unpushed local tag from an aborted run:
+          # drop it so it can never ride a later push to origin.
+          if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+            git tag -d "v$RELEASE_VERSION"
+          fi
+        fi
+
+    # Registry publishing runs after the tag-identity check,
+    # before tagging: a failed publish never leaves a pushed tag
+    # behind. The caller's whole job env (their secrets included)
+    # rides into DO_PUBLISH automatically: composite `run:` steps
+    # inherit it, so custom scripts read whatever they mapped with
+    # zero pipeline changes. Version, artifact dir, and dry-run
+    # polarity ride as typed call args.
+    - name: Run the publish phase
+      shell: bash
+      env:
+        SCRIPT_PATH: ${{ github.workspace }}/${{ inputs.release_oxfile }}
+      run: |
+        set -euo pipefail
+        oxdock --call DO_PUBLISH "$SCRIPT_PATH" -- '${{ inputs.version }}' '${{ runner.temp }}/oxdock-release' '${{ inputs.dry_run }}'
+
+    # Tag creation force-points the tag at HEAD: `Check the tag
+    # identity` just verified origin either lacks v<version> or
+    # points it at HEAD (purging any stale local tag), so `-f`
+    # converges resumed runs instead of aborting on `tag already
+    # exists`, while a concurrent push of the same tag still
+    # fails closed at push time.
+    - name: Tag the release
+      if: ${{ inputs.dry_run != 'true' }}
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        git tag -f "v$RELEASE_VERSION" HEAD
+        git push origin "refs/tags/v$RELEASE_VERSION"
+
+    # Post-push identity: the tag must point at HEAD, so
+    # wrong-version binaries can never replace a release under an
+    # old tag.
+    - name: Confirm the tag identity
+      if: ${{ inputs.dry_run != 'true' }}
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        head=$(git rev-parse HEAD)
+        tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
+        if [ "$head" != "$tagged" ]; then
+          echo "tag v$RELEASE_VERSION points at $tagged, not HEAD $head: refusing to publish" >&2
+          exit 1
+        fi
+
+    # Resume safety: a run that dies mid-release must converge on
+    # re-dispatch. Deleting any existing release first makes
+    # creation unconditional: first runs delete nothing, resumed
+    # runs replace the partial release with a fresh one from
+    # current notes. `|| cd .` swallows the delete when nothing
+    # exists. Every bundle file except the notes attaches;
+    # SHA256SUMS rides first so verifiers fetch it alongside.
+    - name: Create the GitHub release
+      if: ${{ inputs.dry_run != 'true' }}
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+        HAS_ARTIFACTS: ${{ inputs.has_artifacts }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        set -f
+        gh release delete "v$RELEASE_VERSION" --yes || cd .
+        if [ "$HAS_ARTIFACTS" = "true" ]; then
+          assets=()
+          [ -f "$RUNNER_TEMP/oxdock-release/SHA256SUMS" ] && assets+=("$RUNNER_TEMP/oxdock-release/SHA256SUMS")
+          for f in "$RUNNER_TEMP"/oxdock-release/*; do
+            base="$(basename "$f")"
+            [ "$base" = "release-notes.md" ] && continue
+            [ "$base" = "SHA256SUMS" ] && continue
+            assets+=("$f")
+          done
+          gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/oxdock-release/release-notes.md" "${assets[@]}"
+        else
+          gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/oxdock-release/release-notes.md"
+        fi

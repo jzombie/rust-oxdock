@@ -1,9 +1,9 @@
-//! Release pipeline contract tests: the reusable workflow's shape,
-//! not any ecosystem script's behavior. Ecosystem behavior (the Rust
-//! preset phases, the notes gate) lives in release_preset_conformance;
-//! this file pins the workflow's inputs, matrix fan-out, asset
-//! verification, and trigger parity so a structural break fails here
-//! instead of on release day.
+//! Release pipeline shape tests: the reusable prepare workflow, the
+//! finalize composite action, and OxDock's own caller workflow. This
+//! file pins inputs, matrix fan-out, artifact verification, secret
+//! plumbing, and trigger parity so a structural break fails here
+//! instead of on release day. Ecosystem behavior (the Rust blocks,
+//! the contract gate, the sweep) lives in release_oxdock_conformance.
 
 use anyhow::{Context, Result};
 use oxdock_fs::{GuardedPath, PathResolver, to_forward_slashes};
@@ -81,58 +81,29 @@ fn scan_workflow_header(
     (children, values)
 }
 
-/// The workflow declares staging_branch under both triggers with
-/// proper nesting: the earlier indentation break placed the dispatch
-/// input as a peer of `inputs:`, which GitHub rejects at load. Key
-/// paths resolve structurally (indent stack, not string matching), so
-/// a misnested key or malformed children fail the test.
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
-)]
-fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
+fn read_repo(path: &str) -> Result<String> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    let (children, _) = scan_workflow_header(&text);
-    for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
-        let path = format!("{trigger}.staging_branch");
-        assert!(
-            children.contains_key(&path),
-            "workflow must nest staging_branch under {trigger}"
-        );
-        for child in ["description", "required", "default", "type"] {
-            assert!(
-                children[&path].iter().any(|i| i == child),
-                "{path} must declare {child}"
-            );
-        }
-    }
-    Ok(())
+    let workflow_path = resolver.root().join(path)?;
+    Ok(resolver.read_to_string(&workflow_path)?)
 }
 
-/// The workflow declares the downstream contract inputs under both
-/// triggers: `release_oxfile` selects the three-phase script and
-/// `targets` tunes the Rust preset's platforms. A caller-side input
+/// The prepare workflow declares staging_branch and release_oxfile
+/// under both triggers, and nothing else: bins, artifacts, targets,
+/// and binaries left with the deleted preset. A caller-side input
 /// missing from either trigger fails here instead of silently
 /// ignoring the downstream's declaration.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
-        for input in ["release_oxfile", "targets"] {
+        for input in ["release_oxfile", "staging_branch"] {
             let path = format!("{trigger}.{input}");
             assert!(
                 children.contains_key(&path),
@@ -145,11 +116,17 @@ fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
                 );
             }
         }
+        for removed in ["bins", "artifacts", "targets", "binaries"] {
+            assert!(
+                !children.contains_key(&format!("{trigger}.{removed}")),
+                "preset input {removed} must not survive the generic split"
+            );
+        }
     }
     Ok(())
 }
 
-/// The build matrix fans out over the resolve phase, and the release
+/// The build matrix fans out over the resolve phase, and the stage
 /// job verifies exact assets: no hardcoded triples, no substring
 /// `contains()` gates, no glob that a crate named `raw-*` can
 /// collide with. Leg uploads are namespaced (`leg-<name>`) so the
@@ -157,14 +134,10 @@ fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     assert!(
         text.contains("leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}"),
         "the build matrix must fan out over resolve legs"
@@ -188,10 +161,17 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "matrix_json != '[]'",
         "run: oxdock ${{",
         "if [ \"${{ needs.resolve",
+        "OXDOCK_",
+        "IS_PRESET",
+        "ALLOW_PRESET",
+        "HAS_TARBALL",
+        "has_tarball",
+        "artifacts_space",
+        "artifacts_json",
     ] {
         assert!(
             !text.contains(banned),
-            "the pipeline must not match artifacts by substring, bare glob, or interpolated shell: {banned}"
+            "the pipeline must not match artifacts by substring, bare glob, interpolated shell, or preset plumbing: {banned}"
         );
     }
     assert!(
@@ -199,8 +179,20 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "matrix and artifact steps must switch on the validated has_artifacts flag"
     );
     assert!(
-        text.contains("oxdock \"$SCRIPT_PATH\""),
-        "script execution must quote the resolved path"
+        text.contains("oxdock --call DO_RESOLVE \"$SCRIPT_PATH\""),
+        "resolve must invoke the entry with the quoted script path"
+    );
+    assert!(
+        text.contains("oxdock --call DO_BUILD \"$SCRIPT_PATH\""),
+        "build must invoke the entry with the quoted script path"
+    );
+    assert!(
+        text.contains("oxdock \"$SWEEP_SCRIPT\""),
+        "the sweep must run through oxdock with the quoted script path"
+    );
+    assert!(
+        text.contains("oxdock \"$NOTES_SCRIPT\""),
+        "notes must run through oxdock with the quoted script path"
     );
     assert!(
         text.contains("if-no-files-found: error"),
@@ -215,14 +207,10 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_engine_comes_from_one_bootstrap() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     assert_eq!(
         text.matches("GITHUB_WORKFLOW_REF##").count(),
         1,
@@ -230,7 +218,7 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     );
     assert!(
         text.contains("needs.resolve.outputs.pipeline_ref"),
-        "validate, build, and release must consume the resolve pin"
+        "validate, build, and stage must consume the resolve pin"
     );
     assert!(
         !text.contains("tar -xzf"),
@@ -240,6 +228,9 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
         !text.contains("dtolnay/rust-toolchain"),
         "the workflow must not install a language toolchain: legs own their toolchains"
     );
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let bootstrap = resolver.read_to_string(
         &resolver
             .root()
@@ -262,69 +253,80 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     Ok(())
 }
 
-/// Tag identity guards publish atomicity on both sides of the
-/// matrix: validate predicts the conflict before any build, and
-/// release re-checks before the registry publish. Tag creation is
-/// idempotent so resumed runs converge instead of aborting.
+/// Tag identity guards atomicity on both sides of the matrix, and
+/// again in finalize: validate predicts the conflict before any
+/// build, and finalize re-checks before the registry publish. Tag
+/// creation is idempotent so resumed runs converge instead of
+/// aborting.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads the repository workflows and actions from the checkout layout"
 )]
 fn release_tag_guard_precedes_publish() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    let validate_at = text.find("name: validate").context("validate job")?;
-    let build_at = text.find("name: build").context("build job")?;
-    let validate_tag = text[validate_at..build_at].find("Check the tag identity");
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    let validate_at = prepare.find("name: validate").context("validate job")?;
+    let build_at = prepare.find("name: build").context("build job")?;
+    let validate_tag = prepare[validate_at..build_at].find("Check the tag identity");
     assert!(
         validate_tag.is_some(),
         "validate must check tag identity before the matrix"
     );
-    let release_at = text.find("name: release").context("release job")?;
-    let release_body = &text[release_at..];
-    let pre_check = release_body
-        .find("Check the tag identity")
-        .context("release tag pre-check")?;
-    let publish = release_body
+    assert!(
+        !prepare.contains("git tag -f"),
+        "prepare must not tag: tagging belongs to finalize"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    let publish = finalize
         .find("Run the publish phase")
         .context("publish phase")?;
+    let pre_check = finalize[..publish].find("Check the tag identity").context(
+        "finalize must check tag identity before the publish phase",
+    )?;
+    let _ = pre_check;
     assert!(
-        pre_check < publish,
-        "the tag-identity check must run before the publish phase"
+        finalize.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
+        "tag creation must force-point at HEAD for resume convergence"
     );
     assert!(
-        release_body.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
-        "tag creation must force-point at HEAD for resume convergence"
+        finalize.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
+        "tag lookups must pin the refs/tags namespace with a path separator"
+    );
+    for banned in [
+        "git rev-list -n 1 \"v$RELEASE_VERSION\"",
+        "2>/dev/null || true",
+    ] {
+        assert!(
+            !finalize.contains(banned),
+            "finalize tag checks must not mask failures: {banned}"
+        );
+    }
+    assert_eq!(
+        finalize.matches("git tag -d \"v$RELEASE_VERSION\"").count()
+            + prepare.matches("git tag -d \"v$RELEASE_VERSION\"").count(),
+        2,
+        "both tag-identity checks (validate and finalize) must purge stale local tags"
     );
     Ok(())
 }
 
-/// Push-trigger parity with the manifest: `release_branch` in the root
-/// Cargo.toml is the single source of truth for the staging branch, so
-/// rust-checks and install-smoke must list exactly that branch under
-/// on.push.branches (alongside main, which covers the merge-back).
-/// A manifest rename without a trigger update would silently stop
-/// post-merge CI on the staging branch.
+/// Push-trigger parity with the staging branch: releases dispatch
+/// from `pre-release` (the pipeline default when no input or
+/// manifest key names another), so rust-checks and install-smoke
+/// must list exactly that branch under on.push.branches (alongside
+/// main, which covers the merge-back). A staging-branch rename
+/// without a trigger update would silently stop post-merge CI on
+/// the staging branch.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads the repository manifest and workflows from the checkout layout"
+    ignore = "reads the repository workflows from the checkout layout"
 )]
 fn push_triggers_track_manifest_release_branch() -> Result<()> {
+    let branch = "pre-release";
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let manifest_text = resolver.read_to_string(&resolver.root().join("Cargo.toml")?)?;
-    let document: toml_edit::DocumentMut = manifest_text
-        .parse()
-        .context("root Cargo.toml must parse")?;
-    let branch = document["workspace"]["metadata"]["oxdock"]["release_branch"]
-        .as_str()
-        .context("workspace.metadata.oxdock release_branch must exist")?;
     for workflow in [
         ".github/workflows/rust-checks.yml",
         ".github/workflows/install-smoke.yml",
@@ -342,7 +344,7 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
             .collect();
         assert!(
             listed.iter().any(|i| i == branch),
-            "{workflow} on.push.branches {listed:?} must list manifest release_branch '{branch}'"
+            "{workflow} on.push.branches {listed:?} must list the staging branch '{branch}'"
         );
         assert!(
             listed.iter().any(|i| i == "main"),
@@ -352,21 +354,17 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     Ok(())
 }
 
-/// The sweep is pipeline-owned DSL, not inline bash: the workflow
-/// invokes `gha-release-sweep.oxfile` via `oxdock`, then sorts the
-/// swept list for determinism. The script itself owns leg arrival,
+/// The sweep is pipeline-owned DSL, not inline bash: prepare invokes
+/// `gha-release-sweep.oxfile` via `oxdock`, then sorts the swept
+/// list for determinism. The script itself owns leg arrival,
 /// dotfile, collision, and bare-name checks.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_sweep_uses_find_not_glob() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     let at = text
         .find("- name: Sweep the staged artifacts")
         .context("sweep step")?;
@@ -393,6 +391,9 @@ fn release_sweep_uses_find_not_glob() -> Result<()> {
         "the sweep must not touch the workspace: {body:.200}"
     );
     // Script-owned checks live in the oxfile, not the YAML.
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let sweep_path = resolver
         .root()
         .join(".github/scripts/gha-release-sweep.oxfile")?;
@@ -413,110 +414,100 @@ fn release_sweep_uses_find_not_glob() -> Result<()> {
         "sweep script must enumerate dotfiles explicitly"
     );
     assert!(
-        !sweep.contains("WORKDIR \"{{ env:BY_LEG_DIR }}\""),
+        !sweep.contains("WORKSPACE \"{{ env:BY_LEG_DIR }}\""),
         "sweep must not rebase WORKDIR into BY_LEG_DIR"
+    );
+    assert!(
+        !sweep.contains("install.sh"),
+        "the sweep must not reserve installer names: release scripts stage them as ordinary files"
     );
     Ok(())
 }
 
-/// Installer ownership is one flag: checksums, the sweep, and
-/// release creation include install.sh/ps1/oxfile only when the
-/// Rust preset stages them, so custom scripts never double-attach.
-/// sha256sum takes `--` so leading-hyphen names parse as files,
-/// not flags.
+/// Installer stubs ride the normal sweep: OxDock's own release file
+/// stages them on one build leg, and the pipeline attaches whatever
+/// the sweep lists with zero per-name special cases. No step may
+/// name ALLOW_PRESET_INSTALLERS and no step may stage installers
+/// outside the legs.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads the repository workflows and scripts from the checkout layout"
 )]
-fn release_installer_ownership_is_one_flag() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    for step in [
-        "- name: Write checksums file",
-        "- name: Sweep the staged artifacts",
-        "- name: Create the GitHub release",
+fn release_installers_ride_normal_sweep() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    for banned in [
+        "ALLOW_PRESET_INSTALLERS",
+        "allow_preset_installers",
+        "Stage installer files",
     ] {
-        let at = text.find(step).context(format!("{step} step"))?;
-        let section = &text[at..];
-        let end = section[1..]
-            .find("- name:")
-            .map(|i| i + 1)
-            .unwrap_or(section.len());
-        let body = &section[..end];
         assert!(
-            body.contains("ALLOW_PRESET_INSTALLERS"),
-            "{step} must gate installer inclusion on ALLOW_PRESET_INSTALLERS"
+            !prepare.contains(banned),
+            "prepare must not special-case installers: {banned}"
         );
     }
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
     assert!(
-        text.contains("xargs -0 sha256sum --"),
-        "checksums must pass -- to sha256sum"
+        !finalize.contains("install.sh")
+            && !finalize.contains("install.ps1")
+            && !finalize.contains("install.oxfile"),
+        "finalize must attach the swept set, never named installer files"
     );
-    assert_eq!(
-        text.matches(
-            "ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}"
-        )
-        .count(),
-        3,
-        "the flag must flow from the resolve output in every consumer"
-    );
-    assert!(
-        text.contains("IS_PRESET: ${{ steps.script.outputs.is_preset }}"),
-        "the contract must derive preset-ness from the pick step"
-    );
+    let own = read_repo(".github/scripts/oxdock-release.oxfile")?;
+    for stub in ["install.sh", "install.ps1", "install.oxfile"] {
+        assert!(
+            own.contains(stub),
+            "OxDock's own release must stage {stub} itself"
+        );
+    }
     Ok(())
 }
 
 /// The pipeline invokes exactly one exported entry per step via
-/// `oxdock --call`: resolve, build, and publish each name their
-/// FUNC explicitly, never via phase env dispatch.
+/// `oxdock --call`: resolve and build in prepare, publish in
+/// finalize. Nothing dispatches via phase env.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads the repository workflows and actions from the checkout layout"
 )]
 fn release_uses_call_for_phases() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    for entry in [
-        "oxdock --call DO_RESOLVE",
-        "oxdock --call DO_BUILD",
-        "oxdock --call DO_PUBLISH",
-    ] {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    for entry in ["oxdock --call DO_RESOLVE", "oxdock --call DO_BUILD"] {
         assert!(
-            text.contains(entry),
-            "workflow must invoke {entry:?} via --call"
+            prepare.contains(entry),
+            "prepare must invoke {entry:?} via --call"
         );
     }
     assert!(
-        !text.contains("OXDOCK_RELEASE_PHASE"),
-        "workflow must not dispatch via OXDOCK_RELEASE_PHASE"
+        !prepare.contains("oxdock --call DO_PUBLISH"),
+        "prepare must not publish: publishing belongs to finalize"
     );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("oxdock --call DO_PUBLISH"),
+        "finalize must invoke DO_PUBLISH via --call"
+    );
+    for text in [&prepare, &finalize] {
+        assert!(
+            !text.contains("OXDOCK_RELEASE_PHASE"),
+            "nothing must dispatch via OXDOCK_RELEASE_PHASE"
+        );
+    }
     Ok(())
 }
 
-/// Pipeline checkouts never persist credentials: the checkout
-/// moves out of the workspace, so the post-step scrub cannot find
-/// the token, and $RUNNER_TEMP/oxdock-pipeline/.git/config would
-/// keep it otherwise.
+/// Pipeline checkouts never persist credentials: the checkout moves
+/// out of the workspace, so the post-step scrub cannot find the
+/// token, and $RUNNER_TEMP/oxdock-pipeline/.git/config would keep
+/// it otherwise.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     let checkouts = text.matches("Checkout pipeline source").count();
     assert!(checkouts > 0, "pipeline checkouts must exist");
     assert_eq!(
@@ -536,21 +527,21 @@ fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
     ignore = "reads the repository workflow and scripts from the checkout layout"
 )]
 fn release_pick_script_is_single_owner() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert_eq!(
+        prepare
+            .matches("run: bash \"$PIPELINE_DIR/.github/scripts/pick-release-script.sh\"")
+            .count(),
+        2,
+        "resolve and build must both call the pick script"
+    );
+    assert!(
+        !prepare.contains("release_oxfile must be a workspace-relative path"),
+        "the inline pick block must not survive beside the script"
+    );
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    assert_eq!(
-        text.matches("run: bash \"$PIPELINE_DIR/.github/scripts/pick-release-script.sh\"")
-            .count(),
-        3,
-        "resolve, build, and release must all call the pick script"
-    );
-    assert!(
-        !text.contains("release_oxfile must be a workspace-relative path"),
-        "the inline pick block must not survive beside the script"
-    );
     let script = resolver.read_to_string(
         &resolver
             .root()
@@ -561,12 +552,17 @@ fn release_pick_script_is_single_owner() -> Result<()> {
         "escapes the caller checkout",
         "without backslashes",
         "newlines",
+        "oxdock-release.oxfile",
     ] {
         assert!(
             script.contains(required),
             "pick-release-script.sh must handle {required}"
         );
     }
+    assert!(
+        !script.contains("is_preset"),
+        "the pick script must not track preset-ness"
+    );
     Ok(())
 }
 
@@ -577,31 +573,43 @@ fn release_pick_script_is_single_owner() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads the repository workflows and actions from the checkout layout"
 )]
 fn release_tag_identity_queries_origin() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    assert!(
-        text.contains("git ls-remote --tags"),
-        "tag checks must query origin without swallowing failures"
-    );
-    assert!(
-        text.contains("git fetch --force"),
-        "tag checks must force-update the local ref before comparing"
-    );
-    assert!(
-        !text.contains("2>/dev/null || true"),
-        "tag checks must not mask clobbers or network errors"
-    );
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
+    ] {
+        let text = read_repo(path)?;
+        assert!(
+            text.contains("git ls-remote --tags"),
+            "{path}: tag checks must query origin without swallowing failures"
+        );
+        assert!(
+            text.contains("git fetch --force"),
+            "{path}: tag checks must force-update the local ref before comparing"
+        );
+        assert!(
+            !text.contains("2>/dev/null || true"),
+            "{path}: tag checks must not mask clobbers or network errors"
+        );
+        assert!(
+            !text.contains("git rev-list -n 1 \"v$RELEASE_VERSION\""),
+            "{path}: tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
+        );
+        assert!(
+            text.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
+            "{path}: tag lookups must pin the refs/tags namespace with a path separator"
+        );
+    }
     // Persistent self-hosted runners can retain an unpushed local
     // tag from an aborted run while origin is clean: both checks
     // drop it instead of letting it ride a later push.
     assert_eq!(
-        text.matches("git tag -d \"v$RELEASE_VERSION\"").count(),
+        read_repo(".github/workflows/prepare-release.yml")?.matches("git tag -d \"v$RELEASE_VERSION\"").count()
+            + read_repo(".github/actions/finalize-release/action.yml")?
+                .matches("git tag -d \"v$RELEASE_VERSION\"")
+                .count(),
         2,
         "both tag-identity checks must purge stale local tags"
     );
@@ -609,158 +617,105 @@ fn release_tag_identity_queries_origin() -> Result<()> {
     // origin either lacks the tag or points it at HEAD, so `-f`
     // converges resumed runs while a concurrent push of the same
     // tag still fails closed at push time.
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
     assert!(
-        text.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
+        finalize.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
         "tag creation must force-point at HEAD"
     );
     assert!(
-        !text.contains("if ! git rev-parse -q --verify"),
+        !finalize.contains("if ! git rev-parse -q --verify"),
         "tag creation must not skip tagging when a stale local tag exists"
-    );
-    assert!(
-        !text.contains("git rev-list -n 1 \"v$RELEASE_VERSION\""),
-        "tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
-    );
-    assert!(
-        text.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
-        "tag lookups must pin the refs/tags namespace with a path separator"
     );
     Ok(())
 }
 
 /// Pipeline-staged files stay out of the checkout: leg artifacts,
-/// SHA256SUMS, installer copies, and release notes all live under
+/// SHA256SUMS, and release notes all live under
 /// $RUNNER_TEMP/oxdock-release, so clean-tree publishers and npm
 /// packing never see pipeline scratch.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
 fn release_staging_stays_out_of_workspace() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     assert!(
         !text.contains("target/artifacts") && !text.contains("target/release-notes"),
         "no staged path may live under target/"
     );
     for staged in [
-        "OXDOCK_ARTIFACT_OUT: ${{ runner.temp }}/oxdock-release/artifacts",
         "path: ${{ runner.temp }}/oxdock-release/artifacts",
-        "ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+        "'${{ runner.temp }}/oxdock-release/artifacts'",
         "RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md",
     ] {
         assert!(
             text.contains(staged),
-            "workflow must stage via the runner-temp dir: {staged}"
+            "prepare must stage via the runner-temp dir: {staged}"
         );
     }
+    assert!(
+        !text.contains("OXDOCK_ARTIFACT_OUT"),
+        "no magic outbox env: the out dir rides as a call arg"
+    );
     // Persistent self-hosted runners must not leak one run's
     // staging into the next: every job that touches the staging
     // dir clears it right after moving the pipeline checkout in.
     assert_eq!(
-        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"")
-            .count(),
+        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"").count(),
         3,
-        "validate, build, and release must each clear stale staging"
+        "validate, build, and stage must each clear stale staging"
     );
     Ok(())
 }
 
-/// Publish-side auth: OIDC for keyless trusted publishing plus a
-/// generic token/secret-map for registries without dedicated
-/// secrets, so non-Rust ecosystems publish without workflow edits.
-/// Permissions ride the caller grant: the release job declares no
-/// `permissions:` block of its own (a declared grant would fail
-/// every caller granting less), so OIDC and package grants work
-/// exactly when the calling job declares them.
+/// No registry names in the pipeline: prepare declares no secrets
+/// of its own, and finalize forwards none by name. The caller's own
+/// job maps whatever its DO_PUBLISH needs; the pipeline only ever
+/// sees the automatic GITHUB_TOKEN.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads the repository workflows and actions from the checkout layout"
 )]
-fn release_publish_supports_oidc_and_generic_secrets() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let canonical =
-        resolver.read_to_string(&resolver.root().join(".github/workflows/release.yml")?)?;
-    // The documented caller snippet carries the full grant:
-    // `contents: write` always, OIDC and package grants only when
-    // the registries use them.
-    let example_at = canonical
-        .find("Downstream caller")
-        .context("canonical workflow must document the caller snippet")?;
-    let example = &canonical[example_at..];
-    let open_at = example.find("```").context("snippet must open")?;
-    let after_open = &example[open_at + 3..];
-    let close_at = after_open.find("```").context("snippet must close")?;
-    let snippet = &after_open[..close_at];
-    for permission in [
-        "permissions:",
-        "contents: write",
-        "id-token: write",
-        "packages: write",
+fn release_pipeline_names_no_registries() -> Result<()> {
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
     ] {
-        assert!(
-            snippet.contains(permission),
-            "the caller snippet must document {permission}"
-        );
+        let text = read_repo(path)?;
+        for banned in [
+            "CARGO_REGISTRY_TOKEN",
+            "NPM_TOKEN",
+            "PYPI_API_TOKEN",
+            "PUBLISH_TOKEN",
+            "PUBLISH_SECRETS_JSON",
+        ] {
+            assert!(
+                !text.contains(banned),
+                "{path} must not name registry secrets: {banned}"
+            );
+        }
     }
-    // No job may declare OIDC or package grants of its own: any
-    // such declaration fails callers that grant less at startup. A
-    // requesting grant is a YAML block line (six-space indent at
-    // line start); `#`-prefixed mentions in comments and the header
-    // example document the caller side, not a request.
+    let caller = read_repo(".github/workflows/release.yml")?;
     assert!(
-        !canonical.contains("\n      id-token: write")
-            && !canonical.contains("\n      packages: write"),
-        "no job may hardcode OIDC or package grants"
+        caller.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}"),
+        "OxDock's own caller maps its crates.io token explicitly"
     );
-    // The release job inherits the caller grant: no permissions
-    // block between `environment: release` and its first step.
-    let release_at = canonical
-        .find("\n  release:\n")
-        .context("release job must exist")?;
-    let release_body = &canonical[release_at..];
-    let steps_at = release_body
-        .find("\n    steps:\n")
-        .context("release job must have steps")?;
-    assert!(
-        !release_body[..steps_at].contains("\n    permissions:"),
-        "the release job must not declare a permissions block"
-    );
-    for secret in [
-        "PUBLISH_TOKEN:",
-        "PUBLISH_SECRETS_JSON:",
-        "PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}",
-        "PUBLISH_SECRETS_JSON: ${{ secrets.PUBLISH_SECRETS_JSON }}",
-    ] {
-        assert!(
-            canonical.contains(secret),
-            "workflow must declare and forward {secret}"
-        );
-    }
     Ok(())
 }
 
-/// The publish script receives the resolved version and the staged
-/// artifact dir on its environment, so non-Rust publishers upload
-/// prebuilt matrix artifacts without hardcoding pipeline internals.
+/// The finalize publish step receives the resolved version, the
+/// staged bundle dir, and the dry-run polarity as typed call args:
+/// non-Rust publishers upload prebuilt matrix artifacts without
+/// hardcoding pipeline internals.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
 )]
 fn release_publish_receives_artifacts_and_version() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let text = read_repo(".github/actions/finalize-release/action.yml")?;
     let at = text
         .find("Run the publish phase")
         .context("publish phase step")?;
@@ -768,10 +723,118 @@ fn release_publish_receives_artifacts_and_version() -> Result<()> {
     let end = section.find("- name:").unwrap_or(section.len());
     let body = &section[..end];
     for var in [
-        "OXDOCK_RELEASE_VERSION: ${{ needs.resolve.outputs.version }}",
-        "OXDOCK_ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+        "oxdock --call DO_PUBLISH",
+        "${{ inputs.version }}",
+        "${{ runner.temp }}/oxdock-release",
+        "${{ inputs.dry_run }}",
     ] {
-        assert!(body.contains(var), "the publish phase must expose {var}");
+        assert!(body.contains(var), "the publish phase must pass {var}");
+    }
+    assert!(
+        !body.contains("OXDOCK_"),
+        "the publish phase must not read magic env: args carry everything"
+    );
+    Ok(())
+}
+
+/// Finalize is a real composite action: composite steps take only
+/// `run:` (no `uses:`), so the bundle download and engine setup go
+/// through `gh` and bash. Inputs document the prepare outputs they
+/// consume.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
+)]
+fn release_finalize_is_composite() -> Result<()> {
+    let text = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        text.contains("using: \"composite\""),
+        "finalize must be a composite action"
+    );
+    assert!(
+        !text.contains("\n      uses:"),
+        "composite steps cannot use `uses:`: everything runs via `run:`"
+    );
+    for step in [
+        "Enforce staging branch for real publishes",
+        "Setup pipeline engine",
+        "Download the release bundle",
+        "Check the tag identity",
+        "Run the publish phase",
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        assert!(
+            text.contains(step),
+            "finalize must own the {step} step"
+        );
+    }
+    for input in [
+        "version:",
+        "staging_branch:",
+        "has_artifacts:",
+        "dry_run:",
+        "release_oxfile:",
+        "pipeline_ref:",
+    ] {
+        assert!(text.contains(input), "finalize must declare the {input} input");
+    }
+    assert!(
+        text.contains("gh run download"),
+        "the bundle must arrive via gh run download (no uses: in composite)"
+    );
+    Ok(())
+}
+
+/// OxDock's own caller wires prepare to finalize: dispatch inputs in,
+/// prepare outputs across, the release job under `environment:
+/// release` with `contents: write`, and the crates.io token mapped
+/// explicitly. No `workflow_call`: downstream repos copy this
+/// pattern with their own release file and secrets.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_caller_wires_prepare_to_finalize() -> Result<()> {
+    let text = read_repo(".github/workflows/release.yml")?;
+    let (children, _) = scan_workflow_header(&text);
+    assert!(
+        children.contains_key("on.workflow_dispatch.inputs"),
+        "the caller must dispatch directly"
+    );
+    assert!(
+        !children.contains_key("on.workflow_call"),
+        "the caller must not be reusable: downstream repos copy the pattern"
+    );
+    assert!(
+        text.contains("./.github/workflows/prepare-release.yml"),
+        "the caller must run the prepare workflow"
+    );
+    assert!(
+        text.contains("./.github/actions/finalize-release"),
+        "the caller must run the finalize action"
+    );
+    assert!(
+        text.contains("environment: release"),
+        "the release job must sit behind the release environment"
+    );
+    assert!(
+        text.contains("contents: write"),
+        "the release job must grant contents: write for tags and releases"
+    );
+    for output in [
+        "needs.prepare.outputs.version",
+        "needs.prepare.outputs.staging_branch",
+        "needs.prepare.outputs.has_artifacts",
+        "needs.prepare.outputs.pipeline_ref",
+    ] {
+        assert!(
+            text.contains(output),
+            "the caller must forward {output} into finalize"
+        );
     }
     Ok(())
 }

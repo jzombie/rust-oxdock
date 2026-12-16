@@ -13,7 +13,7 @@
 # order is matrix order; the workflow sorts it (`LC_ALL=C sort -u`)
 # right after this script for determinism (the DSL has no string
 # sort; ordering comparisons require Int/Float).
-INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST, ALLOW_PRESET_INSTALLERS]
+INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST]
 IMPORT [STD]
 
 WORKSPACE SYSTEM
@@ -39,12 +39,6 @@ LET $expected: LIST<STRING> = []
 FOR $leg: MAP<ANY> IN $legs {
   LET $lname: STRING = $leg.name
   LIST_APPEND $expected "leg-{{ $lname }}"
-}
-LET $allow_raw: STRING = TEXT_TRIM("{{ env:ALLOW_PRESET_INSTALLERS }}")
-IF $allow_raw != "true" {
-  IF $allow_raw != "false" {
-    FAIL "ALLOW_PRESET_INSTALLERS must be 'true' or 'false' (got '{{ $allow_raw }}')"
-  }
 }
 MKDIR $art_dir
 LET $by_rel: STRING = STD::TEXT_REPLACE_REGEX($by_leg, "^/+", "")
@@ -138,17 +132,6 @@ FOR $leg: MAP<ANY> IN $legs {
     LET $base: STRING = PATH_BASE($f)
     IF $base == "SHA256SUMS" {
       FAIL "reserved filename in leg output: '{{ $base }}'"
-    }
-    IF $allow_raw == "true" {
-      IF $base == "install.sh" {
-        FAIL "pipeline-staged filename in leg output: '{{ $base }}'"
-      }
-      IF $base == "install.ps1" {
-        FAIL "pipeline-staged filename in leg output: '{{ $base }}'"
-      }
-      IF $base == "install.oxfile" {
-        FAIL "pipeline-staged filename in leg output: '{{ $base }}'"
-      }
     }
     IF CONTAINS($base, "..") {
       FAIL "non-bare filename in leg output: '{{ $base }}'"

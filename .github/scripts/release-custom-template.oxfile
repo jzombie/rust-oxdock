@@ -1,8 +1,10 @@
 # Custom release script template: the minimal implementation of
 # the pipeline's three-entry contract, for any ecosystem with no
-# Cargo.toml (or any repo that outgrows the Rust preset). Copy this
-# file into the caller repo, point the caller's `release_oxfile:`
-# input at it, and fill in the three customize spots.
+# Cargo.toml (or any repo that outgrows the shared Rust blocks). Copy this
+# file plus `helpers/ci-helpers.oxfile` (relative path preserved:
+# the shared pipeline shapes are harvested from it) into the caller
+# repo, point the caller's `release_oxfile:` input at it, and fill
+# in the three customize spots.
 #
 # The pipeline owns everything else (engine bootstrap, staging
 # branch guard, tag identity, CHANGELOG notes, matrix fan-out,
@@ -19,7 +21,7 @@
 # Option links:
 # - Workflow inputs (confirm_version, dry_run, release_oxfile,
 #   bins, artifacts, targets, binaries, staging_branch):
-#   https://github.com/jzombie/rust-oxdock/blob/main/.github/workflows/release.yml
+#   https://github.com/jzombie/rust-oxdock/blob/main/.github/workflows/prepare-release.yml
 # - Contract rules (version, leg schema, branch):
 #   https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-contract.oxfile
 # - Sweep rules (filenames, collisions, SHA256SUMS):
@@ -28,35 +30,8 @@
 #   https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners
 
 IMPORT [STD]
+IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN FROM "helpers/ci-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
-
-# One build leg: a unique slug-safe name plus one GitHub-hosted
-# runner label. The contract enforces the patterns (name and os
-# match ^[A-Za-z0-9._-]+$, names unique) and the sweep enforces
-# the rest (every leg uploads, filenames bare and unique):
-# https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-sweep.oxfile
-# Repos needing extra per-leg data declare their own leg record
-# with the same two required fields (the preset adds bin, target,
-# exe); the pipeline only reads name and os from the JSON.
-# Type alias names are UPPER_SNAKE by grammar (single owner in
-# parser.rs `is_upper_ident`); mixed case misses to unknown
-# command.
-TYPE BUILD_LEG = MAP<name: STRING, os: STRING>
-
-# Resolve answer: version, staging branch, and legs. A typo like
-# staging_brach or a leg missing os fails at bind time, before
-# the contract gate runs.
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<BUILD_LEG>>
-
-# Build input: one leg plus the directory finished files go to.
-# Everything written to out_dir uploads as leg-<name> and
-# attaches to the release.
-TYPE BUILD_INPUT = MAP<leg: BUILD_LEG, out_dir: STRING>
-
-# Publish input: resolved version, swept artifact directory, and
-# dry-run polarity. The engine enforces BOOL, so a mistyped
-# dry_run fails closed instead of guessing.
-TYPE PUBLISH_INPUT = MAP<version: STRING, artifact_dir: STRING, dry_run: BOOL>
 
 WORKSPACE SYSTEM
 
@@ -77,10 +52,8 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
 
 # Build: HOW is one leg built. Runs once per leg, on the leg's
 # runner. Toolchain setup lives here: the workflow installs no
-# language toolchain on build runners. Artifacts rides along
-# unused (pipeline uniformity: the preset needs the formats, so
-# every script takes the same three args).
-FUNC DO_BUILD($leg: BUILD_LEG, $out_dir: STRING, $artifacts: LIST<STRING>): VOID {
+# language toolchain on build runners.
+FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
   # CUSTOMIZE (2/3): build one leg and stage finished files.
   LET $name: STRING = $leg.name
   MKDIR $out_dir

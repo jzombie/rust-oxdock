@@ -2,7 +2,7 @@
 # Pick the release script, the single owner behind every
 # `Pick the release script` step. Resolves the downstream
 # three-phase script: the caller checkout path when
-# RELEASE_OXFILE names one, else the built-in Rust preset from
+# RELEASE_OXFILE names one, else OxDock's own release file from
 # the pipeline checkout. Fails closed on whitespace-only,
 # backslash, newline, absolute, drive-letter, or parent-escape
 # inputs, and confines the resolved file to the caller checkout
@@ -16,16 +16,16 @@
 set -euo pipefail
 trimmed="$(printf '%s' "${RELEASE_OXFILE:-}")"
 # Trim leading/trailing whitespace without spawning sed: a
-# whitespace-only input counts as unset and selects the preset.
+# whitespace-only input counts as unset and selects the default
+# release file.
 trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
 if [ -z "$trimmed" ]; then
-  preset_path="$PIPELINE_DIR/.github/scripts/release-preset-rust.oxfile"
+  default_path="$PIPELINE_DIR/.github/scripts/oxdock-release.oxfile"
   if command -v cygpath >/dev/null 2>&1; then
-    preset_path="$(cygpath -m "$preset_path")"
+    default_path="$(cygpath -m "$default_path")"
   fi
-  echo "path=$preset_path" >> "$GITHUB_OUTPUT"
-  echo "is_preset=true" >> "$GITHUB_OUTPUT"
+  echo "path=$default_path" >> "$GITHUB_OUTPUT"
   exit 0
 fi
 case "$trimmed" in
@@ -84,7 +84,6 @@ if command -v realpath >/dev/null 2>&1; then
     resolved="$(cygpath -m "$resolved")"
   fi
   echo "path=$resolved" >> "$GITHUB_OUTPUT"
-  echo "is_preset=false" >> "$GITHUB_OUTPUT"
 else
   echo "release_oxfile '$trimmed' cannot be confined without realpath: refusing to run '$candidate'" >&2
   exit 1

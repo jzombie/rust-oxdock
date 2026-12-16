@@ -100,46 +100,6 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
 }
 EXPORT STAGING_BRANCH
 
-# Strict dry-run parsing, the single owner behind the release
-# pipeline's publish polarity. Only trimmed "true" or "false" pass;
-# anything else (including unset) fails instead of guessing, so a
-# misbridged flag can neither publish by accident nor skip the
-# staging-branch gate by accident.
-FUNC PARSE_DRY_RUN($raw: STRING): BOOL {
-  LET $t: STRING = TEXT_TRIM($raw)
-  IF $t == "true" {
-    RETURN true
-  }
-  IF $t == "false" {
-    RETURN false
-  }
-  FAIL "RELEASE_DRY_RUN must be 'true' or 'false' (got '{{ $t }}'): refusing to guess"
-}
-EXPORT PARSE_DRY_RUN
-
-# Staging-branch gate, the single owner behind the dispatch invariant
-# both the validate job and the release script enforce. $manifest is
-# the already-loaded root Cargo.toml; $dry_raw is the RELEASE_DRY_RUN
-# flag (strict: only "true"/"false"); $override is the staging_branch
-# input (blank means unset); $git_ref is the full GITHUB_REF. Returns
-# the dry flag for the caller's publish polarity. Real publishes run
-# only from `refs/heads/<branch>` (full-ref comparison, so tags cannot
-# pass); dry runs skip the gate. Every violation fails naming the fix.
-FUNC ENFORCE_STAGING_BRANCH($manifest: MAP<ANY>, $dry_raw: STRING, $override: STRING, $git_ref: STRING): BOOL {
-  LET $dry: BOOL = PARSE_DRY_RUN($dry_raw)
-  IF !$dry {
-    LET $branch: STRING = STAGING_BRANCH($manifest, $override)
-    LET $want: STRING = "refs/heads/{{ $branch }}"
-    LET $got: STRING = TEXT_TRIM($git_ref)
-    IF $got != $want {
-      ECHO "real publish must dispatch from staging branch '{{ $branch }}' (this run is on '{{ $got }}'): set staging_branch: or dispatch from {{ $branch }}"
-    }
-    ASSERT_EQ $got $want
-  }
-  RETURN $dry
-}
-EXPORT ENFORCE_STAGING_BRANCH
-
 FUNC MANIFEST_VERSION(): STRING {
   WORKSPACE SYSTEM
 
@@ -182,7 +142,7 @@ EXPORT WORKSPACE_PACKAGES
 # Release metadata table, the single owner behind manifest lookups:
 # $manifest.workspace.metadata.oxdock when present, else
 # $manifest.package.metadata.oxdock (single-crate repos have no
-# [workspace] table), else empty. Every preset phase and the
+# [workspace] table), else empty. Every release script and the
 # staging-branch helper read through here, so both manifest shapes
 # behave identically with no per-site fallback restating.
 FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
@@ -211,8 +171,8 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 }
 EXPORT OXDOCK_METADATA
 
-# Default release targets, the single owner behind the Rust
-# preset's platform list. The resolve phase expands these five when
+# Default release targets, the single owner behind the shared
+# Rust blocks' platform list. The resolve phase expands these five when
 # nothing else is configured; a new default platform lands here
 # once and every phase follows.
 FUNC DEFAULT_RELEASE_TARGETS(): LIST<STRING> {
@@ -246,7 +206,7 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
 }
 
 # Release target resolution, the single owner behind every Rust
-# preset phase. $override is the targets input (blank means unset);
+# Rust-block phase. $override is the targets input (blank means unset);
 # $manifest is the already-loaded root Cargo.toml. Precedence:
 # override, else workspace.metadata.oxdock.release_targets, else the
 # default five. Each entry is a triple or triple@os: the five
@@ -255,7 +215,7 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
 # archs). Duplicates collapse preserving order. An explicit empty
 # list returns empty (the caller fails closed when binaries are on),
 # while nothing configured returns the default five as specs.
-# Returns canonical triple@os specs, the only shape the preset's
+# Returns canonical triple@os specs, the only shape the Rust blocks'
 # matrix legs and asset names parse.
 FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
   LET $trimmed: STRING = TEXT_TRIM($override)
@@ -302,7 +262,7 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
       $triple = TEXT_TRIM($token)
       $os = KNOWN_TARGET_OS($triple)
       IF $os == "" {
-        FAIL "unknown release target {{ $triple }} (the preset knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
+        FAIL "unknown release target {{ $triple }} (the shared resolver knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
       }
     }
     IF !TEXT_MATCH($triple, "^[A-Za-z0-9._-]+$") {
@@ -338,3 +298,46 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
   RETURN $out
 }
 EXPORT RELEASE_TARGETS
+
+# Shared release pipeline shapes. Every release script (the custom
+# template and any downstream ecosystem script) harvests these
+# instead of redeclaring them, so the pipeline-facing shapes stay
+# one implementation. The generic Rust blocks in
+# `helpers/rust-release.oxfile` keep their own superset records
+# (LEG/PLAN add bin/target/exe): records are closed, so a
+# superset cannot extend these, and the pipeline only reads name
+# and os from the serialized JSON legs.
+#
+# Type alias names are UPPER_SNAKE by grammar (single owner in
+# parser.rs `is_upper_ident`); mixed case misses to unknown command.
+
+# One build leg: a unique slug-safe name plus one GitHub-hosted
+# runner label. The contract enforces the patterns (name and os
+# match ^[A-Za-z0-9._-]+$, names unique) and the sweep enforces
+# the rest (every leg uploads, filenames bare and unique):
+# https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-sweep.oxfile
+TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
+
+# Resolve answer: version, staging branch, and legs. A typo like
+# staging_brach or a leg missing os fails at bind time, before
+# the contract gate runs.
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<RELEASE_LEG>>
+
+# Build input: one leg, the directory finished files go to, and
+# the resolved formats. Everything written to out_dir uploads as
+# leg-<name> and attaches to the release. Scripts that need no
+# formats accept and ignore artifacts; pipeline uniformity keeps
+# every script at the same three args.
+TYPE BUILD_INPUT = MAP<leg: RELEASE_LEG, out_dir: STRING, artifacts: LIST<STRING>>
+
+# Publish input: resolved version, swept artifact directory, and
+# dry-run polarity. The engine enforces BOOL, so a mistyped
+# dry_run fails closed instead of guessing.
+TYPE PUBLISH_INPUT = MAP<version: STRING, artifact_dir: STRING, dry_run: BOOL>
+
+EXPORT [
+    TYPE RELEASE_LEG,
+    TYPE RELEASE_PLAN,
+    TYPE BUILD_INPUT,
+    TYPE PUBLISH_INPUT
+]

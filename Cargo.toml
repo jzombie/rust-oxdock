@@ -43,21 +43,6 @@ license = "Apache-2.0"
 repository = "https://github.com/jzombie/rust-oxdock"
 publish = true
 
-# Release products: every package here ships its binaries on every
-# release (one `<package>-<target>.tar.gz` per target holding all of
-# the package's bins). The release workflow and script read this
-# list, so adding a product is one entry with no workflow or script
-# change; repos without it fall back to the single `binary` input.
-# Release staging branch: version bumps and CHANGELOG finalization
-# land here, never directly on `main`. The release workflow is
-# dispatched on this branch and merges back to `main` only on green.
-# `staging_branch:` input wins when set (one-off override); else this
-# value; else the `pre-release` default below.
-[workspace.metadata.oxdock]
-release_bins = ["oxdock", "oxdock-render"]
-release_targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
-release_branch = "pre-release"
-
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = ["rand_core"] }
 anyhow = "1.0.104"

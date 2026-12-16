@@ -232,7 +232,7 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     // Release side: every mapped triple still ships by default.
     // The triples and their runner mapping live in the shared
-    // helpers now (the preset resolves triple@os specs and the
+    // helpers now (the Rust blocks resolve triple@os specs and the
     // workflow fans out over the resolve phase's matrix_json); a
     // new default target without a mapping row fails here until
     // one is added.
@@ -242,7 +242,7 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
             .join(".github/scripts/helpers/ci-helpers.oxfile")?,
     )?;
     let pipeline =
-        resolver.read_to_string(&resolver.root().join(".github/workflows/release.yml")?)?;
+        resolver.read_to_string(&resolver.root().join(".github/workflows/prepare-release.yml")?)?;
     assert!(
         pipeline.contains("fromJson(needs.resolve.outputs.matrix_json)"),
         "the build matrix must fan out over the resolve phase, never hardcoded triples"

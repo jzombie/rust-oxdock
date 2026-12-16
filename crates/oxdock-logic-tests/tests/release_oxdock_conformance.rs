@@ -41,24 +41,24 @@ fn load_helpers_module() -> Result<String> {
         .context("read helpers")
 }
 
-/// The Rust preset must always parse: the release workflow runs it
-/// for every phase, so a breaking language change fails the PR that
-/// makes the change, never release day.
+/// OxDock's own release file must always parse: the release
+/// workflow runs it for every phase, so a breaking language change
+/// fails the PR that makes the change, never release day.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-preset-rust.oxfile from the repository checkout layout"
+    ignore = "reads oxdock-release.oxfile from the repository checkout layout"
 )]
-fn preset_script_parses() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
+fn oxdock_script_parses() -> Result<()> {
+    let text = load_script("oxdock-release.oxfile")?;
     oxdock_core::parse_script(&text)
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
     Ok(())
 }
 
-/// The custom-script template must always parse and its resolve must
-/// emit the four contract outputs with no Cargo.toml and no helpers:
-/// it is the non-Rust on-ramp, so it cannot depend on Rust plumbing.
+/// The template's resolve returns the release plan as JSON with
+/// no Cargo.toml and no helpers: it is the non-Rust on-ramp, so
+/// it harvests only the shared pipeline shapes.
 #[test]
 #[cfg_attr(
     miri,
@@ -73,13 +73,17 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
     .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
-    let out = root.join("github_output")?;
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(
+        &root.join("helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
         fs,
         process: RecordingManager::new(),
         pre: oxdock_core::PreRun {
@@ -91,10 +95,17 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
         func: "DO_RESOLVE",
         args: Vec::new(),
     })?;
-    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
     assert_eq!(
-        reader.read_to_string(&out)?,
-        "version=0.1.0\nmatrix_json=[{\"name\":\"example-ubuntu\",\"os\":\"ubuntu-latest\"},{\"name\":\"example-macos\",\"os\":\"macos-latest\"},{\"name\":\"example-windows\",\"os\":\"windows-latest\"}]\nstaging_branch=pre-release\n",
+        serde_json::from_str::<serde_json::Value>(&oxdock_core::call_result_json(&value)?)?,
+        serde_json::json!({
+            "version": "0.1.0",
+            "staging_branch": "pre-release",
+            "legs": [
+                {"name": "example-ubuntu", "os": "ubuntu-latest"},
+                {"name": "example-macos", "os": "macos-latest"},
+                {"name": "example-windows", "os": "windows-latest"},
+            ],
+        }),
         "template resolve must declare the full contract with no manifest"
     );
     Ok(())
@@ -120,16 +131,13 @@ fn custom_template_build_copies_into_outdir() -> Result<()> {
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.create_dir_all(&root.join("dist")?)?;
     setup.write_file(&root.join("dist/example-ubuntu.tar.gz")?, b"fake-tarball")?;
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(
+        &root.join("helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
     let outdir = root.join("out")?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env(
-        "OXDOCK_MATRIX_JSON",
-        "{\"name\":\"example-ubuntu\",\"os\":\"ubuntu-latest\"}",
-    );
-    io.insert_inherit_env(
-        "OXDOCK_ARTIFACT_OUT",
-        outdir.as_path().display().to_string(),
-    );
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let manager = RecordingManager::new();
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
@@ -144,7 +152,12 @@ fn custom_template_build_copies_into_outdir() -> Result<()> {
         },
         parsed: &parsed,
         func: "DO_BUILD",
-        args: Vec::new(),
+        args: vec![
+            oxdock_core::Value::string(
+                "{\"name\":\"example-ubuntu\",\"os\":\"ubuntu-latest\"}".to_string(),
+            ),
+            oxdock_core::Value::string(outdir.as_path().display().to_string()),
+        ],
     })?;
     let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
     assert_eq!(
@@ -178,82 +191,103 @@ fn notes_script_parses() -> Result<()> {
     Ok(())
 }
 
-struct PresetRun {
+/// The Rust library must always parse: every release phase runs
+/// through it, so a breaking language change fails the PR that
+/// makes the change, never release day.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads helpers/rust-release.oxfile from the repository checkout layout"
+)]
+fn rust_release_lib_parses() -> Result<()> {
+    let text = load_script("helpers/rust-release.oxfile")?;
+    oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("helpers/rust-release.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
+struct OxdockRun {
     _temp: oxdock_fs::GuardedTempDir,
     root: GuardedPath,
-    out: GuardedPath,
+    entry: GuardedPath,
     parsed: oxdock_parser::ParsedScript,
     io: ExecIo,
     manager: RecordingManager,
 }
 
-fn preset_harness(
-    manifest: &str,
-    bins_input: &str,
-    binaries: &str,
-    artifacts_input: &str,
-    targets_input: &str,
-) -> Result<PresetRun> {
-    let text = load_script("release-preset-rust.oxfile")?;
+fn copy_helpers(setup: &PathResolver, root: &GuardedPath) -> Result<()> {
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(
+        &root.join("helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
+    setup.write_file(
+        &root.join("helpers/rust-release.oxfile")?,
+        load_script("helpers/rust-release.oxfile")?.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn oxdock_harness(manifest: &str) -> Result<OxdockRun> {
+    let text = load_script("oxdock-release.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, manifest.as_bytes())?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let out = root.join("github_output")?;
+    copy_helpers(&setup, &root)?;
+    let entry = root.join("oxdock-release.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env("OXDOCK_BINS_INPUT", bins_input);
-    io.insert_inherit_env("OXDOCK_BINARIES", binaries);
-    io.insert_inherit_env("OXDOCK_ARTIFACTS_INPUT", artifacts_input);
-    io.insert_inherit_env("OXDOCK_TARGETS_INPUT", targets_input);
     io.insert_inherit_env("STAGING_BRANCH", "");
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
-    Ok(PresetRun {
+    Ok(OxdockRun {
         _temp: temp,
         root,
-        out,
+        entry,
         parsed,
         io,
         manager: RecordingManager::new(),
     })
 }
 
-impl PresetRun {
-    fn execute(&self) -> Result<()> {
-        self.execute_call("DO_RESOLVE")
+impl OxdockRun {
+    fn execute(&self) -> Result<serde_json::Value> {
+        self.execute_call("DO_RESOLVE", Vec::new())
     }
 
-    fn execute_call(&self, func: &str) -> Result<()> {
+    fn pre(&self) -> oxdock_core::PreRun<RecordingManager> {
+        oxdock_core::PreRun {
+            io: self.io.clone(),
+            modules: Vec::new(),
+            entry_file: Some(self.entry.clone()),
+        }
+    }
+
+    fn execute_call(
+        &self,
+        func: &str,
+        args: Vec<oxdock_core::Value>,
+    ) -> Result<serde_json::Value> {
         let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
             self.root.clone(),
             self.root.clone(),
         )?);
-        oxdock_core::call_once(oxdock_core::CallOnceInput {
+        let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
             fs,
             process: self.manager.clone(),
-            pre: oxdock_core::PreRun {
-                io: self.io.clone(),
-                modules: Vec::new(),
-                entry_file: None,
-            },
+            pre: self.pre(),
             parsed: &self.parsed,
             func,
-            args: Vec::new(),
+            args,
         })?;
-        Ok(())
-    }
-
-    fn outputs(&self) -> Result<String> {
-        let reader = PathResolver::new_guarded(self.root.clone(), self.root.clone())?;
-        reader.read_to_string(&self.out).context("read outputs")
+        Ok(serde_json::from_str(&oxdock_core::call_result_json(
+            &value,
+        )?)?)
     }
 }
 
@@ -286,191 +320,229 @@ fn default_matrix(bins: &[&str]) -> String {
     format!("[{}]", legs.join(","))
 }
 
-/// The resolve phase declares the whole release: version, build
-/// legs, exact expected assets, and the staging branch. Tarball is
-/// the default format and all five platforms the default matrix.
+/// The resolve phase declares the whole release: version from the
+/// manifest, ten build legs (two products by five targets), and the
+/// staging branch. OxDock's own file hardcodes its products and
+/// targets; configurability lives in the shared library, tested
+/// below through direct calls.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_declares_version_matrix_and_assets() -> Result<()> {
-    let run = preset_harness(&manifest_with_bins("\"demo\""), "", "true", "", "")?;
-    run.execute()?;
+fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n";
+    let run = oxdock_harness(manifest)?;
+    let plan = run.execute()?;
+    let expected_legs: serde_json::Value =
+        serde_json::from_str(&default_matrix(&["oxdock", "oxdock-render"]))?;
     assert_eq!(
-        run.outputs()?,
-        format!(
-            "version=9.9.9-t\nmatrix_json={}\nbins_space=demo\nbins_json=[\"demo\"]\nartifacts_space=tarball\nhas_tarball=true\nstaging_branch=pre-release\n",
-            default_matrix(&["demo"]),
-        ),
+        plan,
+        serde_json::json!({
+            "version": "9.9.9-t",
+            "staging_branch": "pre-release",
+            "legs": expected_legs,
+        }),
     );
     assert!(
         run.manager.calls().is_empty(),
-        "resolve shells out for nothing on the tarball path"
+        "resolve shells out for nothing"
     );
     Ok(())
 }
 
-/// An explicit targets input narrows the matrix and the asset list
-/// together: the downstream repo declares its platforms.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_targets_input_narrows_matrix() -> Result<()> {
-    let run = preset_harness(
-        &manifest_with_bins("\"demo\""),
-        "",
-        "true",
-        "",
-        "aarch64-apple-darwin",
-    )?;
-    run.execute()?;
-    assert_eq!(
-        run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-aarch64-apple-darwin\",\"os\":\"macos-latest\",\"bin\":\"demo\",\"target\":\"aarch64-apple-darwin\",\"exe\":\"\"}]\nbins_space=demo\nbins_json=[\"demo\"]\nartifacts_space=tarball\nhas_tarball=true\nstaging_branch=pre-release\n",
-    );
-    Ok(())
+/// Library harness: direct calls into the shared Rust blocks, so
+/// the generic paths get coverage even though OxDock's own file
+/// hardcodes its bins, targets, and formats.
+struct LibRun {
+    _temp: oxdock_fs::GuardedTempDir,
+    root: GuardedPath,
+    entry: GuardedPath,
+    parsed: oxdock_parser::ParsedScript,
+    io: ExecIo,
+    manager: RecordingManager,
 }
 
-/// The manifest release_targets list resolves when no input wins.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_targets_reads_manifest_list() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_targets = [\"x86_64-unknown-linux-musl\"]\n";
-    let run = preset_harness(manifest, "", "true", "", "")?;
-    run.execute()?;
-    assert_eq!(
-        run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}]\nbins_space=demo\nbins_json=[\"demo\"]\nartifacts_space=tarball\nhas_tarball=true\nstaging_branch=pre-release\n",
-    );
-    Ok(())
+fn rust_lib_harness() -> Result<LibRun> {
+    let text = load_script("helpers/rust-release.oxfile")?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("helpers/rust-release.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
+    copy_helpers(&setup, &root)?;
+    let entry = root.join("helpers/rust-release.oxfile")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    Ok(LibRun {
+        _temp: temp,
+        root,
+        entry,
+        parsed,
+        io,
+        manager: RecordingManager::new(),
+    })
 }
 
-/// The manifest list carries triple@os specs too: downstream repos
-/// declare non-default archs in one manifest entry.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_manifest_custom_target() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_targets = [\"x86_64-apple-darwin@macos-13\"]\n";
-    let run = preset_harness(manifest, "", "true", "", "")?;
-    run.execute()?;
-    assert_eq!(
-        run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-apple-darwin\",\"os\":\"macos-13\",\"bin\":\"demo\",\"target\":\"x86_64-apple-darwin\",\"exe\":\"\"}]\nbins_space=demo\nbins_json=[\"demo\"]\nartifacts_space=tarball\nhas_tarball=true\nstaging_branch=pre-release\n",
-    );
-    Ok(())
-}
-
-/// Unknown targets fail before any output lands, naming the
-/// triple@os form instead of fanning out a runnerless matrix.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_unknown_target_fails_closed() -> Result<()> {
-    let run = preset_harness(
-        &manifest_with_bins("\"demo\""),
-        "",
-        "true",
-        "",
-        "wasm32-unknown-unknown",
-    )?;
-    let err = run
-        .execute()
-        .expect_err("unknown target must fail resolution");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "unknown target exits the resolver: {rendered}"
-    );
-    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    assert!(
-        reader.read_to_string(&run.out).is_err(),
-        "failed resolution writes no outputs file"
-    );
-    Ok(())
-}
-
-/// A custom triple names its runner inline: Rust releases are not
-/// capped at the default five archs.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_custom_target_names_its_runner() -> Result<()> {
-    let run = preset_harness(
-        &manifest_with_bins("\"demo\""),
-        "",
-        "true",
-        "",
-        "x86_64-apple-darwin@macos-13",
-    )?;
-    run.execute()?;
-    assert_eq!(
-        run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-apple-darwin\",\"os\":\"macos-13\",\"bin\":\"demo\",\"target\":\"x86_64-apple-darwin\",\"exe\":\"\"}]\nbins_space=demo\nbins_json=[\"demo\"]\nartifacts_space=tarball\nhas_tarball=true\nstaging_branch=pre-release\n",
-    );
-    Ok(())
-}
-
-/// Malformed specs fail closed: empty halves and extra @ signs name
-/// the triple or triple@os shape instead of guessing.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_malformed_target_fails_closed() -> Result<()> {
-    for bad in ["demo@", "@macos-13", "a@b@c"] {
-        let run = preset_harness(&manifest_with_bins("\"demo\""), "", "true", "", bad)?;
-        let err = run.execute().expect_err("malformed spec must fail");
-        let rendered = format!("{err:#}");
-        assert!(
-            rendered.contains("EXIT requested with code 1"),
-            "malformed spec {bad} exits the resolver: {rendered}"
-        );
-        let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-        assert!(
-            reader.read_to_string(&run.out).is_err(),
-            "failed resolution writes no outputs file"
-        );
+impl LibRun {
+    fn call(&self, func: &str, args: Vec<oxdock_core::Value>) -> Result<serde_json::Value> {
+        let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
+            self.root.clone(),
+            self.root.clone(),
+        )?);
+        let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
+            fs,
+            process: self.manager.clone(),
+            pre: oxdock_core::PreRun {
+                io: self.io.clone(),
+                modules: Vec::new(),
+                entry_file: Some(self.entry.clone()),
+            },
+            parsed: &self.parsed,
+            func,
+            args,
+        })?;
+        Ok(serde_json::from_str(&oxdock_core::call_result_json(
+            &value,
+        )?)?)
     }
-    Ok(())
 }
 
-/// Empty products with binaries on fail before any output lands: no
-/// partial outputs file for downstream jobs to consume.
+fn str_value(s: &str) -> oxdock_core::Value {
+    oxdock_core::Value::string(s.to_string())
+}
+
+fn list_value(items: &[&str]) -> oxdock_core::Value {
+    oxdock_core::Value::list(items.iter().map(|s| str_value(s)).collect())
+}
+
+/// Minimal manifest value carrying just metadata.oxdock overrides
+/// for the library tests. Set `workspace` false for the
+/// single-crate [package.metadata.oxdock] shape.
+fn manifest_value(workspace: bool, oxdock_keys: Vec<(&str, oxdock_core::Value)>) -> oxdock_core::Value {
+    use std::collections::BTreeMap;
+    let mut oxdock = BTreeMap::new();
+    for (key, value) in oxdock_keys {
+        oxdock.insert(key.to_string(), value);
+    }
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "oxdock".to_string(),
+        oxdock_core::Value::map(oxdock),
+    );
+    let mut table = BTreeMap::new();
+    if workspace {
+        let mut ws = BTreeMap::new();
+        ws.insert(
+            "metadata".to_string(),
+            oxdock_core::Value::map(metadata),
+        );
+        table.insert("workspace".to_string(), oxdock_core::Value::map(ws));
+    } else {
+        let mut pkg = BTreeMap::new();
+        pkg.insert(
+            "metadata".to_string(),
+            oxdock_core::Value::map(metadata),
+        );
+        table.insert("package".to_string(), oxdock_core::Value::map(pkg));
+    }
+    oxdock_core::Value::map(table)
+}
+
+/// The library resolves bins from the manifest, lets an explicit
+/// override win, deduplicates preserving order, and fails closed on
+/// empty products when binaries are on.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_empty_with_binaries_fails_closed() -> Result<()> {
-    let run = preset_harness(
-        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
-        "",
-        "true",
-        "",
-        "",
+fn rust_lib_resolve_bins_reads_manifest_and_dedupes() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let manifest = manifest_value(true, vec![("release_bins", list_value(&["demo", "other"]))]);
+    let bins = run.call(
+        "RESOLVE_BINS",
+        vec![manifest.clone(), str_value(""), oxdock_core::Value::bool(true)],
     )?;
+    assert_eq!(bins, serde_json::json!(["demo", "other"]));
+    let bins = run.call(
+        "RESOLVE_BINS",
+        vec![manifest, str_value("demo demo"), oxdock_core::Value::bool(true)],
+    )?;
+    assert_eq!(bins, serde_json::json!(["demo"]), "duplicate bins collapse");
     let err = run
-        .execute()
-        .expect_err("empty products must fail resolution");
-    let rendered = format!("{err:#}");
+        .call(
+            "RESOLVE_BINS",
+            vec![
+                manifest_value(true, vec![]),
+                str_value(""),
+                oxdock_core::Value::bool(true),
+            ],
+        )
+        .expect_err("empty products with binaries on must fail");
     assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "empty products exit the resolver: {rendered}"
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "empty bins exit: {err:#}"
     );
-    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    assert!(
-        reader.read_to_string(&run.out).is_err(),
-        "failed resolution writes no outputs file"
-    );
+    let bins = run.call(
+        "RESOLVE_BINS",
+        vec![
+            manifest_value(true, vec![]),
+            str_value(""),
+            oxdock_core::Value::bool(false),
+        ],
+    )?;
+    assert_eq!(bins, serde_json::json!([]), "binaries off resolves empty");
     Ok(())
 }
 
-/// Empty products with binaries off resolve to an empty matrix: the
-/// release ships notes only.
+/// The library resolves formats from the override, then the
+/// manifest, else tarball; unknown or empty-when-wanted formats
+/// fail closed.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_empty_without_binaries_resolves_empty() -> Result<()> {
-    let run = preset_harness(
-        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
-        "",
-        "false",
-        "",
-        "",
+fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let manifest = manifest_value(true, vec![("release_artifacts", list_value(&["raw"]))]);
+    let formats = run.call(
+        "RESOLVE_FORMATS",
+        vec![manifest.clone(), str_value("   "), oxdock_core::Value::bool(true)],
     )?;
-    run.execute()?;
-    assert_eq!(
-        run.outputs()?,
-        "version=0.1.0\nmatrix_json=[]\nbins_space=\nbins_json=[]\nartifacts_space=tarball\nhas_tarball=false\nstaging_branch=pre-release\n",
+    assert_eq!(formats, serde_json::json!(["raw"]), "blank input falls through");
+    let formats = run.call(
+        "RESOLVE_FORMATS",
+        vec![
+            manifest_value(true, vec![]),
+            str_value(""),
+            oxdock_core::Value::bool(true),
+        ],
+    )?;
+    assert_eq!(formats, serde_json::json!(["tarball"]), "default is tarball");
+    let err = run
+        .call(
+            "RESOLVE_FORMATS",
+            vec![
+                manifest_value(true, vec![]),
+                str_value("zip"),
+                oxdock_core::Value::bool(true),
+            ],
+        )
+        .expect_err("unknown format must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "unknown format exits: {err:#}"
+    );
+    let err = run
+        .call(
+            "RESOLVE_FORMATS",
+            vec![
+                manifest_value(true, vec![("release_artifacts", oxdock_core::Value::list(vec![]))]),
+                str_value(""),
+                oxdock_core::Value::bool(true),
+            ],
+        )
+        .expect_err("explicitly empty formats must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "empty formats exit: {err:#}"
     );
     Ok(())
 }
@@ -479,129 +551,100 @@ fn preset_resolve_empty_without_binaries_resolves_empty() -> Result<()> {
 /// matrix burns any time: raw names one file per binary.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_raw_multi_bin_fails_before_matrix() -> Result<()> {
-    let run = preset_harness(&manifest_with_bins("\"demo\""), "", "true", "raw", "")?;
+fn rust_lib_assert_raw_compatible_fails_multi_bin() -> Result<()> {
+    let run = rust_lib_harness()?;
     run.manager.respond(
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}, {\"name\": \"demo-child\", \"kind\": [\"bin\"]}]}]}",
     );
     let err = run
-        .execute()
+        .call(
+            "ASSERT_RAW_COMPATIBLE",
+            vec![
+                list_value(&["demo"]),
+                list_value(&["raw"]),
+                oxdock_core::Value::bool(true),
+            ],
+        )
         .expect_err("raw multi-bin must fail resolution");
-    let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "raw multi-bin exits the resolver: {rendered}"
-    );
-    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    assert!(
-        reader.read_to_string(&run.out).is_err(),
-        "failed resolution writes no outputs file"
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "raw multi-bin exits: {err:#}"
     );
     Ok(())
 }
 
-/// A whitespace-only artifacts input counts as unset: the manifest
-/// still wins instead of resolving an empty format list.
+/// Legs build one entry per product and canonical triple@os spec,
+/// carrying the runner the build job fans out over.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_whitespace_artifacts_falls_through() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"raw\"]\n";
-    let run = preset_harness(manifest, "", "true", "   ", "")?;
-    run.manager.respond(
-        "cargo metadata",
-        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+fn rust_lib_build_legs_types_legs() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let legs = run.call(
+        "BUILD_LEGS",
+        vec![
+            list_value(&["demo"]),
+            list_value(&["x86_64-unknown-linux-musl@ubuntu-latest"]),
+            oxdock_core::Value::bool(true),
+        ],
+    )?;
+    assert_eq!(
+        legs,
+        serde_json::json!([{"name":"demo-x86_64-unknown-linux-musl","os":"ubuntu-latest","bin":"demo","target":"x86_64-unknown-linux-musl","exe":""}]),
     );
-    run.execute()?;
-    let out = run.outputs()?;
-    assert!(
-        out.contains("artifacts_space=raw\n"),
-        "manifest raw wins over blank input: {out}"
-    );
-    assert!(
-        out.contains("demo-x86_64-unknown-linux-musl"),
-        "raw legs resolve: {out}"
-    );
-    Ok(())
-}
-
-/// An explicitly empty manifest release_artifacts list fails closed
-/// when binaries are on instead of shipping a zero-binary release.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_empty_manifest_artifacts_fails_closed() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = []\n";
-    let run = preset_harness(manifest, "", "true", "", "")?;
-    let err = run.execute().expect_err("empty manifest formats must fail");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "empty formats exit the resolver: {rendered}"
-    );
-    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    assert!(
-        reader.read_to_string(&run.out).is_err(),
-        "failed resolution writes no outputs file"
-    );
+    let legs = run.call(
+        "BUILD_LEGS",
+        vec![
+            list_value(&["demo"]),
+            list_value(&["x86_64-unknown-linux-musl@ubuntu-latest"]),
+            oxdock_core::Value::bool(false),
+        ],
+    )?;
+    assert_eq!(legs, serde_json::json!([]), "binaries off builds no legs");
+    let tarball = run.call(
+        "HAS_TARBALL",
+        vec![list_value(&["tarball"]), oxdock_core::Value::bool(true)],
+    )?;
+    assert_eq!(tarball, serde_json::json!(true));
+    let raw_only = run.call(
+        "HAS_TARBALL",
+        vec![list_value(&["raw"]), oxdock_core::Value::bool(true)],
+    )?;
+    assert_eq!(raw_only, serde_json::json!(false));
     Ok(())
 }
 
 /// The build phase compiles one leg and writes target-qualified
-/// release files into OXDOCK_ARTIFACT_OUT. Toolchain installs and
+/// release files into the per-leg out dir. Toolchain installs and
 /// the cargo build are recorded, never spawned; staging and packing
 /// hit the real fixture tree.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_build_packs_one_leg_into_artifact_out() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
+fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
+    let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
+    let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
     let target = "x86_64-unknown-linux-musl";
     let bin_path = root.join(&format!("target/{target}/release/demo"))?;
     setup.create_dir_all(&bin_path.parent().context("parent")?)?;
     setup.write_file(&bin_path, b"bin-a")?;
     let out = root.join("target/artifacts")?;
-    let manager = RecordingManager::new();
-    manager.respond(
+    run.manager.respond(
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
     );
-    let mut io = ExecIo::new();
-    io.insert_inherit_env(
-        "OXDOCK_MATRIX_JSON",
-        "{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
-    );
-    io.insert_inherit_env("OXDOCK_ARTIFACT_OUT", out.as_path().display().to_string());
-    io.insert_inherit_env("OXDOCK_ARTIFACTS", "tarball");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager.clone(),
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_BUILD",
-        args: Vec::new(),
-    })?;
+    run.execute_call(
+        "DO_BUILD",
+        vec![
+            oxdock_core::Value::string("{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}".to_string()),
+            oxdock_core::Value::string(out.as_path().display().to_string()),
+        ],
+    )?;
     let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
     let packed =
         reader.read_file(&root.join("target/artifacts/demo-x86_64-unknown-linux-musl.tar.gz")?)?;
     assert!(!packed.is_empty(), "the leg tarball is packed");
-    let binding = manager.calls();
+    let binding = run.manager.calls();
     let argv: Vec<String> = binding
         .iter()
         .filter_map(|call| match call {
@@ -609,19 +652,30 @@ fn preset_build_packs_one_leg_into_artifact_out() -> Result<()> {
             Call::Shell(_) => None,
         })
         .collect();
+    let shells: Vec<String> = binding
+        .iter()
+        .filter_map(|call| match call {
+            Call::Shell(script) => Some(script.clone()),
+            Call::Argv(_) => None,
+        })
+        .collect();
     assert!(
         argv.iter().any(|s| s.contains("rustup target add")),
         "the leg installs its target via argv (no shell quoting drift): {argv:?}"
     );
+    // Variable-flag RUN lowers through the shell form (the DSL has
+    // no argv spread), so the test pins the exact joined command:
+    // every element is a validated single token (triple, package,
+    // caller-passed flags), and any drift fails here.
     assert!(
-        argv.iter().any(|s| s.contains("cargo build --release")),
-        "the leg compiles via argv: {argv:?}"
+        shells.iter().any(|s| s == "cargo build --release --target x86_64-unknown-linux-musl -p demo --all-features"),
+        "the leg compiles the exact command: {shells:?}"
     );
     Ok(())
 }
 
 /// The build phase starts on a fresh checkout: target/ is created
-/// by the script, never assumed, and no RUN redirects into it (a
+/// by the pack step, never assumed, and no RUN redirects into it (a
 /// real shell evaluates redirections before spawning, so
 /// `>target/build.log` would abort every macOS and Windows leg
 /// before cargo runs). A Darwin leg with no binaries on disk runs
@@ -629,64 +683,42 @@ fn preset_build_packs_one_leg_into_artifact_out() -> Result<()> {
 /// missing binary.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_build_runs_on_fresh_checkout() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let build_at: usize = text.find("FUNC DO_BUILD(): VOID").context("build phase")?;
-    let after = &text[build_at..];
+fn oxdock_build_runs_on_fresh_checkout() -> Result<()> {
+    let lib = load_script("helpers/rust-release.oxfile")?;
+    let pack_at: usize = lib
+        .find("FUNC PACK_ARTIFACTS(")
+        .context("pack phase")?;
+    let after = &lib[pack_at..];
     let mkdir_at: usize = after.find("MKDIR target").context("MKDIR target")?;
     let run_at: usize = after.find("RUN ").context("first RUN")?;
     assert!(
         mkdir_at < run_at,
-        "MKDIR target precedes every RUN in the build phase"
+        "MKDIR target precedes every RUN in the pack phase"
     );
     assert!(
         !after.contains(">target/"),
         "no build RUN redirects into target/: fresh checkouts have no such directory"
     );
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let manager = RecordingManager::new();
-    manager.respond(
+    let text = load_script("oxdock-release.oxfile")?;
+    assert!(
+        text.contains("RUST::PACK_ARTIFACTS"),
+        "oxdock DO_BUILD delegates staging to the shared pack step"
+    );
+    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let root = run.root.clone();
+    run.manager.respond(
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
     );
-    let mut io = ExecIo::new();
-    io.insert_inherit_env(
-        "OXDOCK_MATRIX_JSON",
-        "{\"name\":\"demo-aarch64-apple-darwin\",\"os\":\"macos-latest\",\"bin\":\"demo\",\"target\":\"aarch64-apple-darwin\",\"exe\":\"\"}",
-    );
-    io.insert_inherit_env(
-        "OXDOCK_ARTIFACT_OUT",
-        root.join("target/artifacts")?
-            .as_path()
-            .display()
-            .to_string(),
-    );
-    io.insert_inherit_env("OXDOCK_ARTIFACTS", "tarball");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err = oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager,
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_BUILD",
-        args: Vec::new(),
-    })
+    let out = root.join("target/artifacts")?.as_path().display().to_string();
+    let err = run
+        .execute_call(
+            "DO_BUILD",
+            vec![
+                oxdock_core::Value::string("{\"name\":\"demo-aarch64-apple-darwin\",\"os\":\"macos-latest\",\"bin\":\"demo\",\"target\":\"aarch64-apple-darwin\",\"exe\":\"\"}".to_string()),
+                oxdock_core::Value::string(out),
+            ],
+        )
         .map(|_| ())
         .expect_err("missing binary must fail the stage");
     let rendered = format!("{err:#}");
@@ -698,59 +730,52 @@ fn preset_build_runs_on_fresh_checkout() -> Result<()> {
 }
 
 /// Raw artifacts name the binary, not the package: a product whose
-/// package and binary names differ ships the binary name.
+/// package and binary names differ ships the binary name. Exercises
+/// the shared pack step directly with the raw format.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_build_raw_names_binary_not_package() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
+fn oxdock_build_raw_names_binary_not_package() -> Result<()> {
+    let run = rust_lib_harness()?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo-pkg\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
+    setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
+    copy_helpers(&setup, &root)?;
     let target = "x86_64-unknown-linux-musl";
     let bin_path = root.join(&format!("target/{target}/release/demo-bin"))?;
     setup.create_dir_all(&bin_path.parent().context("parent")?)?;
     setup.write_file(&bin_path, b"bin-a")?;
-    let manager = RecordingManager::new();
-    manager.respond(
-        "cargo metadata",
-        "{\"packages\": [{\"name\": \"demo-pkg\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo-bin\", \"kind\": [\"bin\"]}]}]}",
-    );
+    let out = root.join("target/artifacts")?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env(
-        "OXDOCK_MATRIX_JSON",
-        "{\"name\":\"demo-pkg-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo-pkg\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
-    );
-    io.insert_inherit_env(
-        "OXDOCK_ARTIFACT_OUT",
-        root.join("target/artifacts")?
-            .as_path()
-            .display()
-            .to_string(),
-    );
-    io.insert_inherit_env("OXDOCK_ARTIFACTS", "raw");
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
         fs,
-        process: manager,
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_BUILD",
-        args: Vec::new(),
+        process: run.manager.clone(),
+        pre: oxdock_core::PreRun {
+            io,
+            modules: Vec::new(),
+            entry_file: Some(run.entry.clone()),
+        },
+        parsed: &run.parsed,
+        func: "PACK_ARTIFACTS",
+        args: vec![
+            oxdock_core::Value::string("demo-pkg".to_string()),
+            oxdock_core::Value::string(target.to_string()),
+            oxdock_core::Value::string(String::new()),
+            oxdock_core::Value::string(out.as_path().display().to_string()),
+            oxdock_core::Value::string("[\"raw\"]".to_string()),
+            oxdock_core::Value::list(vec![oxdock_core::Value::string(
+                "demo-bin".to_string(),
+            )]),
+        ],
     })?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&oxdock_core::call_result_json(&value)?)?,
+        serde_json::json!(""),
+        "pack returns void"
+    );
     let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
     let raw =
         reader.read_file(&root.join("target/artifacts/demo-bin-x86_64-unknown-linux-musl")?)?;
@@ -762,43 +787,22 @@ fn preset_build_raw_names_binary_not_package() -> Result<()> {
 /// no tag, no push, no release creation (the pipeline owns those).
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_publish_dry_run_probes_only() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
+fn oxdock_publish_dry_run_probes_only() -> Result<()> {
+    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    run.execute_call(
+        "DO_PUBLISH",
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::bool(true),
+        ],
     )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_DRY_RUN", "true");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let manager = RecordingManager::new();
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager.clone(),
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_PUBLISH",
-        args: Vec::new(),
-    })?;
     #[cfg(unix)]
     let probe = "if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi";
     #[cfg(windows)]
-    let probe = "where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I \"%PROCESSOR_ARCHITECTURE%\"==\"ARM64\" (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%OXDOCK_RUSTUP_WIN_ARM64%\" -o \"%TEMP%\\rustup-init.exe\") else (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%OXDOCK_RUSTUP_WIN_X64%\" -o \"%TEMP%\\rustup-init.exe\")) && \"%TEMP%\\rustup-init.exe\" -y --profile minimal --default-toolchain stable)";
+    let probe = "where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I \"%PROCESSOR_ARCHITECTURE%\"==\"ARM64\" (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%RUSTUP_WIN_ARM64%\" -o \"%TEMP%\\rustup-init.exe\") else (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%RUSTUP_WIN_X64%\" -o \"%TEMP%\\rustup-init.exe\")) && \"%TEMP%\\rustup-init.exe\" -y --profile minimal --default-toolchain stable)";
     assert_eq!(
-        manager.calls(),
+        run.manager.calls(),
         vec![
             Call::Shell(probe.to_string()),
             Call::Argv(vec![
@@ -819,46 +823,25 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
 /// pipeline-owned, so publish stops at convergence.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_publish_retries_failed_round_then_converges() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_DRY_RUN", "false");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let manager = RecordingManager::new();
-    manager.respond(
+fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
+    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    run.manager.respond(
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}, {\"name\": \"demo-b\", \"version\": \"9.9.9-t\"}]}",
     );
-    manager.respond("cargo info \"demo-a@9.9.9-t\"", "");
-    manager.respond("cargo info \"demo-b@9.9.9-t\"", "OXDOCK_PUBLISH_MISSING");
-    manager.respond_once("cargo publish --workspace", "OXDOCK_PUBLISH_ROUND_FAILED");
-    manager.respond("cargo publish --workspace", "");
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager.clone(),
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_PUBLISH",
-        args: Vec::new(),
-    })?;
-    let binding = manager.calls();
+    run.manager.respond("cargo info \"demo-a@9.9.9-t\"", "");
+    run.manager.respond("cargo info \"demo-b@9.9.9-t\"", "OXDOCK_PUBLISH_MISSING");
+    run.manager.respond_once("cargo publish --workspace", "OXDOCK_PUBLISH_ROUND_FAILED");
+    run.manager.respond("cargo publish --workspace", "");
+    run.execute_call(
+        "DO_PUBLISH",
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::bool(false),
+        ],
+    )?;
+    let binding = run.manager.calls();
     let shells: Vec<&str> = binding
         .iter()
         .filter_map(|call| match call {
@@ -878,48 +861,45 @@ fn preset_publish_retries_failed_round_then_converges() -> Result<()> {
     Ok(())
 }
 
-/// Strict dry-run polarity: anything but "true" or "false" fails
-/// instead of guessing a publish polarity.
+/// Arity and type gate the publish: a missing dry_run or a
+/// non-bool dry_run fails before any registry probe runs. Polarity
+/// itself rides the engine's BOOL param, so the pipeline passes
+/// real booleans and never hand-rolls "true"/"false" strings.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_publish_rejects_bare_dry_run() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_DRY_RUN", "");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let manager = RecordingManager::new();
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err = oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager,
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_PUBLISH",
-        args: Vec::new(),
-    })
-        .map(|_| ())
-        .expect_err("bare dry-run must fail the publish");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "bare dry-run exits the publish: {rendered}"
-    );
+fn oxdock_publish_rejects_missing_dry_run() -> Result<()> {
+    for args in [
+        Vec::new(),
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+        ],
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::list(vec![oxdock_core::Value::string("true".to_string())]),
+        ],
+    ] {
+        let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+        let arg_count = args.len();
+        let err = run
+            .execute_call("DO_PUBLISH", args)
+            .map(|_| ())
+            .expect_err("bad publish args must fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("EXIT requested with code 1")
+                || rendered.contains("arity")
+                || rendered.contains("expects ")
+                || rendered.contains("expected ")
+                || rendered.contains("mismatch"),
+            "publish with {arg_count} args exits closed: {rendered}"
+        );
+        assert!(
+            run.manager.calls().is_empty(),
+            "failed publish arg binding must not probe the registry"
+        );
+    }
     Ok(())
 }
 
@@ -928,42 +908,19 @@ fn preset_publish_rejects_bare_dry_run() -> Result<()> {
 /// `dsl.call.unknown_export`, never by silently running nothing.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_unknown_phase_fails_closed() -> Result<()> {
-    let text = load_script("release-preset-rust.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-    .map_err(|err| anyhow::anyhow!("release-preset-rust.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(
-        &root.join("Cargo.toml")?,
-        manifest_with_bins("\"demo\"").as_bytes(),
-    )?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let manager = RecordingManager::new();
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err = oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: manager,
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_NOPE",
-        args: Vec::new(),
-    })
-    .map(|_| ())
-    .expect_err("unknown entry must fail");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("dsl.call.unknown_export"),
-        "unknown entry exits through the core gate: {rendered}"
+fn oxdock_unknown_phase_fails_closed() -> Result<()> {
+    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let err = run
+        .execute_call("DO_NOPE", Vec::new())
+        .map(|_| ())
+        .expect_err("unknown entry must fail");
+    let key = err
+        .downcast_ref::<oxdock_core::Diagnostic>()
+        .map(oxdock_core::Diagnostic::key);
+    assert_eq!(
+        key,
+        Some("dsl.call.unknown_export"),
+        "unknown entry exits through the core gate: {err:#}"
     );
     Ok(())
 }
@@ -998,26 +955,15 @@ struct ContractRun {
 }
 
 struct ContractInput<'a> {
-    version: &'a str,
-    matrix_json: &'a str,
-    resolve_branch: &'a str,
+    plan: &'a str,
     inputs_branch: &'a str,
-    is_preset: &'a str,
-    has_tarball: &'a str,
 }
 
 impl<'a> Default for ContractInput<'a> {
     fn default() -> Self {
         Self {
-            version: "9.9.9-t",
-            matrix_json: CONTRACT_MATRIX,
-            resolve_branch: "",
+            plan: CONTRACT_PLAN,
             inputs_branch: "",
-            // Custom-script shape: no preset-internal has_tarball key,
-            // so empty stays legal (the contract only validates it
-            // for the preset).
-            is_preset: "false",
-            has_tarball: "",
         }
     }
 }
@@ -1033,17 +979,12 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
+    copy_helpers(&setup, &root)?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env("RESOLVE_VERSION", input.version);
-    io.insert_inherit_env("RESOLVE_MATRIX_JSON", input.matrix_json);
-    io.insert_inherit_env("RESOLVE_STAGING_BRANCH", input.resolve_branch);
+    io.insert_inherit_env("RESOLVE_JSON", input.plan);
     io.insert_inherit_env("INPUTS_STAGING_BRANCH", input.inputs_branch);
-    io.insert_inherit_env("IS_PRESET", input.is_preset);
-    io.insert_inherit_env("HAS_TARBALL", input.has_tarball);
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     Ok(ContractRun {
         _temp: temp,
@@ -1071,8 +1012,8 @@ impl ContractRun {
     }
 }
 
-const CONTRACT_MATRIX: &str =
-    "[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]";
+const CONTRACT_PLAN: &str =
+    "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]}";
 
 /// A well-formed resolve passes through with has_artifacts true and
 /// the input staging branch winning over the resolve output.
@@ -1080,34 +1021,29 @@ const CONTRACT_MATRIX: &str =
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_accepts_well_formed_resolve() -> Result<()> {
     let run = contract_harness(ContractInput {
-        resolve_branch: "manifest-branch",
+        plan: CONTRACT_PLAN,
         inputs_branch: "hotfix",
-        is_preset: "true",
-        has_tarball: "true",
-        ..Default::default()
     })?;
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        format!(
-            "version=9.9.9-t\nmatrix_json={CONTRACT_MATRIX}\nstaging_branch=hotfix\nhas_artifacts=true\nallow_preset_installers=true\n",
-        ),
+        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\n",
     );
     Ok(())
 }
 
-/// An empty matrix resolves notes-only: no assets required, flag false.
+/// An empty plan resolves notes-only: no legs, no installers.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
     let run = contract_harness(ContractInput {
-        matrix_json: "[]",
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[]}",
         ..Default::default()
     })?;
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\nallow_preset_installers=false\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\n",
     );
     Ok(())
 }
@@ -1118,8 +1054,11 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_rejects_bad_versions() -> Result<()> {
     for bad in ["v9.9.9-t", "", "  ", "9.9", "nine"] {
+        let plan = format!(
+            "{{\"version\":\"{bad}\",\"staging_branch\":\"pre-release\",\"legs\":[]}}"
+        );
         let run = contract_harness(ContractInput {
-            version: bad,
+            plan: &plan,
             ..Default::default()
         })?;
         let err = run.execute().expect_err("bad version must fail");
@@ -1132,62 +1071,32 @@ fn contract_rejects_bad_versions() -> Result<()> {
     Ok(())
 }
 
-/// Malformed matrices fail: non-list JSON, legs without runners,
-/// non-slug names, and duplicate names.
+/// Malformed plans fail: unparseable JSON, missing keys, non-list
+/// legs, legs without runners, non-slug names, and duplicate names.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_rejects_malformed_matrix() -> Result<()> {
     for bad in [
-        "{}",
         "",
-        "[{\"name\":\"a\"}]",
-        "[{\"name\":\"a b\",\"os\":\"ubuntu-latest\"}]",
-        "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"},{\"name\":\"a\",\"os\":\"macos-latest\"}]",
+        "{}",
+        "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\"}",
+        "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":{}}",
+        "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[{\"name\":\"a\"}]}",
+        "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[{\"name\":\"a b\",\"os\":\"ubuntu-latest\"}]}",
+        "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[{\"name\":\"a\",\"os\":\"ubuntu-latest\"},{\"name\":\"a\",\"os\":\"macos-latest\"}]}",
     ] {
         let run = contract_harness(ContractInput {
-            matrix_json: bad,
+            plan: bad,
             ..Default::default()
         })?;
-        let err = run.execute().expect_err("bad matrix must fail");
+        let err = run.execute().expect_err("bad plan must fail");
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("EXIT requested with code 1")
                 || rendered.contains("expected ")
                 || rendered.contains("parse error")
                 || rendered.contains("failed"),
-            "bad matrix {bad:?} fails closed with no outputs: {rendered}"
-        );
-        let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-        assert!(
-            reader.read_to_string(&run.out).is_err(),
-            "failed contract writes no outputs file"
-        );
-    }
-    Ok(())
-}
-
-/// Asset lists must match the matrix: legs need assets, notes-only
-/// needs none, and names stay bare filenames.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn contract_rejects_asset_mismatches() -> Result<()> {
-    for (matrix, assets) in [
-        (CONTRACT_MATRIX, ""),
-        ("[]", "a.tar.gz"),
-        (CONTRACT_MATRIX, "sub/dir.tar.gz"),
-        (CONTRACT_MATRIX, "../evil.tar.gz"),
-        (CONTRACT_MATRIX, "a*.tar.gz"),
-        (CONTRACT_MATRIX, "back\\slash.tar.gz"),
-    ] {
-        let run = contract_harness(ContractInput {
-            matrix_json: matrix,
-            ..Default::default()
-        })?;
-        let err = run.execute().expect_err("asset mismatch must fail");
-        let rendered = format!("{err:#}");
-        assert!(
-            rendered.contains("EXIT requested with code 1"),
-            "asset mismatch {assets:?} exits the contract: {rendered}"
+            "bad plan {bad:?} fails closed with no outputs: {rendered}"
         );
         let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
         assert!(
@@ -1402,23 +1311,20 @@ fn notes_gate_rejects_impossible_dates() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_flattens_multiline_matrix_json() -> Result<()> {
-    let pretty =
-        "[\n  {\"name\": \"demo-x86_64-unknown-linux-musl\", \"os\": \"ubuntu-latest\"}\n]";
+    let pretty = "{\"version\": \"9.9.9-t\", \"staging_branch\": \"pre-release\", \"legs\": [\n  {\"name\": \"demo-x86_64-unknown-linux-musl\", \"os\": \"ubuntu-latest\"}\n]}";
     let run = contract_harness(ContractInput {
-        matrix_json: pretty,
-        is_preset: "true",
-        has_tarball: "true",
+        plan: pretty,
         ..Default::default()
     })?;
     run.execute()?;
     let out = run.outputs()?;
     assert!(
-        out.lines().count() == 5,
+        out.lines().count() == 4,
         "contract outputs stay single-line: {out:?}"
     );
     assert!(
         out.contains("matrix_json=[")
-            && out.contains("\"name\": \"demo-x86_64-unknown-linux-musl\""),
+            && out.contains("\"name\":\"demo-x86_64-unknown-linux-musl\""),
         "flattened matrix round-trips the leg: {out:?}"
     );
     Ok(())
@@ -1431,9 +1337,9 @@ fn contract_flattens_multiline_matrix_json() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_rejects_newline_inside_leg_string() -> Result<()> {
-    let injected = "[{\"name\": \"demo-leg\", \"os\": \"ubuntu-latest\", \"note\": \"x\nhas_artifacts=false\"}]";
+    let injected = "{\"version\": \"9.9.9-t\", \"staging_branch\": \"pre-release\", \"legs\": [{\"name\": \"demo-leg\", \"os\": \"ubuntu-latest\", \"note\": \"x\nhas_artifacts=false\"}]}";
     let run = contract_harness(ContractInput {
-        matrix_json: injected,
+        plan: injected,
         ..Default::default()
     })?;
     let err = run.execute().expect_err("raw control character must fail");
@@ -1450,7 +1356,7 @@ fn contract_rejects_newline_inside_leg_string() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_rejects_leg_without_name() -> Result<()> {
     let run = contract_harness(ContractInput {
-        matrix_json: "[{\"os\": \"ubuntu-latest\"}]",
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[{\"os\": \"ubuntu-latest\"}]}",
         ..Default::default()
     })?;
     let err = run.execute().expect_err("nameless leg must fail");
@@ -1462,136 +1368,259 @@ fn contract_rejects_leg_without_name() -> Result<()> {
     Ok(())
 }
 
-/// Reserved, duplicate, and flag-like filenames fail: SHA256SUMS
-/// belongs to the pipeline manifest, duplicates crash `gh release
-/// create` post-publish, and leading hyphens parse as sha256sum
-/// flags under xargs.
+/// Sweep harness: matrix JSON plus staged per-leg files, returning
+/// the swept list path and the run result plumbing. Stderr is
+/// captured: FAIL diagnostics print there, so assertions can pin
+/// which leg or file failed instead of just the exit code.
+struct SweepRun {
+    _temp: oxdock_fs::GuardedTempDir,
+    root: GuardedPath,
+    list: GuardedPath,
+    steps: Vec<oxdock_parser::Step>,
+    io: ExecIo,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+fn sweep_harness(
+    matrix_json: &str,
+    legs: &[(&str, &[(&str, &[u8])])],
+) -> Result<SweepRun> {
+    let text = load_script("gha-release-sweep.oxfile")?;
+    let steps = oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("gha-release-sweep.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    for (leg, files) in legs {
+        for (name, bytes) in *files {
+            let path = root.join(&format!("by-leg/leg-{leg}/{name}"))?;
+            setup.create_dir_all(&path.parent().context("parent")?)?;
+            setup.write_file(&path, bytes)?;
+        }
+    }
+    let list = root.join("swept-assets.txt")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("RESOLVE_MATRIX_JSON", matrix_json);
+    io.insert_inherit_env(
+        "BY_LEG_DIR",
+        root.join("by-leg")?.as_path().display().to_string(),
+    );
+    io.insert_inherit_env(
+        "ARTIFACT_DIR",
+        root.join("artifacts")?.as_path().display().to_string(),
+    );
+    io.insert_inherit_env("SWEEP_LIST", list.as_path().display().to_string());
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stderr(Some(stderr.clone()));
+    Ok(SweepRun {
+        _temp: temp,
+        root,
+        list,
+        steps,
+        io,
+        stderr,
+    })
+}
+
+impl SweepRun {
+    fn execute(&self) -> Result<()> {
+        // Production path (lazy snapshot resolver), not the eager
+        // guarded fs: the sweep takes absolute host dirs
+        // ($RUNNER_TEMP style) and GLOB/PATH_TYPE resolve them the
+        // way the release job does.
+        oxdock_core::run_steps_with_lazy_snapshot_and_modules_and_entry(
+            &self.root,
+            &self.steps,
+            self.io.clone(),
+            Vec::new(),
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn swept(&self) -> Result<Vec<String>> {
+        let reader = PathResolver::new_guarded(self.root.clone(), self.root.clone())?;
+        Ok(reader
+            .read_to_string(&self.list)?
+            .lines()
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+}
+
+const SWEEP_MATRIX: &str =
+    "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"},{\"name\":\"b\",\"os\":\"macos-latest\"}]";
+
+/// The sweep flattens every leg's files into the artifact dir and
+/// lists each basename once, in matrix order.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn contract_rejects_reserved_duplicate_and_flag_assets() -> Result<()> {
-    for assets in [
-        "a.tar.gz a.tar.gz",
+fn sweep_attaches_every_leg_file_once() -> Result<()> {
+    let run = sweep_harness(
+        SWEEP_MATRIX,
+        &[("a", &[("a.tar.gz", b"a".as_slice())]), ("b", &[("b.tar.gz", b"b".as_slice())])],
+    )?;
+    run.execute()?;
+    assert_eq!(run.swept()?, vec!["a.tar.gz", "b.tar.gz"]);
+    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    assert_eq!(
+        reader.read_file(&run.root.join("artifacts/a.tar.gz")?)?,
+        b"a"
+    );
+    assert_eq!(
+        reader.read_file(&run.root.join("artifacts/b.tar.gz")?)?,
+        b"b"
+    );
+    Ok(())
+}
+
+/// A leg named in the matrix but missing on disk fails: no partial
+/// release ships.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn sweep_fails_missing_leg() -> Result<()> {
+    let run = sweep_harness(
+        SWEEP_MATRIX,
+        &[("a", &[("a.tar.gz", b"a".as_slice())])],
+    )?;
+    let err = format!("{:#}", run.execute().expect_err("missing leg must fail"));
+    assert!(
+        run.stderr().contains("leg is missing"),
+        "missing leg names the leg: {err}"
+    );
+    Ok(())
+}
+
+/// A leg that staged nothing fails instead of attaching an empty set.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn sweep_fails_empty_leg() -> Result<()> {
+    let setup_temp = GuardedPath::tempdir().context("tempdir")?;
+    let setup_root = setup_temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(setup_root.clone(), setup_root.clone())?;
+    setup.create_dir_all(&setup_root.join("by-leg/leg-a")?)?;
+    setup.create_dir_all(&setup_root.join("by-leg/leg-b")?)?;
+    setup.write_file(&setup_root.join("by-leg/leg-b/b.tar.gz")?, b"b")?;
+    let text = load_script("gha-release-sweep.oxfile")?;
+    let steps = oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("gha-release-sweep.oxfile failed to parse: {err}"))?;
+    let list = setup_root.join("swept-assets.txt")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("RESOLVE_MATRIX_JSON", SWEEP_MATRIX);
+    io.insert_inherit_env(
+        "BY_LEG_DIR",
+        setup_root.join("by-leg")?.as_path().display().to_string(),
+    );
+    io.insert_inherit_env(
+        "ARTIFACT_DIR",
+        setup_root.join("artifacts")?.as_path().display().to_string(),
+    );
+    io.insert_inherit_env("SWEEP_LIST", list.as_path().display().to_string());
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stderr(Some(err_buf.clone()));
+    let err = oxdock_core::run_steps_with_lazy_snapshot_and_modules_and_entry(
+        &setup_root,
+        &steps,
+        io,
+        Vec::new(),
+        None,
+    )
+    .map(|_| ())
+    .expect_err("empty leg must fail");
+    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+    assert!(
+        stderr.contains("staged no files"),
+        "empty leg names the leg: {err:#}\n{stderr}"
+    );
+    Ok(())
+}
+
+/// Two legs sharing a filename fail: the attach set must stay
+/// collision-free across legs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn sweep_fails_collision_across_legs() -> Result<()> {
+    let run = sweep_harness(
+        SWEEP_MATRIX,
+        &[
+            ("a", &[("same.tar.gz", b"a".as_slice())]),
+            ("b", &[("same.tar.gz", b"b".as_slice())]),
+        ],
+    )?;
+    let err = format!("{:#}", run.execute().expect_err("collision must fail"));
+    assert!(
+        run.stderr().contains("filename collision"),
+        "collision names the file: {err}"
+    );
+    Ok(())
+}
+
+/// Reserved and unattachable names fail in the sweep: SHA256SUMS
+/// belongs to the pipeline manifest, and leading hyphens, dots,
+/// tildes, and slashes never reach `gh release create`. Installer
+/// stubs pass like any other staged file: the owning release
+/// script stages them on a build leg and the sweep attaches them
+/// with zero pipeline special cases.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn sweep_rejects_reserved_and_flag_names() -> Result<()> {
+    for name in [
         "SHA256SUMS",
-        "a.tar.gz SHA256SUMS",
         "-evil",
-        ".",
         ".hidden",
+        "~leading",
     ] {
-        let run = contract_harness(ContractInput {
-            ..Default::default()
-        })?;
-        let err = run.execute().expect_err("bad asset must fail");
-        let rendered = format!("{err:#}");
+        let run = sweep_harness(
+            "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"}]",
+            &[("a", &[(name, b"x".as_slice())])],
+        )?;
+        let err = run.execute().expect_err("bad name must fail");
         assert!(
-            rendered.contains("EXIT requested with code 1"),
-            "asset {assets:?} exits the contract: {rendered}"
-        );
-        let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-        assert!(
-            reader.read_to_string(&run.out).is_err(),
-            "failed contract writes no outputs file"
+            format!("{err:#}").contains("EXIT requested with code 1"),
+            "name {name:?} exits the sweep: {err:#}"
         );
     }
-    Ok(())
-}
-
-/// Installer stubs fail when the pipeline stages them itself:
-/// listing install.sh would attach it twice. Custom scripts own
-/// every name, so install.sh passes there.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn contract_gates_installer_stubs_on_preset_ownership() -> Result<()> {
-    let run = contract_harness(ContractInput {
-        is_preset: "true",
-        has_tarball: "true",
-        ..Default::default()
-    })?;
-    let err = run.execute().expect_err("preset-owned stub must fail");
-    assert!(
-        format!("{err:#}").contains("EXIT requested with code 1"),
-        "install.sh with preset installers exits the contract"
-    );
-    let run = contract_harness(ContractInput {
-        ..Default::default()
-    })?;
+    // Installer stubs are ordinary staged files.
+    let run = sweep_harness(
+        "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"}]",
+        &[("a", &[("install.sh", b"x".as_slice())])],
+    )?;
     run.execute()?;
-    assert!(
-        run.outputs()?.contains("expected_assets=install.sh\n"),
-        "custom scripts own every asset name"
-    );
-    Ok(())
-}
-
-/// The preset must always emit has_tarball: preset + empty fails
-/// closed, while custom scripts + empty succeed (they never owe
-/// the preset-internal key).
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn contract_gates_has_tarball_on_preset_only() -> Result<()> {
-    let run = contract_harness(ContractInput {
-        is_preset: "true",
-        ..Default::default()
-    })?;
-    let err = run
-        .execute()
-        .expect_err("preset without has_tarball must fail");
-    assert!(
-        format!("{err:#}").contains("EXIT requested with code 1"),
-        "preset + empty HAS_TARBALL exits the contract: {err:#}"
-    );
-    let run = contract_harness(ContractInput {
-        ..Default::default()
-    })?;
-    run.execute()?;
-    assert!(
-        run.outputs()?.contains("allow_preset_installers=false\n"),
-        "custom + empty HAS_TARBALL succeeds without installers"
-    );
+    assert_eq!(run.swept()?, vec!["install.sh"]);
     Ok(())
 }
 
 /// Debian pre-release `.deb` names pass: `~` stays legal past the
-/// first character, while leading `~` still fails the anchor.
+/// first character.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn contract_accepts_tilde_in_asset_names() -> Result<()> {
-    let run = contract_harness(ContractInput {
-        ..Default::default()
-    })?;
+fn sweep_accepts_tilde_inside_asset_names() -> Result<()> {
+    let run = sweep_harness(
+        "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"}]",
+        &[("a", &[("tool_1.2.0~rc1_amd64.deb", b"x".as_slice())])],
+    )?;
     run.execute()?;
-    assert!(
-        run.outputs()?
-            .contains("expected_assets=tool_1.2.0~rc1_amd64.deb\n"),
-        "tilde .deb name passes the contract"
-    );
-    let run = contract_harness(ContractInput {
-        ..Default::default()
-    })?;
-    let err = run.execute().expect_err("leading tilde must fail");
-    assert!(
-        format!("{err:#}").contains("EXIT requested with code 1"),
-        "leading tilde exits the contract: {err:#}"
-    );
+    assert_eq!(run.swept()?, vec!["tool_1.2.0~rc1_amd64.deb"]);
     Ok(())
 }
 
 /// Single-crate manifests resolve through [package.metadata.oxdock]:
-/// repos without a [workspace] table need no workflow inputs.
+/// the metadata lookup checks the package table when no workspace
+/// table exists.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_reads_single_crate_package_metadata() -> Result<()> {
-    let manifest = "[package]\nname = \"solo\"\nversion = \"1.2.3\"\n\n[package.metadata.oxdock]\nrelease_bins = [\"solo\"]\n";
-    let run = preset_harness(manifest, "", "true", "", "x86_64-unknown-linux-musl")?;
-    run.execute()?;
-    let out = run.outputs()?;
-    assert!(
-        out.starts_with("version=1.2.3\n"),
-        "single-crate version resolves: {out}"
-    );
-    assert!(
-        out.contains("matrix_json=[{\"name\":\"solo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"solo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}]"),
-        "single-crate bins resolve: {out}"
-    );
+fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let manifest = manifest_value(true, vec![("release_bins", list_value(&["solo"]))]);
+    let bins = run.call(
+        "RESOLVE_BINS",
+        vec![manifest, str_value(""), oxdock_core::Value::bool(true)],
+    )?;
+    assert_eq!(bins, serde_json::json!(["solo"]));
     Ok(())
 }
 
@@ -1599,18 +1628,14 @@ fn preset_resolve_reads_single_crate_package_metadata() -> Result<()> {
 /// product, not two identical matrix legs.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn preset_resolve_deduplicates_bins() -> Result<()> {
-    let run = preset_harness(&manifest_with_bins("\"demo\""), "demo demo", "true", "", "")?;
-    run.execute()?;
-    let out = run.outputs()?;
-    assert!(
-        out.contains("\nbins_space=demo\n"),
-        "duplicate bins collapse: {out}"
-    );
-    assert!(
-        out.contains("demo-x86_64-unknown-linux-musl"),
-        "duplicate bins emit one leg set: {out}"
-    );
+fn oxdock_resolve_deduplicates_bins() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let manifest = manifest_value(true, vec![("release_bins", list_value(&["demo"]))]);
+    let bins = run.call(
+        "RESOLVE_BINS",
+        vec![manifest, str_value("demo demo"), oxdock_core::Value::bool(true)],
+    )?;
+    assert_eq!(bins, serde_json::json!(["demo"]), "duplicate bins collapse");
     Ok(())
 }
 
@@ -1738,12 +1763,13 @@ fn notes_gate_rejects_decoy_heading() -> Result<()> {
 }
 
 /// Shared resolve run for the template end-to-end tests: resolve
-/// with no manifest and no helpers, returning the fixture root and
-/// the raw GITHUB_OUTPUT lines.
+/// with no manifest, returning the fixture root and the plan JSON.
 struct CustomResolve {
     _temp: oxdock_fs::GuardedTempDir,
     root: GuardedPath,
-    outputs: String,
+    entry: GuardedPath,
+    parsed: oxdock_parser::ParsedScript,
+    plan: serde_json::Value,
 }
 
 fn custom_template_resolve() -> Result<CustomResolve> {
@@ -1752,37 +1778,42 @@ fn custom_template_resolve() -> Result<CustomResolve> {
         &text,
         oxdock_core::std_module_table(),
     )
-        .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
-    let out = root.join("github_output")?;
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(
+        &root.join("helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
+    let entry = root.join("release-custom-template.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
         fs,
         process: RecordingManager::new(),
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
+        pre: oxdock_core::PreRun {
+            io,
+            modules: Vec::new(),
+            entry_file: Some(entry.clone()),
+        },
         parsed: &parsed,
         func: "DO_RESOLVE",
         args: Vec::new(),
     })?;
-    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
-    let outputs = reader.read_to_string(&out)?;
+    let plan: serde_json::Value =
+        serde_json::from_str(&oxdock_core::call_result_json(&value)?)?;
     Ok(CustomResolve {
         _temp: temp,
         root,
-        outputs,
+        entry,
+        parsed,
+        plan,
     })
-}
-
-fn output_line<'a>(outputs: &'a str, key: &str) -> Result<&'a str> {
-    outputs
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{key}=")))
-        .with_context(|| format!("resolve must emit {key}"))
 }
 
 /// The template's resolve output passes the pipeline's own contract
@@ -1795,9 +1826,6 @@ fn output_line<'a>(outputs: &'a str, key: &str) -> Result<&'a str> {
 )]
 fn custom_template_resolve_passes_contract() -> Result<()> {
     let run = custom_template_resolve()?;
-    let version = output_line(&run.outputs, "version")?;
-    let matrix = output_line(&run.outputs, "matrix_json")?;
-    let branch = output_line(&run.outputs, "staging_branch")?;
     let text = load_script("gha-release-contract.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
@@ -1809,12 +1837,8 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
     )?;
     let out = run.root.join("contract_output")?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env("RESOLVE_VERSION", version);
-    io.insert_inherit_env("RESOLVE_MATRIX_JSON", matrix);
-    io.insert_inherit_env("RESOLVE_STAGING_BRANCH", branch);
+    io.insert_inherit_env("RESOLVE_JSON", run.plan.to_string());
     io.insert_inherit_env("INPUTS_STAGING_BRANCH", "");
-    io.insert_inherit_env("IS_PRESET", "false");
-    io.insert_inherit_env("HAS_TARBALL", "");
     io.insert_inherit_env("GITHUB_WORKSPACE", run.root.as_path().display().to_string());
     io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
@@ -1838,8 +1862,8 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
 }
 
 /// Every leg in the template's matrix builds exactly the filename
-/// resolve declared: build output set must equal expected_assets,
-/// so neither the asset check nor the unattached-file check can fail.
+/// resolve declared: build output set must equal the swept set, so
+/// neither the sweep nor the unattached-file check can fail.
 #[test]
 #[cfg_attr(
     miri,
@@ -1847,20 +1871,14 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
 )]
 fn custom_template_build_matches_declared_assets() -> Result<()> {
     let run = custom_template_resolve()?;
-    let matrix = output_line(&run.outputs, "matrix_json")?;
-    let legs: Vec<serde_json::Value> =
-        serde_json::from_str(matrix).context("matrix_json must parse")?;
+    let legs = run.plan["legs"]
+        .as_array()
+        .context("plan must carry legs")?;
     assert_eq!(legs.len(), 3, "template must resolve three legs");
-    let text = load_script("release-custom-template.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.create_dir_all(&run.root.join("dist")?)?;
     let mut names: Vec<String> = Vec::new();
-    for leg in &legs {
+    for leg in legs {
         let name = leg
             .get("name")
             .and_then(|v| v.as_str())
@@ -1869,14 +1887,9 @@ fn custom_template_build_matches_declared_assets() -> Result<()> {
         setup.write_file(&run.root.join(&format!("dist/{name}.tar.gz"))?, b"fake")?;
     }
     let mut staged: Vec<String> = Vec::new();
-    for leg in &legs {
+    for leg in legs {
         let outdir = run.root.join("out")?;
         let mut io = ExecIo::new();
-        io.insert_inherit_env("OXDOCK_MATRIX_JSON", leg.to_string());
-        io.insert_inherit_env(
-            "OXDOCK_ARTIFACT_OUT",
-            outdir.as_path().display().to_string(),
-        );
         io.insert_inherit_env("GITHUB_WORKSPACE", run.root.as_path().display().to_string());
         let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
             run.root.clone(),
@@ -1888,11 +1901,14 @@ fn custom_template_build_matches_declared_assets() -> Result<()> {
             pre: oxdock_core::PreRun {
                 io,
                 modules: Vec::new(),
-                entry_file: None,
+                entry_file: Some(run.entry.clone()),
             },
-            parsed: &parsed,
+            parsed: &run.parsed,
             func: "DO_BUILD",
-            args: Vec::new(),
+            args: vec![
+                oxdock_core::Value::string(leg.to_string()),
+                oxdock_core::Value::string(outdir.as_path().display().to_string()),
+            ],
         })?;
         let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
         for entry in reader.read_dir_entries(&outdir)? {
@@ -1921,8 +1937,8 @@ fn custom_template_build_matches_declared_assets() -> Result<()> {
     Ok(())
 }
 
-/// Publish honors strict polarity: "true" dry-runs, "false" passes
-/// through, anything else fails instead of guessing a live publish.
+/// Publish arity and type gate the phase: missing or mistyped args
+/// fail closed instead of guessing a live publish.
 #[test]
 #[cfg_attr(
     miri,
@@ -1935,33 +1951,46 @@ fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
         oxdock_core::std_module_table(),
     )
         .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
-    for dry in ["true", "false"] {
-        let temp = GuardedPath::tempdir().context("tempdir")?;
-        let root = temp.as_guarded_path().clone();
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(
+        &root.join("helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
+    let entry = root.join("release-custom-template.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    for dry in [true, false] {
         let mut io = ExecIo::new();
-        io.insert_inherit_env("RELEASE_DRY_RUN", dry);
-        io.insert_inherit_env("OXDOCK_RELEASE_VERSION", "0.1.0");
-        io.insert_inherit_env("OXDOCK_ARTIFACT_DIR", "/tmp/artifacts");
         io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-        let manager = RecordingManager::new();
         let fs: Box<dyn oxdock_fs::WorkspaceFs> =
             Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
         oxdock_core::call_once(oxdock_core::CallOnceInput {
             fs,
-            process: manager,
-            pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
+            process: RecordingManager::new(),
+            pre: oxdock_core::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: Some(entry.clone()),
+            },
             parsed: &parsed,
             func: "DO_PUBLISH",
-            args: Vec::new(),
+            args: vec![
+                oxdock_core::Value::string("0.1.0".to_string()),
+                oxdock_core::Value::string("/tmp/artifacts".to_string()),
+                oxdock_core::Value::bool(dry),
+            ],
         })?;
     }
-    for dry in ["", "yes"] {
-        let temp = GuardedPath::tempdir().context("tempdir")?;
-        let root = temp.as_guarded_path().clone();
+    for args in [
+        Vec::new(),
+        vec![
+            oxdock_core::Value::string("0.1.0".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+        ],
+    ] {
         let mut io = ExecIo::new();
-        io.insert_inherit_env("RELEASE_DRY_RUN", dry);
-        io.insert_inherit_env("OXDOCK_RELEASE_VERSION", "0.1.0");
-        io.insert_inherit_env("OXDOCK_ARTIFACT_DIR", "/tmp/artifacts");
         io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
         let fs: Box<dyn oxdock_fs::WorkspaceFs> =
             Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
@@ -1971,53 +2000,41 @@ fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
             pre: oxdock_core::PreRun {
                 io,
                 modules: Vec::new(),
-                entry_file: None,
+                entry_file: Some(entry.clone()),
             },
             parsed: &parsed,
             func: "DO_PUBLISH",
-            args: Vec::new(),
+            args,
         }) {
-            Ok(_) => anyhow::bail!("bad RELEASE_DRY_RUN must fail the publish phase"),
+            Ok(_) => anyhow::bail!("bad publish args must fail the publish phase"),
             Err(err) => err,
         };
         let rendered = format!("{err:#}");
         assert!(
-            rendered.contains("EXIT requested with code 1"),
+            rendered.contains("EXIT requested with code 1")
+                || rendered.contains("arity")
+                || rendered.contains("expects ")
+                || rendered.contains("expected "),
             "bad dry-run value exits the publish phase: {rendered}"
         );
     }
     Ok(())
 }
 
-/// Resolve with no GITHUB_OUTPUT set prints the plan to stdout
-/// instead of crashing: `oxdock --call DO_RESOLVE` works out of the
-/// box as a local plan preview.
+/// Resolve needs no GITHUB_OUTPUT: `oxdock --call DO_RESOLVE`
+/// returns the plan as JSON and works out of the box as a local
+/// plan preview.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolve_without_github_output_prints() -> Result<()> {
-    let text = load_script("release-custom-template.oxfile")?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-        .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    io.insert_inherit_env("GITHUB_OUTPUT", "");
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    oxdock_core::call_once(oxdock_core::CallOnceInput {
-        fs,
-        process: RecordingManager::new(),
-        pre: oxdock_core::PreRun { io, modules: Vec::new(), entry_file: None },
-        parsed: &parsed,
-        func: "DO_RESOLVE",
-        args: Vec::new(),
-    })?;
+    let run = custom_template_resolve()?;
+    assert_eq!(
+        run.plan["version"],
+        serde_json::json!("0.1.0"),
+        "resolve returns the plan with no GITHUB_OUTPUT set"
+    );
     Ok(())
 }

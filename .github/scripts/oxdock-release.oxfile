@@ -1,0 +1,81 @@
+# OxDock's own release: this repo's three-phase implementation of
+# the pipeline contract. Wires the generic Rust blocks in
+# `helpers/rust-release.oxfile` with OxDock's exact choices:
+# products `oxdock` + `oxdock-render`, the five default targets,
+# `--all-features`, tarball format, installer stubs staged on the
+# first leg, and `cargo publish --workspace` convergence. Any
+# other Rust repo copies this shape with its own bins, targets,
+# and flags (or imports the same blocks directly).
+#
+# The pipeline invokes exactly one entry per step via
+# `oxdock --call`. Entries take typed arguments and return typed
+# values; the pipeline owns GITHUB_OUTPUT (the contract gate
+# writes it from RESOLVE_JSON).
+INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH]
+IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI, "helpers/rust-release.oxfile" AS RUST]
+IMPORT [TYPE LEG, TYPE PLAN FROM "helpers/rust-release.oxfile"]
+EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
+
+WORKSPACE SYSTEM
+WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+# OxDock's release bins, the single owner behind the product
+# list. Changing products edits this list and the installer leg
+# name in DO_BUILD together.
+CONST $OXDOCK_BINS: LIST<STRING> = ["oxdock", "oxdock-render"]
+
+# OxDock's release targets: the five well-known triples. The
+# shared resolver infers their runners; any other triple names
+# its runner inline as triple@os.
+CONST $OXDOCK_TARGETS: LIST<STRING> = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc"
+]
+
+# Resolve: declare WHAT ships. Version and staging branch come
+# from the manifest (plus the dispatch input); legs come from the
+# bins and targets above.
+FUNC DO_RESOLVE(): PLAN {
+  LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  LET $bins: LIST<STRING> = $OXDOCK_BINS
+  LET $specs: LIST<STRING> = CI::RELEASE_TARGETS($manifest, TEXT_JOIN($OXDOCK_TARGETS, " "))
+  RETURN {
+    version: CI::MANIFEST_VERSION(),
+    staging_branch: CI::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
+    legs: RUST::BUILD_LEGS($bins, $specs, true)
+  }
+}
+
+# Build: HOW is one leg built. Runs once per leg, on the leg's
+# runner. The first matrix leg additionally stages the installer
+# stubs beside its tarball: the sweep flattens every leg into one
+# directory, so they ship and hash exactly like built artifacts
+# with zero pipeline special cases.
+FUNC DO_BUILD($leg: LEG, $out_dir: STRING): VOID {
+  RUST::ENSURE_TOOLCHAIN()
+  RUST::SETUP_TARGET($leg.target)
+  RUST::CARGO_BUILD($leg.bin, $leg.target, ["--all-features"])
+  LET $packages: LIST<MAP<ANY>> = CI::WORKSPACE_PACKAGES()
+  LET $names: LIST<STRING> = RUST::PACKAGE_BINS($packages, $leg.bin)
+  RUST::PACK_ARTIFACTS($leg.bin, $leg.target, $leg.exe, $out_dir, ["tarball"], $names)
+  IF $leg.name == "oxdock-x86_64-unknown-linux-musl" {
+    COPY "install.sh" "{{ $out_dir }}/"
+    COPY "install.ps1" "{{ $out_dir }}/"
+    COPY "install.oxfile" "{{ $out_dir }}/"
+  }
+}
+
+# Publish: WHERE does it go. Runs once, after the sweep, before
+# tagging. The engine enforces BOOL on dry_run, so a mistyped
+# value fails closed instead of guessing. Always runs the
+# toolchain check and the `cargo publish --dry-run` probe, even
+# on dry runs, so a broken registry setup fails fast.
+FUNC DO_PUBLISH($version: STRING, $artifact_dir: STRING, $dry_run: BOOL): VOID {
+  IF $dry_run {
+    ECHO "dry run: skipping publish of {{ $version }} (artifacts in {{ $artifact_dir }})"
+  }
+  RUST::PUBLISH_WORKSPACE($dry_run)
+}

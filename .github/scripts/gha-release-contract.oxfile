@@ -1,41 +1,53 @@
 # Release contract validator, pipeline-owned: runs right after
 # the resolve phase and before the matrix fans out. The downstream
-# script (or the Rust preset) declares version, matrix_json,
-# and staging_branch; this gate proves the shape before anything
-# builds, publishes, or tags, so a malformed declaration fails here
-# instead of crashing a later job mid-release. Emits the canonical
-# version, matrix_json, staging_branch, plus has_artifacts ("true"
-# when the matrix is non-empty). has_artifacts is the
-# pipeline's only
+# script returns its plan as JSON on stdout (RESOLVE_JSON); this
+# gate proves the shape before anything builds, publishes, or tags,
+# so a malformed declaration fails here instead of crashing a
+# later job mid-release. Emits the canonical version,
+# matrix_json, staging_branch, and has_artifacts ("true" when the
+# legs list is non-empty). has_artifacts is the pipeline's only
 # build/release switch: workflow conditions and bash gates read it
 # through env, never by interpolating matrix_json into shell.
-INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_VERSION, RESOLVE_MATRIX_JSON, RESOLVE_STAGING_BRANCH, INPUTS_STAGING_BRANCH, IS_PRESET, HAS_TARBALL]
+INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 WORKSPACE SYSTEM
 
+# The resolve answer parses as one map: version, legs, and staging
+# branch ride inside it, so no output key can disagree with another
+# (single JSON document, not three env vars).
+LET $raw_plan: STRING = "{{ env:RESOLVE_JSON }}"
+LET $plan: MAP<ANY> = PARSE_JSON($raw_plan)
+IF !HAS_KEY($plan, "version") {
+  FAIL "resolve plan is missing the version key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+IF !HAS_KEY($plan, "legs") {
+  FAIL "resolve plan is missing the legs key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+IF !HAS_KEY($plan, "staging_branch") {
+  FAIL "resolve plan is missing the staging_branch key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+
 # Versions are plain triples with an optional pre-release or build
 # suffix: no leading v (the pipeline tags v prefix itself), no
 # whitespace, nothing else.
-LET $version: STRING = TEXT_TRIM("{{ env:RESOLVE_VERSION }}")
+LET $version_raw: ANY = $plan.version
+LET $version: STRING = "{{ $version_raw }}"
 IF !TEXT_MATCH($version, "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$") {
   FAIL "resolve must output a plain version like 1.2.3 or 1.2.3-alpha (got '{{ $version }}'): no leading v, no whitespace"
 }
 
 # Legs parse as a list of maps; every leg carries a non-empty os
 # runner label and a unique slug-safe name (upload-artifact names
-# and shell handling both break on anything else). The raw matrix
-# parses first: unescaped literal newlines inside JSON strings are
-# illegal (RFC 8259 section 7), so a corrupted or injected string
-# value fails closed here instead of being silently repaired.
-# Pretty-printed matrices (real newlines as formatting whitespace
-# outside strings) parse fine, then flatten to one line for
-# GITHUB_OUTPUT key=value lines, which cannot hold newlines (the
-# runner rejects them with Invalid format, and an embedded newline
-# would inject arbitrary keys).
-LET $raw_matrix: STRING = "{{ env:RESOLVE_MATRIX_JSON }}"
-LET $legs: LIST<MAP<ANY>> = PARSE_JSON($raw_matrix)
-LET $flat_matrix: STRING = STD::TEXT_REPLACE_REGEX($raw_matrix, "[\\r\\n]+", " ")
+# and shell handling both break on anything else). Extra leg keys
+# ride along untouched: the pipeline only reads name and os.
+LET $legs_raw: ANY = $plan.legs
+LET $legs: LIST<MAP<ANY>> = $legs_raw
+# TO_JSON emits a trailing newline; the runner parses GITHUB_OUTPUT
+# before this gate runs, so flatten-then-trim keeps the value to
+# one line with no trailing space.
+LET $matrix: STRING = TO_JSON($legs)
+LET $flat_matrix: STRING = TEXT_TRIM(STD::TEXT_REPLACE_REGEX($matrix, "[\\r\\n]+", " "))
 LET $names: LIST<STRING> = []
 FOR $leg: MAP<ANY> IN $legs {
   IF !HAS_KEY($leg, "name") {
@@ -66,37 +78,6 @@ LET $has: STRING = "false"
 IF LEN($legs) > 0 {
   $has = "true"
 }
-
-# Installer ownership is one flag derived once, here, from the
-# pick result (preset vs custom script) and the resolved formats
-# (tarball vs raw-only): every downstream consumer gates on the
-# emitted allow_preset_installers output instead of re-deriving
-# preset-ness from the raw input (a whitespace-only input selects
-# the preset while comparing unequal to "").
-LET $is_preset_raw: STRING = TEXT_TRIM("{{ env:IS_PRESET }}")
-IF $is_preset_raw != "true" {
-  IF $is_preset_raw != "false" {
-    FAIL "IS_PRESET must be 'true' or 'false' (got '{{ $is_preset_raw }}'): the pick step must name the script kind"
-  }
-}
-# Custom scripts only owe version, matrix_json, and staging_branch:
-# they never emit the preset-internal
-# has_tarball key, so an empty HAS_TARBALL passes here and keeps
-# installers off. The preset always emits it (validated below).
-LET $has_tarball_raw: STRING = TEXT_TRIM("{{ env:HAS_TARBALL }}")
-IF $is_preset_raw == "true" {
-  IF $has_tarball_raw != "true" {
-    IF $has_tarball_raw != "false" {
-      FAIL "HAS_TARBALL must be 'true' or 'false' (got '{{ $has_tarball_raw }}'): the resolve phase must name the formats"
-    }
-  }
-}
-LET $allow_preset_installers: STRING = "false"
-IF $is_preset_raw == "true" {
-  IF $has_tarball_raw == "true" {
-    $allow_preset_installers = "true"
-  }
-}
 # Attached files are swept from the build legs, not pre-declared:
 # the sweep step fails a leg that staged nothing, a filename two
 # legs share, and names outside the bare-filename allow-list, so no
@@ -104,10 +85,11 @@ IF $is_preset_raw == "true" {
 
 # Staging branch: the dispatch input wins, else the resolve output,
 # else pre-release. Validated through the shared helper, so custom
-# scripts get the same character rules as the Rust preset.
+# scripts get the same character rules as every other release.
 LET $chosen: STRING = TEXT_TRIM("{{ env:INPUTS_STAGING_BRANCH }}")
 IF $chosen == "" {
-  $chosen = TEXT_TRIM("{{ env:RESOLVE_STAGING_BRANCH }}")
+  LET $plan_branch: ANY = $plan.staging_branch
+  $chosen = TEXT_TRIM("{{ $plan_branch }}")
 }
 LET $empty_manifest: MAP<ANY> = PARSE_JSON("{}")
 LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($empty_manifest, $chosen)
@@ -117,4 +99,3 @@ APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
 APPEND_LINE $gh_out "staging_branch={{ $branch }}"
 APPEND_LINE $gh_out "has_artifacts={{ $has }}"
-APPEND_LINE $gh_out "allow_preset_installers={{ $allow_preset_installers }}"
