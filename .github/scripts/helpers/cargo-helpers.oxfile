@@ -10,9 +10,14 @@ INHERIT_ENV [GITHUB_WORKSPACE, HOME, USERPROFILE, PATH]
 IMPORT [STD]
 
 # The cargo bin dir rides top-level PATH so a fresh `rustup`
-# install is visible to every FUNC below.
-[os:windows] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
-[not(os:windows)] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+# install is visible to every FUNC below. Guarded on HOME and PATH
+# presence: an empty HOME would resolve to `/.cargo/bin` at the
+# filesystem root, and an empty PATH would leave a trailing `:`
+# that POSIX reads as `.` (the checkout) in executable lookup.
+[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
+[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin"
+[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
 
 # Lockfile hash for cache keys. Module calls never inherit caller
 # context: the workspace resets to the run-initial root, so reach the
@@ -34,10 +39,9 @@ FUNC RUSTC_HASH($report: STRING): STRING {
 # workspace order. The shared primitive behind every script that
 # walks the workspace. Reaches the checkout explicitly and
 # unconfined: module calls never inherit the caller's WORKSPACE or
-# WORKDIR, and cargo metadata must resolve the real checkout. The
-# cargo bin dir rides FUNC-scoped PATH (the import boundary reverts
-# top-level ENV), so a fresh `rustup` install earlier in the job is
-# visible here without leaking across calls.
+# WORKDIR, and cargo metadata must resolve the real checkout. Runs
+# with the module top-level PATH above, so a fresh `rustup`
+# install earlier in the job is visible here.
 FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"

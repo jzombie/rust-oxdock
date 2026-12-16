@@ -26,6 +26,9 @@ IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxf
 # The cargo bin dir rides top-level PATH: a fresh `rustup` install
 # lands in `~/.cargo/bin`, and every FUNC below spawns from this
 # module's own top level, so one block here covers them all.
+# Guarded on HOME and PATH presence: an empty HOME would resolve
+# to `/.cargo/bin` at the filesystem root, and an empty PATH would
+# leave a trailing `:` (or `;`) that POSIX reads as `.` in lookup.
 # Windows rustup installer URLs ride ENV, never inline: `//`
 # inside DSL parens opens a comment, and the cmd.exe guard below
 # groups everything in parens so no false branch can leak a stale
@@ -33,9 +36,11 @@ IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxf
 [os:windows] {
   ENV RUSTUP_WIN_ARM64="https://win.rustup.rs/aarch64"
   ENV RUSTUP_WIN_X64="https://win.rustup.rs/x86_64"
-  ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
 }
-[not(os:windows)] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
+[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin"
+[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
 
 # One build leg: a unique slug-safe name, one GitHub-hosted runner
 # label, and the Rust coordinates that leg builds. The pipeline

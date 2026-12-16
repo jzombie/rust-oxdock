@@ -173,8 +173,11 @@ on:
         description: "Whether the bundle carries build artifacts"
         value: ${{ jobs.resolve.outputs.has_artifacts }}
       pipeline_ref:
-        description: "Pipeline pin for the engine bootstrap"
+        description: "Pipeline ref for the engine bootstrap (tag name for release lookup)"
         value: ${{ jobs.resolve.outputs.pipeline_ref }}
+      pipeline_sha:
+        description: "Pinned pipeline commit SHA for checkouts"
+        value: ${{ jobs.resolve.outputs.pipeline_sha }}
       commit_sha:
         description: "Commit SHA validated and built by prepare"
         value: ${{ jobs.resolve.outputs.commit_sha }}
@@ -190,7 +193,8 @@ jobs:
       matrix_json: ${{ steps.contract.outputs.matrix_json }}
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
-      pipeline_ref: ${{ steps.pin-sha.outputs.sha }}
+      pipeline_ref: ${{ steps.pin.outputs.ref }}
+      pipeline_sha: ${{ steps.pin-sha.outputs.sha }}
       commit_sha: ${{ github.sha }}
     steps:
       - name: Checkout repository
@@ -349,7 +353,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: jzombie/rust-oxdock
-          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
 
@@ -397,33 +401,16 @@ jobs:
       # Tag identity predicts atomicity: if v<version> already exists
       # on origin at a non-HEAD commit, the real run could never tag
       # after publishing, so fail here before the matrix burns time
-      # or any registry is touched. Queries origin directly (a
-      # transport/auth failure fails the step, never a silent
-      # proceed) and force-updates the local ref so the comparison
-      # below always sees origin's tag, never a stale local one.
+      # or any registry is touched. Single owner:
+      # CHECK_TAG_IDENTITY in gha-finalize.oxfile (finalize calls
+      # the same entry before publishing).
       - name: Check the tag identity
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          remote_tag=$(git ls-remote --tags origin "refs/tags/v$RELEASE_VERSION")
-          if [ -n "$remote_tag" ]; then
-            git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
-            head=$(git rev-parse HEAD)
-            tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
-            if [ "$head" != "$tagged" ]; then
-              echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
-              exit 1
-            fi
-          else
-            # No tag on origin, but a persistent self-hosted runner
-            # can retain an unpushed local tag from an aborted run:
-            # drop it so it can never ride a later push to origin.
-            if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
-              git tag -d "v$RELEASE_VERSION"
-            fi
-          fi
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/gha-finalize.oxfile" -- "$RELEASE_VERSION"
 
       # Confirmation and CHANGELOG gates: the dispatched version must
       # equal the resolved version and its CHANGELOG section must
@@ -480,7 +467,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: jzombie/rust-oxdock
-          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
 
@@ -565,7 +552,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: jzombie/rust-oxdock
-          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
 

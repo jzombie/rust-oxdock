@@ -2663,3 +2663,516 @@ fn module_top_level_env_reaches_imported_funcs() -> Result<()> {
     );
     Ok(())
 }
+
+/// DO_RESOLVE against the repository's real checked-in Cargo.toml:
+/// the release must resolve both products over the default five
+/// targets (10 legs). Synthetic fixtures hide a missing or
+/// mistyped `[workspace.metadata.oxdock]` table; this test fails
+/// if the real manifest stops satisfying its own release.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_resolve_against_real_manifest() -> Result<()> {
+    let repo = repo_root()?;
+    let real = std::fs::read_to_string(format!("{repo}/Cargo.toml")).context("read real Cargo.toml")?;
+    let run = oxdock_harness(&real)?;
+    let plan = run.execute()?;
+    let version = plan
+        .get("version")
+        .and_then(|v| v.as_str())
+        .context("plan has a version string")?;
+    assert!(
+        !version.is_empty(),
+        "real-manifest resolve must report a version"
+    );
+    assert_eq!(
+        plan.get("staging_branch"),
+        Some(&serde_json::json!("pre-release")),
+        "real manifest staging branch"
+    );
+    let legs = plan.get("legs").context("plan has legs")?.clone();
+    let names: Vec<&str> = legs
+        .as_array()
+        .context("legs is an array")?
+        .iter()
+        .map(|leg| leg.get("name").and_then(|n| n.as_str()).unwrap_or(""))
+        .collect();
+    let mut expected = Vec::new();
+    for bin in ["oxdock", "oxdock-render"] {
+        for triple in [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            expected.push(format!("{bin}-{triple}"));
+        }
+    }
+    assert_eq!(
+        names,
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "real manifest must resolve 10 product-target legs in order"
+    );
+    Ok(())
+}
+
+/// RUST::STAGING_BRANCH reads both manifest shapes, lets an
+/// explicit override win, defaults when absent, and fails closed
+/// on a present-but-blank release_branch.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_staging_branch_reads_both_manifest_shapes() -> Result<()> {
+    let run = rust_lib_harness()?;
+    for workspace in [true, false] {
+        let manifest = manifest_value(workspace, vec![("release_branch", str_value("hotfix"))]);
+        let branch = run.call("STAGING_BRANCH", vec![manifest, str_value("")])?;
+        assert_eq!(branch, serde_json::json!("hotfix"));
+        let manifest = manifest_value(workspace, vec![("release_branch", str_value("hotfix"))]);
+        let branch = run.call("STAGING_BRANCH", vec![manifest, str_value("other")])?;
+        assert_eq!(branch, serde_json::json!("other"), "override wins");
+        let manifest = manifest_value(workspace, vec![]);
+        let branch = run.call("STAGING_BRANCH", vec![manifest, str_value("")])?;
+        assert_eq!(branch, serde_json::json!("pre-release"), "absent key defaults");
+        let manifest = manifest_value(workspace, vec![("release_branch", str_value("  "))]);
+        let (_, stderr) = run.call_err("STAGING_BRANCH", vec![manifest, str_value("")]);
+        assert!(
+            stderr.contains("blank"),
+            "blank release_branch must fail closed: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// SETUP_TARGET and CARGO_BUILD reject leading-hyphen slugs and
+/// non-flag extra args before touching any runner.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_build_guards_reject_bad_slugs_and_flags() -> Result<()> {
+    let run = rust_lib_harness()?;
+    for bad_target in ["-bad", "", ".lead-dot"] {
+        let (_, stderr) = run.call_err("SETUP_TARGET", vec![str_value(bad_target)]);
+        assert!(
+            stderr.contains("invalid"),
+            "SETUP_TARGET({bad_target:?}) must fail closed: {stderr}"
+        );
+    }
+    let (_, stderr) = run.call_err(
+        "CARGO_BUILD",
+        vec![
+            str_value("-bad"),
+            str_value("x86_64-unknown-linux-musl"),
+            oxdock_core::Value::list(Vec::new()),
+        ],
+    );
+    assert!(
+        stderr.contains("invalid"),
+        "leading-hyphen product must fail: {stderr}"
+    );
+    let (_, stderr) = run.call_err(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("-bad"),
+            oxdock_core::Value::list(Vec::new()),
+        ],
+    );
+    assert!(
+        stderr.contains("invalid"),
+        "leading-hyphen target must fail: {stderr}"
+    );
+    for bad_flag in ["not-a-flag", "--all-features; rm -rf", "--flag with-space", "$(evil)"] {
+        let (_, stderr) = run.call_err(
+            "CARGO_BUILD",
+            vec![
+                str_value("oxdock"),
+                str_value("x86_64-unknown-linux-musl"),
+                oxdock_core::Value::list(vec![str_value(bad_flag)]),
+            ],
+        );
+        assert!(
+            stderr.contains("invalid extra arg"),
+            "extra arg {bad_flag:?} must fail closed: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Module top-level ENV reaches child processes spawned by the
+/// module's own FUNCs: interpolation in RETURN is not enough, the
+/// staged child env behind RUN must carry the value too.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn module_top_level_env_reaches_child_processes() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(
+        &root.join("lib.oxfile")?,
+        b"IMPORT [STD]\nENV PROBE_TOP_LEVEL=\"top-level-value\"\nFUNC TOUCH(): STRING {\n  RUN \"echo hi\"\n  RETURN \"ok\"\n}\nEXPORT TOUCH\n",
+    )?;
+    let text = "IMPORT [STD, \"lib.oxfile\" AS LIB]\nWORKSPACE SYSTEM\nFUNC MAIN(): STRING {\n  RETURN LIB::TOUCH()\n}\nEXPORT MAIN\n";
+    let entry = root.join("main.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("fixture entry failed to parse: {err}"))?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let manager = RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
+        fs,
+        process: manager.clone(),
+        pre: oxdock_core::PreRun {
+            io,
+            modules: Vec::new(),
+            entry_file: Some(entry),
+        },
+        parsed: &parsed,
+        func: "MAIN",
+        args: Vec::new(),
+    })?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&oxdock_core::call_result_json(&value)?)?,
+        serde_json::json!("ok"),
+    );
+    let envs = manager.call_envs();
+    assert!(!envs.is_empty(), "RUN must stage at least one child env");
+    assert!(
+        envs.iter().any(|staged| staged.get("PROBE_TOP_LEVEL").map(String::as_str) == Some("top-level-value")),
+        "imported FUNC child env must carry its module top-level ENV: {envs:?}"
+    );
+    Ok(())
+}
+
+/// Finalize-gate harness: direct calls into gha-finalize.oxfile
+/// with git and gh mocked by the recording manager.
+fn finalize_lib_harness() -> Result<LibRun> {
+    let text = load_script("gha-finalize.oxfile")?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!(".github/scripts/gha-finalize.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    copy_helpers(&setup, &root)?;
+    let entry = root.join(".github/scripts/gha-finalize.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    Ok(LibRun {
+        _temp: temp,
+        root,
+        entry,
+        parsed,
+        io,
+        manager: RecordingManager::new(),
+    })
+}
+
+/// The finalize gates must always parse: prepare's validate and
+/// finalize's release job both call them, so a breaking language
+/// change fails the PR that makes it, never release day.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads gha-finalize.oxfile from the repository checkout layout"
+)]
+fn finalize_gates_parse() -> Result<()> {
+    let text = load_script("gha-finalize.oxfile")?;
+    oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("gha-finalize.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
+/// Tag identity with no remote tag and no local tag: probes origin,
+/// finds nothing, drops nothing, fetches nothing.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_check_tag_identity_clean_when_no_tag_anywhere() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("ls-remote", "");
+    run.manager.respond("rev-parse -q --verify", "STALE_ABSENT");
+    run.call("CHECK_TAG_IDENTITY", vec![str_value("1.2.3")])?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("ls-remote")), "must probe origin: {shells:?}");
+    assert!(!shells.iter().any(|s| s.contains("fetch")), "no fetch with no remote tag: {shells:?}");
+    assert!(!shells.iter().any(|s| s.contains("tag -d")), "no local tag to drop: {shells:?}");
+    Ok(())
+}
+
+/// Tag identity with no remote tag but a stale local tag: the local
+/// tag is dropped so it can never ride a later push.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_check_tag_identity_drops_stale_local_tag() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("ls-remote", "");
+    run.manager.respond("rev-parse -q --verify", "abc123");
+    run.call("CHECK_TAG_IDENTITY", vec![str_value("1.2.3")])?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("tag -d")), "stale local tag must drop: {shells:?}");
+    assert!(!shells.iter().any(|s| s.contains("fetch")), "no fetch with no remote tag: {shells:?}");
+    Ok(())
+}
+
+/// Tag identity with the remote tag at HEAD: fetches, compares, passes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_check_tag_identity_passes_when_remote_matches_head() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("ls-remote", "abc123\trefs/tags/v1.2.3\n");
+    run.manager.respond("rev-parse HEAD", "abc123\n");
+    run.manager.respond("rev-list", "abc123\n");
+    run.call("CHECK_TAG_IDENTITY", vec![str_value("1.2.3")])?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("fetch --force")), "must refresh the local ref: {shells:?}");
+    Ok(())
+}
+
+/// Tag identity with the remote tag at another commit: fails closed
+/// naming the mismatch, before anything publishes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_check_tag_identity_fails_when_remote_points_elsewhere() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("ls-remote", "abc123\trefs/tags/v1.2.3\n");
+    run.manager.respond("rev-parse HEAD", "abc123\n");
+    run.manager.respond("rev-list", "def456\n");
+    let (_, stderr) = run.call_err("CHECK_TAG_IDENTITY", vec![str_value("1.2.3")]);
+    assert!(stderr.contains("already exists"), "mismatch must fail closed: {stderr}");
+    assert!(stderr.contains("def456"), "mismatch names the tag commit: {stderr}");
+    Ok(())
+}
+
+/// Tag and confirm round-trip at HEAD: force-tags, pushes, confirms.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_tag_and_confirm_round_trip_at_head() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("rev-parse HEAD", "abc123\n");
+    run.manager.respond("rev-list", "abc123\n");
+    run.call("TAG_RELEASE", vec![str_value("1.2.3")])?;
+    run.call("CONFIRM_TAG_IDENTITY", vec![str_value("1.2.3")])?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("git tag -f")), "must force-point the tag: {shells:?}");
+    assert!(shells.iter().any(|s| s.contains("git push origin")), "must push the tag: {shells:?}");
+    Ok(())
+}
+
+/// Confirm rejects a tag pointing elsewhere: wrong-version binaries
+/// can never hide under an old tag.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_confirm_rejects_tag_pointing_elsewhere() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("rev-parse HEAD", "abc123\n");
+    run.manager.respond("rev-list", "def456\n");
+    let (_, stderr) = run.call_err("CONFIRM_TAG_IDENTITY", vec![str_value("1.2.3")]);
+    assert!(stderr.contains("points at"), "confirm must fail closed: {stderr}");
+    Ok(())
+}
+
+/// Release creation with artifacts attaches SHA256SUMS first, then
+/// exactly the swept set, after deleting any existing release.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_create_release_attaches_swept_set() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("swept-assets", "a.tar.gz\nb.tar.gz\n");
+    run.call(
+        "CREATE_RELEASE",
+        vec![
+            str_value("1.2.3"),
+            oxdock_core::Value::bool(true),
+            str_value("/bundle"),
+        ],
+    )?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("gh release delete")), "delete-then-create: {shells:?}");
+    assert!(
+        shells.iter().any(|s| s.contains("gh release create \"v1.2.3\" --title \"1.2.3\" --notes-file \"/bundle/release-notes.md\" \"/bundle/SHA256SUMS\" \"/bundle/artifacts/a.tar.gz\" \"/bundle/artifacts/b.tar.gz\"")),
+        "attach list is exactly the swept set with checksums first: {shells:?}"
+    );
+    Ok(())
+}
+
+/// Release creation without artifacts attaches nothing: notes only.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_create_release_notes_only_attaches_nothing() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.call(
+        "CREATE_RELEASE",
+        vec![
+            str_value("1.2.3"),
+            oxdock_core::Value::bool(false),
+            str_value("/bundle"),
+        ],
+    )?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(!shells.iter().any(|s| s.contains("swept-assets")), "notes-only never reads the asset list: {shells:?}");
+    assert!(
+        shells.iter().any(|s| s.contains("gh release create \"v1.2.3\" --title \"1.2.3\" --notes-file \"/bundle/release-notes.md\"")),
+        "notes-only attaches no files: {shells:?}"
+    );
+    assert!(!shells.iter().any(|s| s.contains("SHA256SUMS")), "notes-only attaches no checksums: {shells:?}");
+    Ok(())
+}
+
+/// Finalize gates reject a non-version before touching git: the
+/// shell never sees an unvalidated string.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_gates_reject_non_versions_before_git() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    let (_, stderr) = run.call_err("CHECK_TAG_IDENTITY", vec![str_value("not-a-version")]);
+    assert!(stderr.contains("plain version"), "bad version must fail closed: {stderr}");
+    assert!(run.manager.calls().is_empty(), "no git call before validation");
+    Ok(())
+}
+
+/// Bundle verification with artifacts present: notes, list, and
+/// checksums non-empty, every swept name on disk, checksums green,
+/// and the swept set equal to the hashed set.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_passes_on_complete_bundle() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("test -s", "");
+    run.manager.respond("test -f", "");
+    run.manager
+        .respond("swept-assets", "a.tar.gz\nb.tar.gz\n");
+    run.manager
+        .respond("SHA256SUMS", "a.tar.gz\nb.tar.gz\n");
+    run.call(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(true),
+        ],
+    )?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(shells.iter().any(|s| s.contains("sha256sum -c --strict")), "checksums must verify: {shells:?}");
+    Ok(())
+}
+
+/// Bundle verification without artifacts checks notes only: no
+/// asset reads, no checksum runs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_notes_only_skips_artifacts() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("test -s", "");
+    run.call(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(false),
+        ],
+    )?;
+    let calls = run.manager.calls();
+    let shells = oxdock_logic_tests::recording::shell_calls(&calls);
+    assert!(!shells.iter().any(|s| s.contains("swept-assets")), "notes-only never reads the asset list: {shells:?}");
+    assert!(!shells.iter().any(|s| s.contains("sha256sum")), "notes-only never checksums: {shells:?}");
+    Ok(())
+}
+
+/// Bundle verification fails closed on missing notes, before
+/// touching anything else.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_rejects_missing_notes() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("test -s", "NOTES_ABSENT");
+    let (_, stderr) = run.call_err(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(true),
+        ],
+    );
+    assert!(stderr.contains("release-notes.md missing"), "missing notes must fail closed: {stderr}");
+    Ok(())
+}
+
+/// Bundle verification fails closed on a missing asset list, after
+/// notes pass.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_rejects_missing_asset_list() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("release-notes", "");
+    run.manager.respond("test -s", "LIST_ABSENT");
+    let (_, stderr) = run.call_err(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(true),
+        ],
+    );
+    assert!(stderr.contains("swept-assets.txt missing"), "missing list must fail closed: {stderr}");
+    Ok(())
+}
+
+/// Bundle verification fails closed naming the swept file absent
+/// from disk.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_rejects_missing_asset() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("a.tar.gz", "ASSET_ABSENT");
+    run.manager.respond("test -s", "");
+    run.manager.respond("test -f", "");
+    run.manager
+        .respond("swept-assets", "a.tar.gz\nb.tar.gz\n");
+    let (_, stderr) = run.call_err(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(true),
+        ],
+    );
+    assert!(stderr.contains("a.tar.gz") && stderr.contains("missing on disk"), "missing asset must fail naming it: {stderr}");
+    Ok(())
+}
+
+/// Bundle verification fails closed when the swept set and the
+/// hashed set differ, before any release is deleted.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn finalize_verify_bundle_rejects_parity_mismatch() -> Result<()> {
+    let run = finalize_lib_harness()?;
+    run.manager.respond("test -s", "");
+    run.manager.respond("test -f", "");
+    run.manager
+        .respond("swept-assets", "a.tar.gz\nb.tar.gz\n");
+    run.manager.respond("SHA256SUMS", "a.tar.gz\n");
+    let (_, stderr) = run.call_err(
+        "VERIFY_BUNDLE",
+        vec![
+            str_value("/bundle"),
+            str_value("/bundle/artifacts"),
+            oxdock_core::Value::bool(true),
+        ],
+    );
+    assert!(stderr.contains("list different files"), "parity mismatch must fail closed: {stderr}");
+    Ok(())
+}

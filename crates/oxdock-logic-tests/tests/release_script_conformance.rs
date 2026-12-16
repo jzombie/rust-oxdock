@@ -257,13 +257,38 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
 /// again in finalize: validate predicts the conflict before any
 /// build, and finalize re-checks before the registry publish. Tag
 /// creation is idempotent so resumed runs converge instead of
-/// aborting.
+/// aborting. Single owner: both checks call CHECK_TAG_IDENTITY in
+/// gha-finalize.oxfile, which also owns tagging, confirmation, and
+/// release creation; the YAML holds no inline git or gh.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads the repository workflows and actions from the checkout layout"
 )]
 fn release_tag_guard_precedes_publish() -> Result<()> {
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    assert!(
+        gates.contains("git tag -f"),
+        "tag creation must force-point at HEAD for resume convergence"
+    );
+    assert!(
+        gates.contains("git rev-list -n 1 \"refs/tags/v{{ $version }}\" --"),
+        "tag lookups must pin the refs/tags namespace with a path separator"
+    );
+    for banned in [
+        "git rev-list -n 1 \"v{{ $version }}\"",
+        "2>/dev/null || true",
+    ] {
+        assert!(
+            !gates.contains(banned),
+            "tag checks must not mask failures: {banned}"
+        );
+    }
+    assert_eq!(
+        gates.matches("git tag -d \"v{{ $version }}\"").count(),
+        1,
+        "the stale-local-tag purge must live in exactly one place"
+    );
     let prepare = read_repo(".github/workflows/prepare-release.yml")?;
     let validate_at = prepare.find("name: validate").context("validate job")?;
     let build_at = prepare.find("name: build").context("build job")?;
@@ -276,6 +301,10 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
         !prepare.contains("git tag -f"),
         "prepare must not tag: tagging belongs to finalize"
     );
+    assert!(
+        prepare[validate_at..build_at].contains("oxdock --call CHECK_TAG_IDENTITY"),
+        "validate must call the shared gate, not restate it"
+    );
     let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
     let publish = finalize
         .find("Run the publish phase")
@@ -284,29 +313,29 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
         "finalize must check tag identity before the publish phase",
     )?;
     let _ = pre_check;
-    assert!(
-        finalize.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
-        "tag creation must force-point at HEAD for resume convergence"
-    );
-    assert!(
-        finalize.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
-        "tag lookups must pin the refs/tags namespace with a path separator"
-    );
+    for call in [
+        "oxdock --call CHECK_TAG_IDENTITY",
+        "oxdock --call TAG_RELEASE",
+        "oxdock --call CONFIRM_TAG_IDENTITY",
+        "oxdock --call CREATE_RELEASE",
+    ] {
+        assert!(
+            finalize.contains(call),
+            "finalize git/gh orchestration must run through the shared script: {call}"
+        );
+    }
     for banned in [
-        "git rev-list -n 1 \"v$RELEASE_VERSION\"",
-        "2>/dev/null || true",
+        "git ls-remote",
+        "git tag -f",
+        "git tag -d",
+        "gh release create",
+        "gh release delete",
     ] {
         assert!(
             !finalize.contains(banned),
-            "finalize tag checks must not mask failures: {banned}"
+            "no inline git/gh may survive beside the shared gates: {banned}"
         );
     }
-    assert_eq!(
-        finalize.matches("git tag -d \"v$RELEASE_VERSION\"").count()
-            + prepare.matches("git tag -d \"v$RELEASE_VERSION\"").count(),
-        2,
-        "both tag-identity checks (validate and finalize) must purge stale local tags"
-    );
     Ok(())
 }
 
@@ -635,7 +664,8 @@ fn release_pick_script_is_single_owner() -> Result<()> {
 /// Tag identity queries origin first: the old
 /// `git fetch ... 2>/dev/null || true` swallowed clobber
 /// rejections and transport failures, letting publishing proceed
-/// against a stale local tag.
+/// against a stale local tag. Single owner: gha-finalize.oxfile
+/// holds the mechanics; both YAML call sites hold one --call each.
 #[test]
 #[cfg_attr(
     miri,
@@ -648,36 +678,37 @@ fn release_tag_identity_queries_origin() -> Result<()> {
     ] {
         let text = read_repo(path)?;
         assert!(
-            text.contains("git ls-remote --tags"),
-            "{path}: tag checks must query origin without swallowing failures"
-        );
-        assert!(
-            text.contains("git fetch --force"),
-            "{path}: tag checks must force-update the local ref before comparing"
+            text.contains("oxdock --call CHECK_TAG_IDENTITY"),
+            "{path}: tag checks must call the shared gate, not restate it"
         );
         assert!(
             !text.contains("2>/dev/null || true"),
             "{path}: tag checks must not mask clobbers or network errors"
         );
+    }
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    for required in [
+        "git ls-remote --tags",
+        "git fetch --force",
+        "git rev-list -n 1 \"refs/tags/v{{ $version }}\" --",
+        "git tag -d \"v{{ $version }}\"",
+    ] {
         assert!(
-            !text.contains("git rev-list -n 1 \"v$RELEASE_VERSION\""),
-            "{path}: tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
-        );
-        assert!(
-            text.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
-            "{path}: tag lookups must pin the refs/tags namespace with a path separator"
+            gates.contains(required),
+            "gha-finalize.oxfile must hold the origin-first check: {required}"
         );
     }
+    assert!(
+        !gates.contains("git rev-list -n 1 \"v{{ $version }}\""),
+        "tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
+    );
     // Persistent self-hosted runners can retain an unpushed local
-    // tag from an aborted run while origin is clean: both checks
-    // drop it instead of letting it ride a later push.
+    // tag from an aborted run while origin is clean: the shared
+    // check drops it instead of letting it ride a later push.
     assert_eq!(
-        read_repo(".github/workflows/prepare-release.yml")?.matches("git tag -d \"v$RELEASE_VERSION\"").count()
-            + read_repo(".github/actions/finalize-release/action.yml")?
-                .matches("git tag -d \"v$RELEASE_VERSION\"")
-                .count(),
-        2,
-        "both tag-identity checks must purge stale local tags"
+        gates.matches("git tag -d \"v{{ $version }}\"").count(),
+        1,
+        "the stale-local-tag purge must live in exactly one place"
     );
     // Tag creation force-points at HEAD: the check just verified
     // origin either lacks the tag or points it at HEAD, so `-f`
@@ -685,7 +716,7 @@ fn release_tag_identity_queries_origin() -> Result<()> {
     // tag still fails closed at push time.
     let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
     assert!(
-        finalize.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
+        gates.contains("git tag -f"),
         "tag creation must force-point at HEAD"
     );
     assert!(
@@ -867,12 +898,13 @@ fn release_finalize_is_composite() -> Result<()> {
         "Enforce staging branch for real publishes",
         "Setup pipeline engine",
         "Download the release bundle",
+        "Verify the staged bundle",
         "Pick the release script",
         "Check the tag identity",
         "Run the publish phase",
+        "Re-verify the staged bundle after publish",
         "Tag the release",
         "Confirm the tag identity",
-        "Verify the staged bundle",
         "Create the GitHub release",
     ] {
         assert!(
@@ -887,6 +919,7 @@ fn release_finalize_is_composite() -> Result<()> {
         "dry_run:",
         "release_oxfile:",
         "pipeline_ref:",
+        "pipeline_sha:",
         "commit_sha:",
     ] {
         assert!(text.contains(input), "finalize must declare the {input} input");
@@ -944,6 +977,7 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
         "needs.prepare.outputs.staging_branch",
         "needs.prepare.outputs.has_artifacts",
         "needs.prepare.outputs.pipeline_ref",
+        "needs.prepare.outputs.pipeline_sha",
         "needs.prepare.outputs.commit_sha",
     ] {
         assert!(
@@ -1084,7 +1118,10 @@ fn release_run_blocks_take_no_interpolations() -> Result<()> {
 /// and would otherwise duplicate every byte), SHA256SUMS sits beside
 /// the bundle instead of inside the publish dir, and finalize
 /// verifies notes, asset list, and checksums before deleting any
-/// existing release.
+/// existing release. Verification lives in one entry
+/// (VERIFY_BUNDLE in gha-finalize.oxfile), called before publish
+/// and again after publish before tagging, so the two gates can
+/// never drift.
 #[test]
 #[cfg_attr(
     miri,
@@ -1104,40 +1141,72 @@ fn release_bundle_stays_verified_and_lean() -> Result<()> {
         prepare.contains("CHECKSUMS_FILE:"),
         "the checksums step must target a file beside the bundle"
     );
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    for needle in [
+        "release-notes.md missing or empty",
+        "swept-assets.txt missing or empty",
+        "SHA256SUMS missing or empty",
+        "sha256sum -c --strict",
+        "swept asset",
+        "swept-assets.txt and SHA256SUMS list different files",
+    ] {
+        assert!(
+            gates.contains(needle),
+            "the verify entry must fail closed on {needle:?}"
+        );
+    }
     let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
     assert!(
         !finalize.contains("artifacts/SHA256SUMS"),
         "finalize must not read checksums from inside the publish dir"
     );
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    assert!(
+        gates.contains("gh release delete"),
+        "the shared script must delete-then-create for resume safety"
+    );
+    assert!(
+        gates.contains("gh release create"),
+        "the shared script must own release creation"
+    );
+    assert_eq!(
+        finalize
+            .matches("oxdock --call VERIFY_BUNDLE")
+            .count(),
+        2,
+        "finalize must call the verify entry twice (pre-publish and post-publish)"
+    );
     let verify_at = finalize
         .find("Verify the staged bundle")
         .context("finalize must verify the bundle")?;
-    let delete_at = finalize
-        .find("gh release delete")
+    let publish_at = finalize
+        .find("Run the publish phase")
+        .context("finalize must publish")?;
+    let reverify_at = finalize
+        .find("Re-verify the staged bundle after publish")
+        .context("finalize must re-verify after publish")?;
+    let tag_at = finalize
+        .find("Tag the release")
+        .context("finalize must tag")?;
+    let create_at = finalize
+        .find("Create the GitHub release")
         .context("finalize must delete-then-create for resume safety")?;
     assert!(
-        verify_at < delete_at,
-        "bundle verification must precede the release delete"
+        verify_at < publish_at,
+        "pre-publish verification must precede DO_PUBLISH"
     );
-    let verify = &finalize[verify_at..delete_at];
-    for needle in [
-        "release-notes.md missing",
-        "swept-assets.txt missing",
-        "SHA256SUMS missing",
-        "sha256sum -c",
-    ] {
-        assert!(
-            verify.contains(needle),
-            "verification must fail closed on {needle:?}"
-        );
-    }
+    assert!(
+        publish_at < reverify_at && reverify_at < tag_at && tag_at < create_at,
+        "post-publish re-verification must sit between publish and tag, before the release creation"
+    );
     Ok(())
 }
 
-/// The pipeline is pinned to a commit, not a moving ref name:
-/// resolve records the checked-out HEAD and every downstream
-/// consumer takes that SHA, so an approval wait cannot shift the
-/// pipeline mid-run. OxDock's own caller names its release script
+/// The pipeline pin splits in two: `pipeline_ref` stays the tag
+/// name the engine bootstrap resolves to a release binary, and
+/// `pipeline_sha` is the recorded commit SHA every downstream
+/// checkout takes, so an approval wait cannot shift the pipeline
+/// mid-run. OxDock's own caller names its release script
 /// explicitly instead of loading it from the pipeline checkout.
 #[test]
 #[cfg_attr(
@@ -1151,8 +1220,37 @@ fn release_pipeline_pin_is_a_commit_sha() -> Result<()> {
         "resolve must record the pipeline checkout SHA"
     );
     assert!(
-        prepare.contains("pipeline_ref: ${{ steps.pin-sha.outputs.sha }}"),
-        "resolve must export the recorded SHA as the pipeline pin"
+        prepare.contains("pipeline_ref: ${{ steps.pin.outputs.ref }}"),
+        "resolve must export the tag ref as the engine pin"
+    );
+    assert!(
+        prepare.contains("pipeline_sha: ${{ steps.pin-sha.outputs.sha }}"),
+        "resolve must export the recorded SHA as the checkout pin"
+    );
+    assert!(
+        prepare.contains("ref: ${{ needs.resolve.outputs.pipeline_sha }}"),
+        "downstream checkouts must take the recorded SHA, not the moving ref"
+    );
+    assert!(
+        prepare.contains("PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}"),
+        "engine bootstraps must take the tag ref for release-binary lookup"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("pipeline_sha:"),
+        "finalize must declare the pipeline_sha input"
+    );
+    assert!(
+        finalize.contains("ref: ${{ inputs.pipeline_sha }}"),
+        "finalize must check out the pinned SHA, never an unpinned ref"
+    );
+    assert!(
+        finalize.contains("PIN_REF: ${{ inputs.pipeline_ref }}"),
+        "finalize must bootstrap the engine from the tag ref"
+    );
+    assert!(
+        finalize.contains("PIPELINE_SHA: ${{ inputs.pipeline_sha }}"),
+        "finalize must gate on the SHA before checking out"
     );
     let caller = read_repo(".github/workflows/release.yml")?;
     assert!(
@@ -1162,6 +1260,10 @@ fn release_pipeline_pin_is_a_commit_sha() -> Result<()> {
     assert!(
         caller.contains("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\""),
         "the caller must run its own checked-in release script"
+    );
+    assert!(
+        caller.contains("pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}"),
+        "the caller must forward the recorded SHA into finalize"
     );
     Ok(())
 }

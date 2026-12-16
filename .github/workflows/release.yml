@@ -64,4 +64,5 @@ jobs:
           dry_run: ${{ inputs.dry_run }}
           release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
           pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
           commit_sha: ${{ needs.prepare.outputs.commit_sha }}
