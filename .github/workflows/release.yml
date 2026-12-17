@@ -5,9 +5,10 @@
 # create the GitHub release.
 #
 # Downstream repos copy this pattern with their own
-# `release_oxfile` and their own `env:` secrets: prepare stays
-# untouched, and finalize inherits whatever the repo's release job
-# maps. See `.github/actions/finalize-release/action.yml` for the
+# `release_oxfile` and their own step-level `env:` secrets:
+# prepare stays untouched, and finalize inherits whatever the
+# repo's finalize step maps. See
+# `.github/actions/finalize-release/action.yml` for the
 # documented caller shape.
 #
 # One-time setup here (repo settings, not code): the `release`
@@ -34,6 +35,12 @@ on:
         default: ""
         type: string
 
+# One release at a time: concurrent dispatches must never race
+# on crates.io publication, tagging, or GitHub Release creation.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   prepare:
     uses: ./.github/workflows/prepare-release.yml
@@ -43,20 +50,27 @@ jobs:
       release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
       staging_branch: ${{ inputs.staging_branch }}
 
+  # Real publishes only: a dry run never enters the release
+  # environment or loads the publish token. The token is scoped
+  # to the finalize step alone, never to the whole job.
   release:
+    if: ${{ !inputs.dry_run }}
     needs: [prepare]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Finalize the release
         uses: ./.github/actions/finalize-release
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         with:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}

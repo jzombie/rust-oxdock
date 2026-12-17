@@ -48,7 +48,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Static gate before any download runs: shell natively, PowerShell
       # through its own parser API (single quotes keep bash from eating
@@ -83,7 +83,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -341,7 +341,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -441,7 +441,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -532,7 +532,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -648,7 +648,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -740,7 +740,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -832,7 +832,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -919,7 +919,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1023,7 +1023,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1139,7 +1139,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1236,7 +1236,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1367,7 +1367,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1456,7 +1456,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Live release path: default `release` source against the real
       # network, executing the authenticated stub fetch from the root
@@ -1499,7 +1499,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install OxDock engine
         uses: ./

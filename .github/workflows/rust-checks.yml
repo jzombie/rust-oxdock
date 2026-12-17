@@ -42,7 +42,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -194,7 +194,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
@@ -296,7 +296,7 @@ jobs:
     # every step below.
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -381,7 +381,7 @@ jobs:
       line_coverage: ${{ steps.cov-summary.outputs.line_percent }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust with llvm-tools
         uses: dtolnay/rust-toolchain@stable
@@ -514,7 +514,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -577,7 +577,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -608,7 +608,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install OxDock engine
         uses: ./

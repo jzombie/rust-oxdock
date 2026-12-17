@@ -1,17 +1,24 @@
 # Promotion gate: PRs targeting main run no CI matrices. This
 # job proves the PR merge tree is bit-identical to the staging
 # branch tip and that the tip already carries successful gate
-# verdicts, so nothing uncertified reaches main.
+# verdicts, so nothing uncertified reaches main. It runs under
+# pull_request_target (and merge_group) so the workflow
+# definition comes from the base branch, never from the PR
+# being gated; the steps below only read git objects and the
+# API, never PR-supplied code.
 
 name: promotion-gate
 
 on:
-  pull_request:
+  pull_request_target:
+    branches: [main]
+  merge_group:
     branches: [main]
 
 permissions:
   contents: read
   checks: read
+  actions: read
 
 jobs:
   promotion-gate:
@@ -20,30 +27,55 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Fetch the staging branch
         run: git fetch --no-tags origin "+refs/heads/pre-release:refs/remotes/origin/pre-release"
 
+      # The merge tree is computed from immutable SHAs only:
+      # HEAD (the base tip pull_request_target checked out) and
+      # the exact PR head commit this run was triggered for.
+      # No mutable pull ref is fetched, so a push racing this
+      # run can neither move the tree under the check nor leave
+      # the check attached to a commit it did not evaluate.
+      # merge-tree fails closed on conflicts.
       - name: Prove the merge tree matches the staging tip
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          merge_tree="$(git rev-parse 'HEAD^{tree}')"
           staging_sha="$(git rev-parse refs/remotes/origin/pre-release)"
           staging_tree="$(git rev-parse "$staging_sha^{tree}")"
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            merge_tree="$(git rev-parse 'HEAD^{tree}')"
+          else
+            git fetch --no-tags origin "$PR_HEAD_SHA"
+            merge_tree="$(git merge-tree --write-tree HEAD "$PR_HEAD_SHA")"
+          fi
           if [ "$merge_tree" != "$staging_tree" ]; then
             echo "merge tree $merge_tree differs from staging tip $staging_sha tree $staging_tree" >&2
             exit 1
           fi
           echo "staging_sha=$staging_sha" >> "$GITHUB_ENV"
 
+      # Both gate verdicts, bound to github-actions push runs on
+      # pre-release at the staging tip: runs from other apps,
+      # events, or branches never satisfy the gate.
       - name: Prove the staging tip carries both gate verdicts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          push_suites="$(gh api --paginate "repos/${{ github.repository }}/actions/runs?head_sha=$staging_sha&event=push&branch=pre-release&per_page=100" | jq -s -c '[.[].workflow_runs[] | select(.event == "push" and .head_branch == "pre-release") | .check_suite_id] | unique')"
+          if [ "$push_suites" = "[]" ]; then
+            echo "no github-actions push runs on pre-release at $staging_sha: refusing to certify" >&2
+            exit 1
+          fi
           for check in verdict install%20verdict; do
-            latest="$(gh api --paginate "repos/${{ github.repository }}/commits/$staging_sha/check-runs?check_name=$check&per_page=100" | jq -s '[.[].check_runs[]] | sort_by(.id) | last')"
+            latest="$(gh api --paginate "repos/${{ github.repository }}/commits/$staging_sha/check-runs?check_name=$check&per_page=100" | jq -s --argjson suites "$push_suites" '[.[].check_runs[] | select(.app.slug == "github-actions" and (.check_suite.id as $sid | $suites | index($sid) != null))] | sort_by(.id) | last')"
             status="$(printf %s "$latest" | jq -r .status)"
             conclusion="$(printf %s "$latest" | jq -r .conclusion)"
             if [ "$status" != completed ] || [ "$conclusion" != success ]; then

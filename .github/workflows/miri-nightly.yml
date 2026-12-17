@@ -43,7 +43,7 @@ jobs:
       cache_key: ${{ steps.shards.outputs.cache_key }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Follow the triggering ref, not a pinned branch: scheduled
           # runs trigger on the default branch (main), while manual
@@ -112,7 +112,7 @@ jobs:
         shard: ${{ fromJSON(needs.enumerate.outputs.matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Same ref rule as enumerate: manual dispatches test the
           # selected branch, not main.
@@ -173,7 +173,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
 

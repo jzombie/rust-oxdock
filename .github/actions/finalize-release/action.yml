@@ -3,11 +3,14 @@
 # `DO_PUBLISH`, tag, and create the GitHub release.
 #
 # Runs in the CALLER's own job, under the caller's `environment:`
-# and `permissions:`. Composite `run:` steps inherit the job's
-# entire `env:` — including environment-scoped secrets — straight
-# into `oxdock --call DO_PUBLISH`, so custom scripts map whatever
-# secrets they need with zero pipeline changes. The pipeline names
-# no registry here.
+# and `permissions:`. Composite `run:` steps inherit the env
+# mapped on the caller's finalize step (including
+# environment-scoped secrets) straight into
+# `oxdock --call DO_PUBLISH`, so custom scripts map whatever
+# secrets they need with zero pipeline changes. Callers scope
+# secrets to that step only, never to the whole job, and gate
+# the job to real publishes (`if: ${{ !inputs.dry_run }}`) so a
+# dry run never loads them. The pipeline names no registry here.
 #
 # The caller checks out their repo first, then calls this action:
 #
@@ -18,16 +21,20 @@
 #     pipeline_ref: <tag-or-sha>  # must match the uses pin
 #
 # release:
+#   if: ${{ !inputs.dry_run }}
 #   needs: [prepare]
 #   runs-on: ubuntu-latest
+#   timeout-minutes: 30
 #   environment: release
 #   permissions:
 #     contents: write
-#   env:
-#     YOUR_REGISTRY_TOKEN: ${{ secrets.YOUR_REGISTRY_TOKEN }}
 #   steps:
-#     - uses: actions/checkout@v6
+#     - uses: actions/checkout@v7
+#       with:
+#         ref: ${{ needs.prepare.outputs.commit_sha }}
 #     - uses: jzombie/rust-oxdock/.github/actions/finalize-release@v0.25.0
+#       env:
+#         YOUR_REGISTRY_TOKEN: ${{ secrets.YOUR_REGISTRY_TOKEN }}
 #       with:
 #         version: ${{ needs.prepare.outputs.version }}
 #         staging_branch: ${{ needs.prepare.outputs.staging_branch }}
@@ -176,7 +183,7 @@ runs:
     # tag that moved while `environment: release` waited never
     # smuggles an unapproved binary into the secret-bearing job.
     - name: Checkout pipeline source
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: jzombie/rust-oxdock
         ref: ${{ inputs.pipeline_sha }}
@@ -263,10 +270,11 @@ runs:
 
     # Registry publishing runs after the tag-identity check,
     # before tagging: a failed publish never leaves a pushed tag
-    # behind. The caller's whole job env (their secrets included)
-    # rides into DO_PUBLISH automatically: composite `run:` steps
-    # inherit it, so custom scripts read whatever they mapped with
-    # zero pipeline changes. Version, artifact dir, and dry-run
+    # behind. The env mapped on the caller's finalize step (their
+    # secrets included) rides into DO_PUBLISH automatically:
+    # composite `run:` steps inherit it, so custom scripts read
+    # whatever they mapped with zero pipeline changes. Version,
+    # artifact dir, and dry-run
     # polarity ride as typed call args through env only, never
     # through expression interpolation in run:.
     - name: Run the publish phase

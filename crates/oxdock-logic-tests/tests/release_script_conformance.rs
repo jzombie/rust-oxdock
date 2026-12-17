@@ -644,6 +644,8 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
     for needle in [
         format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
         format!("refs/remotes/origin/{branch}"),
+        format!("branch={branch}"),
+        format!(".head_branch == \"{branch}\""),
     ] {
         assert!(
             gate.contains(&needle),
@@ -654,14 +656,24 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
 }
 
 /// The promotion gate certifies a merge to `main` without CI
-/// matrices: pull requests only (a push trigger would race
-/// later staging commits against the promoted tip), targeting
-/// `main`, comparing the PR merge tree (`HEAD^{tree}` from the
-/// synthetic merge checkout) against the fetched staging tip,
-/// and requiring the latest overall run per gate context to be
-/// completed and successful. Latest overall matters: after a
-/// re-run starts, an older green completed run must not satisfy
-/// the gate while the new attempt is still queued.
+/// matrices: `pull_request_target` and `merge_group` only (a
+/// push trigger would race later staging commits against the
+/// promoted tip, and plain `pull_request` would execute the
+/// workflow definition from the PR merge commit, letting a
+/// gated PR rewrite its own gate; the definition must come
+/// from the base branch), targeting `main`, comparing the PR
+/// merge tree (`HEAD^{tree}` from the synthetic merge checkout
+/// under `merge_group`, `git merge-tree --write-tree` over the
+/// immutable base and PR head SHAs otherwise; no mutable pull
+/// ref is fetched, so a racing push cannot move the evaluated
+/// tree) against the fetched staging tip, and requiring the
+/// latest
+/// overall run per gate context to be completed and successful.
+/// Latest overall matters: after a re-run starts, an older
+/// green completed run must not satisfy the gate while the new
+/// attempt is still queued. Only runs from GitHub Actions push
+/// runs on the staging branch count: other apps, events, or
+/// branches sharing the tip SHA must never satisfy it.
 #[test]
 #[cfg_attr(
     miri,
@@ -674,21 +686,40 @@ fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
     let triggers = children.get("on").cloned().unwrap_or_default();
     assert_eq!(
         triggers,
-        vec!["pull_request".to_string()],
-        "{workflow} must run on pull requests only (no push trigger)"
+        vec!["pull_request_target".to_string(), "merge_group".to_string()],
+        "{workflow} must run on pull_request_target and merge_group only (base-branch definition, no push trigger)"
     );
-    let pr_children = children.get("on.pull_request").cloned().unwrap_or_default();
-    assert_eq!(
-        pr_children,
-        vec!["branches".to_string()],
-        "{workflow} on.pull_request must filter only by branches (no paths/paths-ignore restrictions)"
-    );
-    assert_eq!(
-        values.get("on.pull_request.branches").map(String::as_str),
-        Some("[main]"),
-        "{workflow} on.pull_request.branches must be [main]"
-    );
-    for pin in ["git fetch", "HEAD^{tree}", "check_name=", "sort_by(.id)"] {
+    for trigger in ["pull_request_target", "merge_group"] {
+        let trigger_children = children
+            .get(&format!("on.{trigger}"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            trigger_children,
+            vec!["branches".to_string()],
+            "{workflow} on.{trigger} must filter only by branches (no paths/paths-ignore restrictions)"
+        );
+        assert_eq!(
+            values
+                .get(&format!("on.{trigger}.branches"))
+                .map(String::as_str),
+            Some("[main]"),
+            "{workflow} on.{trigger}.branches must be [main]"
+        );
+    }
+    for pin in [
+        "git fetch",
+        "HEAD^{tree}",
+        "git merge-tree --write-tree",
+        "github.event.pull_request.head.sha",
+        "fetch-depth: 0",
+        "check_name=",
+        "sort_by(.id)",
+        "app.slug",
+        "event=push",
+        "actions: read",
+        "checks: read",
+    ] {
         assert!(
             text.contains(pin),
             "{workflow} must pin {pin:?} so tree identity and latest-attempt verdicts cannot drift"
@@ -1308,7 +1339,7 @@ fn release_finalize_is_composite() -> Result<()> {
         "finalize must be a composite action"
     );
     assert!(
-        text.contains("uses: actions/checkout@v6"),
+        text.contains("uses: actions/checkout@v7"),
         "the engine checkout must use checkout, not a manual git clone"
     );
     assert!(
