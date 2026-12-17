@@ -176,7 +176,10 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
     let mut static_names = std::collections::BTreeSet::new();
     for (workflow, gate_name) in [
         (".github/workflows/oxdock-rust-checks.yml", "verdict"),
-        (".github/workflows/oxdock-install-smoke.yml", "install verdict"),
+        (
+            ".github/workflows/oxdock-install-smoke.yml",
+            "install verdict",
+        ),
     ] {
         let text = load_repo_file(workflow)?;
         static_names.extend(static_job_names(&text));
@@ -262,10 +265,8 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
     // "promotion-gate / promotion-gate" and deadlock main
     // protection, which requires the composed context.
     let gate_text = load_repo_file(".github/workflows/generic-promotion-gate.yml")?;
-    let gate_jobs: std::collections::BTreeSet<String> = workflow_job_needs(&gate_text)
-        .keys()
-        .cloned()
-        .collect();
+    let gate_jobs: std::collections::BTreeSet<String> =
+        workflow_job_needs(&gate_text).keys().cloned().collect();
     assert_eq!(
         gate_jobs,
         ["certify".to_string()].into_iter().collect(),

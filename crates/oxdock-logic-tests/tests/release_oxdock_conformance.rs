@@ -2005,8 +2005,7 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     // entry sits under scripts/internal/, helpers beside it
     // under scripts/release/helpers/.
     setup.create_dir_all(&root.join(".github/scripts/internal")?)?;
-    let entry = root
-        .join(".github/scripts/internal/gha-release-contract.oxfile")?;
+    let entry = root.join(".github/scripts/internal/gha-release-contract.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     copy_helpers(&setup, &root)?;
     let out = root.join("github_output")?;
@@ -3801,7 +3800,9 @@ fn finalize_lib_harness() -> Result<LibRun> {
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!(".github/scripts/internal/gha-finalize.oxfile failed to parse: {err}")
+                anyhow::anyhow!(
+                    ".github/scripts/internal/gha-finalize.oxfile failed to parse: {err}"
+                )
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();

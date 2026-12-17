@@ -871,7 +871,9 @@ fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
     let certify_block =
         workflow_job_block(&text, "certify").context("gate must declare the certify job")?;
     assert!(
-        certify_block.lines().any(|line| line == "    name: certify"),
+        certify_block
+            .lines()
+            .any(|line| line == "    name: certify"),
         "{workflow} certify job must own the certify context name"
     );
     // The engine setup ref and its version input are one pair:
@@ -941,7 +943,9 @@ fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
         required_checks.push(
             entry
                 .as_str()
-                .context("[workspace.metadata.promotion_gate] required_checks entries must be strings")?
+                .context(
+                    "[workspace.metadata.promotion_gate] required_checks entries must be strings",
+                )?
                 .to_string(),
         );
     }
@@ -955,7 +959,9 @@ fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
         .context("settings.json must declare branches")?
         .iter()
         .find(|branch| branch["name"].as_str() == Some(staging_branch))
-        .with_context(|| format!("settings.json must declare the staging branch '{staging_branch}'"))?["required_status_checks"]
+        .with_context(|| {
+            format!("settings.json must declare the staging branch '{staging_branch}'")
+        })?["required_status_checks"]
         .as_array()
         .context("staging branch must declare required_status_checks")?
         .iter()
