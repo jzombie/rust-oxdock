@@ -785,8 +785,8 @@ fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
         "event_name: ${{ github.event_name }}",
         "base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}",
         "base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
-        "pr_number: ${{ github.event.pull_request.number }}",
-        "pr_head_sha: ${{ github.event.pull_request.head.sha }}",
+        "pr_number: ${{ github.event.pull_request.number || '' }}",
+        "pr_head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}",
     ] {
         assert!(
             caller.contains(pin),

@@ -24,9 +24,16 @@ jobs:
     with:
       # Event facts travel as inputs: inside the reusable
       # workflow the trigger reads as the call, so this caller
-      # is the only place they are faithful.
+      # is the only place they are faithful. merge_group has
+      # no pull_request payload, so head_sha falls back to
+      # merge_group.head_sha and pr_number to empty (unused
+      # on that event, where HEAD is the synthetic merge).
+      # base_ref mixes shapes by event (short name on PRs,
+      # refs/heads/<target> on merge groups, where ref_name
+      # would be the temporary queue ref instead); the gate
+      # script strips the refs/heads/ prefix defensively.
       event_name: ${{ github.event_name }}
       base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
       base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-      pr_number: ${{ github.event.pull_request.number }}
-      pr_head_sha: ${{ github.event.pull_request.head.sha }}
+      pr_number: ${{ github.event.pull_request.number || '' }}
+      pr_head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
