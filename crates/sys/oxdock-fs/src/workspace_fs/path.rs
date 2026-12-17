@@ -200,11 +200,16 @@ impl GuardedPath {
     /// Join a CLI script argument: relative paths resolve under the
     /// guard root (existing behavior); absolute paths inside the guard
     /// root keep it, so the entry resolves exactly like its relative
-    /// spelling. Only absolute paths outside the root re-root at
-    /// their own parent, so an explicit location loads like stdin
-    /// text instead of failing guard containment. Never creates
-    /// directories: a missing parent fails instead of materializing
-    /// (unlike `new_root`, which ensures its root).
+    /// spelling. Only absolute paths outside the root re-root, so an
+    /// explicit location loads like stdin text instead of failing
+    /// guard containment: at the git tree root containing the entry
+    /// when one exists, else at the entry's own parent. The git-root
+    /// choice keeps the whole tree readable for nested IMPORTs when
+    /// a pipeline checkout lives outside the caller workspace (its
+    /// scripts import shared helpers beside their own directory);
+    /// a non-git entry keeps the tighter parent-scoped root. Never
+    /// creates directories: a missing parent fails instead of
+    /// materializing (unlike `new_root`, which ensures its root).
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
     pub fn join_script(&self, text: &str) -> DiagnosticResult<Self> {
         let raw = Path::new(text);
@@ -215,7 +220,8 @@ impl GuardedPath {
         // entry participates in the workspace exactly like its
         // relative spelling, so parent-relative IMPORTs (`../shared`)
         // keep resolving instead of escaping a parent-scoped root.
-        // Only genuinely outside paths re-root at their own parent.
+        // Only genuinely outside paths re-root: at their git tree
+        // root when the parent sits in one, else at their own parent.
         // Host check only (mirrors the pre-emption below): the
         // missing-parent early error must survive, so an absent
         // parent skips the keep-root attempt entirely.
@@ -235,7 +241,17 @@ impl GuardedPath {
         if !parent.exists() {
             return Err(fs_diag::script_not_found(text));
         }
-        Self::new(parent, raw)
+        // `git_root_from_path` walks lexical ancestors, so it must see
+        // the canonical parent: a lexical `..` exit or a symlink would
+        // otherwise match (or miss) the wrong `.git`. If the git-rooted
+        // guard still rejects the entry, fall back to the historical
+        // parent-scoped root so the outcome is never stricter.
+        #[cfg(not(miri))]
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        #[cfg(miri)]
+        let canon_parent = parent.to_path_buf();
+        let root = super::git::git_root_from_path(&canon_parent).unwrap_or(canon_parent);
+        Self::new(&root, raw).or_else(|_| Self::new(parent, raw))
     }
 
     /// Return the parent directory as a guarded path, if it exists within the same root.
@@ -1245,6 +1261,125 @@ mod tests {
         let resolved = root.join_script(&text).expect("absolute");
         assert_eq!(resolved.as_path().to_string_lossy(), text);
         assert_eq!(resolved.root(), outside.as_guarded_path().as_path());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises host filesystem git-root discovery; blocked under Miri isolation"
+    )]
+    fn join_script_roots_outside_paths_at_their_git_tree() {
+        let workspace = GuardedPath::tempdir().expect("tempdir");
+        let outside = GuardedPath::tempdir().expect("outside");
+        let root = workspace.as_guarded_path().clone();
+        let outside_root = outside.as_guarded_path().as_path().to_path_buf();
+        std::fs::create_dir_all(outside_root.join(".git")).expect("git marker");
+        std::fs::create_dir_all(outside_root.join("sub")).expect("subdir");
+        let text = outside_root
+            .join("sub")
+            .join("step.ox")
+            .to_string_lossy()
+            .into_owned();
+        let resolved = root.join_script(&text).expect("absolute");
+        assert_eq!(resolved.root(), outside_root.as_path());
+        // Parent-relative imports stay inside the tree root, so a
+        // pipeline checkout outside the workspace can still load
+        // shared helpers beside the entry directory.
+        let shared = resolved
+            .parent()
+            .expect("parent")
+            .join("../shared.oxfile")
+            .expect("parent-relative import inside the tree");
+        assert_eq!(shared.root(), outside_root.as_path());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises host filesystem git-root discovery; blocked under Miri isolation"
+    )]
+    fn join_script_resolves_dotdot_exit_before_git_root_lookup() {
+        // Lexical `..` exits the git tree: ancestors of the raw parent
+        // visit the git dir lexically, so the lookup must run on the
+        // canonical parent, which sits outside the tree entirely.
+        let workspace = GuardedPath::tempdir().expect("tempdir");
+        let base = GuardedPath::tempdir().expect("outside");
+        let root = workspace.as_guarded_path().clone();
+        let base_root = base.as_guarded_path().as_path().to_path_buf();
+        let git_dir = base_root.join("tree");
+        std::fs::create_dir_all(git_dir.join(".git")).expect("git marker");
+        std::fs::create_dir_all(base_root.join("sibling")).expect("sibling");
+        let text = git_dir
+            .join("../sibling/step.ox")
+            .to_string_lossy()
+            .into_owned();
+        let resolved = root.join_script(&text).expect("dotdot exit resolves");
+        assert_eq!(resolved.root(), base_root.join("sibling").as_path());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises host filesystem git-root discovery; blocked under Miri isolation"
+    )]
+    fn join_script_symlink_inside_git_tree_pointing_out_roots_at_target() {
+        // The lexical parent sits inside a git tree, but canonicalizes
+        // outside it: the entry must root at the target, not the tree.
+        let workspace = GuardedPath::tempdir().expect("tempdir");
+        let git_base = GuardedPath::tempdir().expect("git tree");
+        let outside = GuardedPath::tempdir().expect("outside");
+        let root = workspace.as_guarded_path().clone();
+        let git_root = git_base.as_guarded_path().as_path().to_path_buf();
+        let outside_root = outside.as_guarded_path().as_path().to_path_buf();
+        std::fs::create_dir_all(git_root.join(".git")).expect("git marker");
+        if !oxdock_sys_test_utils::can_create_symlinks(workspace.as_guarded_path().as_path()) {
+            eprintln!("skipping: symlink creation unavailable on this host");
+            return;
+        }
+        let link = git_root.join("link_out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_root, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside_root, &link).expect("symlink");
+        let text = link.join("step.ox").to_string_lossy().into_owned();
+        let resolved = root.join_script(&text).expect("symlink out resolves");
+        assert_eq!(resolved.root(), outside_root.as_path());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[cfg_attr(
+        miri,
+        ignore = "exercises host filesystem git-root discovery; blocked under Miri isolation"
+    )]
+    fn join_script_symlink_outside_pointing_into_git_tree_roots_at_tree() {
+        // The lexical parent sits outside any git tree, but
+        // canonicalizes into one: the entry must root at the tree so
+        // `../` imports across the checkout resolve.
+        let workspace = GuardedPath::tempdir().expect("tempdir");
+        let git_base = GuardedPath::tempdir().expect("git tree");
+        let outside = GuardedPath::tempdir().expect("outside");
+        let root = workspace.as_guarded_path().clone();
+        let git_root = git_base.as_guarded_path().as_path().to_path_buf();
+        let outside_root = outside.as_guarded_path().as_path().to_path_buf();
+        std::fs::create_dir_all(git_root.join(".git")).expect("git marker");
+        let deep = git_root.join("sub/deep");
+        std::fs::create_dir_all(&deep).expect("deep subdir");
+        if !oxdock_sys_test_utils::can_create_symlinks(workspace.as_guarded_path().as_path()) {
+            eprintln!("skipping: symlink creation unavailable on this host");
+            return;
+        }
+        let link = outside_root.join("pipeline-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&deep, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&deep, &link).expect("symlink");
+        let text = link.join("step.ox").to_string_lossy().into_owned();
+        let resolved = root.join_script(&text).expect("symlink in resolves");
+        assert_eq!(resolved.root(), git_root.as_path());
     }
 
     #[cfg_attr(

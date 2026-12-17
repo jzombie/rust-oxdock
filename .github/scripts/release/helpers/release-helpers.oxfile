@@ -1,0 +1,116 @@
+// Release branch policy: pure string precedence and validation.
+// Rust extractor delegates here. Import boundary reverts
+// ENV/WORKDIR/WORKSPACE/LET.
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
+IMPORT [STD]
+
+# Default staging branch, the single owner for the `pre-release`
+# fallback. `RESOLVE_STAGING_BRANCH()` below is the sole public
+# entry point; callers never spell the literal and never import this
+# directly. Workflow `branches:` triggers and test expectations keep
+# their own literals (GitHub requires literal triggers; tests prove the
+# wiring independently), but runtime resolution flows only from here.
+CONST $DEFAULT_STAGING_BRANCH: STRING = "pre-release"
+
+# Single owner for SemVer shape.
+FUNC ASSERT_RELEASE_VERSION($version: STRING): VOID {
+  IF !TEXT_MATCH($version, "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$") {
+    FAIL "resolve must output a plain version like 1.2.3 or 1.2.3-alpha (got '{{ $version }}'): no leading v, no whitespace"
+  }
+}
+
+# Single owner for attachable filenames.
+FUNC ASSERT_ASSET_NAME($name: STRING): VOID {
+  IF $name == "" {
+    FAIL "swept asset name is empty: names come one per line from swept-assets.txt"
+  }
+  IF $name == "SHA256SUMS" {
+    FAIL "reserved filename in leg output: 'SHA256SUMS'"
+  }
+  IF CONTAINS($name, "..") {
+    FAIL "non-bare filename in leg output: '{{ $name }}'"
+  }
+  IF !TEXT_MATCH($name, "^[A-Za-z0-9][A-Za-z0-9._+~-]*$") {
+    FAIL "unattachable filename in leg output: '{{ $name }}'"
+  }
+}
+
+# Single owner for branch character rules.
+FUNC VALIDATE_STAGING_BRANCH($branch: STRING): STRING {
+  LET $candidate: STRING = TEXT_TRIM($branch)
+  IF $candidate == "" {
+    FAIL "staging branch is blank: name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "\\s") {
+    FAIL "staging branch '{{ $candidate }}' contains whitespace: name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "\\.\\.") {
+    FAIL "staging branch '{{ $candidate }}' contains '..': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "//") {
+    FAIL "staging branch '{{ $candidate }}' contains '//': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "(^|/)\\.") {
+    FAIL "staging branch '{{ $candidate }}' has a component starting with '.': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "\\.(/|$)") {
+    FAIL "staging branch '{{ $candidate }}' has a component ending with '.': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "\\.lock(/|$)") {
+    FAIL "staging branch '{{ $candidate }}' has a '.lock' component: name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "^-") {
+    FAIL "staging branch '{{ $candidate }}' starts with '-': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "^[/.]|[/.]$") {
+    FAIL "staging branch '{{ $candidate }}' starts or ends with '/' or '.': name a plain branch"
+  }
+  IF TEXT_MATCH($candidate, "[^A-Za-z0-9._/-]") {
+    FAIL "staging branch '{{ $candidate }}' has invalid characters: use letters, digits, '.', '_', '-', '/'"
+  }
+  RETURN $candidate
+}
+
+# Single owner for branch precedence.
+FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
+  LET $trimmed: STRING = TEXT_TRIM($override)
+  IF $trimmed != "" {
+    RETURN VALIDATE_STAGING_BRANCH($trimmed)
+  }
+  LET $fallback: STRING = TEXT_TRIM($from_manifest)
+  IF $fallback != "" {
+    RETURN VALIDATE_STAGING_BRANCH($fallback)
+  }
+  RETURN $DEFAULT_STAGING_BRANCH
+}
+# Single owner for release-notes writes.
+FUNC WRITE_RELEASE_NOTES($notes: STRING): VOID {
+  WORKSPACE SYSTEM
+  IF TEXT_TRIM($notes) == "" {
+    FAIL "refusing to write empty release notes"
+  }
+  LET $run_tmp: STRING = TEXT_TRIM("{{ env:RUNNER_TEMP }}")
+  IF $run_tmp == "" {
+    FAIL "RUNNER_TEMP is not set"
+  }
+  LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
+  LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
+  IF $parent != $out {
+    MKDIR $parent
+  }
+  WRITE $out $notes
+}
+
+# Single owner for commit-message notes.
+FUNC GET_GIT_COMMIT_NOTES(): STRING {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $body: STRING = RUN "git log -1 --pretty=%B"
+  LET $trimmed: STRING = TEXT_TRIM($body)
+  IF $trimmed == "" {
+    FAIL "git log -1 --pretty=%B is empty"
+  }
+  RETURN $trimmed
+}
+
+EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC WRITE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]

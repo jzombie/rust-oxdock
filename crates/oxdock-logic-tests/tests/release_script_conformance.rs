@@ -1,8 +1,12 @@
+//! Release pipeline shape tests: the reusable prepare workflow, the
+//! finalize composite action, and OxDock's own caller workflow. This
+//! file pins inputs, matrix fan-out, artifact verification, secret
+//! plumbing, and trigger parity so a structural break fails here
+//! instead of on release day. Ecosystem behavior (the Rust blocks,
+//! the contract gate, the sweep) lives in release_oxdock_conformance.
+
 use anyhow::{Context, Result};
-use oxdock_core::{ExecIo, run_steps_with_context_result_with_io};
 use oxdock_fs::{GuardedPath, PathResolver, to_forward_slashes};
-#[cfg(feature = "markdown")]
-use oxdock_logic_tests::recording::{Call, RecordingManager, argv_calls, shell_calls};
 
 fn repo_root() -> Result<String> {
     // Same layout derivation as docs_conformance: normalize separators
@@ -16,1465 +20,6 @@ fn repo_root() -> Result<String> {
         .context("test must live under crates/oxdock-logic-tests")?
         .trim_end_matches('/')
         .to_string())
-}
-
-fn load_release_script() -> Result<String> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let script_path = resolver
-        .root()
-        .join(".github/scripts/gha-rust-release.oxfile")?;
-    Ok(resolver.read_to_string(&script_path)?)
-}
-
-/// Shared helpers backing the release scripts above: read from the
-/// repo checkout and staged into each synthetic fixture root so the
-/// scripts' IMPORT resolves exactly like CI's checkout layout.
-fn load_helpers_module() -> Result<String> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let helper_path = resolver
-        .root()
-        .join(".github/scripts/helpers/ci-helpers.oxfile")?;
-    Ok(resolver.read_to_string(&helper_path)?)
-}
-
-/// The release script imports MARKDOWN, so it parses against a module
-/// table carrying the plugin, mirroring the CLI `--features markdown`
-/// build the release workflow runs.
-#[cfg(feature = "markdown")]
-fn parse_release_script(text: &str) -> Result<Vec<oxdock_parser::Step>> {
-    let mut engine = oxdock_core::Engine::new();
-    engine.register_module(oxdock_markdown_plugin::module());
-    oxdock_core::parse_script_with_modules(text, engine.module_table()).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-rust-release.oxfile failed to parse: {err}")
-    })
-}
-
-/// The release script must always parse: a breaking language change that
-/// invalidates it fails the PR that makes the change, never release day.
-/// Parsing is the compile check; every behavior below executes the real
-/// file against a recording process manager, never its text.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/scripts/gha-rust-release.oxfile from the repository checkout layout"
-)]
-fn release_script_parses() -> Result<()> {
-    let text = load_release_script()?;
-    parse_release_script(&text)?;
-    Ok(())
-}
-
-/// The standalone version gate must always parse: it guards the build
-/// matrix, so a breaking language change that invalidates it fails the
-/// PR that makes the change, never release day.
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/scripts/gha-rust-validate.oxfile from the repository checkout layout"
-)]
-fn validate_script_parses_and_gates_on_version() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let script_path = resolver
-        .root()
-        .join(".github/scripts/gha-rust-validate.oxfile")?;
-    let text = resolver.read_to_string(&script_path)?;
-    oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-rust-validate.oxfile failed to parse: {err}")
-    })?;
-    Ok(())
-}
-
-/// Run the real `.github/scripts/gha-rust-validate.oxfile` against a
-/// synthetic root carrying the given manifest plus changelog, with the
-/// confirmation bridged in. The script owns every branch; the harness
-/// owns the root and the fixtures.
-fn run_validate(manifest: &str, changelog: &str, confirm: &str) -> Result<()> {
-    let (result, _) = run_validate_full(
-        manifest,
-        changelog,
-        confirm,
-        "true",
-        "",
-        "refs/heads/pre-release",
-    )?;
-    result
-}
-
-/// Full validate harness: dry_run, staging-branch override, and full
-/// ref ride alongside the confirmation so the staging-branch gate
-/// executes for real. Dry runs skip the gate; real publishes enforce
-/// it (input wins, else the manifest release_branch, else pre-release;
-/// the full ref must equal `refs/heads/<branch>` so tags cannot pass).
-/// Returns the run outcome plus captured stdout/stderr, so failure
-/// tests can assert the exact diagnostic instead of a bare exit code.
-fn run_validate_full(
-    manifest: &str,
-    changelog: &str,
-    confirm: &str,
-    dry_run: &str,
-    staging_branch: &str,
-    git_ref: &str,
-) -> Result<(anyhow::Result<()>, String)> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let script_path = resolver
-        .root()
-        .join(".github/scripts/gha-rust-validate.oxfile")?;
-    let text = resolver.read_to_string(&script_path)?;
-    let steps = oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-rust-validate.oxfile failed to parse: {err}")
-    })?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let fixture = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
-    setup.write_file(&fixture.join("Cargo.toml")?, manifest.as_bytes())?;
-    setup.write_file(&fixture.join("CHANGELOG.md")?, changelog.as_bytes())?;
-    // The script imports the shared helpers module: stage the real file
-    // so the import resolves, mirroring the checkout layout.
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&fixture.join("helpers")?)?;
-    setup.write_file(
-        &fixture.join("helpers/ci-helpers.oxfile")?,
-        helpers.as_bytes(),
-    )?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_CONFIRM", confirm);
-    io.insert_inherit_env("RELEASE_DRY_RUN", dry_run);
-    io.insert_inherit_env("STAGING_BRANCH", staging_branch);
-    io.insert_inherit_env("GITHUB_REF", git_ref);
-    io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
-    // Capture both streams: ECHO context goes to stdout and FAIL text
-    // to stderr, so failure tests can pin the exact diagnostic.
-    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    io.set_stdout(Some(stdout.clone()));
-    io.set_stderr(Some(stderr.clone()));
-    let result = run_steps_with_context_result_with_io(&fixture, &fixture, &steps, io)
-        .map(|_| ())
-        .map_err(anyhow::Error::from);
-    let mut out = String::from_utf8(stdout.lock().unwrap().clone()).unwrap_or_default();
-    out.push_str(&String::from_utf8(stderr.lock().unwrap().clone()).unwrap_or_default());
-    Ok((result, out))
-}
-
-/// The version fallback executes for real: the actual
-/// `.github/scripts/gha-rust-validate.oxfile` (side-effect-free: it only reads and
-/// asserts) runs to completion against synthetic roots of every
-/// manifest layout, with the confirmation bridged to match. No
-/// duplicated logic: the harness owns the root, the file owns the
-/// branching.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn version_fallback_covers_all_manifest_layouts() -> Result<()> {
-    for (manifest, expected) in [
-        (
-            "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-            "1.2.3-ws",
-        ),
-        (
-            "[package]\nname = \"solo\"\nversion = \"4.5.6-solo\"\n",
-            "4.5.6-solo",
-        ),
-        (
-            "[package]\nname = \"trad\"\nversion = \"7.8.9-trad\"\n\n[workspace]\nmembers = [\"crates/*\"]\n",
-            "7.8.9-trad",
-        ),
-    ] {
-        // One shared changelog holds every layout version with valid
-        // descending dates, so each confirmation proves its own layout
-        // against the same date gate. Fixed past dates stay past, so
-        // the Linux future check holds on every run.
-        let changelog = "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n\n## [4.5.6-solo] - 2026-10-08\n\n- Solo.\n\n## [7.8.9-trad] - 2026-10-07\n\n- Trad.\n";
-        run_validate(manifest, changelog, expected)
-            .map_err(|err| anyhow::anyhow!("validate must pass for version {expected}: {err:#}"))?;
-    }
-    Ok(())
-}
-
-/// An undated (TBD) shipping heading fails the date gate: the only
-/// difference from the passing control above is the date text, so the
-/// failure proves the gate tripped.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_rejects_tbd_changelog_date() -> Result<()> {
-    let err = run_validate(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - TBD\n\n- Ws.\n",
-        "1.2.3-ws",
-    )
-    .expect_err("TBD date must fail validation");
-    let rendered = format!("{err:#}");
-    assert!(
-        !rendered.contains("failed to parse"),
-        "failure is the gate tripping, not a broken script: {rendered}"
-    );
-    Ok(())
-}
-
-/// A heading in any other shape fails the file-wide consistency gate.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_rejects_inconsistent_heading_shape() -> Result<()> {
-    run_validate(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n\n## [0.0.0-old] (2026-01-01)\n\n- Old.\n",
-        "1.2.3-ws",
-    )
-    .expect_err("undated old heading must fail validation");
-    Ok(())
-}
-
-/// Impossible months, days, and years fail the range gate. Feb 30
-/// trips the portable month-day table (no GNU date needed).
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_rejects_impossible_dates() -> Result<()> {
-    for bad in [
-        "2026-13-01",
-        "2026-00-10",
-        "2026-10-32",
-        "2026-02-30",
-        "2026-04-31",
-        "1999-10-09",
-        "2101-01-01",
-    ] {
-        let changelog = format!("# Changelog\n\n## [1.2.3-ws] - {bad}\n\n- Ws.\n");
-        run_validate(
-            "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-            &changelog,
-            "1.2.3-ws",
-        )
-        .map(|_| ())
-        .expect_err(&format!("{bad} must fail validation"));
-    }
-    Ok(())
-}
-
-/// Dates stepping backwards down the file fail the monotonicity gate.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_rejects_backwards_dates() -> Result<()> {
-    run_validate(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-01-01\n\n- Ws.\n\n## [0.0.0-old] - 2026-10-09\n\n- Old.\n",
-        "1.2.3-ws",
-    )
-    .expect_err("backwards dates must fail validation");
-    Ok(())
-}
-
-/// A version with no changelog section fails naming the version.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_rejects_missing_section() -> Result<()> {
-    run_validate(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [0.0.0-old] - 2026-01-01\n\n- Old.\n",
-        "1.2.3-ws",
-    )
-    .expect_err("missing section must fail validation");
-    Ok(())
-}
-
-/// The tree version always has extractable notes: the same extraction
-/// the release script runs, asserted on every PR, so a missing
-/// CHANGELOG section fails long before release day.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(
-    miri,
-    ignore = "reads the repository manifest and changelog from the checkout"
-)]
-fn release_notes_extract_for_tree_version() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let manifest_path = resolver.root().join("Cargo.toml")?;
-    let manifest_text = resolver.read_to_string(&manifest_path)?;
-    let document: toml_edit::DocumentMut = manifest_text
-        .parse()
-        .map_err(|err| anyhow::anyhow!("Cargo.toml must parse: {err}"))?;
-    let version = document["workspace"]["package"]["version"]
-        .as_str()
-        .context("workspace.package.version must exist")?;
-    let log_path = resolver.root().join("CHANGELOG.md")?;
-    let log = resolver.read_to_string(&log_path)?;
-    let notes = oxdock_markdown_plugin::markdown::extract_section(&log, &format!("[{version}]"))
-        .map_err(|err| anyhow::anyhow!("CHANGELOG must hold the tree version: {err}"))?;
-    assert!(
-        notes.starts_with(&format!("## [{version}]")),
-        "notes open with the version heading"
-    );
-    assert!(
-        notes.lines().count() > 1,
-        "notes carry body beyond the heading"
-    );
-    Ok(())
-}
-
-/// A mismatched confirmation fails at the gate with no side effects:
-/// version read plus assert run before any publish, tag, or release step.
-/// The empty invocation log proves nothing spawned.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn release_gate_rejects_mismatched_confirmation() -> Result<()> {
-    let run = release_harness("0.0.0-nope", "true", "true", "demo", &fixture_changelog())?;
-    let err = run
-        .execute()
-        .expect_err("mismatched confirmation must fail");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("ASSERT_EQ mismatch"),
-        "gate names the mismatch: {rendered}"
-    );
-    assert!(
-        run.calls().is_empty(),
-        "no process spawned before the gate: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// Fixture root carrying a workspace Cargo.toml plus a CHANGELOG whose
-/// wanted section precedes a decoy, so notes slicing proves itself.
-#[cfg(feature = "markdown")]
-const FIXTURE_VERSION: &str = "9.9.9-t";
-#[cfg(feature = "markdown")]
-const FIXTURE_TAG: &str = "v9.9.9-t";
-
-fn fixture_manifest() -> String {
-    "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n".to_string()
-}
-
-fn fixture_changelog() -> String {
-    "# Changelog\n\n## [9.9.9-t] - 2026-10-09\n\n### Added\n\n- Thing.\n\n## [0.0.0-old] - 2026-01-01\n\n- Decoy.\n".to_string()
-}
-
-/// Canned `cargo metadata` for a two-crate fixture registry at the
-/// fixture version: `demo-a` plus `demo-b`, both publishable.
-#[cfg(feature = "markdown")]
-fn fixture_registry_json() -> String {
-    format!(
-        "{{\"packages\": [{{\"name\": \"demo-a\", \"version\": \"{FIXTURE_VERSION}\"}}, {{\"name\": \"demo-b\", \"version\": \"{FIXTURE_VERSION}\"}}]}}"
-    )
-}
-
-/// Script the fixture registry state behind the release script's
-/// probes: landed crates answer empty (present, like a quiet `cargo
-/// info`), missing crates answer the sentinel (absent, like the
-/// script's own `|| printf` fallback). Needles carry the double quotes
-/// the single-quoted probe preserves around the package spec.
-#[cfg(feature = "markdown")]
-fn script_registry(run: &ReleaseRun, landed: &[&str]) {
-    run.manager
-        .respond("cargo metadata", &fixture_registry_json());
-    for name in ["demo-a", "demo-b"] {
-        let probe = format!("cargo info \"{name}@{FIXTURE_VERSION}\"");
-        if landed.contains(&name) {
-            run.manager.respond(&probe, "");
-        } else {
-            run.manager.respond(&probe, "OXDOCK_PUBLISH_MISSING");
-        }
-    }
-}
-
-#[cfg(feature = "markdown")]
-struct ReleaseRun {
-    _temp: oxdock_fs::GuardedTempDir,
-    root: GuardedPath,
-    manager: RecordingManager,
-    steps: Vec<oxdock_parser::Step>,
-    io: ExecIo,
-    stdout: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-}
-
-#[cfg(feature = "markdown")]
-fn release_harness(
-    confirm: &str,
-    dry_run: &str,
-    binaries: &str,
-    bins: &str,
-    changelog: &str,
-) -> Result<ReleaseRun> {
-    release_harness_on_ref(
-        confirm,
-        dry_run,
-        binaries,
-        bins,
-        changelog,
-        "refs/heads/pre-release",
-    )
-}
-
-/// Release harness dispatched from an explicit full ref, so gate tests
-/// can prove the release script enforces the staging branch itself
-/// instead of relying on the validate job upstream.
-#[cfg(feature = "markdown")]
-fn release_harness_on_ref(
-    confirm: &str,
-    dry_run: &str,
-    binaries: &str,
-    bins: &str,
-    changelog: &str,
-    git_ref: &str,
-) -> Result<ReleaseRun> {
-    release_harness_full(
-        confirm,
-        dry_run,
-        binaries,
-        bins,
-        changelog,
-        git_ref,
-        "",
-        &fixture_manifest(),
-    )
-}
-
-/// Fully parameterized harness: ref, staging-branch override, and
-/// manifest all vary, so branch-source precedence executes for real.
-#[cfg(feature = "markdown")]
-#[allow(clippy::too_many_arguments)]
-fn release_harness_full(
-    confirm: &str,
-    dry_run: &str,
-    binaries: &str,
-    bins: &str,
-    changelog: &str,
-    git_ref: &str,
-    staging_branch: &str,
-    manifest: &str,
-) -> Result<ReleaseRun> {
-    let text = load_release_script()?;
-    let steps = parse_release_script(&text)?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(&root.join("Cargo.toml")?, manifest.as_bytes())?;
-    setup.write_file(&root.join("CHANGELOG.md")?, changelog.as_bytes())?;
-    setup.create_dir_all(&root.join("target")?)?;
-    // The script imports the shared helpers module: stage the real file
-    // so the import resolves, mirroring the checkout layout.
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let manager = RecordingManager::new();
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_CONFIRM", confirm);
-    io.insert_inherit_env("RELEASE_DRY_RUN", dry_run);
-    io.insert_inherit_env("RELEASE_BINS", bins);
-    io.insert_inherit_env("RELEASE_BINARIES", binaries);
-    io.insert_inherit_env("STAGING_BRANCH", staging_branch);
-    io.insert_inherit_env("GITHUB_REF", git_ref);
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    // Capture both streams: ECHO context goes to stdout and FAIL text
-    // to stderr, so failure tests can pin the exact diagnostic.
-    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    io.set_stdout(Some(stdout.clone()));
-    io.set_stderr(Some(stderr.clone()));
-    // Declared-but-absent reads as empty: the script falls back to
-    // /tmp for an empty RUNNER_TEMP, so the harness leaves it absent.
-    Ok(ReleaseRun {
-        _temp: temp,
-        root,
-        manager,
-        steps,
-        io,
-        stdout,
-        stderr,
-    })
-}
-
-#[cfg(feature = "markdown")]
-impl ReleaseRun {
-    fn calls(&self) -> Vec<Call> {
-        self.manager.calls()
-    }
-
-    fn output(&self) -> String {
-        let mut out = String::from_utf8(self.stdout.lock().unwrap().clone()).unwrap_or_default();
-        out.push_str(&String::from_utf8(self.stderr.lock().unwrap().clone()).unwrap_or_default());
-        out
-    }
-
-    fn execute(&self) -> Result<()> {
-        let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
-        let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
-            self.root.clone(),
-            self.root.clone(),
-        )?);
-        oxdock_core::run_steps_with_manager_with_modules(
-            fs,
-            &self.steps,
-            self.manager.clone(),
-            self.io.clone(),
-            modules,
-        )?;
-        Ok(())
-    }
-
-    fn notes(&self) -> Result<String> {
-        let reader = PathResolver::new_guarded(self.root.clone(), self.root.clone())?;
-        Ok(reader.read_to_string(&self.root.join("target/release-notes.md")?)?)
-    }
-}
-
-/// Dry run publishes nothing: exactly one dry-run publish invocation,
-/// notes sliced to the wanted section, no tag, no push, no gh.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn dry_run_runs_only_the_dry_publish() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "true",
-        "true",
-        "demo",
-        &fixture_changelog(),
-    )?;
-    run.execute()?;
-    assert_eq!(
-        run.calls(),
-        vec![Call::Argv(vec![
-            "cargo".to_string(),
-            "publish".to_string(),
-            "--workspace".to_string(),
-            "--dry-run".to_string(),
-        ])],
-        "dry run spawns exactly one process"
-    );
-    let notes = run.notes()?;
-    assert!(
-        notes.contains("Thing."),
-        "notes carry the wanted section: {notes}"
-    );
-    assert!(
-        !notes.contains("Decoy"),
-        "notes exclude the decoy section: {notes}"
-    );
-    Ok(())
-}
-
-/// An undated (TBD) shipping heading fails the release date gate right
-/// after notes extraction, before the dry-run publish spawns.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn tbd_section_date_fails_before_any_publish() -> Result<()> {
-    let tbd = "# Changelog\n\n## [9.9.9-t] - TBD\n\n### Added\n\n- Thing.\n";
-    let run = release_harness(FIXTURE_VERSION, "true", "true", "demo", tbd)?;
-    run.execute()
-        .expect_err("TBD shipping date must fail the release");
-    assert!(
-        run.calls().is_empty(),
-        "no process spawned before the date gate: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// Full run with binaries and a partial registry: `demo-a` landed so
-/// the publish excludes it, `demo-b` is missing so the round runs.
-/// Publishing stays workspace-scoped (one invocation, no per-crate
-/// publishes); the tag gate passes on identical canned output, and
-/// creation carries every asset plus the checksums file.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_with_binaries_runs_the_full_pipeline() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "demo",
-        &fixture_changelog(),
-    )?;
-    script_registry(&run, &["demo-a"]);
-    run.manager.respond("cargo publish --workspace", "");
-    run.execute()?;
-    let calls = run.calls();
-    assert_eq!(calls.len(), 11, "eleven invocations in order: {calls:?}");
-    assert_eq!(
-        argv_calls(&calls)[0],
-        vec![
-            "cargo".to_string(),
-            "publish".to_string(),
-            "--workspace".to_string(),
-            "--dry-run".to_string(),
-        ],
-        "dry run first"
-    );
-    let shells = shell_calls(&calls);
-    let publish: Vec<&&str> = shells
-        .iter()
-        .filter(|shell| shell.contains("cargo publish --workspace"))
-        .collect();
-    assert_eq!(publish.len(), 1, "one real publish: {shells:?}");
-    assert!(
-        publish[0].contains("--exclude demo-a"),
-        "landed crate excluded: {shells:?}"
-    );
-    assert!(
-        !publish[0].contains("demo-b"),
-        "missing crate never excluded: {shells:?}"
-    );
-    assert!(
-        shells
-            .iter()
-            .any(|s| s.contains("rev-parse") && s.contains("HEAD")),
-        "tag identity probes HEAD: {shells:?}"
-    );
-    assert!(
-        shells
-            .iter()
-            .any(|s| s.contains("rev-list") && s.contains(FIXTURE_TAG)),
-        "tag identity probes the tag: {shells:?}"
-    );
-    assert!(
-        shells
-            .iter()
-            .any(|s| s.contains("gh release delete") && s.contains(FIXTURE_TAG)),
-        "stale release cleanup runs: {shells:?}"
-    );
-    let creates: Vec<&&str> = shells
-        .iter()
-        .filter(|shell| shell.contains("gh release create"))
-        .collect();
-    assert_eq!(creates.len(), 1, "one creation: {shells:?}");
-    let cmd = creates[0];
-    for asset in [
-        "target/artifacts/demo-x86_64-unknown-linux-musl.tar.gz",
-        "target/artifacts/demo-aarch64-unknown-linux-musl.tar.gz",
-        "target/artifacts/demo-aarch64-apple-darwin.tar.gz",
-        "target/artifacts/demo-x86_64-pc-windows-msvc.tar.gz",
-        "target/artifacts/demo-aarch64-pc-windows-msvc.tar.gz",
-        "target/artifacts/SHA256SUMS",
-        "target/artifacts/install.sh",
-        "target/artifacts/install.ps1",
-        "target/artifacts/install.oxfile",
-    ] {
-        assert!(cmd.contains(asset), "creation carries {asset}: {cmd}");
-    }
-    assert!(
-        !calls.iter().any(|call| match call {
-            Call::Argv(argv) => argv.iter().any(|arg| arg == "gh"),
-            Call::Shell(_) => false,
-        }),
-        "creation runs as one shell invocation, not argv: {calls:?}"
-    );
-    Ok(())
-}
-
-/// Full run without binaries on a fully landed registry: every probe
-/// answers present, so the loop converges without invoking publish at
-/// all. Tag, push, and cleanup still run, and creation carries notes
-/// alone with no asset paths.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_without_binaries_creates_notes_only() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "false",
-        "false",
-        "demo",
-        &fixture_changelog(),
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    run.execute()?;
-    let calls = run.calls();
-    let shells = shell_calls(&calls);
-    assert!(
-        !shells
-            .iter()
-            .any(|shell| shell.contains("cargo publish --workspace")),
-        "publish skipped when nothing is missing: {shells:?}"
-    );
-    let argvs = argv_calls(&calls);
-    let creates: Vec<&Vec<String>> = argvs
-        .iter()
-        .filter(|argv| argv.first().is_some_and(|exe| exe == "gh"))
-        .collect();
-    assert_eq!(
-        creates,
-        vec![&vec![
-            "gh".to_string(),
-            "release".to_string(),
-            "create".to_string(),
-            FIXTURE_TAG.to_string(),
-            "--title".to_string(),
-            FIXTURE_VERSION.to_string(),
-            "--notes-file".to_string(),
-            "target/release-notes.md".to_string(),
-        ]],
-        "notes-only creation carries no asset paths"
-    );
-    assert!(
-        !calls.iter().any(|call| match call {
-            Call::Argv(argv) => argv.iter().any(|arg| arg.contains(".tar.gz")),
-            Call::Shell(script) => script.contains(".tar.gz"),
-        }),
-        "no asset path anywhere in a binaries-off run: {calls:?}"
-    );
-    Ok(())
-}
-
-/// All-landed registry with binaries: the publish is skipped yet the
-/// creation still carries every asset. Covers the zero-missing guard
-/// independently of the binaries-off shape above.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn all_landed_with_binaries_skips_publish() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "demo",
-        &fixture_changelog(),
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    run.execute()?;
-    let calls = run.calls();
-    let shells = shell_calls(&calls);
-    assert!(
-        !shells
-            .iter()
-            .any(|shell| shell.contains("cargo publish --workspace")),
-        "publish skipped when nothing is missing: {shells:?}"
-    );
-    let creates: Vec<&&str> = shells
-        .iter()
-        .filter(|shell| shell.contains("gh release create"))
-        .collect();
-    assert_eq!(creates.len(), 1, "one creation: {creates:?}");
-    assert!(
-        creates[0].contains(".tar.gz"),
-        "assets still attached: {creates:?}"
-    );
-    Ok(())
-}
-
-/// A failed round retries and converges: the first publish answers
-/// the failure sentinel, diagnostics surface, and the second round
-/// re-probes before publishing clean. Registry probes stay sticky
-/// across rounds; only the publish answers once.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn publish_retries_failed_round_then_converges() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "demo",
-        &fixture_changelog(),
-    )?;
-    script_registry(&run, &["demo-a"]);
-    run.manager
-        .respond_once("cargo publish --workspace", "OXDOCK_PUBLISH_ROUND_FAILED");
-    run.manager.respond("cargo publish --workspace", "");
-    run.manager.respond("cat ", "boom");
-    run.execute()?;
-    let calls = run.calls();
-    let shells = shell_calls(&calls);
-    let publish: Vec<&&str> = shells
-        .iter()
-        .filter(|shell| shell.contains("cargo publish --workspace"))
-        .collect();
-    assert_eq!(
-        publish.len(),
-        2,
-        "failed round plus converged round: {shells:?}"
-    );
-    assert!(
-        shells.iter().any(|shell| shell.starts_with("cat ")),
-        "failure diagnostics surface: {shells:?}"
-    );
-    Ok(())
-}
-
-/// Two products attach two full asset sets: every platform tarball of
-/// each product rides one creation, with the checksums and installers
-/// attached once.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_with_two_bins_attaches_both_sets() -> Result<()> {
-    let run = release_harness(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "alpha beta",
-        &fixture_changelog(),
-    )?;
-    script_registry(&run, &["demo-a"]);
-    run.manager.respond("cargo publish --workspace", "");
-    run.execute()?;
-    let calls = run.calls();
-    let shells = shell_calls(&calls);
-    let creates: Vec<&&str> = shells
-        .iter()
-        .filter(|shell| shell.contains("gh release create"))
-        .collect();
-    assert_eq!(creates.len(), 1, "one creation: {shells:?}");
-    let cmd = creates[0];
-    for bin in ["alpha", "beta"] {
-        for target in [
-            "x86_64-unknown-linux-musl",
-            "aarch64-unknown-linux-musl",
-            "aarch64-apple-darwin",
-            "x86_64-pc-windows-msvc",
-            "aarch64-pc-windows-msvc",
-        ] {
-            let asset = format!("target/artifacts/{bin}-{target}.tar.gz");
-            assert!(cmd.contains(&asset), "creation carries {asset}: {cmd}");
-        }
-    }
-    for shared in [
-        "target/artifacts/SHA256SUMS",
-        "target/artifacts/install.sh",
-        "target/artifacts/install.ps1",
-        "target/artifacts/install.oxfile",
-    ] {
-        assert!(
-            cmd.matches(shared).count() == 1,
-            "shared file {shared} attached exactly once: {cmd}"
-        );
-    }
-    Ok(())
-}
-
-/// Empty product list with binaries on fails naming the fix: no
-/// silent single-product guess, and no tag, push, or release after
-/// the date gate.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn empty_bins_fails_naming_the_fix() -> Result<()> {
-    let run = release_harness(FIXTURE_VERSION, "false", "true", "", &fixture_changelog())?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    let err = run.execute().expect_err("empty bins must fail the release");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("EXIT requested with code 1"),
-        "empty bins exits the release: {rendered}"
-    );
-    let calls = run.calls();
-    assert!(
-        calls.is_empty(),
-        "resolution fails before anything spawns: {calls:?}"
-    );
-    Ok(())
-}
-
-/// A standalone release run from the wrong branch fails at the gate
-/// with nothing spawned: the release script enforces the staging
-/// branch itself, independent of the validate job upstream.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_from_wrong_branch_fails_before_any_publish() -> Result<()> {
-    let run = release_harness_on_ref(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "demo",
-        &fixture_changelog(),
-        "refs/heads/main",
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    let err = run
-        .execute()
-        .expect_err("wrong-branch release must fail at the gate");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/heads/main") && rendered.contains("refs/heads/pre-release"),
-        "gate names the actual and expected refs: {rendered}"
-    );
-    assert!(
-        run.calls().is_empty(),
-        "gate fails before anything spawns: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// A tag matching the staging branch fails the release script's own
-/// gate: full-ref comparison rejects `refs/tags/pre-release` with
-/// nothing spawned.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_rejects_matching_tag_ref() -> Result<()> {
-    let run = release_harness_on_ref(
-        FIXTURE_VERSION,
-        "false",
-        "true",
-        "demo",
-        &fixture_changelog(),
-        "refs/tags/pre-release",
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    let err = run
-        .execute()
-        .expect_err("a tag ref must fail the release gate");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/tags/pre-release") && rendered.contains("refs/heads/pre-release"),
-        "gate names the tag ref and the expected branch ref: {rendered}"
-    );
-    assert!(
-        run.calls().is_empty(),
-        "gate fails before anything spawns: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// A malformed RELEASE_DRY_RUN fails the release script closed: the
-/// shared strict parser trips before the dry-run publish spawns.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_malformed_dry_run_fails_closed() -> Result<()> {
-    let run = release_harness_on_ref(
-        FIXTURE_VERSION,
-        "maybe",
-        "true",
-        "demo",
-        &fixture_changelog(),
-        "refs/heads/pre-release",
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    run.execute()
-        .expect_err("a malformed dry-run flag must fail closed");
-    assert!(
-        run.output()
-            .contains("RELEASE_DRY_RUN must be 'true' or 'false'"),
-        "failure names the malformed flag: {}",
-        run.output()
-    );
-    assert!(
-        run.calls().is_empty(),
-        "strict polarity fails before anything spawns: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// The release script honors the manifest release_branch: a notes-only
-/// run on the manifest branch ships, while the default branch fails
-/// with nothing spawned.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_honors_manifest_release_branch() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
-    let run = release_harness_full(
-        FIXTURE_VERSION,
-        "false",
-        "false",
-        "demo",
-        &fixture_changelog(),
-        "refs/heads/stable-staging",
-        "",
-        manifest,
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    run.execute()?;
-    assert!(
-        !run.calls().is_empty(),
-        "the manifest branch ships the release"
-    );
-    let run = release_harness_full(
-        FIXTURE_VERSION,
-        "false",
-        "false",
-        "demo",
-        &fixture_changelog(),
-        "refs/heads/pre-release",
-        "",
-        manifest,
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    let err = run
-        .execute()
-        .expect_err("the default branch must fail under a manifest override");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/heads/stable-staging"),
-        "gate names the manifest branch ref: {rendered}"
-    );
-    assert!(
-        run.calls().is_empty(),
-        "gate fails before anything spawns: {:?}",
-        run.calls()
-    );
-    Ok(())
-}
-
-/// The release script honors the STAGING_BRANCH override: a one-off
-/// input needs no Cargo.toml change to ship from elsewhere.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn real_run_honors_staging_branch_override() -> Result<()> {
-    let run = release_harness_full(
-        FIXTURE_VERSION,
-        "false",
-        "false",
-        "demo",
-        &fixture_changelog(),
-        "refs/heads/hotfix-release",
-        "hotfix-release",
-        &fixture_manifest(),
-    )?;
-    script_registry(&run, &["demo-a", "demo-b"]);
-    run.execute()?;
-    assert!(
-        !run.calls().is_empty(),
-        "the override branch ships the release"
-    );
-    Ok(())
-}
-
-/// Missing CHANGELOG section fails naming the needle, before any
-/// publish, tag, or release step runs.
-#[test]
-#[cfg(feature = "markdown")]
-#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn missing_section_fails_naming_the_needle() -> Result<()> {
-    let text = load_release_script()?;
-    let steps = parse_release_script(&text)?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let root = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(&root.join("Cargo.toml")?, fixture_manifest().as_bytes())?;
-    setup.write_file(
-        &root.join("CHANGELOG.md")?,
-        "# Changelog\n\n## [0.0.0-old] - 2026-01-01\n\n- Decoy.\n".as_bytes(),
-    )?;
-    setup.create_dir_all(&root.join("target")?)?;
-    // The script imports the shared helpers module: stage the real file
-    // so the import resolves, mirroring the checkout layout.
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
-    let manager = RecordingManager::new();
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("RELEASE_CONFIRM", FIXTURE_VERSION);
-    io.insert_inherit_env("RELEASE_DRY_RUN", "true");
-    io.insert_inherit_env("RELEASE_BINS", "demo");
-    io.insert_inherit_env("RELEASE_BINARIES", "true");
-    io.insert_inherit_env("STAGING_BRANCH", "");
-    io.insert_inherit_env("GITHUB_REF", "refs/heads/pre-release");
-    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
-    let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
-        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err =
-        oxdock_core::run_steps_with_manager_with_modules(fs, &steps, manager.clone(), io, modules)
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-            .expect_err("missing section must fail");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("[9.9.9-t]"),
-        "failure names the missing section: {rendered}"
-    );
-    assert!(
-        manager.calls().is_empty(),
-        "no process spawned before notes extraction"
-    );
-    Ok(())
-}
-
-/// Real publish from the default staging branch passes the gate: the
-/// only difference from the rejection below is the ref, so the pass
-/// proves the gate compares rather than always failing.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_real_publish_passes_on_default_staging_branch() -> Result<()> {
-    let (result, _) = run_validate_full(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/heads/pre-release",
-    )?;
-    result
-}
-
-/// Real publish from any other branch fails naming both sides: the
-/// ASSERT_EQ diagnostic carries the actual and expected refs, and the
-/// ECHO context names the staging branch. `main` stays clean, the fix
-/// lands on the staging branch, re-dispatch happens from there.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_real_publish_rejects_wrong_branch() -> Result<()> {
-    let (result, out) = run_validate_full(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/heads/main",
-    )?;
-    let err = result.expect_err("real publish from main must fail the staging gate");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/heads/main") && rendered.contains("refs/heads/pre-release"),
-        "gate names the actual and expected refs: {rendered}"
-    );
-    assert!(
-        out.contains("must dispatch from staging branch 'pre-release'"),
-        "gate context names the staging branch: {out}"
-    );
-    Ok(())
-}
-
-/// A tag matching the staging-branch short name still fails: the gate
-/// compares the full ref, so `refs/tags/pre-release` never passes.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_real_publish_rejects_matching_tag_ref() -> Result<()> {
-    let (result, _) = run_validate_full(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/tags/pre-release",
-    )?;
-    let err = result.expect_err("a tag ref must fail the staging gate");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/tags/pre-release") && rendered.contains("refs/heads/pre-release"),
-        "gate names the tag ref and the expected branch ref: {rendered}"
-    );
-    Ok(())
-}
-
-/// Dry runs skip the gate so PRs prove the pipeline from anywhere:
-/// same wrong-branch setup as above, only the dry-run flag differs.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_dry_run_skips_branch_gate() -> Result<()> {
-    let (result, _) = run_validate_full(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "true",
-        "",
-        "refs/heads/main",
-    )?;
-    result
-}
-
-/// A malformed RELEASE_DRY_RUN fails instead of guessing: anything but
-/// exactly "true" or "false" trips the gate before the ref check.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_malformed_dry_run_fails_closed() -> Result<()> {
-    let (result, out) = run_validate_full(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "maybe",
-        "",
-        "refs/heads/pre-release",
-    )?;
-    result.expect_err("a malformed dry-run flag must fail closed");
-    assert!(
-        out.contains("RELEASE_DRY_RUN must be 'true' or 'false'"),
-        "failure names the malformed flag: {out}"
-    );
-    Ok(())
-}
-
-/// A blank manifest release_branch fails instead of silently falling
-/// back to the default: explicit misconfiguration stays loud.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_blank_manifest_branch_fails_closed() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"\"\n";
-    let (result, out) = run_validate_full(
-        manifest,
-        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/heads/pre-release",
-    )?;
-    result.expect_err("a blank manifest branch must fail closed");
-    assert!(
-        out.contains("release_branch is set but blank"),
-        "failure names the blank key: {out}"
-    );
-    Ok(())
-}
-
-/// Manifest release_branch wins over the default: a repo staging on a
-/// custom branch publishes from there and rejects pre-release.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_honors_manifest_release_branch() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
-    let changelog = "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n";
-    let (pass, _) = run_validate_full(
-        manifest,
-        changelog,
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/heads/stable-staging",
-    )?;
-    pass?;
-    let (result, _) = run_validate_full(
-        manifest,
-        changelog,
-        "1.2.3-ws",
-        "false",
-        "",
-        "refs/heads/pre-release",
-    )?;
-    let err = result.expect_err("manifest branch must reject the default");
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("refs/heads/stable-staging"),
-        "gate names the manifest branch ref: {rendered}"
-    );
-    Ok(())
-}
-
-/// Input staging_branch wins over the manifest: one-off overrides
-/// need no Cargo.toml change.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn validate_input_overrides_manifest_branch() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
-    let changelog = "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n";
-    let (result, _) = run_validate_full(
-        manifest,
-        changelog,
-        "1.2.3-ws",
-        "false",
-        "hotfix-release",
-        "refs/heads/hotfix-release",
-    )?;
-    result
-}
-
-/// Run the real `.github/scripts/gha-rust-resolve.oxfile` against a
-/// synthetic root, returning the run outcome, the GITHUB_OUTPUT lines
-/// it appended, and captured stdout/stderr. The script owns every
-/// branch; the harness owns the root.
-fn run_resolve(
-    manifest: &str,
-    bins_input: &str,
-    binaries: &str,
-    staging_input: &str,
-) -> Result<(anyhow::Result<()>, String, String)> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let script_path = resolver
-        .root()
-        .join(".github/scripts/gha-rust-resolve.oxfile")?;
-    let text = resolver.read_to_string(&script_path)?;
-    let steps = oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-rust-resolve.oxfile failed to parse: {err}")
-    })?;
-    let temp = GuardedPath::tempdir().context("tempdir")?;
-    let fixture = temp.as_guarded_path().clone();
-    let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
-    setup.write_file(&fixture.join("Cargo.toml")?, manifest.as_bytes())?;
-    let output = fixture.join("github-output.txt")?;
-    setup.write_file(&output, b"")?;
-    // The script imports the shared helpers module: stage the real file
-    // so the import resolves, mirroring the checkout layout.
-    let helpers = load_helpers_module()?;
-    setup.create_dir_all(&fixture.join("helpers")?)?;
-    setup.write_file(
-        &fixture.join("helpers/ci-helpers.oxfile")?,
-        helpers.as_bytes(),
-    )?;
-    let mut io = ExecIo::new();
-    io.insert_inherit_env("OXDOCK_BINS_INPUT", bins_input);
-    io.insert_inherit_env("OXDOCK_BINARIES", binaries);
-    io.insert_inherit_env("STAGING_BRANCH", staging_input);
-    io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
-    io.insert_inherit_env(
-        "GITHUB_OUTPUT",
-        fixture
-            .join("github-output.txt")?
-            .as_path()
-            .display()
-            .to_string(),
-    );
-    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    io.set_stdout(Some(stdout.clone()));
-    io.set_stderr(Some(stderr.clone()));
-    let result = run_steps_with_context_result_with_io(&fixture, &fixture, &steps, io)
-        .map(|_| ())
-        .map_err(anyhow::Error::from);
-    let reader = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
-    let out = reader.read_to_string(&fixture.join("github-output.txt")?)?;
-    let mut log = String::from_utf8(stdout.lock().unwrap().clone()).unwrap_or_default();
-    log.push_str(&String::from_utf8(stderr.lock().unwrap().clone()).unwrap_or_default());
-    Ok((result, out, log))
-}
-
-/// The resolver must always parse: it runs on every release before the
-/// matrix, so a breaking language change fails the PR, never release day.
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/scripts/gha-rust-resolve.oxfile from the repository checkout layout"
-)]
-fn resolve_script_parses() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let script_path = resolver
-        .root()
-        .join(".github/scripts/gha-rust-resolve.oxfile")?;
-    let text = resolver.read_to_string(&script_path)?;
-    oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-rust-resolve.oxfile failed to parse: {err}")
-    })?;
-    Ok(())
-}
-
-/// Resolver defaults the staging branch to pre-release when neither
-/// the input nor the manifest names one.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn resolve_defaults_staging_branch_to_pre_release() -> Result<()> {
-    let (result, out, _) = run_resolve(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
-        "",
-        "true",
-        "",
-    )?;
-    result?;
-    assert!(
-        out.contains("staging_branch=pre-release"),
-        "default staging branch rides GITHUB_OUTPUT: {out}"
-    );
-    assert!(
-        out.contains("bins_space=demo"),
-        "product resolution unchanged: {out}"
-    );
-    Ok(())
-}
-
-/// Resolver prefers the input, then the manifest, for the staging branch.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn resolve_staging_branch_input_wins_over_manifest() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_branch = \"stable-staging\"\n";
-    let (result, from_manifest, _) = run_resolve(manifest, "", "true", "")?;
-    result?;
-    assert!(
-        from_manifest.contains("staging_branch=stable-staging"),
-        "manifest branch resolves: {from_manifest}"
-    );
-    let (result, from_input, _) = run_resolve(manifest, "", "true", "hotfix-release")?;
-    result?;
-    assert!(
-        from_input.contains("staging_branch=hotfix-release"),
-        "input overrides manifest: {from_input}"
-    );
-    Ok(())
-}
-
-/// A newline-bearing branch never reaches GITHUB_OUTPUT: resolution
-/// fails closed and leaves the file untouched, so no extra output key
-/// can be smuggled in.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn resolve_rejects_newline_branch_without_output_injection() -> Result<()> {
-    let (result, out, log) = run_resolve(
-        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
-        "",
-        "true",
-        "pre-release\nstaging_branch=evil",
-    )?;
-    result.expect_err("a newline-bearing branch must fail resolution");
-    assert!(
-        out.is_empty(),
-        "a failed resolution must leave GITHUB_OUTPUT untouched: {out:?}"
-    );
-    assert!(
-        log.contains("whitespace"),
-        "failure names the whitespace violation: {log}"
-    );
-    Ok(())
-}
-
-/// A blank manifest release_branch fails instead of silently falling
-/// back: a failed resolution leaves GITHUB_OUTPUT untouched.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn resolve_rejects_blank_manifest_branch() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_branch = \"  \"\n";
-    let (result, out, log) = run_resolve(manifest, "", "true", "")?;
-    result.expect_err("a blank manifest branch must fail resolution");
-    assert!(
-        out.is_empty(),
-        "a failed resolution must leave GITHUB_OUTPUT untouched: {out:?}"
-    );
-    assert!(
-        log.contains("release_branch is set but blank"),
-        "failure names the blank key: {log}"
-    );
-    Ok(())
-}
-
-/// Branch names the git ref format forbids fail closed: consecutive
-/// slashes, dot-led/trailing components, `.lock` components, and
-/// leading hyphens never reach the ref comparison or GITHUB_OUTPUT.
-#[test]
-#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
-fn resolve_rejects_git_forbidden_branch_shapes() -> Result<()> {
-    for (bad, needle) in [
-        ("a//b", "'//'"),
-        ("a/.b", "starting with '.'"),
-        ("a./b", "ending with '.'"),
-        ("pre-release.lock", "'.lock'"),
-        ("-pre-release", "starts with '-'"),
-    ] {
-        let (result, out, log) = run_resolve(
-            "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
-            "",
-            "true",
-            bad,
-        )?;
-        result.expect_err(&format!("{bad} must fail resolution"));
-        assert!(
-            out.is_empty(),
-            "a failed resolution must leave GITHUB_OUTPUT untouched for {bad}: {out:?}"
-        );
-        assert!(
-            log.contains(needle),
-            "failure names the violation for {bad}: {log}"
-        );
-    }
-    Ok(())
 }
 
 /// Minimal workflow header scanner: each `key:` line at indent N pops
@@ -1536,61 +81,464 @@ fn scan_workflow_header(
     (children, values)
 }
 
-/// The workflow declares staging_branch under both triggers with
-/// proper nesting: the earlier indentation break placed the dispatch
-/// input as a peer of `inputs:`, which GitHub rejects at load. Key
-/// paths resolve structurally (indent stack, not string matching), so
-/// a misnested key or malformed children fail the test.
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
-)]
-fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
+fn read_repo(path: &str) -> Result<String> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
+    let workflow_path = resolver.root().join(path)?;
+    Ok(resolver.read_to_string(&workflow_path)?)
+}
+
+/// The prepare workflow declares staging_branch and release_oxfile
+/// under both triggers, and nothing else: bins, artifacts, targets,
+/// and binaries left with the deleted preset. A caller-side input
+/// missing from either trigger fails here instead of silently
+/// ignoring the downstream's declaration.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
-        let path = format!("{trigger}.staging_branch");
-        assert!(
-            children.contains_key(&path),
-            "workflow must nest staging_branch under {trigger}"
-        );
-        for child in ["description", "required", "default", "type"] {
+        for input in ["release_oxfile", "staging_branch"] {
+            let path = format!("{trigger}.{input}");
             assert!(
-                children[&path].iter().any(|i| i == child),
-                "{path} must declare {child}"
+                children.contains_key(&path),
+                "workflow must nest {input} under {trigger}"
+            );
+            for child in ["description", "required", "default", "type"] {
+                assert!(
+                    children[&path].iter().any(|i| i == child),
+                    "{path} must declare {child}"
+                );
+            }
+        }
+        for removed in ["bins", "artifacts", "targets", "binaries"] {
+            assert!(
+                !children.contains_key(&format!("{trigger}.{removed}")),
+                "preset input {removed} must not survive the generic split"
             );
         }
     }
     Ok(())
 }
 
-/// Push-trigger parity with the manifest: `release_branch` in the root
-/// Cargo.toml is the single source of truth for the staging branch, so
-/// rust-checks and install-smoke must list exactly that branch under
-/// on.push.branches (alongside main, which covers the merge-back).
-/// A manifest rename without a trigger update would silently stop
-/// post-merge CI on the staging branch.
+/// The build matrix fans out over the resolve phase, and the stage
+/// job verifies exact assets: no hardcoded triples, no substring
+/// `contains()` gates, no glob that a crate named `raw-*` can
+/// collide with. Leg uploads are namespaced (`leg-<name>`) so the
+/// download side matches exactly one glob.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads the repository manifest and workflows from the checkout layout"
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
 )]
+fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        text.contains("leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}"),
+        "the build matrix must fan out over resolve legs"
+    );
+    assert!(
+        text.contains("runs-on: ${{ matrix.leg.os }}"),
+        "each leg must carry its own runner"
+    );
+    assert!(
+        text.contains("name: leg-${{ matrix.leg.name }}"),
+        "leg uploads must be namespaced per leg"
+    );
+    assert!(
+        text.contains("pattern: \"leg-*\""),
+        "the download side must match exactly the leg namespace"
+    );
+    for banned in [
+        "contains(needs.resolve.outputs.artifacts_space",
+        "pattern: \"*-*.tar.gz\"",
+        "pattern: \"raw-*\"",
+        "matrix_json != '[]'",
+        "run: oxdock ${{",
+        "if [ \"${{ needs.resolve",
+        "OXDOCK_",
+        "IS_PRESET",
+        "ALLOW_PRESET",
+        "HAS_TARBALL",
+        "has_tarball",
+        "artifacts_space",
+        "artifacts_json",
+    ] {
+        assert!(
+            !text.contains(banned),
+            "the pipeline must not match artifacts by substring, bare glob, interpolated shell, or preset plumbing: {banned}"
+        );
+    }
+    assert!(
+        text.contains("needs.resolve.outputs.has_artifacts == 'true'"),
+        "matrix and artifact steps must switch on the validated has_artifacts flag"
+    );
+    assert!(
+        text.contains("oxdock --call DO_RESOLVE \"$SCRIPT_PATH\""),
+        "resolve must invoke the entry with the quoted script path"
+    );
+    assert!(
+        text.contains("oxdock --call DO_BUILD \"$SCRIPT_PATH\""),
+        "build must invoke the entry with the quoted script path"
+    );
+    assert!(
+        text.contains("oxdock \"$SWEEP_SCRIPT\""),
+        "the sweep must run through oxdock with the quoted script path"
+    );
+    assert!(
+        !text.contains("STAGE_RELEASE_NOTES"),
+        "pipeline must not stage notes via --call (DO_RESOLVE owns the file)"
+    );
+    assert!(
+        !text.contains("oxdock --call GET_CHANGELOG_VERSION_NOTES"),
+        "pipeline must not chain the getter through bash (JSON quoting corrupts newlines)"
+    );
+    assert!(
+        !text.contains("oxdock --call COMPOSE_RELEASE_NOTES"),
+        "pipeline must not chain composition through bash (interpolation owns it)"
+    );
+    assert!(
+        !text.contains("oxdock --call WRITE_RELEASE_NOTES"),
+        "pipeline must not write notes via --call (DO_RESOLVE owns the file)"
+    );
+    assert!(
+        text.contains("[ \"$RELEASE_CONFIRM\" != \"$RELEASE_VERSION\" ]"),
+        "resolve must refuse a mismatched confirmation before publishing notes"
+    );
+    assert!(
+        text.contains("tr -d '[:space:]'"),
+        "resolve must fail closed on empty or whitespace-only notes"
+    );
+    assert!(
+        text.contains("name: release-notes"),
+        "resolve must upload the notes artifact for stage"
+    );
+    assert!(
+        text.contains("name: Download the release notes"),
+        "stage must download the resolve notes verbatim"
+    );
+    assert!(
+        text.contains("if-no-files-found: error"),
+        "empty leg uploads must fail the build"
+    );
+    Ok(())
+}
+
+/// The pin is derived once and the engine is bootstrapped from one
+/// script: per-job `GITHUB_WORKFLOW_REF` derivations and inline tar
+/// extractions drift, so they fail here.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn release_engine_comes_from_one_bootstrap() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
+    assert_eq!(
+        text.matches("GITHUB_WORKFLOW_REF##").count(),
+        1,
+        "the pipeline pin derives exactly once, in resolve"
+    );
+    assert!(
+        text.contains("needs.resolve.outputs.pipeline_ref"),
+        "validate, build, and stage must consume the resolve pin"
+    );
+    assert!(
+        !text.contains("tar -xzf"),
+        "engine extraction must live in the bootstrap script, not inline YAML"
+    );
+    assert!(
+        !text.contains("dtolnay/rust-toolchain"),
+        "the workflow must not install a language toolchain: legs own their toolchains"
+    );
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let bootstrap = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/bootstrap-engine.sh")?,
+    )?;
+    for required in [
+        "GH_TOKEN is empty",
+        "--force-local",
+        "RUNNER_TEMP/pipeline-bin",
+        "command -v cargo",
+        "echo \"$CARGO_HOME/bin\" >> \"$GITHUB_PATH\"",
+        "echo \"CARGO_HOME=$CARGO_HOME\" >> \"$GITHUB_ENV\"",
+        "echo \"RUSTUP_HOME=$RUSTUP_HOME\" >> \"$GITHUB_ENV\"",
+        "\"refs/tags/$pin_ref\" \"refs/tags/$pin_ref^{}\"",
+    ] {
+        assert!(
+            bootstrap.contains(required),
+            "bootstrap-engine.sh must handle {required}"
+        );
+    }
+    Ok(())
+}
+
+/// Cross-repo callers cannot derive the pipeline pin from the
+/// caller workflow ref (that names the caller dispatch branch,
+/// and `main`/`pre-release` exist here too, so derivation would
+/// silently unpin to a moving branch tip): `pipeline_ref` is
+/// declared on both triggers, the empty-input fallback is
+/// guarded to same-repo calls, the resolved ref is validated
+/// before it reaches `GITHUB_OUTPUT`, and finalize checks its
+/// own `uses:` ref (`github.action_ref`) against the pin prepare
+/// recorded, so automated pin bumps cannot drift apart.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn pipeline_ref_input_fails_closed_cross_repo() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert_eq!(
+        prepare
+            .matches("description: \"Pipeline tag or branch in jzombie/rust-oxdock to check out")
+            .count(),
+        2,
+        "pipeline_ref must be declared under both workflow_dispatch and workflow_call"
+    );
+    assert!(
+        prepare.contains("CALLER_REPO: ${{ github.repository }}"),
+        "the pin step must know whether the caller is this repository"
+    );
+    assert!(
+        prepare.contains("\"$CALLER_REPO\" != \"jzombie/rust-oxdock\""),
+        "the workflow-ref fallback must be guarded to same-repo calls"
+    );
+    assert!(
+        prepare.contains(
+            "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin"
+        ),
+        "an empty cross-repo pipeline_ref must fail closed, never derive"
+    );
+    assert!(
+        prepare.contains("refs/tags/* || \"$ref\" == refs/heads/*"),
+        "explicit pipeline_ref values must reject refs/tags/ and refs/heads/ prefixes"
+    );
+    let validated_at = prepare
+        .find("pipeline_ref must be a plain tag, branch, or commit SHA")
+        .expect("the pin step must validate the resolved ref shape");
+    let written_at = prepare
+        .find("echo \"ref=$ref\" >> \"$GITHUB_OUTPUT\"")
+        .expect("the pin step must write the resolved ref");
+    assert!(
+        validated_at < written_at,
+        "ref validation must run before the GITHUB_OUTPUT write"
+    );
+    assert!(
+        prepare.contains("pipeline_ref: <tag-or-sha>"),
+        "the header caller example must show pipeline_ref matching the uses pin"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("ACTION_REF: ${{ github.action_ref }}"),
+        "finalize must receive its own uses ref for the parity check"
+    );
+    assert!(
+        finalize.contains("\"$PIN_REF\" == refs/tags/* || \"$PIN_REF\" == refs/heads/*"),
+        "finalize must reject refs/tags/ and refs/heads/ prefixed pipeline_ref values"
+    );
+    assert!(
+        finalize.contains("[ \"$ACTION_REF\" != \"$PIN_REF\" ]"),
+        "finalize must compare its uses ref against pipeline_ref"
+    );
+    assert!(
+        finalize.contains("[ \"$ACTION_REF\" != \"$PIPELINE_SHA\" ]"),
+        "finalize must allow a SHA-pinned uses ref equal to pipeline_sha"
+    );
+    Ok(())
+}
+
+/// Tag identity guards atomicity on both sides of the matrix, and
+/// again in finalize: validate predicts the conflict before any
+/// build, and finalize re-checks before the registry publish. Tag
+/// creation is idempotent so resumed runs converge instead of
+/// aborting. Single owner: both checks call CHECK_TAG_IDENTITY in
+/// gha-finalize.oxfile, which also owns tagging, confirmation, and
+/// release creation; the YAML holds no inline git or gh.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_tag_guard_precedes_publish() -> Result<()> {
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    assert!(
+        gates.contains("git tag -f"),
+        "tag creation must force-point at HEAD for resume convergence"
+    );
+    assert!(
+        gates.contains("git rev-list -n 1 \"refs/tags/v{{ $version }}\" --"),
+        "tag lookups must pin the refs/tags namespace with a path separator"
+    );
+    for banned in [
+        "git rev-list -n 1 \"v{{ $version }}\"",
+        "2>/dev/null || true",
+    ] {
+        assert!(
+            !gates.contains(banned),
+            "tag checks must not mask failures: {banned}"
+        );
+    }
+    assert_eq!(
+        gates.matches("git tag -d \"v{{ $version }}\"").count(),
+        1,
+        "the stale-local-tag purge must live in exactly one place"
+    );
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    let validate_at = prepare.find("name: validate").context("validate job")?;
+    let build_at = prepare.find("name: build").context("build job")?;
+    let validate_tag = prepare[validate_at..build_at].find("Check the tag identity");
+    assert!(
+        validate_tag.is_some(),
+        "validate must check tag identity before the matrix"
+    );
+    assert!(
+        !prepare.contains("git tag -f"),
+        "prepare must not tag: tagging belongs to finalize"
+    );
+    assert!(
+        prepare[validate_at..build_at].contains("oxdock --call CHECK_TAG_IDENTITY"),
+        "validate must call the shared gate, not restate it"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    let publish = finalize
+        .find("Run the publish phase")
+        .context("publish phase")?;
+    let pre_check = finalize[..publish]
+        .find("Check the tag identity")
+        .context("finalize must check tag identity before the publish phase")?;
+    let _ = pre_check;
+    for call in [
+        "oxdock --call CHECK_TAG_IDENTITY",
+        "oxdock --call TAG_RELEASE",
+        "oxdock --call CONFIRM_TAG_IDENTITY",
+        "oxdock --call CREATE_RELEASE",
+    ] {
+        assert!(
+            finalize.contains(call),
+            "finalize git/gh orchestration must run through the shared script: {call}"
+        );
+    }
+    for banned in [
+        "git ls-remote",
+        "git tag -f",
+        "git tag -d",
+        "gh release create",
+        "gh release delete",
+    ] {
+        assert!(
+            !finalize.contains(banned),
+            "no inline git/gh may survive beside the shared gates: {banned}"
+        );
+    }
+    Ok(())
+}
+
+/// Push-trigger parity with the resolved staging branch: releases
+/// dispatch from the branch DO_RESOLVE actually returns (the
+/// pipeline default when no input or manifest key names another),
+/// so rust-checks and install-smoke must list exactly that branch
+/// under on.push.branches (alongside main, which covers the
+/// merge-back). A staging-branch rename without a trigger update
+/// would silently stop post-merge CI on the staging branch. The
+/// branch comes from executing the real resolve entry, not from a
+/// hardcoded literal: changing the default breaks this test.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and scripts from the checkout layout"
+)]
+#[cfg(feature = "markdown")]
 fn push_triggers_track_manifest_release_branch() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let manifest_text = resolver.read_to_string(&resolver.root().join("Cargo.toml")?)?;
-    let document: toml_edit::DocumentMut = manifest_text
-        .parse()
-        .context("root Cargo.toml must parse")?;
-    let branch = document["workspace"]["metadata"]["oxdock"]["release_branch"]
+    let text = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/release/oxdock-release.oxfile")?,
+    )?;
+    let mut engine = oxdock_core::Engine::new();
+    engine.register_module(oxdock_markdown_plugin::module());
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(&text, engine.module_table())
+        .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let fixture = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
+    setup.write_file(
+        &fixture.join("Cargo.toml")?,
+        b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n",
+    )?;
+    setup.write_file(
+        &fixture.join("CHANGELOG.md")?,
+        b"# Changelog\n\n## [1.0.0-t] - 2026-12-15\n\n### Added\n\n- Thing.\n",
+    )?;
+    setup.create_dir_all(&fixture.join(".github/scripts/release/helpers")?)?;
+    for name in [
+        "release-helpers.oxfile",
+        "rust-helpers.oxfile",
+        "changelog-helpers.oxfile",
+    ] {
+        let source = resolver.read_to_string(
+            &resolver
+                .root()
+                .join(format!(".github/scripts/release/helpers/{name}").as_str())?,
+        )?;
+        setup.write_file(
+            &fixture.join(&format!(".github/scripts/release/helpers/{name}"))?,
+            source.as_bytes(),
+        )?;
+    }
+    setup.create_dir_all(&fixture.join(".github/scripts/helpers")?)?;
+    let cargo_source = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+    )?;
+    setup.write_file(
+        &fixture.join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+        cargo_source.as_bytes(),
+    )?;
+    let entry = fixture.join(".github/scripts/release/oxdock-release.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let mut io = oxdock_core::ExecIo::new();
+    io.insert_inherit_env("STAGING_BRANCH", "");
+    io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
+    io.insert_inherit_env(
+        "RUNNER_TEMP",
+        fixture.join("runner-tmp")?.as_path().display().to_string(),
+    );
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    manager.respond("log", "test commit\n");
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(fixture.clone(), fixture.clone())?);
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
+        fs,
+        process: manager,
+        pre: oxdock_core::PreRun {
+            io,
+            modules: vec![oxdock_markdown_plugin::module_with::<
+                oxdock_logic_tests::recording::RecordingManager,
+            >()],
+            entry_file: Some(entry),
+        },
+        parsed: &parsed,
+        func: "DO_RESOLVE",
+        args: Vec::new(),
+    })?;
+    let plan: serde_json::Value = serde_json::from_str(&oxdock_core::call_result_json(&value)?)?;
+    let branch = plan["staging_branch"]
         .as_str()
-        .context("workspace.metadata.oxdock release_branch must exist")?;
+        .context("resolve must return a staging branch")?;
     for workflow in [
         ".github/workflows/rust-checks.yml",
         ".github/workflows/install-smoke.yml",
@@ -1608,12 +556,1004 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
             .collect();
         assert!(
             listed.iter().any(|i| i == branch),
-            "{workflow} on.push.branches {listed:?} must list manifest release_branch '{branch}'"
+            "{workflow} on.push.branches {listed:?} must list the resolved staging branch '{branch}'"
         );
         assert!(
             listed.iter().any(|i| i == "main"),
             "{workflow} on.push.branches {listed:?} must keep main for merge-back coverage"
         );
     }
+    Ok(())
+}
+
+/// The sweep is pipeline-owned DSL, not inline bash: prepare invokes
+/// `gha-release-sweep.oxfile` via `oxdock`, then sorts the swept
+/// list for determinism. The script itself owns leg arrival,
+/// dotfile, collision, and bare-name checks.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn release_sweep_uses_find_not_glob() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
+    let at = text
+        .find("- name: Sweep the staged artifacts")
+        .context("sweep step")?;
+    let section = &text[at..];
+    let end = section[1..]
+        .find("- name:")
+        .map(|i| i + 1)
+        .unwrap_or(section.len());
+    let body = &section[..end];
+    assert!(
+        body.contains("gha-release-sweep.oxfile"),
+        "the sweep must invoke the pipeline-owned sweep script"
+    );
+    assert!(
+        body.contains("oxdock \"$SWEEP_SCRIPT\""),
+        "the sweep must run through oxdock, not inline bash"
+    );
+    assert!(
+        body.contains("LC_ALL=C sort -u"),
+        "the sweep must sort the swept list for determinism"
+    );
+    assert!(
+        !body.contains("target/artifacts"),
+        "the sweep must not touch the workspace: {body:.200}"
+    );
+    // Script-owned checks live in the oxfile and the shared
+    // asset-name gate, never in the YAML.
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let sweep_path = resolver
+        .root()
+        .join(".github/scripts/gha-release-sweep.oxfile")?;
+    let sweep = resolver.read_to_string(&sweep_path)?;
+    for needle in [
+        "filename collision across legs",
+        "unexpected entry under by-leg",
+        "leg staged no files",
+        "REL::ASSERT_ASSET_NAME",
+    ] {
+        assert!(
+            sweep.contains(needle),
+            "sweep script must fail closed on {needle:?}"
+        );
+    }
+    let helper_path = resolver
+        .root()
+        .join(".github/scripts/release/helpers/release-helpers.oxfile")?;
+    let helper = resolver.read_to_string(&helper_path)?;
+    for needle in [
+        "reserved filename",
+        "non-bare filename",
+        "unattachable filename",
+    ] {
+        assert!(
+            helper.contains(needle),
+            "the shared asset-name gate must fail closed on {needle:?}"
+        );
+    }
+    assert!(
+        sweep.contains("/.*"),
+        "sweep script must enumerate dotfiles explicitly"
+    );
+    assert!(
+        !sweep.contains("WORKSPACE \"{{ env:BY_LEG_DIR }}\""),
+        "sweep must not rebase WORKDIR into BY_LEG_DIR"
+    );
+    assert!(
+        !sweep.contains("install.sh"),
+        "the sweep must not reserve installer names: release scripts stage them as ordinary files"
+    );
+    Ok(())
+}
+
+/// Installer stubs ride the normal sweep: OxDock's own release file
+/// stages them on one build leg, and the pipeline attaches whatever
+/// the sweep lists with zero per-name special cases. No step may
+/// name ALLOW_PRESET_INSTALLERS and no step may stage installers
+/// outside the legs.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and scripts from the checkout layout"
+)]
+fn release_installers_ride_normal_sweep() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    for banned in [
+        "ALLOW_PRESET_INSTALLERS",
+        "allow_preset_installers",
+        "Stage installer files",
+    ] {
+        assert!(
+            !prepare.contains(banned),
+            "prepare must not special-case installers: {banned}"
+        );
+    }
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        !finalize.contains("install.sh")
+            && !finalize.contains("install.ps1")
+            && !finalize.contains("install.oxfile"),
+        "finalize must attach the swept set, never named installer files"
+    );
+    let own = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
+    assert!(
+        own.contains("STAGE_FIRST_LEG_ASSETS"),
+        "OxDock's own release must stage manifest assets through the shared primitive"
+    );
+    assert!(
+        !own.contains("install.sh")
+            && !own.contains("install.ps1")
+            && !own.contains("install.oxfile"),
+        "installer filenames must not be hardcoded in the release script: the manifest list owns them"
+    );
+    let manifest = read_repo("Cargo.toml")?;
+    for stub in ["install.sh", "install.ps1", "install.oxfile"] {
+        assert!(
+            manifest.contains(stub),
+            "the manifest first-leg asset list must carry {stub}"
+        );
+    }
+    Ok(())
+}
+
+/// The pipeline invokes exactly one exported entry per step via
+/// `oxdock --call`: resolve and build in prepare, publish in
+/// finalize. Nothing dispatches via phase env.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_uses_call_for_phases() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    for entry in ["oxdock --call DO_RESOLVE", "oxdock --call DO_BUILD"] {
+        assert!(
+            prepare.contains(entry),
+            "prepare must invoke {entry:?} via --call"
+        );
+    }
+    assert!(
+        !prepare.contains("oxdock --call DO_PUBLISH"),
+        "prepare must not publish: publishing belongs to finalize"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("oxdock --call DO_PUBLISH"),
+        "finalize must invoke DO_PUBLISH via --call"
+    );
+    for text in [&prepare, &finalize] {
+        assert!(
+            !text.contains("OXDOCK_RELEASE_PHASE"),
+            "nothing must dispatch via OXDOCK_RELEASE_PHASE"
+        );
+    }
+    Ok(())
+}
+
+/// Pipeline checkouts never persist credentials: the checkout moves
+/// out of the workspace, so the post-step scrub cannot find the
+/// token, and $RUNNER_TEMP/oxdock-pipeline/.git/config would keep
+/// it otherwise.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
+    let checkouts = text.matches("Checkout pipeline source").count();
+    assert!(checkouts > 0, "pipeline checkouts must exist");
+    assert_eq!(
+        text.matches("persist-credentials: false").count(),
+        checkouts,
+        "every pipeline checkout must scrub credentials"
+    );
+    Ok(())
+}
+
+/// Script picking is one file: the pipeline-owned oxfile owns
+/// trimming, backslash and newline rejection, and symlink refusal.
+/// It runs on the pinned engine like every other pipeline script,
+/// so there is no shell flavor split.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflow and scripts from the checkout layout"
+)]
+fn release_pick_script_is_single_owner() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert_eq!(
+        prepare
+            .matches("run: oxdock \"$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile\"")
+            .count(),
+        2,
+        "resolve and build must both call the pick script on the pinned engine"
+    );
+    assert!(
+        !prepare.contains("pick-release-script.sh"),
+        "no bash pick script may survive beside the oxfile"
+    );
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let script = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/pick-release-script.oxfile")?,
+    )?;
+    for required in [
+        "without backslashes",
+        "without newlines",
+        "not a symlink",
+        "not found in the caller checkout",
+        ".github/scripts/release/oxdock-release.oxfile",
+    ] {
+        assert!(
+            script.contains(required),
+            "pick-release-script.oxfile must handle {required}"
+        );
+    }
+    oxdock_core::parse_script(&script)
+        .map_err(|err| anyhow::anyhow!("pick-release-script.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
+/// Tag identity queries origin first: the old
+/// `git fetch ... 2>/dev/null || true` swallowed clobber
+/// rejections and transport failures, letting publishing proceed
+/// against a stale local tag. Single owner: gha-finalize.oxfile
+/// holds the mechanics; both YAML call sites hold one --call each.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_tag_identity_queries_origin() -> Result<()> {
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
+    ] {
+        let text = read_repo(path)?;
+        assert!(
+            text.contains("oxdock --call CHECK_TAG_IDENTITY"),
+            "{path}: tag checks must call the shared gate, not restate it"
+        );
+        assert!(
+            !text.contains("2>/dev/null || true"),
+            "{path}: tag checks must not mask clobbers or network errors"
+        );
+    }
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    for required in [
+        "git ls-remote --tags",
+        "git fetch --force",
+        "git rev-list -n 1 \"refs/tags/v{{ $version }}\" --",
+        "git tag -d \"v{{ $version }}\"",
+    ] {
+        assert!(
+            gates.contains(required),
+            "gha-finalize.oxfile must hold the origin-first check: {required}"
+        );
+    }
+    assert!(
+        !gates.contains("git rev-list -n 1 \"v{{ $version }}\""),
+        "tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
+    );
+    // Persistent self-hosted runners can retain an unpushed local
+    // tag from an aborted run while origin is clean: the shared
+    // check drops it instead of letting it ride a later push.
+    assert_eq!(
+        gates.matches("git tag -d \"v{{ $version }}\"").count(),
+        1,
+        "the stale-local-tag purge must live in exactly one place"
+    );
+    // Tag creation force-points at HEAD: the check just verified
+    // origin either lacks the tag or points it at HEAD, so `-f`
+    // converges resumed runs while a concurrent push of the same
+    // tag still fails closed at push time.
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        gates.contains("git tag -f"),
+        "tag creation must force-point at HEAD"
+    );
+    assert!(
+        !finalize.contains("if ! git rev-parse -q --verify"),
+        "tag creation must not skip tagging when a stale local tag exists"
+    );
+    Ok(())
+}
+
+/// Pipeline-staged files stay out of the checkout: leg artifacts,
+/// SHA256SUMS, and release notes all live under
+/// $RUNNER_TEMP/oxdock-release, so clean-tree publishers and npm
+/// packing never see pipeline scratch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/prepare-release.yml from the repository checkout layout"
+)]
+fn release_staging_stays_out_of_workspace() -> Result<()> {
+    let text = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        !text.contains("target/artifacts") && !text.contains("target/release-notes"),
+        "no staged path may live under target/"
+    );
+    for staged in [
+        "path: ${{ runner.temp }}/oxdock-release/artifacts",
+        "OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+    ] {
+        assert!(
+            text.contains(staged),
+            "prepare must stage via the runner-temp dir: {staged}"
+        );
+    }
+    assert!(
+        !text.contains("RELEASE_NOTES_OUT"),
+        "no custom notes path env: DO_RESOLVE owns the fixed runner-temp file"
+    );
+    assert!(
+        !text.contains("OXDOCK_ARTIFACT_OUT"),
+        "no magic outbox env: the out dir rides as a call arg"
+    );
+    // Persistent self-hosted runners must not leak one run's
+    // staging into the next: every job that touches the staging
+    // dir clears it right after moving the pipeline checkout in.
+    assert_eq!(
+        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"")
+            .count(),
+        4,
+        "resolve, validate, build, and stage must each clear stale staging"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("rm -rf \"$STAGING_DIR\""),
+        "finalize must clear stale staging before fetching release-bundle"
+    );
+    Ok(())
+}
+
+/// No registry names in the pipeline: prepare declares no secrets
+/// of its own, and finalize forwards none by name. The caller's own
+/// job maps whatever its DO_PUBLISH needs; the pipeline only ever
+/// sees the automatic GITHUB_TOKEN.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_pipeline_names_no_registries() -> Result<()> {
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
+    ] {
+        let text = read_repo(path)?;
+        for banned in [
+            "CARGO_REGISTRY_TOKEN",
+            "NPM_TOKEN",
+            "PYPI_API_TOKEN",
+            "PUBLISH_TOKEN",
+            "PUBLISH_SECRETS_JSON",
+        ] {
+            assert!(
+                !text.contains(banned),
+                "{path} must not name registry secrets: {banned}"
+            );
+        }
+    }
+    let caller = read_repo(".github/workflows/release.yml")?;
+    assert!(
+        caller.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}"),
+        "OxDock's own caller maps its crates.io token explicitly"
+    );
+    Ok(())
+}
+
+/// The finalize publish step receives the resolved version, the
+/// staged artifact dir, and the dry-run polarity as typed call args
+/// through env only: composite action inputs are untyped strings,
+/// so interpolating them into `run:` would allow single-quote
+/// breakout into arbitrary shell inside the secret-bearing
+/// release environment. The artifact dir is created before the
+/// call so notes-only runs (no artifacts dir staged) still pass a
+/// real directory to DO_PUBLISH.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
+)]
+fn release_publish_receives_artifacts_and_version() -> Result<()> {
+    let text = read_repo(".github/actions/finalize-release/action.yml")?;
+    let at = text
+        .find("Run the publish phase")
+        .context("publish phase step")?;
+    let section = &text[at..];
+    let end = section.find("- name:").unwrap_or(section.len());
+    let body = &section[..end];
+    assert!(
+        body.contains("oxdock --call DO_PUBLISH"),
+        "the publish phase must invoke DO_PUBLISH via --call"
+    );
+    for var in [
+        "SCRIPT_PATH: ${{ steps.script.outputs.path }}",
+        "RELEASE_VERSION: ${{ inputs.version }}",
+        "ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+        "DRY_RUN: ${{ inputs.dry_run }}",
+    ] {
+        assert!(body.contains(var), "the publish phase must map {var}");
+    }
+    assert!(
+        body.contains("mkdir -p \"$ARTIFACT_DIR\""),
+        "the publish phase must create the artifact dir for notes-only runs"
+    );
+    assert!(
+        body.contains(
+            "oxdock --call DO_PUBLISH \"$SCRIPT_PATH\" -- \"$RELEASE_VERSION\" \"$ARTIFACT_DIR\" \"$DRY_RUN\""
+        ),
+        "call args must ride shell variables, never interpolations"
+    );
+    let script = body
+        .find("run:")
+        .map(|at| &body[at..])
+        .context("publish phase must have a run block")?;
+    assert!(
+        !script.contains("${{"),
+        "no expression may interpolate into the publish script: {script:.300}"
+    );
+    assert!(
+        !body.contains("OXDOCK_"),
+        "the publish phase must not read magic env: args carry everything"
+    );
+    Ok(())
+}
+
+/// One YAML step section, matched by its `- name: <step>` header
+/// (never a bare phrase a comment could mention) and bounded by
+/// the next step header at either workflow indent.
+fn yaml_step_section<'a>(text: &'a str, step: &str) -> Option<&'a str> {
+    let header = format!("- name: {step}");
+    let start = text.find(&header)?;
+    let after = start + header.len();
+    let mut end = text.len();
+    for marker in ["\n    - name:", "\n      - name:"] {
+        if let Some(rel) = text[after..].find(marker) {
+            end = end.min(after + rel);
+        }
+    }
+    Some(&text[start..end])
+}
+
+/// The GitHub-release toggle threads manifest to finalize:
+/// prepare exposes the contract gate's github_release output,
+/// finalize validates it strictly and gates every tag/release
+/// step on it (registry publish still runs when false), and this
+/// repo's caller passes the prepare output through. The validate
+/// job's pre-matrix tag check skips too: no tag will be pushed.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
+)]
+fn finalize_gates_github_release_toggle() -> Result<()> {
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    // No trailing newline in the needle: Windows checkouts may
+    // carry CRLF, where the colon is followed by \r, not \n.
+    let input_at = finalize
+        .find("\n  github_release:")
+        .context("finalize must declare the github_release input")?;
+    // Bound the block at the next two-space YAML key (a key line,
+    // not a four-space description indent), never a byte count.
+    let mut input_end = finalize.len();
+    let mut scan = input_at + 1;
+    while scan + 3 < finalize.len() {
+        let bytes = finalize.as_bytes();
+        if bytes[scan] == b'\n'
+            && bytes[scan + 1] == b' '
+            && bytes[scan + 2] == b' '
+            && bytes[scan + 3] != b' '
+        {
+            input_end = scan;
+            break;
+        }
+        scan += 1;
+    }
+    let input_block = &finalize[input_at..input_end];
+    assert!(
+        input_block.contains("default: \"true\""),
+        "github_release must default true for existing callers: {input_block}"
+    );
+    assert!(
+        finalize.contains("github_release must be 'true' or 'false'"),
+        "finalize must validate the toggle strictly, like dry_run"
+    );
+    for step in [
+        "Check the tag identity",
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        let body =
+            yaml_step_section(&finalize, step).with_context(|| format!("finalize step {step}"))?;
+        assert!(
+            body.contains("inputs.github_release == 'true'"),
+            "finalize step {step} must gate on github_release"
+        );
+    }
+    for step in [
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        let body =
+            yaml_step_section(&finalize, step).with_context(|| format!("finalize step {step}"))?;
+        assert!(
+            body.contains("inputs.dry_run != 'true' && inputs.github_release == 'true'"),
+            "finalize step {step} must require both live run and toggle on"
+        );
+    }
+    let publish_section =
+        yaml_step_section(&finalize, "Run the publish phase").context("publish phase")?;
+    assert!(
+        !publish_section.contains("github_release"),
+        "the publish phase itself must not gate on github_release (DO_PUBLISH owns the crates.io toggle)"
+    );
+
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("github_release: ${{ steps.contract.outputs.github_release }}"),
+        "resolve job must expose the contract gate toggle"
+    );
+    assert!(
+        prepare.contains("value: ${{ jobs.resolve.outputs.github_release }}"),
+        "prepare workflow outputs must carry the toggle to callers"
+    );
+    let validate_at = prepare.find("name: validate").context("validate job")?;
+    let build_at = prepare.find("name: build").context("build job")?;
+    let validate = &prepare[validate_at..build_at];
+    let tag_body =
+        yaml_step_section(validate, "Check the tag identity").context("validate tag check")?;
+    assert!(
+        tag_body.contains("needs.resolve.outputs.github_release == 'true'"),
+        "validate tag check must skip when github_release is false"
+    );
+
+    let release = read_repo(".github/workflows/release.yml")?;
+    assert!(
+        release.contains("github_release: ${{ needs.prepare.outputs.github_release }}"),
+        "this repo caller must pass the prepare toggle into finalize"
+    );
+    Ok(())
+}
+
+/// Finalize is a real composite action: static `uses:` steps work in
+/// composite actions, so the engine arrives via checkout and the
+/// bundle via download-artifact (which rides the runner token, no
+/// `actions: read` grant needed). Script resolution shares the same
+/// pick step as prepare. Inputs document the prepare outputs they
+/// consume, including the commit SHA the inputs gate verifies.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/actions/finalize-release/action.yml from the checkout layout"
+)]
+fn release_finalize_is_composite() -> Result<()> {
+    let text = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        text.contains("using: \"composite\""),
+        "finalize must be a composite action"
+    );
+    assert!(
+        text.contains("uses: actions/checkout@v6"),
+        "the engine checkout must use checkout, not a manual git clone"
+    );
+    assert!(
+        !text.contains("git clone"),
+        "no manual git clone may survive beside the checkout step"
+    );
+    assert!(
+        text.contains("uses: actions/download-artifact@v4"),
+        "the bundle must arrive via download-artifact (runner token, no actions: read)"
+    );
+    assert!(
+        !text.contains("gh run download"),
+        "no gh run download may survive: it needs actions: read the caller does not grant"
+    );
+    for step in [
+        "Validate finalize inputs",
+        "Enforce staging branch for real publishes",
+        "Setup pipeline engine",
+        "Download the release bundle",
+        "Verify the staged bundle",
+        "Pick the release script",
+        "Check the tag identity",
+        "Run the publish phase",
+        "Re-verify the staged bundle after publish",
+        "Tag the release",
+        "Confirm the tag identity",
+        "Create the GitHub release",
+    ] {
+        assert!(text.contains(step), "finalize must own the {step} step");
+    }
+    for input in [
+        "version:",
+        "staging_branch:",
+        "has_artifacts:",
+        "dry_run:",
+        "release_oxfile:",
+        "pipeline_ref:",
+        "pipeline_sha:",
+        "commit_sha:",
+    ] {
+        assert!(
+            text.contains(input),
+            "finalize must declare the {input} input"
+        );
+    }
+    assert!(
+        text.contains("git rev-parse HEAD"),
+        "the inputs gate must verify HEAD equals the commit prepare built"
+    );
+    Ok(())
+}
+
+/// OxDock's own caller wires prepare to finalize: dispatch inputs in,
+/// prepare outputs across, the release job under `environment:
+/// release` with `contents: write`, and the crates.io token mapped
+/// explicitly. No `workflow_call`: downstream repos copy this
+/// pattern with their own release file and secrets.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_caller_wires_prepare_to_finalize() -> Result<()> {
+    let text = read_repo(".github/workflows/release.yml")?;
+    let (children, _) = scan_workflow_header(&text);
+    assert!(
+        children.contains_key("on.workflow_dispatch.inputs"),
+        "the caller must dispatch directly"
+    );
+    assert!(
+        !children.contains_key("on.workflow_call"),
+        "the caller must not be reusable: downstream repos copy the pattern"
+    );
+    assert!(
+        text.contains("./.github/workflows/prepare-release.yml"),
+        "the caller must run the prepare workflow"
+    );
+    assert!(
+        text.contains("./.github/actions/finalize-release"),
+        "the caller must run the finalize action"
+    );
+    assert!(
+        text.contains("staging_branch: ${{ inputs.staging_branch }}"),
+        "the caller must forward its staging_branch input into prepare"
+    );
+    assert!(
+        text.contains("environment: release"),
+        "the release job must sit behind the release environment"
+    );
+    assert!(
+        text.contains("contents: write"),
+        "the release job must grant contents: write for tags and releases"
+    );
+    for output in [
+        "needs.prepare.outputs.version",
+        "needs.prepare.outputs.staging_branch",
+        "needs.prepare.outputs.has_artifacts",
+        "needs.prepare.outputs.pipeline_ref",
+        "needs.prepare.outputs.pipeline_sha",
+        "needs.prepare.outputs.commit_sha",
+    ] {
+        assert!(
+            text.contains(output),
+            "the caller must forward {output} into finalize"
+        );
+    }
+    assert!(
+        text.matches("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\"")
+            .count()
+            >= 2,
+        "the caller must name its checked-in release script in both prepare and finalize"
+    );
+    Ok(())
+}
+
+/// The reusable boundary re-exports every consumed output:
+/// GitHub drops job outputs across `workflow_call` unless
+/// `on.workflow_call.outputs` re-exports them, so each
+/// `needs.prepare.outputs.*` key the caller forwards must be
+/// declared there. A missing entry evaluates to "" downstream,
+/// aborting real runs at the staging-branch guard and dry runs
+/// at the engine fetch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn release_prepare_reexports_consumed_outputs() -> Result<()> {
+    let caller = read_repo(".github/workflows/release.yml")?;
+    let mut needed: Vec<String> = Vec::new();
+    for part in caller.split("needs.prepare.outputs.") {
+        let key: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !key.is_empty() && !needed.contains(&key) {
+            needed.push(key);
+        }
+    }
+    assert!(
+        !needed.is_empty(),
+        "the caller must consume prepare outputs"
+    );
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    let boundary = prepare
+        .find("workflow_call:")
+        .map(|at| &prepare[at..])
+        .context("prepare must declare workflow_call")?;
+    let boundary = boundary
+        .find("outputs:")
+        .map(|at| &boundary[at..])
+        .context("workflow_call must declare outputs")?;
+    let boundary = boundary
+        .find("jobs:")
+        .map(|at| &boundary[..at])
+        .unwrap_or(boundary);
+    for key in needed {
+        assert!(
+            boundary.contains(&format!("{key}:")),
+            "workflow_call.outputs must re-export '{key}' or the caller reads empty"
+        );
+    }
+    Ok(())
+}
+
+/// Computed values cross the shell boundary through env only:
+/// `${{ }}` inside a `run:` script interpolates untrusted values
+/// (matrix legs, version strings) into shell, where a single quote
+/// breaks out into arbitrary commands on build runners and inside
+/// the secret-bearing release environment. Every `run:` body in
+/// prepare and finalize must be interpolation-free; values arrive
+/// via `env:` and shell variables instead.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_run_blocks_take_no_interpolations() -> Result<()> {
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
+    ] {
+        let text = read_repo(path)?;
+        let mut script: Vec<&str> = Vec::new();
+        let mut indent: Option<usize> = None;
+        let flush = |script: &mut Vec<&str>| {
+            let body = script.join("\n");
+            script.clear();
+            body
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let leading = line.len() - trimmed.len();
+            if let Some(run_at) = indent {
+                if trimmed.is_empty() {
+                    script.push(line);
+                    continue;
+                }
+                if leading > run_at {
+                    script.push(line);
+                    continue;
+                }
+                let body = flush(&mut script);
+                indent = None;
+                assert!(
+                    !body.contains("${{"),
+                    "{path}: interpolated expression inside run:: {body:.200}"
+                );
+            }
+            if let Some(rest) = trimmed.strip_prefix("run:") {
+                let rest = rest.trim_start();
+                if rest.starts_with('|') || rest.starts_with('>') || rest.is_empty() {
+                    // Block scalar (`|`, `>`) or a plain multiline
+                    // scalar: the body rides on the deeper-indented
+                    // lines that follow. An empty rest with no
+                    // continuation flushes an empty body, harmless.
+                    indent = Some(leading);
+                } else {
+                    assert!(
+                        !rest.contains("${{"),
+                        "{path}: interpolated expression inside run:: {rest:.200}"
+                    );
+                }
+            }
+        }
+        if indent.is_some() {
+            let body = flush(&mut script);
+            assert!(
+                !body.contains("${{"),
+                "{path}: interpolated expression inside run:: {body:.200}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The staged bundle ships verified and lean: the per-leg download
+/// tree is stripped before upload (it proved arrival for the sweep
+/// and would otherwise duplicate every byte), SHA256SUMS sits beside
+/// the bundle instead of inside the publish dir, and finalize
+/// verifies notes, asset list, and checksums before deleting any
+/// existing release. Verification lives in one entry
+/// (VERIFY_BUNDLE in gha-finalize.oxfile), called before publish
+/// and again after publish before tagging, so the two gates can
+/// never drift.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_bundle_stays_verified_and_lean() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("rm -rf \"$STAGING_DIR/by-leg\""),
+        "stage must strip the per-leg download tree before uploading the bundle"
+    );
+    assert!(
+        !prepare.contains("$ARTIFACT_DIR/SHA256SUMS"),
+        "SHA256SUMS must not ride inside the publish dir"
+    );
+    assert!(
+        prepare.contains("CHECKSUMS_FILE:"),
+        "the checksums step must target a file beside the bundle"
+    );
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    for needle in [
+        "release-notes.md missing from the bundle",
+        "release-notes.md is empty",
+        "swept-assets.txt missing from the bundle",
+        "SHA256SUMS missing from the bundle",
+        "checksum mismatch",
+        "has no checksum",
+        "was never swept",
+        "outside the swept set",
+        "swept-assets.txt and SHA256SUMS list different files",
+    ] {
+        assert!(
+            gates.contains(needle),
+            "the verify entry must fail closed on {needle:?}"
+        );
+    }
+    for banned in ["sha256sum", "sort -u", "cut -c", "test -s", "test -f"] {
+        assert!(
+            !gates.contains(banned),
+            "the verify entry must not shell out: {banned}"
+        );
+    }
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        !finalize.contains("artifacts/SHA256SUMS"),
+        "finalize must not read checksums from inside the publish dir"
+    );
+    let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
+    assert!(
+        gates.contains("gh release delete"),
+        "the shared script must delete-then-create for resume safety"
+    );
+    assert!(
+        gates.contains("\"gh\", \"release\", \"create\""),
+        "the notes-only path stays argv-form with one element per path"
+    );
+    assert!(
+        gates.contains("swept-assets.txt") && gates.contains("\"$@\""),
+        "the artifact path reads the validated list through ENV positional params"
+    );
+    assert!(
+        !gates.contains("assets=(") && !gates.contains("${assets[@]}"),
+        "no bash arrays in /bin/sh (dash rejects them after publish)"
+    );
+    assert!(
+        !gates.contains("$assets"),
+        "no nested LIST<STRING> may ride inside RUN [...] (no argv spread in the DSL)"
+    );
+    assert_eq!(
+        finalize.matches("oxdock --call VERIFY_BUNDLE").count(),
+        2,
+        "finalize must call the verify entry twice (pre-publish and post-publish)"
+    );
+    let verify_at = finalize
+        .find("Verify the staged bundle")
+        .context("finalize must verify the bundle")?;
+    let publish_at = finalize
+        .find("Run the publish phase")
+        .context("finalize must publish")?;
+    let reverify_at = finalize
+        .find("Re-verify the staged bundle after publish")
+        .context("finalize must re-verify after publish")?;
+    let tag_at = finalize
+        .find("Tag the release")
+        .context("finalize must tag")?;
+    let create_at = finalize
+        .find("Create the GitHub release")
+        .context("finalize must delete-then-create for resume safety")?;
+    assert!(
+        verify_at < publish_at,
+        "pre-publish verification must precede DO_PUBLISH"
+    );
+    assert!(
+        publish_at < reverify_at && reverify_at < tag_at && tag_at < create_at,
+        "post-publish re-verification must sit between publish and tag, before the release creation"
+    );
+    Ok(())
+}
+
+/// The pipeline pin splits in two: `pipeline_ref` stays the tag
+/// name the engine bootstrap resolves to a release binary, and
+/// `pipeline_sha` is the recorded commit SHA every downstream
+/// checkout takes, so an approval wait cannot shift the pipeline
+/// mid-run. OxDock's own caller names its release script
+/// explicitly instead of loading it from the pipeline checkout.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn release_pipeline_pin_is_a_commit_sha() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("git -C .oxdock-pipeline-tmp rev-parse HEAD"),
+        "resolve must record the pipeline checkout SHA"
+    );
+    assert!(
+        prepare.contains("pipeline_ref: ${{ steps.pin.outputs.ref }}"),
+        "resolve must export the tag ref as the engine pin"
+    );
+    assert!(
+        prepare.contains("pipeline_sha: ${{ steps.pin-sha.outputs.sha }}"),
+        "resolve must export the recorded SHA as the checkout pin"
+    );
+    assert!(
+        prepare.contains("ref: ${{ needs.resolve.outputs.pipeline_sha }}"),
+        "downstream checkouts must take the recorded SHA, not the moving ref"
+    );
+    assert!(
+        prepare.contains("PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}"),
+        "engine bootstraps must take the tag ref for release-binary lookup"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("pipeline_sha:"),
+        "finalize must declare the pipeline_sha input"
+    );
+    assert!(
+        finalize.contains("ref: ${{ inputs.pipeline_sha }}"),
+        "finalize must check out the pinned SHA, never an unpinned ref"
+    );
+    assert!(
+        finalize.contains("PIN_REF: ${{ inputs.pipeline_ref }}"),
+        "finalize must bootstrap the engine from the tag ref"
+    );
+    assert!(
+        finalize.contains("PIPELINE_SHA: ${{ inputs.pipeline_sha }}"),
+        "finalize must gate on the SHA before checking out"
+    );
+    let caller = read_repo(".github/workflows/release.yml")?;
+    assert!(
+        !caller.contains("release_oxfile: \"\""),
+        "the caller must name its release script explicitly, never empty"
+    );
+    assert!(
+        caller.contains("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\""),
+        "the caller must run its own checked-in release script"
+    );
+    assert!(
+        caller.contains("pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}"),
+        "the caller must forward the recorded SHA into finalize"
+    );
     Ok(())
 }

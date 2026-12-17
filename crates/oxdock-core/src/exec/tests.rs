@@ -11427,7 +11427,7 @@ fn bound_module_init_serves_wrapped_capture_body() {
 
 #[test]
 fn bound_mcp_entry_serves_retained_body() {
-    // `run_entry_top_level` pin: the MCP linear run dispatches the
+    // `run_top_level_setup` pin: the core linear run dispatches the
     // retained bound entry steps, so tampering the retained `ECHO`
     // template (raw still renders "original") asserts the tampered
     // line. A raw-fallback neuter renders "original" and fails the
@@ -11465,8 +11465,7 @@ fn bound_mcp_entry_serves_retained_body() {
         }],
     });
     let mut proc = MockProcessManager::default();
-    super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(&mut state, &mut proc)
-        .expect("bound run succeeds");
+    super::run_top_level_setup(&mut state, &mut proc).expect("bound run succeeds");
     let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
     assert_eq!(
         rendered, "tampered\n",
@@ -11492,9 +11491,8 @@ fn bound_mcp_entry_missing_fails_closed() {
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
     retained.steps.remove(super::import::ENTRY_UNIT);
     let mut proc = MockProcessManager::default();
-    let err =
-        super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(&mut state, &mut proc)
-            .expect_err("missing entry unit must fail closed");
+    let err = super::run_top_level_setup(&mut state, &mut proc)
+        .expect_err("missing entry unit must fail closed");
     assert_eq!(
         err.key(),
         super::diagnostics::KEY_EVAL_CLOSURE_MISSING,

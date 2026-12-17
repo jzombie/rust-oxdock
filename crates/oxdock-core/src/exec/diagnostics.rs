@@ -606,6 +606,21 @@ pub fn eval_const_arg_bare_sigil(src: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CALL_UNKNOWN_EXPORT: &str = "dsl.call.unknown_export";
+
+/// `--call` / tool dispatch naming no exported function. Takes the
+/// base name. Single owner for export-visibility failures: both the
+/// CLI single-shot path and the MCP wrapper fail closed through here,
+/// never through `dsl.mcp.*`.
+pub fn call_unknown_export(base: &str) -> Diagnostic {
+    let message = format!("unknown function `{base}` (not EXPORTed by the script)");
+    Diagnostic::new(
+        KEY_DSL_CALL_UNKNOWN_EXPORT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, base)]),
+    )
+}
+
 /// One invalid-placeholder-key message: single owner for the static
 /// [`check_invalid_placeholder_key`] and runtime
 /// [`eval_template_invalid_key`] twins, so both phases name the same

@@ -190,7 +190,7 @@ fn target_predicates_match_runner_expressions() -> Result<()> {
 }
 
 /// Reusable-workflow ref parsing (`${VAR##*@}`, `${ref#refs/tags/}`,
-/// `${ref#refs/heads/}` in docs.yml and rust-release.yml): the
+/// `${ref#refs/heads/}` in docs.yml and release.yml): the
 /// longest-prefix strip takes everything through the last `@`, then
 /// the tag and head prefixes fall away in order.
 #[test]

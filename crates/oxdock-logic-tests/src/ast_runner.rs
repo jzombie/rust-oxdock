@@ -1495,6 +1495,7 @@ fn step_kind_name(kind: &StepKind) -> &'static str {
         StepKind::Run(_) => "Run",
         StepKind::RunExec { .. } => "RunExec",
         StepKind::Echo(_) => "Echo",
+        StepKind::EchoStderr(_) => "EchoStderr",
         StepKind::AsyncBlock { .. } => "AsyncBlock",
         StepKind::Copy { .. } => "Copy",
         StepKind::Symlink { .. } => "Symlink",

@@ -44,6 +44,7 @@ oxdock_embed! {
               --script <file|->  script file (relative resolves under the OxDock workspace root), or `-` for stdin
               --shell            run the script, then drop into an interactive shell (requires a TTY)
               --dry-run          print the transitive import closure (file:line CMD) instead of running
+              --call <FUNC>      run top-level setup once, then invoke one EXPORTed FUNC (fails when missing or not EXPORTed)
               --mcp              serve EXPORTed FUNCs as MCP tools over stdio (requires the `mcp` feature)
             {{ $net_flags }}
               --help, -h         print this help and exit
@@ -329,6 +330,42 @@ pub fn arg_lex_error(reason: &lexopt::Error) -> Diagnostic {
         KEY_CLI_ARG_LEX_ERROR,
         reason_text.clone(),
         Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+pub const KEY_CLI_CALL_REQUIRES_FUNC: &str = "cli.call_requires_func";
+
+/// `--call` without a function name.
+pub fn call_requires_func() -> Diagnostic {
+    Diagnostic::new(
+        KEY_CLI_CALL_REQUIRES_FUNC,
+        "--call requires a function name".to_string(),
+        Diagnostic::make_fields(&[("flag", "--call")]),
+    )
+}
+
+pub const KEY_CLI_CALL_UNKNOWN_FUNC: &str = "cli.call_unknown_func";
+
+/// `--call` naming a function the script does not `EXPORT`.
+pub fn call_unknown_func(name: &str) -> Diagnostic {
+    let message = format!("unknown function `{name}` (not EXPORTed by the script)");
+    Diagnostic::new(
+        KEY_CLI_CALL_UNKNOWN_FUNC,
+        message,
+        Diagnostic::make_fields(&[("func", name)]),
+    )
+}
+
+pub const KEY_CLI_CALL_RUNS_ALONE: &str = "cli.call_runs_alone";
+
+/// `--call` combined with an incompatible run mode.
+pub fn call_runs_alone(conflicts: &[&str]) -> Diagnostic {
+    let joined = conflicts.join(", ");
+    let message = format!("--call runs alone (no {joined})");
+    Diagnostic::new(
+        KEY_CLI_CALL_RUNS_ALONE,
+        message,
+        Diagnostic::make_fields(&[("flag", "--call"), ("conflicts", &joined)]),
     )
 }
 

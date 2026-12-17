@@ -359,6 +359,7 @@ fn flat_body_image_eq(a: &Step, b: &Step) -> bool {
     }
     match (&a.kind, &b.kind) {
         (StepKind::Echo(x), StepKind::Echo(y)) => arg_content_eq(x, y),
+        (StepKind::EchoStderr(x), StepKind::EchoStderr(y)) => arg_content_eq(x, y),
         (
             StepKind::Write {
                 path: px,
@@ -600,6 +601,7 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
                 .collect(),
         }),
         any_msg().prop_map(|s| StepKind::Echo(s.into())),
+        any_msg().prop_map(|s| StepKind::EchoStderr(s.into())),
         (safe_string(), safe_string()).prop_map(|(from, to)| StepKind::Copy {
             from_workspace: None,
             from_host: false,
@@ -1257,6 +1259,9 @@ fn assert_steps_eq(left: &Step, right: &Step, msg: &str) {
         }
         (StepKind::Echo(l), StepKind::Echo(r)) => {
             assert!(arg_content_eq(l, r), "Echo mismatch: {}", msg)
+        }
+        (StepKind::EchoStderr(l), StepKind::EchoStderr(r)) => {
+            assert!(arg_content_eq(l, r), "EchoStderr mismatch: {}", msg)
         }
         (StepKind::Env { key: lk, value: lv }, StepKind::Env { key: rk, value: rv }) => {
             // Quoted-ness is parse provenance (Display normalizes quoting),
@@ -2646,6 +2651,7 @@ fn fuzz_covers_kind(kind: &StepKind) -> bool {
         | StepKind::Env { .. }
         | StepKind::InheritEnv { .. }
         | StepKind::Echo(..)
+        | StepKind::EchoStderr(..)
         | StepKind::Run(..)
         | StepKind::RunExec { .. }
         | StepKind::Copy { .. }

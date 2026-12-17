@@ -1,0 +1,857 @@
+# Rust release building blocks: composable, documented primitives
+# for any Rust repo's release script. No OxDock assumptions here:
+# no hardcoded products, targets, flags, or registries. Cargo
+# introspection (lockfile, compiler, metadata), manifest reads
+# (version, bins, formats, targets), toolchain bootstrap, and the
+# compile, stage, and publish rounds each live in exactly one
+# function below. The caller
+# (OxDock's own `.github/scripts/release/oxdock-release.oxfile`, or any
+# downstream Rust repo) wires these together in its three exported
+# entries and declares its bins, targets, formats, build args,
+# first-leg assets, and publish toggles in the manifest
+# [workspace.metadata.oxdock] table, read through the RESOLVE_*
+# functions below. Absent keys resolve to the documented defaults
+# there; nothing is hardcoded per repo.
+#
+# Single owner per rule: toolchain bootstrap, bin discovery,
+# input precedence, matrix construction, target setup, compile
+# flags, staging, and publish convergence each live in exactly one
+# function below, with the manifest metadata lookup beside them.
+# Callers pass explicit parameters; nothing reads
+# workflow inputs directly.
+#
+# Type alias names are UPPER_SNAKE by grammar (single owner in
+# parser.rs `is_upper_ident`); mixed case misses to unknown
+# command.
+INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN]
+IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxfile" AS REL]
+
+# The cargo bin dir rides top-level PATH: a fresh `rustup` install
+# lands in `~/.cargo/bin`, and every FUNC below spawns from this
+# module's own top level, so one block here covers them all.
+# Guarded on HOME and PATH presence: an empty HOME would resolve
+# to `/.cargo/bin` at the filesystem root, and an empty PATH would
+# leave a trailing `:` (or `;`) that POSIX reads as `.` in lookup.
+# Windows rustup installer URLs ride ENV, never inline: `//`
+# inside DSL parens opens a comment, and the cmd.exe guard below
+# groups everything in parens so no false branch can leak a stale
+# ERRORLEVEL.
+[os:windows] {
+  ENV RUSTUP_WIN_ARM64="https://win.rustup.rs/aarch64"
+  ENV RUSTUP_WIN_X64="https://win.rustup.rs/x86_64"
+}
+[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
+[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin"
+[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
+
+# One build leg: a unique slug-safe name, one GitHub-hosted runner
+# label, and the Rust coordinates that leg builds. The pipeline
+# only reads name and os; bin/target/exe ride through for the
+# build phase.
+TYPE LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
+
+# Resolve answer: version, staging branch, GitHub-release toggle,
+# and legs. A typo like
+# staging_brach or a leg missing a field fails at bind time,
+# before the contract gate runs.
+TYPE PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<LEG>>
+
+# Known runner OS per well-known triple, the single owner behind
+# the default matrix. One row per triple; custom triples skip this
+# table entirely and name their runner inline as triple@os. Defined
+# once here with the other shared shapes; RELEASE_TARGETS reads it
+# instead of restating the rows.
+TYPE TRIPLE_OS = MAP<triple: STRING, os: STRING>
+CONST $KNOWN_TARGET_OS: LIST<TRIPLE_OS> = [
+  {triple: "x86_64-unknown-linux-musl", os: "ubuntu-latest"},
+  {triple: "aarch64-unknown-linux-musl", os: "ubuntu-26.04-arm"},
+  {triple: "aarch64-apple-darwin", os: "macos-latest"},
+  {triple: "x86_64-pc-windows-msvc", os: "windows-latest"},
+  {triple: "aarch64-pc-windows-msvc", os: "windows-11-arm"}
+]
+
+# Triple half of a canonical triple@os spec, the single owner
+# behind spec parsing: legs split specs here, so the shape stays
+# one implementation.
+#
+# Examples:
+# SPEC_TRIPLE("aarch64-apple-darwin@macos-latest") is
+# "aarch64-apple-darwin".
+FUNC SPEC_TRIPLE($spec: STRING): STRING {
+  LET $caps: LIST<STRING> = TEXT_EXTRACT($spec, "^([^@]+)@([^@]+)$")
+  RETURN $caps.1
+}
+
+# Runner half of a canonical triple@os spec.
+#
+# Examples:
+# SPEC_OS("aarch64-apple-darwin@macos-latest") is
+# "macos-latest".
+FUNC SPEC_OS($spec: STRING): STRING {
+  LET $caps: LIST<STRING> = TEXT_EXTRACT($spec, "^([^@]+)@([^@]+)$")
+  RETURN $caps.2
+}
+
+# Slug shapes, the single owners behind every target and product
+# check below. Targets (triples, runners, setup/build args) allow
+# dots; products (bins, packages) do not. Callers name what failed;
+# the pattern lives here once.
+FUNC ASSERT_TARGET_SLUG($value: STRING, $what: STRING): VOID {
+  IF !TEXT_MATCH($value, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+    FAIL "invalid {{ $what }} '{{ $value }}' (want a leading letter or digit, then letters, digits, '.', '_' or '-')"
+  }
+}
+
+FUNC ASSERT_PRODUCT_SLUG($value: STRING, $what: STRING): VOID {
+  IF !TEXT_MATCH($value, "^[A-Za-z0-9][A-Za-z0-9_-]*$") {
+    FAIL "invalid {{ $what }} '{{ $value }}' (want a leading letter or digit, then letters, digits, '_' or '-')"
+  }
+}
+
+# Executable suffix per target: Windows legs carry .exe, the rest
+# bare. Matches any windows triple (msvc, gnu), never the OS name.
+FUNC LEG_EXE($target: STRING): STRING {
+  IF TEXT_MATCH($target, "-windows-") {
+    RETURN ".exe"
+  }
+  RETURN ""
+}
+
+# One matrix entry: {name, os, bin, target, exe}. Single
+# construction site for the resolve loop in BUILD_LEGS.
+FUNC LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): LEG {
+  LET $exe: STRING = LEG_EXE($triple)
+  RETURN {name: "{{ $bin }}-{{ $triple }}", os: $os, bin: $bin, target: $triple, exe: $exe}
+}
+
+# Name of the first matrix leg: first product on the first target
+# spec, in BUILD_LEGS order, built through the same LEG_ENTRY
+# construction site so the name can never drift from the matrix.
+# Callers guarantee both lists are non-empty (a leg exists only
+# when they are); indexing fails closed otherwise.
+FUNC FIRST_LEG_NAME($bins: LIST<STRING>, $target_specs: LIST<STRING>): STRING {
+  LET $leg: LEG = LEG_ENTRY($bins.0, SPEC_TRIPLE($target_specs.0), SPEC_OS($target_specs.0))
+  RETURN $leg.name
+}
+
+# Rust toolchain guard: rustup bootstrap plus the stable default,
+# once per OS. One probe per OS: a missing rustup installs (the
+# installer already sets the default toolchain), a present rustup
+# gets its toolchain ensured instead. A fresh install never
+# re-probes `rustup show`.
+# - OS-gated null devices (NUL on Windows, /dev/null elsewhere).
+# - Missing rustup bootstraps from the matching installer
+#   (Windows EXE per host arch via native cmd.exe + curl.exe,
+#   POSIX shell elsewhere). No PowerShell: quoting traps and
+#   unchecked native exit codes.
+# - One cmd.exe group with if/else (never a bare false if): a
+#   false `if` with no `else` keeps the prior ERRORLEVEL, so the
+#   two-arch download must be a single if/else inside the group.
+FUNC ENSURE_TOOLCHAIN(): STRING {
+  WORKSPACE SYSTEM
+  [not(os:windows)] RUN 'if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi'
+  [os:windows] {
+    RUN 'where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_ARM64%" -o "%TEMP%\\rustup-init.exe") else (curl.exe --proto "=https" --tlsv1.2 -sSf "%RUSTUP_WIN_X64%" -o "%TEMP%\\rustup-init.exe")) && "%TEMP%\\rustup-init.exe" -y --profile minimal --default-toolchain stable)'
+  }
+  RETURN "ok"
+}
+
+# Release metadata table, the single owner behind manifest lookups:
+# $manifest.workspace.metadata.oxdock when present, else
+# $manifest.package.metadata.oxdock (single-crate repos have no
+# [workspace] table), else empty. The `oxdock` table name is the
+# on-disk contract downstream repos already declare; every Rust
+# release FUNC below reads through here, so both manifest shapes
+# behave identically with no per-site fallback restating.
+FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "metadata") {
+      LET $md: MAP<ANY> = $ws.metadata
+      IF HAS_KEY($md, "oxdock") {
+        LET $ox: MAP<ANY> = $md.oxdock
+        RETURN $ox
+      }
+    }
+  }
+  IF HAS_KEY($manifest, "package") {
+    LET $pkg: MAP<ANY> = $manifest.package
+    IF HAS_KEY($pkg, "metadata") {
+      LET $pmd: MAP<ANY> = $pkg.metadata
+      IF HAS_KEY($pmd, "oxdock") {
+        LET $pox: MAP<ANY> = $pmd.oxdock
+        RETURN $pox
+      }
+    }
+  }
+  LET $empty: MAP<ANY> = PARSE_JSON("{}")
+  RETURN $empty
+}
+
+# Rust-side staging branch: extracts `release_branch` from the
+# already-loaded manifest (failing closed on a present-but-blank
+# value), then delegates precedence and validation to the
+# Cargo-free policy in release-helpers. OxDock's own DO_RESOLVE and
+# any downstream Rust repo call this; the contract gate calls
+# REL::RESOLVE_STAGING_BRANCH directly with pure strings.
+FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
+  LET $from: STRING = ""
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_branch") {
+    LET $raw: STRING = $ox.release_branch
+    LET $t: STRING = TEXT_TRIM($raw)
+    IF $t == "" {
+      FAIL "workspace.metadata.oxdock.release_branch is set but blank: name a branch or remove the key for the default"
+    }
+    $from = $t
+  }
+  RETURN REL::RESOLVE_STAGING_BRANCH($from, $override)
+}
+
+# crates.io publish toggle: explicit release_publish_crates_io in
+# the manifest metadata, else false. Publishing is opt-in on
+# purpose: a downstream repo that never set the key must never
+# publish by accident. This repo sets it true explicitly. The
+# value rides the engine BOOL binding (the single owner every
+# typed BOOL parameter uses): bools pass through, string
+# spellings convert, anything else fails closed there.
+FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_publish_crates_io") {
+    LET $want: BOOL = $ox.release_publish_crates_io
+    RETURN $want
+  }
+  RETURN false
+}
+
+# GitHub release toggle: explicit release_github_release in the
+# manifest metadata, else true. False skips tagging and GitHub
+# Release creation in finalize (registry-only releases). The
+# resolve contract gate defaults the same way for scripts that
+# never declare the plan key. The value rides the same engine
+# BOOL binding as above.
+FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_github_release") {
+    LET $want: BOOL = $ox.release_github_release
+    RETURN $want
+  }
+  RETURN true
+}
+
+# Default release targets, derived from the table above: one triple
+# per row, in table order. A new default platform lands in the
+# table once and every phase follows with no second list to drift.
+FUNC DEFAULT_RELEASE_TARGETS(): LIST<STRING> {
+  LET $out: LIST<STRING> = []
+  FOR $row: TRIPLE_OS IN $KNOWN_TARGET_OS {
+    LIST_APPEND $out $row.triple
+  }
+  RETURN $out
+}
+EXPORT DEFAULT_RELEASE_TARGETS
+
+# Runner lookup over the table at the top of this file: present triples return their
+# runner, anything else returns "" so the caller fails closed
+# naming the triple. The table stays the single owner; this FUNC is
+# only its typed reader.
+#
+# Examples:
+# KNOWN_TARGET_OS("aarch64-apple-darwin") is "macos-latest".
+FUNC KNOWN_TARGET_OS($target: STRING): STRING {
+  FOR $row: TRIPLE_OS IN $KNOWN_TARGET_OS {
+    IF $row.triple == $target {
+      RETURN $row.os
+    }
+  }
+  RETURN ""
+}
+
+# Release target resolution, the single owner behind every Rust
+# Rust-block phase. $override is the targets input (blank means unset);
+# $manifest is the already-loaded root Cargo.toml. Precedence:
+# override, else workspace.metadata.oxdock.release_targets, else the
+# default five. Each entry is a triple or triple@os: the five
+# well-known triples infer their runner, anything else must name
+# its runner inline (so a Rust release is never capped at five
+# archs). Duplicates collapse preserving order. An explicit empty
+# list returns empty (the caller fails closed when binaries are on),
+# while nothing configured returns the default five as specs.
+# Returns canonical triple@os specs, the only shape the Rust blocks'
+# matrix legs and asset names parse.
+FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
+  LET $trimmed: STRING = TEXT_TRIM($override)
+  LET $picked: LIST<STRING> = []
+  LET $explicit: BOOL = false
+  IF $trimmed != "" {
+    $picked = TEXT_FIELDS($trimmed)
+    $explicit = true
+  } ELSE {
+    LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox, "release_targets") {
+      LET $rt: LIST<STRING> = $ox.release_targets
+      $picked = $rt
+      $explicit = true
+    }
+  }
+  IF !$explicit {
+    LET $defs: LIST<STRING> = DEFAULT_RELEASE_TARGETS()
+    LET $defaults: LIST<STRING> = []
+    FOR $d: STRING IN $defs {
+      LET $dos: STRING = KNOWN_TARGET_OS($d)
+      IF $dos == "" {
+        FAIL "default release target {{ $d }} names no runner: extend the runner table beside the defaults"
+      }
+      LIST_APPEND $defaults "{{ $d }}@{{ $dos }}"
+    }
+    RETURN $defaults
+  }
+  LET $out: LIST<STRING> = []
+  FOR $token: STRING IN $picked {
+    LET $triple: STRING = ""
+    LET $os: STRING = ""
+    IF CONTAINS($token, "@") {
+      LET $caps: LIST<STRING> = TEXT_EXTRACT($token, "^([^@]+)@([^@]+)$")
+      IF LEN($caps) != 3 {
+        FAIL "malformed release target {{ $token }} (want triple or triple@os with no extra @)"
+      }
+      $triple = TEXT_TRIM($caps.1)
+      $os = TEXT_TRIM($caps.2)
+      IF $triple == "" {
+        FAIL "malformed release target {{ $token }} (empty triple before @)"
+      }
+      IF $os == "" {
+        FAIL "malformed release target {{ $token }} (empty runner after @)"
+      }
+    } ELSE {
+      $triple = TEXT_TRIM($token)
+      $os = KNOWN_TARGET_OS($triple)
+      IF $os == "" {
+        FAIL "unknown release target {{ $triple }} (the shared resolver knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
+      }
+    }
+    ASSERT_TARGET_SLUG($triple, "release target triple")
+    ASSERT_TARGET_SLUG($os, "release target runner")
+    # One triple, one runner: the same triple on two runners would
+    # emit duplicate leg names and colliding asset filenames.
+    # Identical triple@os repeats still collapse below.
+    LET $spec: STRING = "{{ $triple }}@{{ $os }}"
+    FOR $have: STRING IN $out {
+      LET $have_caps: LIST<STRING> = TEXT_EXTRACT($have, "^([^@]+)@")
+      IF LEN($have_caps) == 2 {
+        IF $have_caps.1 == $triple {
+          IF $have != $spec {
+            FAIL "duplicate release target triple '{{ $triple }}' (already mapped to '{{ $have }}'): one triple names one runner"
+          }
+        }
+      }
+    }
+    LET $seen: BOOL = false
+    FOR $o: STRING IN $out {
+      IF $o == $spec {
+        $seen = true
+      }
+    }
+    IF !$seen {
+      LIST_APPEND $out $spec
+    }
+  }
+  RETURN $out
+}
+EXPORT RELEASE_TARGETS
+
+# Binary names for one workspace package: the [[bin]] target names
+# `cargo metadata` reports. Pure: no RUN, so resolve and build
+# share it with no duplicated metadata loop. May be empty; callers
+# fail closed on the shapes they forbid.
+#
+# Examples:
+# PACKAGE_BINS($packages, "demo") is ["demo"] for a single-binary
+# package, ["demo", "demo-child"] for a multi-binary one.
+FUNC PACKAGE_BINS($packages: LIST<MAP<ANY>>, $pkg: STRING): LIST<STRING> {
+  LET $names: LIST<STRING> = []
+  FOR $p: MAP<ANY> IN $packages {
+    LET $pname: STRING = $p.name
+    IF $pname == $pkg {
+      LET $tgts: LIST<MAP<ANY>> = $p.targets
+      FOR $t: MAP<ANY> IN $tgts {
+        LET $kinds: LIST<STRING> = $t.kind
+        FOR $k: STRING IN $kinds {
+          IF $k == "bin" {
+            LIST_APPEND $names $t.name
+          }
+        }
+      }
+    }
+  }
+  RETURN $names
+}
+
+# Whether bins ship at all: false when release_bins is absent from
+# the metadata (library-only and notes-only repos), else whether
+# the declared list is non-empty. A present non-list fails closed
+# at the typed binding. Callers pass this as $want to RESOLVE_BINS,
+# RESOLVE_FORMATS, ASSERT_RAW_COMPATIBLE, and BUILD_LEGS so the
+# manifest, not the script, decides.
+FUNC RESOLVE_WANT_BINS($manifest: MAP<ANY>): BOOL {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF !HAS_KEY($ox, "release_bins") {
+    RETURN false
+  }
+  LET $raw: LIST<STRING> = $ox.release_bins
+  RETURN LEN($raw) > 0
+}
+
+# Product list: explicit override wins, else the workspace metadata
+# release_bins list. Blank override counts as unset, never as an
+# explicit empty list. Deduplicated preserving order, validated
+# through ASSERT_PRODUCT_SLUG. Empty with binaries on fails here,
+# so a bad resolution can never leave a pushed tag with no release
+# behind it.
+FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STRING> {
+  LET $space: STRING = TEXT_TRIM($override)
+  IF $space == "" {
+    LET $ox_bins: MAP<ANY> = OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox_bins, "release_bins") {
+      LET $rb: LIST<STRING> = $ox_bins.release_bins
+      $space = TEXT_JOIN($rb, " ")
+    }
+  }
+  LET $parts: LIST<STRING> = []
+  FOR $tok: STRING IN TEXT_FIELDS($space) {
+    LET $seen_tok: BOOL = false
+    FOR $have: STRING IN $parts {
+      IF $have == $tok {
+        $seen_tok = true
+      }
+    }
+    IF !$seen_tok {
+      LIST_APPEND $parts $tok
+    }
+  }
+  IF LEN($parts) == 0 {
+    IF $want {
+      FAIL "no release products: set bins: or add workspace.metadata.oxdock release_bins to the root Cargo.toml"
+    }
+  }
+  FOR $p: STRING IN $parts {
+    ASSERT_PRODUCT_SLUG($p, "release product")
+  }
+  RETURN $parts
+}
+
+# Artifact formats: explicit override wins, else the manifest
+# release_artifacts list, else tarball. Blank override counts as
+# unset; an explicitly empty manifest list fails closed when
+# binaries are on instead of silently defaulting. Unknown formats
+# fail naming tarball and/or raw.
+FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STRING> {
+  LET $formats_in: STRING = TEXT_TRIM($override)
+  LET $explicit: BOOL = false
+  LET $raw: STRING = ""
+  IF $formats_in != "" {
+    $raw = $formats_in
+    $explicit = true
+  } ELSE {
+    LET $ox_art: MAP<ANY> = OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox_art, "release_artifacts") {
+      LET $ra: LIST<STRING> = $ox_art.release_artifacts
+      $raw = TEXT_JOIN($ra, " ")
+      $explicit = true
+    }
+  }
+  IF $raw == "" {
+    IF $explicit {
+      IF $want {
+        FAIL "no artifact formats: release_artifacts is explicitly empty (want tarball and/or raw)"
+      }
+      LET $none: LIST<STRING> = []
+      RETURN $none
+    }
+    RETURN ["tarball"]
+  }
+  LET $seen: LIST<STRING> = []
+  FOR $ft: STRING IN TEXT_FIELDS($raw) {
+    IF $ft != "tarball" {
+      IF $ft != "raw" {
+        FAIL "unknown artifact format {{ $ft }} (want tarball and/or raw)"
+      }
+    }
+    LET $dup: BOOL = false
+    FOR $fs: STRING IN $seen {
+      IF $fs == $ft {
+        $dup = true
+      }
+    }
+    IF !$dup {
+      LIST_APPEND $seen $ft
+    }
+  }
+  IF LEN($seen) == 0 {
+    IF $want {
+      FAIL "no artifact formats resolved: set artifacts: or add workspace.metadata.oxdock release_artifacts to the root Cargo.toml"
+    }
+    RETURN ["tarball"]
+  }
+  RETURN $seen
+}
+
+# Build flags: the manifest release_build_args list when the key
+# is present (an explicit empty list means no extra flags), else
+# the caller-supplied default. Deduplicated preserving order and
+# validated through ASSERT_BUILD_ARG, so a bad manifest fails at
+# resolve instead of mid-build on the first leg.
+FUNC RESOLVE_BUILD_ARGS($manifest: MAP<ANY>, $default_args: LIST<STRING>): LIST<STRING> {
+  LET $picked: LIST<STRING> = $default_args
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_build_args") {
+    LET $rba: LIST<STRING> = $ox.release_build_args
+    $picked = $rba
+  }
+  LET $out: LIST<STRING> = []
+  FOR $a: STRING IN $picked {
+    ASSERT_BUILD_ARG($a)
+    LET $seen: BOOL = false
+    FOR $have: STRING IN $out {
+      IF $have == $a {
+        $seen = true
+      }
+    }
+    IF !$seen {
+      LIST_APPEND $out $a
+    }
+  }
+  RETURN $out
+}
+
+# One first-leg asset path: workspace-relative, forward slashes,
+# every segment starting alphanumeric (dots inside a segment are
+# fine, so install.sh and NOTICE.txt pass while dot-led segments,
+# "..", absolute paths, and backslashes fail here). The basename
+# additionally re-validates through REL::ASSERT_ASSET_NAME (the
+# single owner the sweep enforces) inside RESOLVE_FIRST_LEG_ASSETS,
+# so reserved names and ".." fail at resolve, not at stage.
+FUNC ASSERT_ASSET_PATH($path: STRING): VOID {
+  IF !TEXT_MATCH($path, "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$") {
+    FAIL "invalid first-leg asset path '{{ $path }}' (want a workspace-relative path like install.sh or extras/NOTICE.txt)"
+  }
+}
+
+# Extra files staged beside the swept artifacts on the first leg
+# only (installer stubs and friends): the manifest
+# release_first_leg_assets list, else none. Two paths sharing one
+# basename fail here: staging flattens to bare filenames, so a
+# collision would silently overwrite.
+FUNC RESOLVE_FIRST_LEG_ASSETS($manifest: MAP<ANY>): LIST<STRING> {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF !HAS_KEY($ox, "release_first_leg_assets") {
+    LET $none: LIST<STRING> = []
+    RETURN $none
+  }
+  LET $raw_list: LIST<STRING> = $ox.release_first_leg_assets
+  LET $out: LIST<STRING> = []
+  LET $bases: LIST<STRING> = []
+  FOR $entry: STRING IN $raw_list {
+    LET $p: STRING = TEXT_TRIM($entry)
+    ASSERT_ASSET_PATH($p)
+    LET $base: STRING = PATH_BASE($p)
+    REL::ASSERT_ASSET_NAME($base)
+    FOR $have: STRING IN $bases {
+      IF $have == $base {
+        FAIL "duplicate first-leg asset basename '{{ $base }}': staged files flatten to bare filenames"
+      }
+    }
+    LIST_APPEND $bases $base
+    LIST_APPEND $out $p
+  }
+  RETURN $out
+}
+
+# Every configured first-leg asset must exist as a regular file in
+# the workspace. DO_RESOLVE calls this so a missing file, directory,
+# or symlink fails before any matrix leg compiles; STAGE_FIRST_LEG_ASSETS
+# calls it again so the staging-time copy never trusts a stale list.
+FUNC ASSERT_FIRST_LEG_ASSETS($assets: LIST<STRING>): VOID {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  FOR $asset: STRING IN $assets {
+    LET $kind: STRING = PATH_TYPE($asset)
+    IF $kind != "file" {
+      FAIL "first-leg asset '{{ $asset }}' must exist as a regular file in the workspace"
+    }
+  }
+}
+
+# Raw-format compatibility: raw names one file per binary, so a
+# multi-binary product must use the tarball format. Fails at
+# resolve, before the matrix burns any time. Ensures the toolchain
+# first: bare self-hosted runners may lack cargo entirely.
+FUNC ASSERT_RAW_COMPATIBLE($bins: LIST<STRING>, $formats: LIST<STRING>, $want: BOOL): VOID {
+  LET $want_raw: BOOL = false
+  FOR $fl: STRING IN $formats {
+    IF $fl == "raw" {
+      $want_raw = true
+    }
+  }
+  IF $want {
+    IF $want_raw {
+      ENSURE_TOOLCHAIN()
+      LET $allpkgs: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+      FOR $p: STRING IN $bins {
+        LET $nbin: INT = LEN(PACKAGE_BINS($allpkgs, $p))
+        IF $nbin != 1 {
+          FAIL "raw artifacts need exactly one binary in product {{ $p }} (found {{ $nbin }}): use the tarball format"
+        }
+      }
+    }
+  }
+}
+
+# Matrix legs: one entry per product and target spec, carrying the
+# runner OS the build job fans out over. Empty when binaries are
+# off: the notes-only release skips the matrix entirely.
+FUNC BUILD_LEGS($bins: LIST<STRING>, $target_specs: LIST<STRING>, $want: BOOL): LIST<LEG> {
+  LET $legs: LIST<LEG> = []
+  IF $want {
+    FOR $p: STRING IN $bins {
+      FOR $s: STRING IN $target_specs {
+        LIST_APPEND $legs LEG_ENTRY($p, SPEC_TRIPLE($s), SPEC_OS($s))
+      }
+    }
+  }
+  RETURN $legs
+}
+
+# Tarball presence: true when binaries are on and tarball is among
+# the resolved formats.
+FUNC HAS_TARBALL($formats: LIST<STRING>, $want: BOOL): BOOL {
+  IF $want {
+    FOR $fl: STRING IN $formats {
+      IF $fl == "tarball" {
+        RETURN true
+      }
+    }
+  }
+  RETURN false
+}
+
+# Target setup: `rustup target add` plus the musl C linker when the
+# target needs one. Installs musl-tools only when missing
+# (self-hosted runners may already ship musl-gcc, or lack apt).
+# Linker flags (CC_*, RUSTFLAGS) are NOT set here: ENV inside a
+# FUNC stays scoped to that call, so CARGO_BUILD sets them where
+# `cargo build` actually runs.
+FUNC SETUP_TARGET($target: STRING): VOID {
+  ASSERT_TARGET_SLUG($target, "release target")
+  WORKSPACE SYSTEM
+  RUN ["rustup", "target", "add", "{{ $target }}"]
+  IF TEXT_MATCH($target, "linux-musl$") {
+    [not(os:windows)] RUN 'command -v musl-gcc >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y musl-tools)'
+  }
+}
+
+# One build-flag token: a plain flag like --all-features. The
+# single owner behind CARGO_BUILD and RESOLVE_BUILD_ARGS: the
+# variable-flag RUN lowers through the shell form, so every
+# element must be one safe token before it joins the command.
+FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
+  IF !TEXT_MATCH($arg, "^--?[A-Za-z0-9][A-Za-z0-9_,=.:+/-]*$") {
+    FAIL "invalid build arg {{ $arg }} (want a plain flag like --all-features)"
+  }
+}
+
+# Compile one package for one target with caller-chosen flags
+# (e.g. ["--all-features"] or ["--no-default-features"]): the
+# toolchain owns no flag policy. RUSTFLAGS and the musl CC wrapper
+# live here, not in SETUP_TARGET: ENV is call-scoped, so CC_* and
+# RUSTFLAGS must be set where cargo runs. target/ is created here,
+# never assumed: a fresh checkout reaches the build without it.
+# The variable-flag RUN lowers through the shell form (the DSL has
+# no argv spread), so every element is validated as a single token
+# first through ASSERT_BUILD_ARG. Never build elements from
+# untrusted input.
+FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID {
+  ASSERT_PRODUCT_SLUG($pkg, "release product")
+  ASSERT_TARGET_SLUG($target, "release target")
+  FOR $a: STRING IN $extra_args {
+    ASSERT_BUILD_ARG($a)
+  }
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  MKDIR target
+  IF TEXT_MATCH($target, "linux-musl$") {
+    LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
+    LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
+    IF $target == "x86_64-unknown-linux-musl" {
+      IF $host_arch == "x86_64" {
+        ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+      }
+    }
+    IF $target == "aarch64-unknown-linux-musl" {
+      IF $host_arch == "aarch64" {
+        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+      }
+    }
+  }
+  IF TEXT_MATCH($target, "-windows-") {
+    ENV RUSTFLAGS="-C target-feature=+crt-static"
+  }
+  LET $argv: LIST<STRING> = ["cargo", "build", "--release", "--target", $target, "-p", $pkg]
+  FOR $a: STRING IN $extra_args {
+    LIST_APPEND $argv $a
+  }
+  RUN $argv
+}
+
+# Stage one leg's finished files into out_dir: target-qualified
+# names, so all legs flatten into one directory without colliding.
+# Tarballs pack every binary of the package; raw copies one binary
+# per file (callers prove single-binary via
+# ASSERT_RAW_COMPATIBLE). target/ already exists (CARGO_BUILD
+# creates it before compiling): staging never assumes it.
+# Staging lives entirely under the pipeline outdir (outside the
+# checkout): packing here keeps the workspace pristine for
+# clean-tree publishers. The scratch dir is removed after
+# archiving/copying.
+FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRING, $formats: LIST<STRING>, $names: LIST<STRING>): VOID {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  IF LEN($names) == 0 {
+    FAIL "no binaries for product {{ $pkg }}: check bins and the package's [[bin]] targets"
+  }
+  LET $want_tarball: BOOL = false
+  LET $want_raw: BOOL = false
+  FOR $f: STRING IN $formats {
+    IF $f == "tarball" {
+      $want_tarball = true
+    } ELSE {
+      IF $f == "raw" {
+        $want_raw = true
+      }
+    }
+  }
+  IF $want_raw {
+    IF LEN($names) != 1 {
+      FAIL "raw artifacts need exactly one binary in product {{ $pkg }} (found {{ LEN($names) }}): use the tarball format"
+    }
+  }
+  MKDIR $out_dir
+  LET $stage: STRING = "{{ $out_dir }}/pkg-stage"
+  MKDIR $stage
+  FOR $b: STRING IN $names {
+    COPY "target/{{ $target }}/release/{{ $b }}{{ $exe }}" "{{ $stage }}/"
+  }
+  IF $want_tarball {
+    ARCHIVE $stage "{{ $out_dir }}/{{ $pkg }}-{{ $target }}.tar.gz"
+  }
+  IF $want_raw {
+    FOR $b: STRING IN $names {
+      COPY "{{ $stage }}/{{ $b }}{{ $exe }}" "{{ $out_dir }}/{{ $b }}-{{ $target }}{{ $exe }}"
+    }
+  }
+  REMOVE --recursive $stage
+}
+
+# Stage the configured extra files (RESOLVE_FIRST_LEG_ASSETS) on
+# the first leg only: the same basename staged by every leg would
+# collide in the sweep's flattened attach set. The staged name is
+# the source basename, validated through the same single-owner
+# asset-name rule (REL::ASSERT_ASSET_NAME) the sweep enforces.
+# A basename already present in $out_dir (PACK_ARTIFACTS staged a
+# same-named artifact on this leg) fails instead of overwriting:
+# the sweep only sees cross-leg collisions, never within one leg.
+FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets: LIST<STRING>, $out_dir: STRING): VOID {
+  IF $leg_name != $first_leg_name {
+    RETURN
+  }
+  IF LEN($assets) == 0 {
+    RETURN
+  }
+  ASSERT_FIRST_LEG_ASSETS($assets)
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  MKDIR $out_dir
+  FOR $asset: STRING IN $assets {
+    LET $base: STRING = PATH_BASE($asset)
+    REL::ASSERT_ASSET_NAME($base)
+    LET $dst: STRING = PATH_JOIN($out_dir, $base)
+    LET $dst_kind: STRING = PATH_TYPE($dst)
+    IF $dst_kind != "absent" {
+      FAIL "first-leg asset '{{ $base }}' collides with an existing staged file in leg '{{ $leg_name }}'"
+    }
+    COPY $asset $dst
+  }
+}
+
+# Registry convergence: one dry-run probe, then the 10-round
+# `cargo publish --workspace` convergence on live publishes. The
+# tag gate and release creation stay pipeline-owned, so publish
+# stops at convergence. Repos that never touch crates.io simply
+# never call this in DO_PUBLISH.
+FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $missing_sentinel: STRING = "CARGO_PUBLISH_MISSING"
+  LET $failed_sentinel: STRING = "CARGO_PUBLISH_ROUND_FAILED"
+  ENSURE_TOOLCHAIN()
+  [env:GITHUB_ACTIONS] {
+    ECHO "::group::Publish workspace (dry-run)"
+  }
+  RUN ["cargo", "publish", "--workspace", "--dry-run"]
+  [env:GITHUB_ACTIONS] {
+    ECHO "::endgroup::"
+  }
+  IF !$dry_run {
+    [env:GITHUB_ACTIONS] {
+      ECHO "::group::Publish workspace"
+    }
+    LET $probedir: STRING = "{{ env:RUNNER_TEMP }}"
+    IF $probedir == "" {
+      $probedir = "/tmp"
+    }
+    LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+    LET $round: INT = 0
+    LET $landed: BOOL = false
+    WHILE !$landed {
+      $round = $round + 1
+      IF $round == 10 {
+        FAIL "workspace publish did not converge"
+      }
+      LET $excludes: STRING = ""
+      LET $missing: INT = 0
+      FOR $pkg: MAP<ANY> IN $packages {
+        LET $pname: STRING = $pkg.name
+        LET $pver: STRING = $pkg.version
+        LET $probe: STRING = RUN 'cd "{{ $probedir }}" && cargo info "{{ $pname }}@{{ $pver }}" >/dev/null 2>&1 || printf {{ $missing_sentinel }}'
+        IF $probe == "" {
+          $excludes = "{{ $excludes }} --exclude {{ $pname }}"
+        } ELSE {
+          $missing = $missing + 1
+        }
+      }
+      IF $missing == 0 {
+        $landed = true
+      } ELSE {
+        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf {{ $failed_sentinel }}'
+        IF $round_out == $failed_sentinel {
+          ECHO "publish round failed; last output:"
+          LET $diag: STRING = RUN cat "{{ $probedir }}/publish-round.log"
+          ECHO "{{ $diag }}"
+          ECHO "rechecking the registry"
+          SLEEP 30s
+        } ELSE {
+          $landed = true
+        }
+      }
+    }
+    [env:GITHUB_ACTIONS] {
+      ECHO "::endgroup::"
+    }
+  } ELSE {
+    ECHO "Dry run complete: registry publish skipped."
+  }
+}
+
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE]
+EXPORT [TYPE LEG, TYPE PLAN]

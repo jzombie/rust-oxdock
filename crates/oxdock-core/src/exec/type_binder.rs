@@ -446,6 +446,7 @@ pub enum PreboundTagDep {
 #[derive(Debug, Clone)]
 pub enum BoundStepKind {
     Echo(BoundArg),
+    EchoStderr(BoundArg),
     Env {
         key: String,
         value: BoundArg,
@@ -834,6 +835,7 @@ impl BoundStep {
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {
             BoundStepKind::Echo(_)
+            | BoundStepKind::EchoStderr(_)
             | BoundStepKind::Run(_)
             | BoundStepKind::Workdir(_)
             | BoundStepKind::Mkdir(_)
@@ -1164,6 +1166,7 @@ fn bound_step_returns_value(kind: &BoundStepKind) -> bool {
                     .is_some_and(|body| bound_body_returns_value(body))
         }
         BoundStepKind::Echo(_)
+        | BoundStepKind::EchoStderr(_)
         | BoundStepKind::Env { .. }
         | BoundStepKind::Run(_)
         | BoundStepKind::Workdir(_)
@@ -1528,6 +1531,9 @@ pub(crate) fn lower_bound_kind(
 ) -> BoundStepKind {
     match kind {
         StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg, binds, cursor, dead)),
+        StepKind::EchoStderr(arg) => {
+            BoundStepKind::EchoStderr(lower_bound_arg(arg, binds, cursor, dead))
+        }
         StepKind::Env { key, value } => BoundStepKind::Env {
             key: key.clone(),
             value: lower_bound_arg(value, binds, cursor, dead),

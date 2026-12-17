@@ -230,18 +230,41 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let release =
-        resolver.read_to_string(&resolver.root().join(".github/workflows/rust-release.yml")?)?;
+    // Release side: every mapped triple still ships by default.
+    // The triples and their runner mapping live in the shared
+    // helpers now (the Rust blocks resolve triple@os specs and the
+    // workflow fans out over the resolve phase's matrix_json); a
+    // new default target without a mapping row fails here until
+    // one is added.
+    let release = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/release/helpers/rust-helpers.oxfile")?,
+    )?;
+    let pipeline = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/workflows/prepare-release.yml")?,
+    )?;
+    assert!(
+        pipeline.contains("fromJson(needs.resolve.outputs.matrix_json)"),
+        "the build matrix must fan out over the resolve phase, never hardcoded triples"
+    );
     let smoke = load_workflow()?;
     let sh = resolver.read_to_string(&resolver.root().join("install.sh")?)?;
     let ps1 = resolver.read_to_string(&resolver.root().join("install.ps1")?)?;
 
-    // Release side: every mapped triple is still shipped. A new target
-    // without a mapping row fails here until one is added.
-    for (triple, _, _, _) in &coverage {
+    // Release side: every mapped triple ships by default on its
+    // mapped runner. A new default target without a mapping row
+    // fails here until one is added.
+    for (triple, runner, _, _) in &coverage {
         assert!(
             release.contains(triple),
             "release matrix no longer ships {triple}: update the coverage mapping"
+        );
+        assert!(
+            release.contains(runner),
+            "release mapping lost the {triple} runner {runner}: update the coverage mapping"
         );
     }
 

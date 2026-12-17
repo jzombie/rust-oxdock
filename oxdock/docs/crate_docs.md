@@ -8,7 +8,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.52.1-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.53.0-alpha/oxdock/)
 
 ## Dynamically embed assets at compile time
 
@@ -102,8 +102,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.52.1-alpha"
-    ASSERT_EQ $b "beta OxDock 0.52.1-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.53.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.53.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -115,7 +115,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.52.1-alpha"
+    "alpha OxDock 0.53.0-alpha"
 );
 ```
 
@@ -1218,6 +1218,7 @@ See the [changelog](https://github.com/jzombie/rust-oxdock/blob/main/CHANGELOG.m
 | [`ENV`](#env) | `ENV KEY=value` |
 | [`INHERIT_ENV`](#inherit_env) | `INHERIT_ENV [<key>, ...]` |
 | [`ECHO`](#echo) | `ECHO <message>` |
+| [`ECHO_STDERR`](#echo_stderr) | `ECHO_STDERR <message>` |
 | [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...]` |
 | [`COPY`](#copy) | `COPY [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] [--from-host \| --to-host] <from> <to>` |
 | [`COPY_GIT`](#copy_git) | `COPY_GIT [--include-dirty] <rev> <src> <dst>` |
@@ -3418,8 +3419,13 @@ Host library types:
 
 Paths:
 - Workspace-side, against the importing file's
-  directory (entry parent at top level; off-workspace
-  entries resolve like stdin against the root).
+  directory. An entry script named outside the
+  workspace roots its imports at its containing git
+  tree when one exists (else at its own parent), so a
+  checked-out pipeline living elsewhere still loads
+  helpers beside the entry; general file operations
+  stay rooted in the workspace. stdin and inline runs
+  resolve against the workspace root.
 - Relative operation paths resolve against the
   defining file's own jail: each module top-level
   runs isolated in the snapshot jail, and its
@@ -4079,6 +4085,42 @@ ECHO "Hello {{ env:OXDOCK_DOC_NO_SUCH_KEY }}!"
 **Expected error:** `env:OXDOCK_DOC_NO_SUCH_KEY`
 
 
+### ECHO_STDERR
+
+Print to stderr.
+
+**Syntax:** `ECHO_STDERR <message>`
+
+Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `message` | [`STRING...`](#value-type-string) | yes | Text |
+
+**Output:** Stderr
+
+**Examples:**
+
+**Example: echo stderr**
+
+```oxdock
+ECHO_STDERR build-failed
+ASSERT_CONTAINS stderr "build-failed"
+```
+
+**Example: variables**
+
+```oxdock
+LET $x: STRING = "World"
+ECHO_STDERR "braced:{{ $x }}"
+ECHO_STDERR $x
+ECHO_STDERR hello dear $x
+ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
+```
+
+
 ### RUN
 
 Execute shell command or direct executable.
@@ -4152,6 +4194,64 @@ ASSERT_CONTAINS $sigil "world"
 # Bare words pass through untouched and never resolve.
 LET $raw: STRING = RUN echo who
 ASSERT_CONTAINS $raw "who"
+```
+
+**Example: run interpolation**
+
+```oxdock
+# DSL fills templates before the shell runs. The shell
+# expands only what DSL leaves behind.
+IMPORT [STD]
+ENV DEMO_MSG=from-env
+CONST $WHO: STRING = "world"
+
+# DSL variable: template and bare sigil read the same binding.
+LET $a: STRING = RUN echo "{{ $WHO }}"
+ASSERT_CONTAINS $a "world"
+LET $b: STRING = RUN echo $WHO
+ASSERT_CONTAINS $b "world"
+
+# Embedded sigil expands too when a DSL var matches.
+LET $c: STRING = RUN echo hi-$WHO
+ASSERT_CONTAINS $c "hi-world"
+
+# DSL env: both template spellings read the script env above.
+LET $d: STRING = RUN echo "{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $d "from-env"
+LET $e: STRING = RUN echo "{{ script_env:DEMO_MSG }}"
+ASSERT_CONTAINS $e "from-env"
+
+# Expression read first, template second: same value either way.
+LET $v: STRING = env:DEMO_MSG
+LET $w: STRING = RUN echo "{{ $v }}"
+ASSERT_CONTAINS $w "from-env"
+
+# Pure call inside a placeholder runs before the shell.
+LET $f: STRING = RUN echo '{{ STD::TEXT_TO_UPPER("hi") }}'
+ASSERT_CONTAINS $f "HI"
+
+# Bare words pass through untouched and never resolve.
+LET $g: STRING = RUN echo who
+ASSERT_CONTAINS $g "who"
+
+# Escaped dollar skips DSL, so the shell reads the env.
+# Unix expands it, Windows cmd leaves dollars literal.
+LET $h: STRING = RUN echo \$DEMO_MSG
+[family:unix] ASSERT_CONTAINS $h "from-env"
+[family:windows] ASSERT_CONTAINS $h "$DEMO_MSG"
+
+# Escaped braces skip the template, so both shells print it.
+# The needle escapes too, or the assert would interpolate it.
+LET $i: STRING = RUN echo "\{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $i "\{{ env:DEMO_MSG }}"
+
+# Shell native reads: no DSL var by that name, so DSL leaves
+# the spelling and the child env expands it. Quoted dollar
+# on Unix, percent signs on Windows.
+[family:unix] LET $s: STRING = RUN echo serving on "$DEMO_MSG"
+[family:unix] ASSERT_CONTAINS $s "from-env"
+[family:windows] LET $s: STRING = RUN echo serving on %DEMO_MSG%
+[family:windows] ASSERT_CONTAINS $s "from-env"
 ```
 
 

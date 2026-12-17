@@ -1,0 +1,4 @@
+name = "echo_stderr"
+
+[expect]
+stdout = "hello\n"

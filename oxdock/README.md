@@ -10,9 +10,9 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.52.1-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.53.0-alpha/oxdock/)
 
-Add it to your Rust build with `cargo add oxdock@0.52.1-alpha`, or install the standalone runner with `cargo install oxdock@0.52.1-alpha`.
+Add it to your Rust build with `cargo add oxdock@0.53.0-alpha`, or install the standalone runner with `cargo install oxdock@0.53.0-alpha`.
 
 ### Run a script with the CLI
 
@@ -488,6 +488,43 @@ Every variable the seed provides to spawned children is specified in [ENV_CONTRA
 
 - **Four workspace roots:** `WORKSPACE SNAPSHOT` (the default ephemeral temp location), `WORKSPACE LOCAL` (the local directory), `WORKSPACE CACHE` (a persistent per-project cache directory shared across runs), and `WORKSPACE SYSTEM` (full filesystem access, not hermetic). `WORKSPACE` selection reverts at scope exit like `WORKDIR`.
 
+- **Two roots: code versus work.** Where scripts are read from and where file operations land are derived separately. The import root comes from the entry file: naming an absolute entry outside the workspace roots its imports at the containing git tree when one exists (else at its own parent directory), so a checked-out pipeline living elsewhere still loads helpers beside the entry script. The workspace root comes from launch context (`$OXDOCK_WORKSPACE_ROOT` when set, else the git root of the manifest directory from the environment, else the current directory) and backs `WORKSPACE LOCAL`, while `WORKSPACE SNAPSHOT` operates on an ephemeral copy of it. The widening is import-read only: general file operations stay rooted in the workspace. Relative entries and stdin runs need no widening, because imports already resolve against the importing file inside the workspace root. The example below stages a small git tree beside the launch directory, then runs its entry script from the sibling directory: the parent-relative import resolves inside the tree, while the entry's `WORKSPACE LOCAL` write lands beside the launch.
+
+```oxdock
+IMPORT [STD]
+
+# Stage a small git tree beside the launch directory. The entry
+# script imports a helper one level up from its own directory.
+WRITE "tree/.git/HEAD" "ref: refs/heads/main\n"
+WRITE "tree/scripts/helpers/top.oxfile" """
+    EXPORT [FUNC TOP]
+    FUNC TOP(): STRING { RETURN "top" }
+    """
+WRITE "tree/scripts/release/entry.oxfile" """
+    IMPORT ["../helpers/top.oxfile" AS TOP]
+    ECHO TOP::TOP()
+    WORKSPACE LOCAL
+    WRITE out.txt "done"
+    """
+WRITE "elsewhere/.keep" ""
+
+# Run the entry from the sibling directory. Imports resolve in
+# the entry tree, while its local write lands beside the launch.
+LET $exe: STRING = INTERPRETER()
+LET $entry: STRING = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
+WORKDIR elsewhere
+LET $out: STRING = RUN [$exe, $entry]
+WORKDIR ..
+
+# The import printed from the tree. The write landed in the
+# launch directory and nowhere inside the tree.
+ASSERT_EQ $out "top\n"
+LET $body: STRING = READ elsewhere/out.txt
+ASSERT_EQ $body "done"
+LET $t: STRING = PATH_TYPE("tree/out.txt")
+ASSERT_EQ $t "absent"
+```
+
 - **Persistent cache:** `WORKSPACE CACHE` stores artifacts under the OS per-user cache, namespaced by application identity `<app>`, with a `workspace` group segment underneath. Concretely: macOS `~/Library/Caches/com.oxdock.<app>/workspace`, Linux `$XDG_CACHE_HOME/<app>/workspace` (or `~/.cache/<app>/workspace`), Windows `%LOCALAPPDATA%\oxdock\<app>\cache\workspace`.
 - **Cache identity and lifecycle:** identity resolves as explicit builder argument, `OXDOCK_CACHE_APP`, runtime `CARGO_PKG_NAME`, running binary name, then `"oxdock"`; `OXDOCK_CACHE_DIR` pins an exact directory instead (OS flavor only), and when no home directory is available the cache falls back to a temp dir (`oxdock-cache-<app>`). `WORKSPACE CACHE --local` keeps the cache in `<project>/.cache/workspace` instead, unconditionally. The directory is created on first use, survives restarts, and is never evicted by default.
 
@@ -502,7 +539,7 @@ Every variable the seed provides to spawned children is specified in [ENV_CONTRA
 Install the binary from the registry:
 
 ```sh
-cargo install oxdock@0.52.1-alpha
+cargo install oxdock@0.53.0-alpha
 ```
 
 Run a script file:
@@ -801,8 +838,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.52.1-alpha"
-    ASSERT_EQ $b "beta OxDock 0.52.1-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.53.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.53.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -814,7 +851,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.52.1-alpha"
+    "alpha OxDock 0.53.0-alpha"
 );
 ```
 
@@ -1325,7 +1362,7 @@ Or pin the version in `Cargo.toml`:
 
 ```toml
 [dependencies]
-oxdock = { version = "0.52.1-alpha", default-features = false }
+oxdock = { version = "0.53.0-alpha", default-features = false }
 ```
 
 ## Glossary
