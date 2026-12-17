@@ -9,8 +9,9 @@ name: rust-checks
 
 on:
   push:
-    branches: [main, pre-release]
+    branches: [pre-release]
   pull_request:
+    branches-ignore: [main]
   workflow_dispatch:
 
 # Ensure only one run per branch or PR at a time. If new commits are

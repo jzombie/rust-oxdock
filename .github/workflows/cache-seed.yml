@@ -1,8 +1,8 @@
 # Cache seed: keep the rust-checks caches warm on the branch refs.
 # Caches written by PR runs are scoped to `refs/pull/N/merge`:
 # other PRs cannot read them, they can only seed from their base
-# branch or the default branch. Push runs on `main` and
-# `pre-release` write the branch keys, but `main` changes only at
+# branch or the default branch. `pre-release` push runs write
+# their branch keys, but `main` receives no matrix runs at
 # promotion time, so without this workflow its entry ages out
 # under GitHub's 7-day unused eviction between releases.
 #

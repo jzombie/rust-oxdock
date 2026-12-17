@@ -93,11 +93,11 @@
 #   run no test suites and no installer smoke, so never dispatch
 #   a publish from a tip whose push runs are red or still queued.
 # - Green release: merge the branch to `main` through a merge-back
-#   PR, branch kept. That PR's run is the final pre-merge
-#   certification of the promoted tree (required checks on
-#   `main` attach to it). The merge push then re-runs both
-#   workflows on `main`, certifying the promoted tip itself and
-#   reporting the gate checks on it.
+#   PR, branch kept. No CI matrices run for that PR or for the
+#   merge push. The promotion-gate job runs on the PR instead:
+#   it proves the merge tree is bit-identical to this branch tip
+#   and that both gate verdicts already passed on that exact
+#   commit, so the promoted tree is the certified tree.
 # - Failed publish: `main` untouched; fix through a PR to the branch,
 #   then re-dispatch there.
 # - Branch pick: `staging_branch:` input, else the resolve output,
@@ -107,14 +107,14 @@
 # from .github/settings.json by the weekly settings job on `main`
 # and this branch; do not hand-edit in the UI):
 # - Pull requests required, no direct pushes: every tree change
-#   lands through a PR gated by rust-checks and install-smoke.
-#   An admin bypass push lands uncertified and is only caught
-#   after the fact by the branch push run.
-# - Strict up-to-date merging with gate checks only (`verdict`
-#   from rust-checks, `install verdict` from install-smoke), so
-#   the merged tree equals the PR-tested tree. Context names are
-#   pinned by settings_script_conformance; `enforce_admins: false`
-#   keeps an admin bypass if a context ever drifts.
+#   lands through a PR (the matrices here, promotion-gate on
+#   `main`). An admin bypass push here is caught after the fact
+#   by the push run; a bypass push to `main` runs nothing.
+# - Strict up-to-date merging, gate checks only: `verdict` and
+#   `install verdict` on this branch, `promotion-gate` on `main`.
+#   Context names are pinned by settings_script_conformance;
+#   `enforce_admins: false` keeps an admin bypass if a context
+#   ever drifts.
 #
 # Tag identity (atomicity):
 # - The tag-identity guard runs in validate (before the matrix) and

@@ -1,0 +1,53 @@
+# Promotion gate: PRs targeting main run no CI matrices. This
+# job proves the PR merge tree is bit-identical to the staging
+# branch tip and that the tip already carries successful gate
+# verdicts, so nothing uncertified reaches main.
+
+name: promotion-gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+
+jobs:
+  promotion-gate:
+    name: promotion-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Fetch the staging branch
+        run: git fetch --no-tags origin "+refs/heads/pre-release:refs/remotes/origin/pre-release"
+
+      - name: Prove the merge tree matches the staging tip
+        run: |
+          set -euo pipefail
+          merge_tree="$(git rev-parse 'HEAD^{tree}')"
+          staging_sha="$(git rev-parse refs/remotes/origin/pre-release)"
+          staging_tree="$(git rev-parse "$staging_sha^{tree}")"
+          if [ "$merge_tree" != "$staging_tree" ]; then
+            echo "merge tree $merge_tree differs from staging tip $staging_sha tree $staging_tree" >&2
+            exit 1
+          fi
+          echo "staging_sha=$staging_sha" >> "$GITHUB_ENV"
+
+      - name: Prove the staging tip carries both gate verdicts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for check in verdict install%20verdict; do
+            latest="$(gh api --paginate "repos/${{ github.repository }}/commits/$staging_sha/check-runs?check_name=$check&per_page=100" | jq -s '[.[].check_runs[]] | sort_by(.id) | last')"
+            status="$(printf %s "$latest" | jq -r .status)"
+            conclusion="$(printf %s "$latest" | jq -r .conclusion)"
+            if [ "$status" != completed ] || [ "$conclusion" != success ]; then
+              echo "latest $check run on $staging_sha is status=$status conclusion=$conclusion, expected completed/success" >&2
+              exit 1
+            fi
+          done

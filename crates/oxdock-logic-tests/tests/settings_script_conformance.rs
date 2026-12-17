@@ -144,10 +144,13 @@ fn load_repo_file(relative: &str) -> Result<String> {
 /// Branch protection converges from settings.json, so its required
 /// contexts must be real job names today: a renamed gate job or a
 /// typo'd context would otherwise lock merges until an admin
-/// bypasses. Both workflows therefore expose one stable gate
-/// (`verdict` / `install verdict`, each needing every other job),
-/// and both branches (main plus the manifest staging branch)
-/// require strict up-to-date merging with exactly those gates.
+/// bypasses. The staging branch therefore requires the two
+/// stable matrix gates (`verdict` / `install verdict`, each
+/// needing every other job in its workflow), while `main`
+/// requires `promotion-gate` only: promotion PRs run no
+/// matrices, and the gate proves the merge tree is bit-identical
+/// to the certified staging tip. Both branches require strict
+/// up-to-date merging.
 #[test]
 #[cfg_attr(
     miri,
@@ -226,6 +229,24 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
             );
         }
     }
+    let promotion_text = load_repo_file(".github/workflows/promotion-gate.yml")?;
+    static_names.extend(static_job_names(&promotion_text));
+    let promotion_jobs: std::collections::BTreeSet<String> = workflow_job_needs(&promotion_text)
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        promotion_jobs,
+        ["promotion-gate".to_string()].into_iter().collect(),
+        "promotion-gate.yml must declare only the promotion-gate job"
+    );
+    assert_eq!(
+        promotion_text
+            .lines()
+            .find_map(|line| line.strip_prefix("    name: ")),
+        Some("promotion-gate"),
+        "promotion-gate job must own the promotion-gate context name"
+    );
     let branches = settings["repos"][0]["branches"]
         .as_array()
         .context("settings.json must declare branches")?;
@@ -253,15 +274,21 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
             .iter()
             .filter_map(|ctx| ctx.as_str().map(str::to_string))
             .collect();
+        let expected: std::collections::BTreeSet<String> =
+            if branch["name"].as_str() == Some("main") {
+                ["promotion-gate".to_string()].into_iter().collect()
+            } else {
+                expected_contexts.clone()
+            };
         assert_eq!(
-            contexts, expected_contexts,
-            "branch {} required contexts must be the two stable gates",
+            contexts, expected,
+            "branch {} required contexts must be its stable gates",
             branch["name"]
         );
         for ctx in &contexts {
             assert!(
                 static_names.contains(ctx),
-                "required context {ctx:?} must be a real static job name in rust-checks or install-smoke"
+                "required context {ctx:?} must be a real static job name in rust-checks, install-smoke, or promotion-gate"
             );
         }
     }
@@ -324,6 +351,20 @@ fn settings_applier_emits_full_protection_body() -> Result<()> {
         .iter()
         .filter_map(|ctx| ctx.as_str())
         .collect();
-    assert_eq!(contexts, ["verdict", "install verdict"]);
+    // The applier overwrites one body file per branch, so the
+    // surviving body belongs to the last declared branch.
+    let declared: serde_json::Value = serde_json::from_str(&real_settings)?;
+    let declared_contexts: Vec<String> = declared["repos"][0]["branches"]
+        .as_array()
+        .context("declared branches must serialize as an array")?
+        .last()
+        .context("declared branches must not be empty")?["required_status_checks"]
+        .as_array()
+        .context("declared contexts must serialize as an array")?
+        .iter()
+        .filter_map(|ctx| ctx.as_str().map(str::to_string))
+        .collect();
+    let expected_refs: Vec<&str> = declared_contexts.iter().map(String::as_str).collect();
+    assert_eq!(contexts, expected_refs);
     Ok(())
 }

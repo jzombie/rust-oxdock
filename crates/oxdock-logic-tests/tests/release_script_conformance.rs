@@ -456,30 +456,21 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
     Ok(())
 }
 
-/// Pull-request gating plus release-branch push certification
-/// for `rust-checks` and `install-smoke`.
-///
-/// Both workflows run on every pull request, unfiltered, so PRs
-/// gate merges. Both also run on pushes to `main` and the staging
-/// branch, because the merged tree is not always the tree the PR
-/// run tested:
-///
-/// - A direct push or an admin bypass merge (`enforce_admins:
-///   false` keeps that escape hatch) lands with no PR run at all.
-/// - Conflict edits made while merging change the landed tree
-///   after the PR run passed.
-/// - Real publishes dispatch from the staging branch and the
-///   release pipeline runs no test suites, so an uncertified
-///   staging tip would release unverified code.
-/// - Required gate contexts must keep reporting on every branch
-///   tip. Without push runs they freeze at their last PR head
-///   result (or absence) forever, so `main` would sit at failing
-///   or pending checks permanently.
+/// CI matrices never run for `main`: `rust-checks` and
+/// `install-smoke` ignore PRs targeting `main` and push only on
+/// the staging branch, where the merged tree gets certified
+/// after landing (direct pushes, admin bypasses, and conflict
+/// edits the PR run never saw) and where gate contexts keep
+/// reporting on every tip. Real publishes dispatch from that
+/// branch and the release pipeline runs no test suites, so its
+/// tip must always carry a verified build. Promotion to `main`
+/// runs no matrices and is gated by `promotion-gate` instead
+/// (see `promotion_gate_certifies_the_staging_tip`).
 ///
 /// The staging branch name itself is pinned against the resolved
 /// `DO_RESOLVE` output in
 /// `release_branch_push_triggers_track_resolved_staging_branch`;
-/// this test pins `main` and the trigger shapes.
+/// this test pins `main` exclusion and the trigger shapes.
 #[test]
 #[cfg_attr(
     miri,
@@ -497,17 +488,18 @@ fn ci_workflows_run_on_pull_requests_and_release_branch_pushes() -> Result<()> {
             triggers.iter().any(|trigger| trigger == "pull_request"),
             "{workflow} must declare on.pull_request so PRs gate merges"
         );
-        assert!(
-            children
-                .get("on.pull_request")
-                .is_none_or(|sub| sub.is_empty()),
-            "{workflow} on.pull_request must remain unfiltered (no branches/paths restrictions)"
+        let pr_children = children.get("on.pull_request").cloned().unwrap_or_default();
+        assert_eq!(
+            pr_children,
+            vec!["branches-ignore".to_string()],
+            "{workflow} on.pull_request must filter only by branches-ignore"
         );
-        assert!(
-            !values
-                .keys()
-                .any(|k| k == "on.pull_request" || k.starts_with("on.pull_request.")),
-            "{workflow} must not filter on.pull_request: {values:?}"
+        assert_eq!(
+            values
+                .get("on.pull_request.branches-ignore")
+                .map(String::as_str),
+            Some("[main]"),
+            "{workflow} on.pull_request.branches-ignore must be [main] so promotion PRs run no matrices"
         );
         assert!(
             triggers.iter().any(|trigger| trigger == "push"),
@@ -522,8 +514,8 @@ fn ci_workflows_run_on_pull_requests_and_release_branch_pushes() -> Result<()> {
         let listed = listed_push_branches(&values)
             .with_context(|| format!("{workflow} must list on.push.branches"))?;
         assert!(
-            listed.iter().any(|i| i == "main"),
-            "{workflow} on.push.branches {listed:?} must keep main"
+            listed.len() == 1 && listed[0] != "main",
+            "{workflow} on.push.branches {listed:?} must list only the staging branch, never main"
         );
     }
     Ok(())
@@ -533,7 +525,9 @@ fn ci_workflows_run_on_pull_requests_and_release_branch_pushes() -> Result<()> {
 /// branch: releases dispatch from the branch DO_RESOLVE actually
 /// returns (the pipeline default when no input or manifest key
 /// names another), so `rust-checks` and `install-smoke` must
-/// both run on pushes to that branch (alongside `main`). A
+/// both run on pushes to that branch only, and
+/// `promotion-gate` must fetch that same branch as its
+/// certification source. A
 /// `release_branch` rename in the manifest without a trigger
 /// update would leave the renamed staging branch uncertified
 /// after merges. The branch comes from executing the real
@@ -640,15 +634,96 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
         let (_, values) = scan_workflow_header(&text);
         let listed = listed_push_branches(&values)
             .with_context(|| format!("{workflow} must declare on.push.branches"))?;
-        assert!(
-            listed.iter().any(|i| i == branch),
-            "{workflow} on.push.branches {listed:?} must list the resolved staging branch '{branch}'"
-        );
-        assert!(
-            listed.iter().any(|i| i == "main"),
-            "{workflow} on.push.branches {listed:?} must keep main"
+        assert_eq!(
+            listed,
+            vec![branch.to_string()],
+            "{workflow} on.push.branches must be exactly the resolved staging branch '{branch}' (promotion to main is gated separately)"
         );
     }
+    let gate = read_repo(".github/workflows/promotion-gate.yml")?;
+    for needle in [
+        format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    ] {
+        assert!(
+            gate.contains(&needle),
+            "promotion-gate.yml must fetch the resolved staging branch '{branch}': {needle:?} missing"
+        );
+    }
+    Ok(())
+}
+
+/// The promotion gate certifies a merge to `main` without CI
+/// matrices: pull requests only (a push trigger would race
+/// later staging commits against the promoted tip), targeting
+/// `main`, comparing the PR merge tree (`HEAD^{tree}` from the
+/// synthetic merge checkout) against the fetched staging tip,
+/// and requiring the latest overall run per gate context to be
+/// completed and successful. Latest overall matters: after a
+/// re-run starts, an older green completed run must not satisfy
+/// the gate while the new attempt is still queued.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn promotion_gate_certifies_the_staging_tip() -> Result<()> {
+    let workflow = ".github/workflows/promotion-gate.yml";
+    let text = read_repo(workflow)?;
+    let (children, values) = scan_workflow_header(&text);
+    let triggers = children.get("on").cloned().unwrap_or_default();
+    assert_eq!(
+        triggers,
+        vec!["pull_request".to_string()],
+        "{workflow} must run on pull requests only (no push trigger)"
+    );
+    let pr_children = children.get("on.pull_request").cloned().unwrap_or_default();
+    assert_eq!(
+        pr_children,
+        vec!["branches".to_string()],
+        "{workflow} on.pull_request must filter only by branches (no paths/paths-ignore restrictions)"
+    );
+    assert_eq!(
+        values.get("on.pull_request.branches").map(String::as_str),
+        Some("[main]"),
+        "{workflow} on.pull_request.branches must be [main]"
+    );
+    for pin in ["git fetch", "HEAD^{tree}", "check_name=", "sort_by(.id)"] {
+        assert!(
+            text.contains(pin),
+            "{workflow} must pin {pin:?} so tree identity and latest-attempt verdicts cannot drift"
+        );
+    }
+    let settings: serde_json::Value = serde_json::from_str(&read_repo(".github/settings.json")?)?;
+    let staging_contexts: Vec<String> = settings["repos"][0]["branches"]
+        .as_array()
+        .context("settings.json must declare branches")?
+        .iter()
+        .find(|branch| branch["name"].as_str() != Some("main"))
+        .context("settings.json must declare a staging branch beside main")?["required_status_checks"]
+        .as_array()
+        .context("staging branch must declare required_status_checks")?
+        .iter()
+        .filter_map(|ctx| ctx.as_str().map(|ctx| ctx.replace(' ', "%20")))
+        .collect();
+    let check_line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("for check in"))
+        .context("promotion-gate.yml must query check runs in a for check loop")?;
+    let queried: Vec<&str> = check_line
+        .split_whitespace()
+        .map(|token| token.trim_end_matches(';'))
+        .collect();
+    for ctx in &staging_contexts {
+        assert!(
+            queried.contains(&ctx.as_str()),
+            "{workflow} must query every staging gate context; {ctx} missing from the for check list"
+        );
+    }
+    assert!(
+        text.contains("!= completed") && text.contains("!= success"),
+        "{workflow} must require the latest run per context to be completed and successful"
+    );
     Ok(())
 }
 

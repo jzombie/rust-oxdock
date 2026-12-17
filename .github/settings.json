@@ -13,7 +13,7 @@
         {
           "name": "main",
           "strict": true,
-          "required_status_checks": ["verdict", "install verdict"]
+          "required_status_checks": ["promotion-gate"]
         },
         {
           "name": "pre-release",
