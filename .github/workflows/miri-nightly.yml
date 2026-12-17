@@ -72,17 +72,21 @@ jobs:
       # Registry plus native target/: the listing builds every native
       # test target, and the report job restores this same entry so its
       # listing build is incremental instead of clean. Native only:
-      # never the Miri key below (different fingerprints).
+      # never the Miri key below (different fingerprints). Scoped to
+      # the commit: a different source tree must rebuild, never reuse
+      # this target dir.
+      # `~/.cargo/bin/` is deliberately NOT cached: the toolchain
+      # steps reinstall it fresh, and a restored bin dir would shadow
+      # them.
       - name: Cache Cargo registry and native target for listing
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: miri-enumerate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: miri-enumerate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
 
       # Shard discovery runs under cfg(miri) so the listing enumerates
       # exactly the set Miri will see (ignores are compile-time).
@@ -132,16 +136,18 @@ jobs:
       # so each shard only recompiles its own crate's test binaries.
       # Per-shard keys would store ~79 copies of multi-GB Miri
       # target/ dirs against the 10GB repo quota and evict everything.
+      # Scoped to the commit (appended at the use site): same source
+      # reuses, different source rebuilds. `~/.cargo/bin/` stays out:
+      # the toolchain step above installs it fresh every run.
       - name: Cache Cargo dependencies for Miri
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ needs.enumerate.outputs.cache_key }}
+          key: ${{ needs.enumerate.outputs.cache_key }}-${{ github.sha }}
 
       - name: Prepare Miri
         run: cargo miri setup
@@ -185,17 +191,18 @@ jobs:
       # Native listing needs the native build cache, not the Miri one:
       # restore enumerate's entry (registry plus native target/) so the
       # listing build below is incremental. No Miri component here:
-      # nothing in this job interprets.
+      # nothing in this job interprets. Binaries stay out, as above.
+      # Same commit-scoped key as enumerate: same run hits, different
+      # source rebuilds.
       - name: Cache Cargo registry and native target for listing
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: miri-enumerate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: miri-enumerate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
 
       - name: Report Miri coverage
         # Always report: on a failing run the badge must turn red instead

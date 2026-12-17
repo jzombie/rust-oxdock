@@ -1,0 +1,50 @@
+# Pick the release script, the single owner behind every
+# `Pick the release script` step. Resolves the downstream
+# three-phase script: the caller checkout path when
+# RELEASE_OXFILE names one, else OxDock's own release file from
+# the pipeline checkout. Fails closed on whitespace-only,
+# backslash, newline, absolute, drive-letter, or parent-escape
+# inputs. Writes `path=<resolved>` to GITHUB_OUTPUT.
+#
+# Symlinks are rejected outright instead of resolved: the DSL has
+# no symlink-resolving builtin (PATH_TYPE is deliberately
+# no-follow), so a candidate that is not a regular file fails
+# closed rather than risk executing through a committed symlink
+# pointing outside the checkout. Name the real file instead.
+#
+# Runs on the pinned engine like every other pipeline script
+# (sweep, contract, notes), so there is no GNU/BSD realpath
+# flavor split and no MSYS2 path conversion: the engine already
+# speaks native paths on every OS.
+INHERIT_ENV [RELEASE_OXFILE, GITHUB_WORKSPACE, PIPELINE_DIR, GITHUB_OUTPUT]
+IMPORT [STD]
+
+WORKSPACE SYSTEM
+
+LET $raw: STRING = "{{ env:RELEASE_OXFILE }}"
+LET $ws: STRING = "{{ env:GITHUB_WORKSPACE }}"
+LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
+LET $trimmed: STRING = TEXT_TRIM($raw)
+IF $trimmed == "" {
+  LET $default: STRING = PATH_JOIN("{{ env:PIPELINE_DIR }}", ".github/scripts/release/oxdock-release.oxfile")
+  APPEND_LINE $gh_out "path={{ $default }}"
+} ELSE {
+  IF CONTAINS($trimmed, "\\") {
+    FAIL "release_oxfile must be a workspace-relative path without backslashes: got '{{ $trimmed }}'"
+  }
+  IF TEXT_MATCH($raw, "[\\r\\n]") {
+    FAIL "release_oxfile must be a single line without newlines: got '{{ $trimmed }}'"
+  }
+  IF TEXT_MATCH($trimmed, "^/|:|\\.\\.") {
+    FAIL "release_oxfile must be a workspace-relative path without '..': got '{{ $trimmed }}'"
+  }
+  LET $candidate: STRING = PATH_JOIN($ws, $trimmed)
+  LET $kind: STRING = PATH_TYPE($candidate)
+  IF $kind != "file" {
+    IF $kind == "symlink" {
+      FAIL "release_oxfile must be a regular file, not a symlink: refusing to run '{{ $trimmed }}'"
+    }
+    FAIL "release_oxfile '{{ $trimmed }}' not found in the caller checkout"
+  }
+  APPEND_LINE $gh_out "path={{ $candidate }}"
+}

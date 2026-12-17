@@ -1019,6 +1019,44 @@ fn is_assign_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':')
 }
 
+/// A `--`-led run at an argument start: the flag reservation behind
+/// `match_assign_key`'s `--` exclusion. Assignment value spans end
+/// where such a run begins, so `K=v --k2=v2` tokenizes the flag-like
+/// tail as its own positional instead of gluing it into `v`
+/// (which made `EXPAND 0=a --=0` parse as one override).
+/// Quoted text never counts: `"--x"` is literal data, not a flag.
+/// Character-level inspection across the joint run, so mixed
+/// `Word`/`Punct` splits can never disagree with `match_assign_key`.
+fn starts_double_dash_run(toks: &[Tok], pos: usize) -> bool {
+    let Some(t) = toks.get(pos) else {
+        return false;
+    };
+    if t.joint {
+        return false;
+    }
+    let first_rest = match &t.kind {
+        TokKind::Word(w) => match w.strip_prefix('-') {
+            Some(rest) => rest,
+            None => return false,
+        },
+        TokKind::Punct('-') => "",
+        _ => return false,
+    };
+    if first_rest.starts_with('-') {
+        return true;
+    }
+    if !first_rest.is_empty() {
+        return false;
+    }
+    match toks.get(pos + 1) {
+        Some(next) if next.joint => match &next.kind {
+            TokKind::Punct('-') => true,
+            TokKind::Word(w) => w.starts_with('-'),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 /// Match an assignment key run at an argument start: joint
 /// word/punct run in the key charset, non-empty, not `--`-led
 /// (flags keep their literal reading). Returns the key and end index.
@@ -1227,6 +1265,7 @@ fn build_value_arg(
     stmt: usize,
     ctx: &ParseCtx,
     lone_ok: bool,
+    strict_squote: bool,
     deferred: &mut Option<TokenError>,
 ) -> Result<Arg, TokenError> {
     if region.is_empty() {
@@ -1260,10 +1299,21 @@ fn build_value_arg(
     // `quoted_string` admits them anywhere. Reassemble a region that
     // opens with `'` and closes at its end, stripping exactly like a
     // structural string (escapes intact for runtime, like `Str`).
-    if matches!(&region[0].kind, TokKind::Punct('\''))
-        && let Some(text) = try_squote_value(region)
-    {
-        return Ok(Arg::String(text, true));
+    if matches!(&region[0].kind, TokKind::Punct('\'')) {
+        if let Some(text) = try_squote_value(region) {
+            return Ok(Arg::String(text, true));
+        }
+        if strict_squote {
+            return Err(TokenError {
+                diagnostic: None,
+                hint: None,
+                stmt,
+                msg: "malformed single-quoted value".to_string(),
+                line: region[0].line,
+                col: region[0].col,
+                kind: None,
+            });
+        }
     }
     // Lone typed values apply only at a true end/boundary, never
     // past a comment (the grammar's `!assign_expr_cont` guard).
@@ -1280,28 +1330,67 @@ fn build_value_arg(
     Ok(Arg::String(render_raw_text(region, stmt)?, false))
 }
 
+/// Closing-quote index for a joint single-quoted fragment span
+/// opening at `open`: first unescaped `'` past the opener. A
+/// backslash token skips the next token only when that token is
+/// adjacent (`joint`) and not a comment, so whitespace before a
+/// closing quote ends the escape. Single owner for the escape rule
+/// shared by value assembly and span scanning.
+fn group_has_unescaped_squote(toks: &[Tok]) -> bool {
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i].kind {
+            TokKind::Punct('\\')
+                if toks
+                    .get(i + 1)
+                    .is_some_and(|n| n.joint && !matches!(n.kind, TokKind::Comment(_))) =>
+            {
+                i += 2;
+            }
+            TokKind::Punct('\'') | TokKind::Str { quote: '\'', .. } => return true,
+            TokKind::Group { inner, .. } if group_has_unescaped_squote(inner) => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn squote_close_index(toks: &[Tok], open: usize) -> Option<usize> {
+    if !matches!(toks.get(open).map(|t| &t.kind), Some(TokKind::Punct('\''))) {
+        return None;
+    }
+    let mut i = open + 1;
+    while i < toks.len() {
+        match &toks[i].kind {
+            TokKind::Comment(_) | TokKind::Str { quote: '\'', .. } => return None,
+            TokKind::Punct('\\')
+                if toks
+                    .get(i + 1)
+                    .is_some_and(|n| n.joint && !matches!(n.kind, TokKind::Comment(_))) =>
+            {
+                i += 2;
+            }
+            TokKind::Group { inner, .. } if group_has_unescaped_squote(inner) => return None,
+            TokKind::Punct('\'') => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Reassemble a single-quoted assignment value (`K='a b'`) from its
 /// lexer fragments: the opener must close at the region end (a
 /// trailing fragment falls back to raw text, which fails downstream
 /// like the grammar). Inner gaps join with one space and nested
 /// double quotes re-quote (the atomic span keeps them); `\'` escapes
-/// pass through intact for runtime, like structural strings. `None`
+/// pass through intact for runtime, like structural strings. Brace
+/// groups render as literal template text (single quotes suppress
+/// interpolation, so `K='{{ $x }}'` keeps its bytes verbatim);
+/// bracket/paren groups splice back byte-identically. `None`
 /// on shape miss.
 fn try_squote_value(region: &[Tok]) -> Option<String> {
     // Closing `'`: first unescaped quote past the opener.
-    let mut close = None;
-    let mut i = 1;
-    while i < region.len() {
-        match &region[i].kind {
-            TokKind::Punct('\\') => i += 2,
-            TokKind::Punct('\'') => {
-                close = Some(i);
-                break;
-            }
-            _ => i += 1,
-        }
-    }
-    if close != Some(region.len() - 1) {
+    if squote_close_index(region, 0) != Some(region.len() - 1) {
         return None;
     }
     let mut out = String::new();
@@ -1315,14 +1404,35 @@ fn try_squote_value(region: &[Tok]) -> Option<String> {
             TokKind::Semicolon => out.push(';'),
             // Nested double quotes keep their marks (the atomic span
             // never strips them); triple quotes pass through whole.
-            TokKind::Str { text, quote } => {
-                out.push(*quote);
+            TokKind::Str { text, quote: '"' } => {
+                out.push('"');
                 out.push_str(text);
-                out.push(*quote);
+                out.push('"');
             }
             TokKind::BlockStr(full) => out.push_str(full),
-            // Groups and newlines never occur in value regions (the
-            // splitter owns them); anything else breaks the shape.
+            TokKind::Group {
+                delim: GroupDelim::Brace,
+                inner,
+                open_joint,
+                close_joint,
+                ..
+            } => out.push_str(&render_brace_run_text(inner, *open_joint, *close_joint)),
+            TokKind::Group {
+                delim,
+                inner,
+                open_joint,
+                close_joint,
+                ..
+            } => {
+                let (open, close) = match delim {
+                    GroupDelim::Bracket => ('[', ']'),
+                    GroupDelim::Paren => ('(', ')'),
+                    GroupDelim::Brace => unreachable!(),
+                };
+                out.push_str(&render_group(open, close, inner, *open_joint, *close_joint));
+            }
+            // Newlines never occur in value regions (the splitter
+            // owns them); anything else breaks the shape.
             _ => return None,
         }
     }
@@ -1540,10 +1650,17 @@ fn quoted_word_inner(w: &str) -> Option<String> {
 /// merge across gaps to the next boundary, `$`/`env:`-led runs extend
 /// as expressions, brace-led runs try templates then maps/blocks, and
 /// everything else renders raw. Single quoted strings keep their flag.
+/// `expand_double_dash` reconstitutes `--k=v` runs as assignments so
+/// `EXPAND` keeps the RHS literal flag; every other command leaves
+/// them positional so flags keep their literal reading. `strict_squote`
+/// makes malformed single-quoted assignment segments (`ENV`, `EXPAND`)
+/// fail closed instead of rendering raw quote text.
 fn build_arg_tokens(
     toks: &[Tok],
     stmt: usize,
     ctx: &ParseCtx,
+    expand_double_dash: bool,
+    strict_squote: bool,
 ) -> Result<(Vec<InsToken>, Option<TokenError>), TokenError> {
     // Splice bracket groups first: they read as ordinary
     // characters (whitespace splits inside them), with strings
@@ -1572,7 +1689,56 @@ fn build_arg_tokens(
             let mut lone_ok = true;
             let mut failed: Option<String> = None;
             'scan: while vend < flat.len() {
+                // A segment-opening `'` is one atomic span: jump to
+                // its closing quote so gaps and assignment-looking
+                // text inside it never read as boundaries (the
+                // `--` branch below shares the rule). Mid-word
+                // apostrophes (`don't`) stay literal payload. Under
+                // strict commands an unclosed quote or a joint tail
+                // (`'a'_'b'`) fails closed instead of rendering raw.
+                if strict_squote
+                    && (vend == key_end + 1 || !flat[vend].joint)
+                    && matches!(&flat[vend].kind, TokKind::Str { quote: '\'', .. })
+                    && flat
+                        .get(vend + 1)
+                        .is_some_and(|next| next.joint && !matches!(next.kind, TokKind::Comment(_)))
+                    && failed.is_none()
+                {
+                    failed = Some("malformed single-quoted value".to_string());
+                }
+                if (vend == key_end + 1 || !flat[vend].joint)
+                    && matches!(&flat[vend].kind, TokKind::Punct('\''))
+                {
+                    match squote_close_index(&flat, vend) {
+                        Some(close) => {
+                            let has_joint_tail = close + 1 < flat.len()
+                                && flat[close + 1].joint
+                                && !matches!(&flat[close + 1].kind, TokKind::Comment(_));
+                            if has_joint_tail {
+                                if strict_squote && failed.is_none() {
+                                    failed = Some("malformed single-quoted value".to_string());
+                                }
+                            } else {
+                                vend = close + 1;
+                                continue;
+                            }
+                        }
+                        None => {
+                            if strict_squote && failed.is_none() {
+                                failed = Some("malformed single-quoted value".to_string());
+                            }
+                        }
+                    }
+                }
                 if !flat[vend].joint && at_assign_boundary(&flat, vend) {
+                    break;
+                }
+                // A `--`-led run ends the value span: it tokenizes as
+                // its own positional (flag or `--k=v` override) instead
+                // of gluing into the value. `match_assign_key` already
+                // refuses `--` keys, so without this the tail would
+                // silently merge and reparse differently.
+                if starts_double_dash_run(&flat, vend) {
                     break;
                 }
                 // Lexer comment markers end the raw span like `//`
@@ -1630,8 +1796,14 @@ fn build_arg_tokens(
                     kind: None,
                 });
             }
-            let value =
-                build_value_arg(&flat[key_end + 1..vend], stmt, ctx, lone_ok, &mut deferred)?;
+            let value = build_value_arg(
+                &flat[key_end + 1..vend],
+                stmt,
+                ctx,
+                lone_ok,
+                strict_squote,
+                &mut deferred,
+            )?;
             out.push(InsToken::Assign(key, value));
             pos = vend;
             continue;
@@ -1692,6 +1864,88 @@ fn build_arg_tokens(
             run_end += 1;
         }
         let run = &flat[pos..run_end];
+        // `--`-led `k=v` runs tokenize as assignments, preserving the
+        // RHS quote/literal rules: `match_assign_key` rejects `--`
+        // keys, so without this they collapse to single positionals
+        // and `EXPAND`'s `=`-split drops the literal flag (`--='0'`
+        // reparses as unquoted). The span still ends at the first
+        // gap, so `COPY --from='builder' src dst` never consumes
+        // `src dst`. Scoped to `EXPAND`: every other command leaves
+        // `--flag=value` positional (flags keep their literal
+        // reading, and generic lowering canonicalizes them
+        // byte-identically).
+        if expand_double_dash && starts_double_dash_run(&flat, pos) {
+            let mut eq = pos;
+            let mut key = String::new();
+            while eq < run_end {
+                match &flat[eq].kind {
+                    TokKind::Word(w) => key.push_str(w),
+                    TokKind::Punct(c) if is_assign_key_char(*c) => key.push(*c),
+                    _ => break,
+                }
+                eq += 1;
+            }
+            if eq < run_end
+                && matches!(&flat[eq].kind, TokKind::Punct('='))
+                && key.starts_with("--")
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':'))
+            {
+                // RHS span: the first RHS token always belongs to
+                // the value (mirroring the assignment scanner), then
+                // the joint run. A joint single-quoted RHS extends
+                // atomically to its closing quote across gaps, so
+                // `--='b c'` never splits mid-literal; an unclosed
+                // opener runs to the next boundary like the plain
+                // assignment scanner.
+                let rhs_start = eq + 1;
+                let mut rhs_end = rhs_start;
+                let is_comment = |idx: usize| {
+                    matches!(flat.get(idx).map(|t| &t.kind), Some(TokKind::Comment(_)))
+                };
+                if rhs_end < flat.len() && flat[rhs_end].joint && !is_comment(rhs_end) {
+                    rhs_end += 1;
+                    while rhs_end < flat.len() && flat[rhs_end].joint && !is_comment(rhs_end) {
+                        rhs_end += 1;
+                    }
+                    if matches!(&flat[rhs_start].kind, TokKind::Punct('\'')) {
+                        match squote_close_index(&flat, rhs_start) {
+                            Some(close) => {
+                                let mut end = close + 1;
+                                while end < flat.len() && flat[end].joint && !is_comment(end) {
+                                    end += 1;
+                                }
+                                rhs_end = end;
+                            }
+                            None => {
+                                let mut end = rhs_end;
+                                while end < flat.len()
+                                    && !is_comment(end)
+                                    && (flat[end].joint
+                                        || (!at_assign_boundary(&flat, end)
+                                            && !starts_double_dash_run(&flat, end)))
+                                {
+                                    end += 1;
+                                }
+                                rhs_end = end;
+                            }
+                        }
+                    }
+                }
+                let value = build_value_arg(
+                    &flat[rhs_start..rhs_end],
+                    stmt,
+                    ctx,
+                    true,
+                    strict_squote,
+                    &mut deferred,
+                )?;
+                out.push(InsToken::Assign(key, value));
+                pos = rhs_end;
+                continue;
+            }
+        }
         // Slash-pair-led runs (`/*c*/`; `//` arrives as `Comment`
         // toks) parse as expression fragments (typed when single,
         // glued verbatim otherwise).
@@ -4117,7 +4371,7 @@ fn parse_fail_single(
     if !arg_toks.is_empty() && arg_toks.first().is_some_and(|t| t.joint) {
         return Ok(None);
     }
-    let (tokens, deferred) = build_arg_tokens(arg_toks, stmt, ctx)?;
+    let (tokens, deferred) = build_arg_tokens(arg_toks, stmt, ctx, false, false)?;
     let mut args: Vec<Arg> = Vec::with_capacity(tokens.len());
     for token in tokens {
         match token {
@@ -9296,7 +9550,13 @@ fn parse_inner_command(
             return Ok((kind, 2));
         }
     }
-    let (tokens, deferred) = build_arg_tokens(&body[1..], stmt, ctx)?;
+    let (tokens, deferred) = build_arg_tokens(
+        &body[1..],
+        stmt,
+        ctx,
+        head == KEYWORD_EXPAND,
+        matches!(head.as_str(), KEYWORD_EXPAND | KEYWORD_ENV),
+    )?;
     let lowered = lower_generic_args(&head, tokens, stmt, ctx);
     match lowered {
         Ok(kind) => {
@@ -11308,6 +11568,33 @@ mod tests {
         assert!(
             matches!(try_lone_value_expr(&toks, 0, &ctx), Ok(None)),
             "bare trailing text must miss the lone shape"
+        );
+    }
+
+    #[test]
+    fn double_dash_assign_conversion_is_expand_scoped() {
+        // `--k=v` reconstitutes as an assignment only for `EXPAND`
+        // (which lowers it to an override with the RHS literal flag
+        // intact); every other command keeps the flag-like run
+        // positional so `--flag=value` lowers byte-identically on
+        // both pathways.
+        use crate::ast::ModuleTable;
+        use std::collections::{HashMap, HashSet};
+        let table = ModuleTable {
+            modules: HashMap::new(),
+        };
+        let reserved = HashSet::new();
+        let ctx = ParseCtx::empty(&lower, &table, &reserved);
+        let toks = crate::tok::lex_str("--foo=bar").expect("must lex");
+        let (plain, _) = build_arg_tokens(&toks, 0, &ctx, false, false).expect("must build");
+        assert!(
+            matches!(plain.as_slice(), [InsToken::Pos(arg)] if arg.render() == "--foo=bar"),
+            "non-EXPAND keeps the flag positional, got: {plain:?}"
+        );
+        let (expanded, _) = build_arg_tokens(&toks, 0, &ctx, true, true).expect("must build");
+        assert!(
+            matches!(expanded.as_slice(), [InsToken::Assign(k, v)] if k == "--foo" && v.render() == "bar"),
+            "EXPAND reconstitutes the override, got: {expanded:?}"
         );
     }
 

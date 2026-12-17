@@ -1,32 +1,22 @@
-//! Persistent MCP host session: linear init once, then per-call dispatch.
-//!
-//! The reactor owns one `ExecState` for the process lifetime. `init`
-//! executes the script's top-level steps (globals, `LET`, `WORKSPACE`,
-//! `ENV`, function definitions) so exported tools see a fully built
-//! ambient scope, then validates `EXPORT` and hands the live state to
-//! the caller. Each `call` dispatches one exported `FUNC` by qualified
-//! name, drains the capture sinks into the result, and truncates them
-//! to zero before the next request (no unbounded growth).
+//! Persistent MCP host session: thin stateful wrapper over the core
+//! engine. All lifecycle (state build, closure validation, top-level
+//! setup, export resolution, stream handles, invocation) lives in
+//! `super` (`exec/mod.rs`); this file owns only the capture rings,
+//! the live-stream hook, and the MCP response shape.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{ParsedScript, StepKind};
-use oxdock_process::{CommandStdin, ProcessManager, SharedOutput};
+use oxdock_parser::ParsedScript;
+use oxdock_process::{ProcessManager, SharedOutput};
 
 use super::Value;
 use super::diagnostics as mcp_diag;
-use super::handlers::call_func_value;
-use super::io::{ExecIo, StreamHandle, StreamHook, teed_stderr, teed_stdout};
+use super::io::{ExecIo, StreamHook};
 use super::native::{FuncMeta, HostModule};
 use super::state::ExecState;
-use super::steps::Flow;
 use oxdock_fs::WorkspaceFs;
-
-/// Captured output cap per call. Matches the assertion-capture scale:
-/// larger outputs truncate with a marker instead of breaking framing.
-const MCP_TAIL_CAP: usize = 64 * 1024;
 
 /// One tool invocation result: the return value plus drained captures.
 #[derive(Debug, Clone)]
@@ -36,7 +26,7 @@ pub struct McpCallOutput {
     pub stderr: String,
 }
 
-/// Persistent host session for `--mcp`. Owns the initialized `ExecState`,
+/// Persistent host for `--mcp`. Owns the initialized `ExecState`,
 /// the process manager, the export list, and the capture sinks.
 pub struct McpSession<P: ProcessManager> {
     state: ExecState<P>,
@@ -51,13 +41,9 @@ pub struct McpSession<P: ProcessManager> {
 }
 
 impl<P: ProcessManager> McpSession<P> {
-    /// Build the session: create state with capture sinks, register
-    /// modules, install script docs, run static validation, execute the
-    /// linear steps once, then validate `EXPORT`. Never discards steps.
-    /// `entry_file` anchors top-level relative `IMPORT` paths to the
-    /// script's directory, exactly like script mode; `None` resolves
-    /// against the workspace root.
-    #[allow(clippy::too_many_arguments)]
+    /// Build the session: capture sinks into `ExecIo`, then delegate the
+    /// full lifecycle to the core engine (`build_call_state`). Drains the
+    /// setup bytes so the first tool call starts clean.
     pub fn init(
         fs: Box<dyn WorkspaceFs>,
         process: P,
@@ -78,50 +64,14 @@ impl<P: ProcessManager> McpSession<P> {
         let mut io = ExecIo::new();
         io.set_stdout(Some(stdout_sink));
         io.set_stderr(Some(stderr_sink));
-
-        let mut state = super::new_state(fs, io)?;
-        state.entry_file = entry_file;
-        for module in &modules {
-            module.check_pre_run(&parsed.steps)?;
-        }
-        for module in modules {
-            state.register_module(module);
-        }
-        state.functions.set_script_docs(&parsed.func_docs);
-
-        let closure_type_exports = super::validate_closure_for_run(&mut state, &parsed.steps)?;
-        // Entry `EXPORT TYPE` names must be locally defined or re-exported
-        // from the closure. Qualified `ALIAS::TYPE` never reaches here:
-        // `validate_exports` rejects it at parse. MCP skips types for
-        // tools, but typos still fail here.
-        {
-            let mut local = std::collections::HashSet::new();
-            for step in &parsed.steps {
-                if let StepKind::TypeAlias { name, .. } = &step.kind {
-                    local.insert(name.clone());
-                }
-            }
-            let mut exported_available = std::collections::HashSet::new();
-            for name in &closure_type_exports {
-                exported_available.insert(name.clone());
-            }
-            for name in &parsed.exports.types {
-                if !local.contains(name) && !exported_available.contains(name) {
-                    return Err(mcp_diag::mcp_export_type_unknown(name));
-                }
-            }
-        }
-
-        let mut process = process;
-        Self::run_entry_top_level(&mut state, &mut process)?;
-
-        state.functions.exported_metas(
-            &parsed.exports.funcs,
-            &super::import::active_unit_alias_targets(&state),
-        )?;
+        let pre = super::PreRun {
+            io,
+            modules,
+            entry_file,
+        };
+        let (state, process) = super::build_call_state(fs, process, pre, parsed)?;
         drain_buf(&stdout_buf);
         drain_buf(&stderr_buf);
-
         Ok(Self {
             state,
             process,
@@ -130,57 +80,6 @@ impl<P: ProcessManager> McpSession<P> {
             stderr_buf,
             stream_hook: None,
         })
-    }
-
-    /// Run the entry top-level once for an MCP session: the compiled
-    /// entry-unit steps drive execution through the shared bound driver,
-    /// then stray flow signals map to MCP boundary errors. A compiled
-    /// unit with no retained steps fails closed (the run bypassed step
-    /// binding). No silent fallback to the raw loop on this path. The `Arc`
-    /// clone keeps the bound slice alive while the state borrows mutably
-    /// below. Single owner for the MCP linear run, so `init` and pin
-    /// harnesses share one path.
-    pub(super) fn run_entry_top_level(
-        state: &mut ExecState<P>,
-        process: &mut P,
-    ) -> DiagnosticResult<()> {
-        let assert_windows = Arc::clone(&state.assert_windows);
-        let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
-        let exact_stdout = Arc::clone(&state.exact_stdout);
-        let stdout = Some(StreamHandle::Stream(teed_stdout(
-            state.io.stdout(),
-            assert_windows,
-            exact_stdout,
-            None,
-        )));
-        let stderr = state
-            .io
-            .stderr()
-            .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
-        let stdin = state.io.stdin().into();
-        let retained = Arc::clone(&state.closure);
-        let bound = retained
-            .steps
-            .get(super::import::ENTRY_UNIT)
-            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-            state,
-            process,
-            bound,
-            stdin,
-            expose_stdin: false,
-            out: stdout,
-            err: stderr,
-            out_pipe: None,
-            stdin_pipe: None,
-            wait_at_end: true,
-        })?;
-        match flow {
-            Flow::Done => Ok(()),
-            Flow::Break { idx } => Err(mcp_diag::mcp_break_outside_loop(idx + 1)),
-            Flow::Continue { idx } => Err(mcp_diag::mcp_continue_outside_loop(idx + 1)),
-            Flow::Return { idx, .. } => Err(mcp_diag::mcp_return_outside_function(idx + 1)),
-        }
     }
 
     /// Func export list in source order.
@@ -214,70 +113,32 @@ impl<P: ProcessManager> McpSession<P> {
     /// drain into the result and reset to zero before returning, on
     /// success and on failure alike, so a failed call never pollutes
     /// the next one. On failure the drained tails ride the error.
-    /// Qualified exports (`STD::INT`) answer under their base name;
-    /// tool-name duplicates fail at table build, so the match is unique.
     pub fn call(&mut self, base: &str, args: Vec<Value>) -> DiagnosticResult<McpCallOutput> {
-        let qualified = if self.exports.funcs.iter().any(|e| e == base) {
-            oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, base)
-        } else {
-            match self
-                .exports
-                .funcs
-                .iter()
-                .find(|e| oxdock_parser::base_name(e) == base)
-            {
-                Some(export) => export.clone(),
-                None => {
-                    return Err(mcp_diag::mcp_unknown_tool(base));
-                }
-            }
-        };
-        let exprs: Vec<super::type_binder::BoundExpr> = args
-            .into_iter()
-            .map(super::type_binder::BoundExpr::Literal)
-            .collect();
-        let assert_windows = Arc::clone(&self.state.assert_windows);
-        let assert_windows_stderr = Arc::clone(&self.state.assert_windows_stderr);
-        let exact_stdout = Arc::clone(&self.state.exact_stdout);
         let hook = self.stream_hook.clone();
-        let out = Some(StreamHandle::Stream(teed_stdout(
-            self.state.io.stdout(),
-            assert_windows,
-            exact_stdout,
-            hook.clone(),
-        )));
-        let err =
-            self.state.io.stderr().map(|sink| {
-                StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, hook))
-            });
-        let value = {
-            let state_ptr: *mut ExecState<P> = &mut self.state;
-            let process_ptr: *mut P = &mut self.process;
-            let mut ctx = super::steps::StepCtx::for_mcp(
-                unsafe { &mut *state_ptr },
-                unsafe { &mut *process_ptr },
-                CommandStdin::Null,
-                out,
-                err,
-            );
-            match call_func_value(&mut ctx, &qualified, &exprs) {
-                Ok(value) => value,
-                Err(err) => {
-                    // Drain on failure too: the next call must not see
-                    // this call's bytes, and the tails are the diagnosis.
-                    let stdout = capped_drain(&self.stdout_buf);
-                    let stderr = capped_drain(&self.stderr_buf);
-                    return Err(mcp_diag::mcp_call_failed(&err, &stdout, &stderr));
-                }
+        let exports = self.exports.clone();
+        match super::call_exported_func(
+            &mut self.state,
+            &mut self.process,
+            &exports,
+            base,
+            args,
+            hook,
+        ) {
+            Ok(value) => {
+                let stdout = capped_drain(&self.stdout_buf);
+                let stderr = capped_drain(&self.stderr_buf);
+                Ok(McpCallOutput {
+                    value,
+                    stdout,
+                    stderr,
+                })
             }
-        };
-        let stdout = capped_drain(&self.stdout_buf);
-        let stderr = capped_drain(&self.stderr_buf);
-        Ok(McpCallOutput {
-            value,
-            stdout,
-            stderr,
-        })
+            Err(err) => {
+                let stdout = capped_drain(&self.stdout_buf);
+                let stderr = capped_drain(&self.stderr_buf);
+                Err(mcp_diag::mcp_call_failed(&err, &stdout, &stderr))
+            }
+        }
     }
 }
 
@@ -293,6 +154,10 @@ struct TailRing {
     buf: Vec<u8>,
     total: u64,
 }
+
+/// Captured output cap per call. Matches the assertion-capture scale:
+/// larger outputs truncate with a marker instead of breaking framing.
+const MCP_TAIL_CAP: usize = 64 * 1024;
 
 impl std::io::Write for TailRing {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -353,4 +218,210 @@ pub fn docs_for_test(
     base: &str,
 ) -> Option<(String, String)> {
     docs.get(base).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exports_with(funcs: &[&str]) -> oxdock_parser::Exports {
+        oxdock_parser::Exports {
+            funcs: funcs.iter().map(|s| s.to_string()).collect(),
+            types: Vec::new(),
+            consts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_exact_export_qualifies_under_entry() {
+        let exports = exports_with(&["DO_RESOLVE"]);
+        let got = super::super::resolve_exported_func(&exports, "DO_RESOLVE")
+            .expect("exact export resolves");
+        assert_eq!(
+            got,
+            oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, "DO_RESOLVE")
+        );
+    }
+
+    #[test]
+    fn resolve_qualified_reexport_answers_under_base() {
+        let exports = exports_with(&["HELPERS::DO_BUILD"]);
+        let got = super::super::resolve_exported_func(&exports, "DO_BUILD")
+            .expect("base-name match resolves");
+        assert_eq!(got, "HELPERS::DO_BUILD");
+    }
+
+    #[test]
+    fn resolve_rejects_unexported_top_level_func() {
+        let exports = exports_with(&["DO_RESOLVE"]);
+        assert!(
+            super::super::resolve_exported_func(&exports, "DO_PUBLISH").is_none(),
+            "unexported top-level FUNC must not resolve"
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_child_export_without_reexport() {
+        let exports = exports_with(&["DO_RESOLVE"]);
+        assert!(
+            super::super::resolve_exported_func(&exports, "SHARED").is_none(),
+            "child-module FUNC without entry re-export must not resolve"
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_unknown_name() {
+        let exports = exports_with(&["DO_RESOLVE"]);
+        assert!(
+            super::super::resolve_exported_func(&exports, "NOPE").is_none(),
+            "unknown name must not resolve"
+        );
+    }
+
+    #[test]
+    fn call_once_rejects_non_exported_func() {
+        let script = "IMPORT [STD]\nFUNC HIDDEN(): VOID {\n  ECHO \"hidden\"\n}\nFUNC SHOWN(): VOID {\n  ECHO \"shown\"\n}\nEXPORT [FUNC SHOWN]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        assert!(
+            !parsed.exports.funcs.iter().any(|e| e == "HIDDEN"),
+            "fixture must leave HIDDEN unexported"
+        );
+        let fs = oxdock_fs::MockFs::new();
+        let io = ExecIo::new();
+        let err = super::super::call_once(super::super::CallOnceInput {
+            fs: Box::new(fs),
+            process: oxdock_process::MockProcessManager::default(),
+            pre: super::super::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: None,
+            },
+            parsed: &parsed,
+            func: "HIDDEN",
+            args: Vec::new(),
+        })
+        .expect_err("non-exported FUNC must fail");
+        assert_eq!(
+            err.key(),
+            "dsl.call.unknown_export",
+            "unified gate key: {err:?}"
+        );
+    }
+
+    #[test]
+    fn call_once_binds_host_string_args_verbatim() {
+        // Host strings are data, never DSL source: backslash escapes
+        // (`\r`, `\t`) and `{{ }}` placeholders inside caller data
+        // (such as Windows paths) must survive entry binding
+        // byte-identical instead of unescaping or interpolating.
+        // HOME is inherited and populated so the assertion is not
+        // vacuous: any regression to template expansion would render
+        // `/secret-home` and fail the match.
+        let script = "IMPORT [STD]\nINHERIT_ENV [HOME]\nFUNC ECHO_ARG($path: STRING): STRING {\n  RETURN $path\n}\nEXPORT [FUNC ECHO_ARG]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        let host = "C:\\Temp\\oxdock-X\\target\\runner {{ env:HOME }} \\n literal";
+        let fs = oxdock_fs::MockFs::new();
+        let mut io = ExecIo::new();
+        io.insert_inherit_env("HOME", "/secret-home");
+        let (value, _) = super::super::call_once(super::super::CallOnceInput {
+            fs: Box::new(fs),
+            process: oxdock_process::MockProcessManager::default(),
+            pre: super::super::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: None,
+            },
+            parsed: &parsed,
+            func: "ECHO_ARG",
+            args: vec![super::Value::string(host.to_string())],
+        })
+        .expect("call ok");
+        assert_eq!(
+            value.as_str(),
+            Some(host),
+            "host arg must round-trip verbatim"
+        );
+    }
+
+    #[test]
+    fn call_once_binds_compound_json_args_verbatim() {
+        // The compound branch of `call_exported_func` JSON-decodes
+        // string args for MAP/LIST params (the path `DO_BUILD` takes
+        // for `matrix.leg`): decoded fields must bind verbatim, never
+        // expanding `{{ }}` or unescaping backslashes. HOME is
+        // inherited and populated so expansion would be visible.
+        let script = "IMPORT [STD]\nINHERIT_ENV [HOME]\nFUNC ECHO_MAP($m: MAP<ANY>): ANY {\n  RETURN $m.tpl\n}\nFUNC ECHO_PATH($m: MAP<ANY>): ANY {\n  RETURN $m.path\n}\nEXPORT [FUNC ECHO_MAP, FUNC ECHO_PATH]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        let host_json =
+            "{\"path\":\"C:\\\\Temp\\\\oxdock-X\\\\target\",\"tpl\":\"{{ env:HOME }}\"}";
+        for (func, want) in [
+            ("ECHO_MAP", "{{ env:HOME }}"),
+            ("ECHO_PATH", "C:\\Temp\\oxdock-X\\target"),
+        ] {
+            let fs = oxdock_fs::MockFs::new();
+            let mut io = ExecIo::new();
+            io.insert_inherit_env("HOME", "/secret-home");
+            let (value, _) = super::super::call_once(super::super::CallOnceInput {
+                fs: Box::new(fs),
+                process: oxdock_process::MockProcessManager::default(),
+                pre: super::super::PreRun {
+                    io,
+                    modules: Vec::new(),
+                    entry_file: None,
+                },
+                parsed: &parsed,
+                func,
+                args: vec![super::Value::string(host_json.to_string())],
+            })
+            .expect("call ok");
+            assert_eq!(
+                value.as_str(),
+                Some(want),
+                "decoded {func} field must bind verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_and_call_share_the_gate() {
+        let exports = exports_with(&["SHOWN"]);
+        assert!(super::super::resolve_exported_func(&exports, "HIDDEN").is_none());
+        let script = "IMPORT [STD]\nFUNC HIDDEN(): VOID {\n  ECHO \"hidden\"\n}\nFUNC SHOWN(): VOID {\n  ECHO \"shown\"\n}\nEXPORT [FUNC SHOWN]\n";
+        let parsed = crate::parse_script_with_modules_and_exports(
+            script,
+            super::super::native::std_module_table(),
+        )
+        .expect("parse ok");
+        let fs = oxdock_fs::MockFs::new();
+        let io = ExecIo::new();
+        let mut state = super::super::new_state(Box::new(fs), io).expect("state builds");
+        state.functions.set_script_docs(&parsed.func_docs);
+        super::super::validate_closure_for_run(&mut state, &parsed.steps)
+            .expect("closure compiles");
+        let mut proc = oxdock_process::MockProcessManager::default();
+        super::super::run_top_level_setup(&mut state, &mut proc).expect("top-level runs");
+        state
+            .functions
+            .exported_metas(
+                &parsed.exports.funcs,
+                &super::super::import::active_unit_alias_targets(&state),
+            )
+            .expect("exports validate");
+        assert!(
+            super::super::resolve_exported_func(&parsed.exports, "HIDDEN").is_none(),
+            "MCP path sees the same closed gate"
+        );
+    }
 }

@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.52.1-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.53.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -63,11 +63,11 @@ Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:I
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.52.1-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
+(export VERSION=v0.53.0-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
 ```
 
 ```powershell
-$env:VERSION = 'v0.52.1-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+$env:VERSION = 'v0.53.0-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
 ```
 
 </details>
@@ -82,7 +82,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.52.1-alpha
+cargo install oxdock@0.53.0-alpha
 ```
 
 From a local checkout:
@@ -96,7 +96,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.52.1-alpha
+cargo add oxdock@0.53.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -559,6 +559,7 @@ See the [changelog](https://github.com/jzombie/rust-oxdock/blob/main/CHANGELOG.m
 | [`ENV`](#env) | `ENV KEY=value` |
 | [`INHERIT_ENV`](#inherit_env) | `INHERIT_ENV [<key>, ...]` |
 | [`ECHO`](#echo) | `ECHO <message>` |
+| [`ECHO_STDERR`](#echo_stderr) | `ECHO_STDERR <message>` |
 | [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...]` |
 | [`COPY`](#copy) | `COPY [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] [--from-host \| --to-host] <from> <to>` |
 | [`COPY_GIT`](#copy_git) | `COPY_GIT [--include-dirty] <rev> <src> <dst>` |
@@ -2759,8 +2760,13 @@ Host library types:
 
 Paths:
 - Workspace-side, against the importing file's
-  directory (entry parent at top level; off-workspace
-  entries resolve like stdin against the root).
+  directory. An entry script named outside the
+  workspace roots its imports at its containing git
+  tree when one exists (else at its own parent), so a
+  checked-out pipeline living elsewhere still loads
+  helpers beside the entry; general file operations
+  stay rooted in the workspace. stdin and inline runs
+  resolve against the workspace root.
 - Relative operation paths resolve against the
   defining file's own jail: each module top-level
   runs isolated in the snapshot jail, and its
@@ -3420,6 +3426,42 @@ ECHO "Hello {{ env:OXDOCK_DOC_NO_SUCH_KEY }}!"
 **Expected error:** `env:OXDOCK_DOC_NO_SUCH_KEY`
 
 
+### ECHO_STDERR
+
+Print to stderr.
+
+**Syntax:** `ECHO_STDERR <message>`
+
+Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `message` | [`STRING...`](#value-type-string) | yes | Text |
+
+**Output:** Stderr
+
+**Examples:**
+
+**Example: echo stderr**
+
+```oxdock
+ECHO_STDERR build-failed
+ASSERT_CONTAINS stderr "build-failed"
+```
+
+**Example: variables**
+
+```oxdock
+LET $x: STRING = "World"
+ECHO_STDERR "braced:{{ $x }}"
+ECHO_STDERR $x
+ECHO_STDERR hello dear $x
+ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
+```
+
+
 ### RUN
 
 Execute shell command or direct executable.
@@ -3493,6 +3535,64 @@ ASSERT_CONTAINS $sigil "world"
 # Bare words pass through untouched and never resolve.
 LET $raw: STRING = RUN echo who
 ASSERT_CONTAINS $raw "who"
+```
+
+**Example: run interpolation**
+
+```oxdock
+# DSL fills templates before the shell runs. The shell
+# expands only what DSL leaves behind.
+IMPORT [STD]
+ENV DEMO_MSG=from-env
+CONST $WHO: STRING = "world"
+
+# DSL variable: template and bare sigil read the same binding.
+LET $a: STRING = RUN echo "{{ $WHO }}"
+ASSERT_CONTAINS $a "world"
+LET $b: STRING = RUN echo $WHO
+ASSERT_CONTAINS $b "world"
+
+# Embedded sigil expands too when a DSL var matches.
+LET $c: STRING = RUN echo hi-$WHO
+ASSERT_CONTAINS $c "hi-world"
+
+# DSL env: both template spellings read the script env above.
+LET $d: STRING = RUN echo "{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $d "from-env"
+LET $e: STRING = RUN echo "{{ script_env:DEMO_MSG }}"
+ASSERT_CONTAINS $e "from-env"
+
+# Expression read first, template second: same value either way.
+LET $v: STRING = env:DEMO_MSG
+LET $w: STRING = RUN echo "{{ $v }}"
+ASSERT_CONTAINS $w "from-env"
+
+# Pure call inside a placeholder runs before the shell.
+LET $f: STRING = RUN echo '{{ STD::TEXT_TO_UPPER("hi") }}'
+ASSERT_CONTAINS $f "HI"
+
+# Bare words pass through untouched and never resolve.
+LET $g: STRING = RUN echo who
+ASSERT_CONTAINS $g "who"
+
+# Escaped dollar skips DSL, so the shell reads the env.
+# Unix expands it, Windows cmd leaves dollars literal.
+LET $h: STRING = RUN echo \$DEMO_MSG
+[family:unix] ASSERT_CONTAINS $h "from-env"
+[family:windows] ASSERT_CONTAINS $h "$DEMO_MSG"
+
+# Escaped braces skip the template, so both shells print it.
+# The needle escapes too, or the assert would interpolate it.
+LET $i: STRING = RUN echo "\{{ env:DEMO_MSG }}"
+ASSERT_CONTAINS $i "\{{ env:DEMO_MSG }}"
+
+# Shell native reads: no DSL var by that name, so DSL leaves
+# the spelling and the child env expands it. Quoted dollar
+# on Unix, percent signs on Windows.
+[family:unix] LET $s: STRING = RUN echo serving on "$DEMO_MSG"
+[family:unix] ASSERT_CONTAINS $s "from-env"
+[family:windows] LET $s: STRING = RUN echo serving on %DEMO_MSG%
+[family:windows] ASSERT_CONTAINS $s "from-env"
 ```
 
 
@@ -7713,6 +7813,43 @@ Every variable the seed provides to spawned children is specified in [ENV_CONTRA
 
 - **Four workspace roots:** `WORKSPACE SNAPSHOT` (the default ephemeral temp location), `WORKSPACE LOCAL` (the local directory), `WORKSPACE CACHE` (a persistent per-project cache directory shared across runs), and `WORKSPACE SYSTEM` (full filesystem access, not hermetic). `WORKSPACE` selection reverts at scope exit like `WORKDIR`.
 
+- **Two roots: code versus work.** Where scripts are read from and where file operations land are derived separately. The import root comes from the entry file: naming an absolute entry outside the workspace roots its imports at the containing git tree when one exists (else at its own parent directory), so a checked-out pipeline living elsewhere still loads helpers beside the entry script. The workspace root comes from launch context (`$OXDOCK_WORKSPACE_ROOT` when set, else the git root of the manifest directory from the environment, else the current directory) and backs `WORKSPACE LOCAL`, while `WORKSPACE SNAPSHOT` operates on an ephemeral copy of it. The widening is import-read only: general file operations stay rooted in the workspace. Relative entries and stdin runs need no widening, because imports already resolve against the importing file inside the workspace root. The example below stages a small git tree beside the launch directory, then runs its entry script from the sibling directory: the parent-relative import resolves inside the tree, while the entry's `WORKSPACE LOCAL` write lands beside the launch.
+
+```oxdock
+IMPORT [STD]
+
+# Stage a small git tree beside the launch directory. The entry
+# script imports a helper one level up from its own directory.
+WRITE "tree/.git/HEAD" "ref: refs/heads/main\n"
+WRITE "tree/scripts/helpers/top.oxfile" """
+    EXPORT [FUNC TOP]
+    FUNC TOP(): STRING { RETURN "top" }
+    """
+WRITE "tree/scripts/release/entry.oxfile" """
+    IMPORT ["../helpers/top.oxfile" AS TOP]
+    ECHO TOP::TOP()
+    WORKSPACE LOCAL
+    WRITE out.txt "done"
+    """
+WRITE "elsewhere/.keep" ""
+
+# Run the entry from the sibling directory. Imports resolve in
+# the entry tree, while its local write lands beside the launch.
+LET $exe: STRING = INTERPRETER()
+LET $entry: STRING = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
+WORKDIR elsewhere
+LET $out: STRING = RUN [$exe, $entry]
+WORKDIR ..
+
+# The import printed from the tree. The write landed in the
+# launch directory and nowhere inside the tree.
+ASSERT_EQ $out "top\n"
+LET $body: STRING = READ elsewhere/out.txt
+ASSERT_EQ $body "done"
+LET $t: STRING = PATH_TYPE("tree/out.txt")
+ASSERT_EQ $t "absent"
+```
+
 - **Persistent cache:** `WORKSPACE CACHE` stores artifacts under the OS per-user cache, namespaced by application identity `<app>`, with a `workspace` group segment underneath. Concretely: macOS `~/Library/Caches/com.oxdock.<app>/workspace`, Linux `$XDG_CACHE_HOME/<app>/workspace` (or `~/.cache/<app>/workspace`), Windows `%LOCALAPPDATA%\oxdock\<app>\cache\workspace`.
 - **Cache identity and lifecycle:** identity resolves as explicit builder argument, `OXDOCK_CACHE_APP`, runtime `CARGO_PKG_NAME`, running binary name, then `"oxdock"`; `OXDOCK_CACHE_DIR` pins an exact directory instead (OS flavor only), and when no home directory is available the cache falls back to a temp dir (`oxdock-cache-<app>`). `WORKSPACE CACHE --local` keeps the cache in `<project>/.cache/workspace` instead, unconditionally. The directory is created on first use, survives restarts, and is never evicted by default.
 
@@ -8219,8 +8356,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.52.1-alpha"
-    ASSERT_EQ $b "beta OxDock 0.52.1-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.53.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.53.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8232,7 +8369,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.52.1-alpha"
+    "alpha OxDock 0.53.0-alpha"
 );
 ```
 
@@ -8920,13 +9057,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.52.1-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.53.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.52.1-alpha",
+  version = "0.53.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

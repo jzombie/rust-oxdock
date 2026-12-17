@@ -646,6 +646,7 @@ impl RetainedClosure {
                 Self::find_header_in_kind(cmd, name, site)
             }
             BoundStepKind::Echo(_)
+            | BoundStepKind::EchoStderr(_)
             | BoundStepKind::Env { .. }
             | BoundStepKind::Run(_)
             | BoundStepKind::Workdir(_)
@@ -815,6 +816,7 @@ impl RetainedClosure {
                     .or_else(|| Self::find_in_kind_exprs(kind, name, site))
             }
             BoundStepKind::Echo(_)
+            | BoundStepKind::EchoStderr(_)
             | BoundStepKind::Env { .. }
             | BoundStepKind::Run(_)
             | BoundStepKind::Workdir(_)
@@ -963,6 +965,7 @@ impl RetainedClosure {
         }
         match kind {
             BoundStepKind::Echo(arg)
+            | BoundStepKind::EchoStderr(arg)
             | BoundStepKind::Run(arg)
             | BoundStepKind::Workdir(arg)
             | BoundStepKind::Mkdir(arg)

@@ -1101,6 +1101,10 @@ fn emit_stepkind(
             let t = emit_arg(a, interp);
             quote! { StepKind::Echo(#t) }
         }
+        StepKind::EchoStderr(a) => {
+            let t = emit_arg(a, interp);
+            quote! { StepKind::EchoStderr(#t) }
+        }
         StepKind::AsyncBlock { body } => {
             let steps: Vec<_> = body.iter().map(|s| emit_step(s, interp)).collect();
             quote! { StepKind::AsyncBlock { body: vec![#(#steps),*] } }

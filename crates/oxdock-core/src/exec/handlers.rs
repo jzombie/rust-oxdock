@@ -715,6 +715,23 @@ pub(super) fn echo<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> Dia
     Ok(())
 }
 
+pub(super) fn echo_stderr<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    msg: &str,
+) -> DiagnosticResult<()> {
+    // Stderr twin of `echo`: diagnostics ride this stream so stdout
+    // stays machine-readable for pipes and captures. Same single
+    // `write_all` atomicity, mirrored onto the error handle.
+    let line = format!("{msg}\n");
+    write_stderr(cx.err.clone(), |writer| {
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|e| diag::eval_stream_write_failed(&e))?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Dispatch `SLEEP <duration>` : park the step without spawning a shell.
 ///
 /// Cooperative: sleeps in bounded chunks and checks the cancellation token
@@ -3035,6 +3052,23 @@ pub(crate) fn gate_call<P: ProcessManager>(
         }
     }
     Ok(())
+}
+
+/// Host-value sibling of [`call_func_value`]: entry-point calls whose
+/// arguments arrive from outside the DSL (`--call`, MCP, tests).
+/// Host strings are data, never source text, so they bind verbatim:
+/// routing them through [`evaluate_expr`](super::args::evaluate_expr)
+/// would unescape `\r`/`\t` and expand `{{ }}` inside caller data
+/// (such as Windows paths). Script-source calls keep using
+/// [`call_func_value`], where literals need template expansion.
+pub(crate) fn call_func_value_verbatim<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    name: &str,
+    arg_vals: Vec<Value>,
+) -> DiagnosticResult<Value> {
+    let entry = resolve_call_entry(cx, name)?;
+    gate_call(cx, name, &entry, arg_vals.len())?;
+    execute_call_entry(cx, name, entry, arg_vals, false)
 }
 
 pub(crate) fn call_func_value<P: ProcessManager>(

@@ -7,14 +7,14 @@ use crate::constants::{
     KEY_PATH_SEPARATOR, KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE,
     KEYWORD_ASSERT_CONTAINS, KEYWORD_ASSERT_EQ, KEYWORD_ASSERT_NE, KEYWORD_ASYNC, KEYWORD_AWAIT,
     KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CASE, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
-    KEYWORD_COPY_GIT, KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ELSE, KEYWORD_ENV, KEYWORD_EXIT,
-    KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IF,
-    KEYWORD_IMPORT, KEYWORD_IN, KEYWORD_INHERIT_ENV, KEYWORD_INSPECT, KEYWORD_INSTALL,
-    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT,
-    KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
-    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
-    KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
-    KEYWORD_WORKSPACE, KEYWORD_WRITE, VAR_SIGIL, sigil_qualified,
+    KEYWORD_COPY_GIT, KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ECHO_STDERR, KEYWORD_ELSE,
+    KEYWORD_ENV, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR,
+    KEYWORD_FUNC, KEYWORD_IF, KEYWORD_IMPORT, KEYWORD_IN, KEYWORD_INHERIT_ENV, KEYWORD_INSPECT,
+    KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR,
+    KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE,
+    KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH,
+    KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WHILE,
+    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE, VAR_SIGIL, sigil_qualified,
 };
 
 pub use oxdock_types::guards::{
@@ -53,6 +53,7 @@ pub enum Command {
     Workspace,
     Env,
     Echo,
+    EchoStderr,
     Run,
     Copy,
     WithIo,
@@ -90,6 +91,7 @@ pub const COMMANDS: &[Command] = &[
     Command::Workspace,
     Command::Env,
     Command::Echo,
+    Command::EchoStderr,
     Command::Run,
     Command::Copy,
     Command::WithIo,
@@ -125,7 +127,7 @@ pub const COMMANDS: &[Command] = &[
 /// reusing an existing category needs no change. Single-word commands
 /// carry no category and are unaffected.
 pub const COMMAND_CATEGORIES: &[&str] = &[
-    "INHERIT", "WITH", "COPY", "HASH", "READ", "ASSERT", "LIST", "SET", "APPEND",
+    "INHERIT", "WITH", "COPY", "HASH", "READ", "ASSERT", "LIST", "SET", "APPEND", "ECHO",
 ];
 
 impl Command {
@@ -136,6 +138,7 @@ impl Command {
             Command::Workspace => KEYWORD_WORKSPACE,
             Command::Env => KEYWORD_ENV,
             Command::Echo => KEYWORD_ECHO,
+            Command::EchoStderr => KEYWORD_ECHO_STDERR,
             Command::Run => KEYWORD_RUN,
             Command::Copy => KEYWORD_COPY,
             Command::WithIo => KEYWORD_WITH_IO,
@@ -175,6 +178,7 @@ impl Command {
             Command::Workspace => "WORKSPACE SNAPSHOT|LOCAL|CACHE|SYSTEM [--local]",
             Command::Env => "ENV KEY=value",
             Command::Echo => "ECHO <message>",
+            Command::EchoStderr => "ECHO_STDERR <message>",
             Command::Run => "RUN <command...> | RUN [\"exe\", \"arg\", ...]",
             Command::Copy => "COPY [--from-workspace SNAPSHOT|LOCAL|CACHE|SYSTEM] <from> <to>",
             Command::CopyGit => "COPY_GIT [--include-dirty] <rev> <src> <dst>",
@@ -227,6 +231,7 @@ impl Command {
             KEYWORD_WORKSPACE => Some(Command::Workspace),
             KEYWORD_ENV => Some(Command::Env),
             KEYWORD_ECHO => Some(Command::Echo),
+            KEYWORD_ECHO_STDERR => Some(Command::EchoStderr),
             KEYWORD_RUN => Some(Command::Run),
             KEYWORD_COPY => Some(Command::Copy),
             KEYWORD_WITH_IO => Some(Command::WithIo),

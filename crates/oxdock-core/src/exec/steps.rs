@@ -295,6 +295,92 @@ fn bound_needs_exact_stdout(kind: &super::type_binder::BoundStepKind) -> bool {
     )
 }
 
+/// Whether the bound step observes stderr: any assertion over the
+/// stderr stream. `WithIo` wrappers unwrap iteratively, never one
+/// layer only. Only `actual` can name a stream: `expected` lowers to
+/// a plain value arg, so no check there can ever fire. Bound
+/// counterpart.
+pub(super) fn bound_observes_stderr(kind: &super::type_binder::BoundStepKind) -> bool {
+    use super::type_binder::BoundStepKind;
+    let mut step = kind;
+    while let BoundStepKind::WithIo { cmd, .. } = step {
+        step = cmd.as_ref();
+    }
+    match step {
+        BoundStepKind::AssertContains { haystack, .. } => {
+            matches!(haystack, super::type_binder::BoundAssertTarget::Stderr)
+        }
+        BoundStepKind::AssertEq { actual, .. } | BoundStepKind::AssertNe { actual, .. } => {
+            matches!(actual, super::type_binder::BoundAssertTarget::Stderr)
+        }
+        _ => false,
+    }
+}
+
+/// Whether any step in the bound tree observes stderr: the flat
+/// slice plus every nested body (blocks, branches, loops, `FAIL`,
+/// `TIMEOUT`, `ISOLATED`, async and remote bodies, `SWITCH` arms,
+/// `FuncDef` bodies, and single commands wrapped for capture or
+/// stream override). The run boundary scans the whole tree because
+/// nested bodies execute under later generations while inheriting
+/// the top-level handles: a `FUNC` body asserting stderr needs the
+/// tee even though its own pre-registration runs after the handle
+/// decision.
+pub(super) fn bound_tree_observes_stderr(bound: &[super::type_binder::BoundStep]) -> bool {
+    bound
+        .iter()
+        .any(|step| kind_tree_observes_stderr(&step.kind))
+}
+
+fn kind_tree_observes_stderr(kind: &super::type_binder::BoundStepKind) -> bool {
+    use super::type_binder::BoundStepKind;
+    if bound_observes_stderr(kind) {
+        return true;
+    }
+    match kind {
+        BoundStepKind::WithIo { cmd, .. } | BoundStepKind::BindCapture { cmd, .. } => {
+            kind_tree_observes_stderr(cmd)
+        }
+        BoundStepKind::Isolated { body, .. }
+        | BoundStepKind::While { body, .. }
+        | BoundStepKind::For { body, .. }
+        | BoundStepKind::Timeout { body, .. }
+        | BoundStepKind::Fail { body, .. }
+        | BoundStepKind::AsyncBlock { body, .. }
+        | BoundStepKind::RemoteBlock { body, .. }
+        | BoundStepKind::FuncDef { body, .. }
+        | BoundStepKind::Block { body, .. }
+        | BoundStepKind::BindAsync { body, .. } => bound_tree_observes_stderr(body),
+        BoundStepKind::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            bound_tree_observes_stderr(then_body)
+                || else_ifs
+                    .iter()
+                    .any(|branch| bound_tree_observes_stderr(&branch.body))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|body| bound_tree_observes_stderr(body))
+        }
+        BoundStepKind::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases
+                .iter()
+                .any(|case| bound_tree_observes_stderr(&case.body))
+                || default_body
+                    .as_ref()
+                    .is_some_and(|body| bound_tree_observes_stderr(body))
+        }
+        _ => false,
+    }
+}
+
 /// An assertion first argument evaluated far enough to check:
 /// values stay typed, streams stay references to live buffers.
 pub(super) enum ResolvedAssertTarget {
@@ -1260,6 +1346,11 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         BoundStepKind::Echo(arg) => {
             let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
             handlers::echo(&mut cx, &msg)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::EchoStderr(arg) => {
+            let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
+            handlers::echo_stderr(&mut cx, &msg)?;
             Ok(Flow::Done)
         }
         BoundStepKind::Env { key, value } => {

@@ -27,15 +27,15 @@ use crate::constants::{
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS,
     KEYWORD_ASSERT_EQ, KEYWORD_ASSERT_NE, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
     KEYWORD_CANCEL, KEYWORD_CASE, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
-    KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ELSE, KEYWORD_ENV, KEYWORD_EXIT, KEYWORD_EXPAND,
-    KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IF, KEYWORD_IMPORT,
-    KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND,
-    KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE,
-    KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
-    KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
-    KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE,
-    VAR_SIGIL_CHAR, WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM,
-    sigil_var, strip_sigil,
+    KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ECHO_STDERR, KEYWORD_ELSE, KEYWORD_ENV, KEYWORD_EXIT,
+    KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IF,
+    KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
+    KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
+    KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
+    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
+    KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
+    KEYWORD_WORKSPACE, KEYWORD_WRITE, VAR_SIGIL_CHAR, WORKSPACE_CACHE, WORKSPACE_LOCAL,
+    WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, sigil_var, strip_sigil,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -81,7 +81,7 @@ pub fn is_valid_remote_target(target: &str) -> bool {
 /// untouched (preserving `Arg::Expr`); all-`String` tails join exactly like the
 /// historical `join_args`; tails containing expressions become `Arg::Parts`
 /// with single-space separators so `$x` is never silently dropped.
-fn join_value(args: Vec<Arg>, cmd_name: &str) -> ParseResult<Arg> {
+pub fn join_value(args: Vec<Arg>, cmd_name: &str) -> ParseResult<Arg> {
     if args.is_empty() {
         return Err(ParseError::from_diagnostic(
             ParseErrorKind::Validation {
@@ -185,6 +185,16 @@ pub fn lower_env_assignment(args: Vec<Arg>) -> ParseResult<StepKind> {
             &SpanContext::line_only(0),
         ));
     };
+    // `--`-led keys are flags, never environment variables.
+    if key.starts_with("--") {
+        return Err(ParseError::from_diagnostic(
+            ParseErrorKind::Validation {
+                command: KEYWORD_ENV.to_string(),
+            },
+            dsl_diag::env_bad_format(),
+            &SpanContext::line_only(0),
+        ));
+    }
     Ok(StepKind::Env { key, value })
 }
 
@@ -420,6 +430,166 @@ fn fmt_raw_arg(arg: &Arg) -> String {
     match arg {
         Arg::String(s, true) => quote_dsl_string(s),
         _ => arg.render(),
+    }
+}
+
+/// Single-quoted `Display` spelling for literal template text,
+/// admitted only when the exact `EXPAND K='...'` candidate reparses
+/// to the identical `Arg::String(s, true)`. The parse check keeps
+/// nested `"..."` literals, fragment spacing, escapes, and rejected
+/// delimiters all in lockstep with the parser, so no spelling can
+/// mutate the value or turn literal text into interpolation.
+fn try_quote_single_dsl_string(s: &str) -> Option<String> {
+    if s.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = format!("'{s}'");
+    let steps =
+        crate::parse_script(&format!("EXPAND --K={candidate} NEXT=1\n"), lower_command).ok()?;
+    match steps.as_slice() {
+        [step] => match &step.kind {
+            StepKind::Expand {
+                path: None,
+                overrides,
+            } => match overrides.as_slice() {
+                [
+                    (k, Arg::String(parsed, true)),
+                    (next, Arg::String(one, false)),
+                ] if k == "--K" && parsed == s && next == "NEXT" && one == "1" => Some(candidate),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// True when `raw` (the text after `=` in a pre-joined `KEY=value`
+/// token) is one complete quoted literal: `"""..."""` checked first
+/// (its prefix also matches `"..."`), then a single `"`/`'` pair
+/// whose opener never closes early (escape-aware, so `"a\"b"` holds
+/// while `"a"_"b"` composites do not). Guards the direct-call
+/// `EXPAND` lowering against the old prefix/suffix false positive,
+/// matching the token pathway's per-token literal flag.
+fn is_single_quoted_raw(raw: &str) -> bool {
+    if raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") {
+        let bytes = raw.as_bytes();
+        let mut i = 3;
+        while i + 3 <= bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if &bytes[i..i + 3] == b"\"\"\"" {
+                return i + 3 == bytes.len();
+            }
+            i += 1;
+        }
+        return false;
+    }
+    let Some(q) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    if raw.len() < 2 {
+        return false;
+    }
+    let mut chars = raw[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+        } else if q == '\'' && c == '"' {
+            let mut closed = false;
+            if chars.as_str().starts_with("\"\"") {
+                let _ = chars.next();
+                let _ = chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\\' {
+                        if chars.next().is_none() {
+                            return false;
+                        }
+                    } else if nc == '"' && chars.as_str().starts_with("\"\"") {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        closed = true;
+                        break;
+                    }
+                }
+            } else {
+                while let Some(nc) = chars.next() {
+                    if nc == '\\' {
+                        if chars.next().is_none() {
+                            return false;
+                        }
+                    } else if nc == '"' {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else if c == q {
+            return chars.as_str().is_empty();
+        }
+    }
+    false
+}
+
+/// Render an `EXPAND` override value: quoted flags stay quoted so the
+/// literal survives; unquoted values stay bare when every byte
+/// survives all parse pathways verbatim (the fuzz `safe_string`
+/// charset, minus `//`, which the lexer reads as a line comment to
+/// end-of-line: `a//b` bare would swallow trailing overrides, and
+/// minus `env:`-led strings, which reparse as typed reads).
+/// Digit-leading `--=0` and empty (`K=`) stay bare so they reparse
+/// unquoted; anything else quotes exactly like the other formatters,
+/// with content parity as the contract (the token pathway rebuilds
+/// spacing from spans, so spaced or punctuated text must travel
+/// quoted to agree). Either spelling holding `{{` renders
+/// single-quoted when that spelling round-trips byte for byte, so
+/// the literal never reparses as interpolation.
+fn fmt_expand_value(arg: &Arg) -> String {
+    match arg {
+        Arg::Expr(_) => arg.render(),
+        Arg::String(s, true) => {
+            if s.contains("{{")
+                && let Some(sq) = try_quote_single_dsl_string(s)
+            {
+                sq
+            } else {
+                quote_dsl_string(s)
+            }
+        }
+        Arg::String(s, false) => {
+            let bare_safe = !s.starts_with("env:")
+                && !s.contains("//")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':'));
+            if bare_safe {
+                s.clone()
+            } else if s.contains("{{")
+                && let Some(sq) = try_quote_single_dsl_string(s)
+            {
+                sq
+            } else {
+                quote_dsl_string(s)
+            }
+        }
+        Arg::Parts(_) => {
+            let rendered = arg.render();
+            if rendered.contains(';')
+                || rendered.contains('}')
+                || rendered.contains('\n')
+                || rendered.contains('\r')
+            {
+                quote_dsl_string(&rendered)
+            } else {
+                rendered
+            }
+        }
     }
 }
 
@@ -1030,6 +1200,7 @@ impl StepKind {
             }
             StepKind::Workdir(arg)
             | StepKind::Echo(arg)
+            | StepKind::EchoStderr(arg)
             | StepKind::Run(arg)
             | StepKind::Mkdir(arg)
             | StepKind::Exit(arg) => walk_arg(arg, f),
@@ -1134,6 +1305,7 @@ impl StepKind {
                 }
                 StepKind::Workdir(arg)
                 | StepKind::Echo(arg)
+                | StepKind::EchoStderr(arg)
                 | StepKind::Run(arg)
                 | StepKind::Mkdir(arg)
                 | StepKind::Exit(arg) => walk_arg(arg, f),
@@ -1265,6 +1437,7 @@ impl StepKind {
             | StepKind::Workspace(_)
             | StepKind::Env { .. }
             | StepKind::Echo(_)
+            | StepKind::EchoStderr(_)
             | StepKind::Run(_)
             | StepKind::RunExec { .. }
             | StepKind::Copy { .. }
@@ -1361,6 +1534,7 @@ impl StepKind {
             | StepKind::Workspace(_)
             | StepKind::Env { .. }
             | StepKind::Echo(_)
+            | StepKind::EchoStderr(_)
             | StepKind::Run(_)
             | StepKind::RunExec { .. }
             | StepKind::Copy { .. }
@@ -2020,6 +2194,31 @@ declare_commands! {
         lower: |_flags, args| Ok(StepKind::Echo(join_value(args, KEYWORD_ECHO)?)),
     ],
 
+    EchoStderr => [
+        name: KEYWORD_ECHO_STDERR,
+        variant: EchoStderr(Arg),
+        syntax: "ECHO_STDERR <message>",
+        summary: "Print to stderr.",
+        description: "Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.",
+        args: &[ ArgSpec { name: "message", arg_type: ArgType::Rest(&ArgType::String), description: "Text", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        flags: &[],
+        default_output: Some(Stream::Stderr),
+        examples: &[
+            Example { name: "echo stderr", fence_meta: None, code: indoc! {r#"
+                ECHO_STDERR build-failed
+                ASSERT_CONTAINS stderr "build-failed"
+            "#} },
+            Example { name: "variables", fence_meta: None, code: indoc! {r#"
+                LET $x: STRING = "World"
+                ECHO_STDERR "braced:{{ $x }}"
+                ECHO_STDERR $x
+                ECHO_STDERR hello dear $x
+                ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
+            "#} },
+        ],
+        lower: |_flags, args| Ok(StepKind::EchoStderr(join_value(args, KEYWORD_ECHO_STDERR)?)),
+    ],
+
     Run => [
         name: KEYWORD_RUN,
         variant: Run(Arg),
@@ -2077,6 +2276,60 @@ declare_commands! {
             # Bare words pass through untouched and never resolve.
             LET $raw: STRING = RUN echo who
             ASSERT_CONTAINS $raw "who"
+        "#} }, Example { name: "run interpolation", fence_meta: None, code: indoc! {r#"
+            # DSL fills templates before the shell runs. The shell
+            # expands only what DSL leaves behind.
+            IMPORT [STD]
+            ENV DEMO_MSG=from-env
+            CONST $WHO: STRING = "world"
+
+            # DSL variable: template and bare sigil read the same binding.
+            LET $a: STRING = RUN echo "{{ $WHO }}"
+            ASSERT_CONTAINS $a "world"
+            LET $b: STRING = RUN echo $WHO
+            ASSERT_CONTAINS $b "world"
+
+            # Embedded sigil expands too when a DSL var matches.
+            LET $c: STRING = RUN echo hi-$WHO
+            ASSERT_CONTAINS $c "hi-world"
+
+            # DSL env: both template spellings read the script env above.
+            LET $d: STRING = RUN echo "{{ env:DEMO_MSG }}"
+            ASSERT_CONTAINS $d "from-env"
+            LET $e: STRING = RUN echo "{{ script_env:DEMO_MSG }}"
+            ASSERT_CONTAINS $e "from-env"
+
+            # Expression read first, template second: same value either way.
+            LET $v: STRING = env:DEMO_MSG
+            LET $w: STRING = RUN echo "{{ $v }}"
+            ASSERT_CONTAINS $w "from-env"
+
+            # Pure call inside a placeholder runs before the shell.
+            LET $f: STRING = RUN echo '{{ STD::TEXT_TO_UPPER("hi") }}'
+            ASSERT_CONTAINS $f "HI"
+
+            # Bare words pass through untouched and never resolve.
+            LET $g: STRING = RUN echo who
+            ASSERT_CONTAINS $g "who"
+
+            # Escaped dollar skips DSL, so the shell reads the env.
+            # Unix expands it, Windows cmd leaves dollars literal.
+            LET $h: STRING = RUN echo \$DEMO_MSG
+            [family:unix] ASSERT_CONTAINS $h "from-env"
+            [family:windows] ASSERT_CONTAINS $h "$DEMO_MSG"
+
+            # Escaped braces skip the template, so both shells print it.
+            # The needle escapes too, or the assert would interpolate it.
+            LET $i: STRING = RUN echo "\{{ env:DEMO_MSG }}"
+            ASSERT_CONTAINS $i "\{{ env:DEMO_MSG }}"
+
+            # Shell native reads: no DSL var by that name, so DSL leaves
+            # the spelling and the child env expands it. Quoted dollar
+            # on Unix, percent signs on Windows.
+            [family:unix] LET $s: STRING = RUN echo serving on "$DEMO_MSG"
+            [family:unix] ASSERT_CONTAINS $s "from-env"
+            [family:windows] LET $s: STRING = RUN echo serving on %DEMO_MSG%
+            [family:windows] ASSERT_CONTAINS $s "from-env"
         "#} } ],
         lower: |_flags, args| match args.as_slice() {
             [Arg::Expr(Expr::List(elems))] if elems.is_empty() => {
@@ -2951,6 +3204,17 @@ declare_commands! {
                         &SpanContext::line_only(0),
                     )
                 })? {
+                    // Preserve the literal flag when the joined token
+                    // is one literal (`--k='0'` stays literal, like
+                    // the token pathway's `build_value_arg`);
+                    // composites (`"a"_"b"`) stay unquoted on both.
+                    let quoted = text
+                        .split_once('=')
+                        .is_some_and(|(_, raw)| is_single_quoted_raw(raw));
+                    let value = match value {
+                        Arg::String(s, false) if quoted => Arg::String(s, true),
+                        other => other,
+                    };
                     overrides.push((key, value));
                 } else if path.is_none() { path = Some(arg); }
                 else {
@@ -5543,8 +5807,13 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 Paths:
                 - Workspace-side, against the importing file's
-                  directory (entry parent at top level; off-workspace
-                  entries resolve like stdin against the root).
+                  directory. An entry script named outside the
+                  workspace roots its imports at its containing git
+                  tree when one exists (else at its own parent), so a
+                  checked-out pipeline living elsewhere still loads
+                  helpers beside the entry; general file operations
+                  stay rooted in the workspace. stdin and inline runs
+                  resolve against the workspace root.
                 - Relative operation paths resolve against the
                   defining file's own jail: each module top-level
                   runs isolated in the snapshot jail, and its
@@ -5871,6 +6140,9 @@ impl fmt::Display for StepKind {
                 write!(f, "{} [{}]", KEYWORD_RUN, parts.join(", "))
             }
             StepKind::Echo(m) => write!(f, "{} {}", KEYWORD_ECHO, fmt_value(m, quote_msg)),
+            StepKind::EchoStderr(m) => {
+                write!(f, "{} {}", KEYWORD_ECHO_STDERR, fmt_value(m, quote_msg))
+            }
             StepKind::Copy {
                 from_workspace,
                 from_host,
@@ -6043,7 +6315,7 @@ impl fmt::Display for StepKind {
                     write!(f, " {}", fmt_value(p, quote_arg))?;
                 }
                 for (k, v) in overrides {
-                    write!(f, " {}={}", k, fmt_value(v, quote_arg))?;
+                    write!(f, " {}={}", k, fmt_expand_value(v))?;
                 }
                 Ok(())
             }
@@ -6489,6 +6761,7 @@ impl fmt::Display for StepKind {
 /// `KEY=value` assignment from the unified grammar rule. Assignments reach
 /// ENV/EXPAND lowerings intact; every other command sees them collapsed to
 /// canonical `key=value` text (see `lower_instruction_pair`).
+#[derive(Debug)]
 pub(crate) enum InsToken {
     Pos(Arg),
     Assign(String, Arg),
@@ -6506,6 +6779,18 @@ pub(crate) fn lower_env_tokens(ctx: &SpanContext, tokens: Vec<InsToken>) -> Pars
     }
     match tokens.as_slice() {
         [InsToken::Assign(key, value)] => {
+            // `--`-led keys never define environment variables: flags
+            // keep their literal reading, so fail closed instead of
+            // silently storing `--k`.
+            if key.starts_with("--") {
+                return Err(ParseError::from_diagnostic(
+                    ParseErrorKind::Validation {
+                        command: KEYWORD_ENV.to_string(),
+                    },
+                    dsl_diag::env_bad_format(),
+                    ctx,
+                ));
+            }
             // Same KEY=value check the ENV lower applies on the
             // `lower_command` path, over the joined assignment form.
             if crate::command::split_assignment(&format!("{key}={}", value.render()))
@@ -6543,7 +6828,20 @@ pub(crate) fn lower_env_tokens(ctx: &SpanContext, tokens: Vec<InsToken>) -> Pars
                     ctx,
                 )
             })? {
-            Some((key, value)) => Ok(StepKind::Env { key, value }),
+            Some((key, value)) => {
+                // Same `--` reservation as the assignment arm: a lone
+                // `--k=v` positional never becomes an env var.
+                if key.starts_with("--") {
+                    return Err(ParseError::from_diagnostic(
+                        ParseErrorKind::Validation {
+                            command: KEYWORD_ENV.to_string(),
+                        },
+                        dsl_diag::env_bad_format(),
+                        ctx,
+                    ));
+                }
+                Ok(StepKind::Env { key, value })
+            }
             None => Err(ParseError::from_diagnostic(
                 ParseErrorKind::Validation {
                     command: KEYWORD_ENV.to_string(),
@@ -7787,12 +8085,20 @@ mod tests {
     fn dash_dash_equals_tokens_bypass_assignment() {
         // `--` tokens never match `assignment`: flags keep their `=`
         // form as one argument, while other commands see the same text.
-        let steps = parse_script("ENV --foo=bar\n", lower_command).expect("parses");
-        let StepKind::Env { key, value } = &steps[0].kind else {
-            panic!("expected Env, got {:?}", steps[0].kind);
-        };
-        assert_eq!(key, "--foo");
-        assert_eq!(value.as_str(), "bar");
+        // `ENV` fails closed on `--` keys instead of defining a bogus
+        // `--foo` variable; unquoted `--flag` / `--k=v` tails after a
+        // value are extra positionals, which `ENV` also rejects.
+        for bad in [
+            "ENV --foo=bar\n",
+            "ENV A=foo --bar\n",
+            "ENV A=foo --bar=baz\n",
+        ] {
+            let err = parse_err(bad);
+            assert!(
+                err.contains("KEY=value"),
+                "expected ENV format failure for {bad:?}, got: {err}"
+            );
+        }
 
         let steps = parse_script("RUN echo --foo=bar\n", lower_command).expect("parses");
         let StepKind::Run(cmd) = &steps[0].kind else {
@@ -7819,6 +8125,396 @@ mod tests {
         assert!(path.is_none());
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].0.as_str(), "--k");
+
+        // A `--`-led override after another assignment tokenizes as
+        // its own positional instead of gluing into the previous
+        // value: the value scanner ends where the flag-like run
+        // begins, so the round trip preserves both overrides.
+        let steps = parse_script("EXPAND 0=a --=0\n", lower_command).expect("parses");
+        let StepKind::Expand { path, overrides } = &steps[0].kind else {
+            panic!("expected Expand, got {:?}", steps[0].kind);
+        };
+        assert!(path.is_none());
+        assert_eq!(
+            overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.render()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("0".to_string(), "a".to_string()),
+                ("--".to_string(), "0".to_string())
+            ],
+            "trailing double-dash override must not merge into the previous value"
+        );
+        let roundtrip = steps[0].kind.to_string();
+        let again = parse_script(&roundtrip, lower_command).expect("reparses");
+        assert_eq!(again[0].kind, steps[0].kind, "expand overrides round-trip");
+
+        // Boundary matrix: every `--`-led shape round-trips through
+        // `Display` with strict AST equality; joint `--` inside a
+        // value never splits; `//` values travel quoted so the line
+        // comment cannot swallow trailing overrides; single-quoted
+        // `{{ }}` literals travel single-quoted so they never reparse
+        // as active interpolation.
+        for script in [
+            "EXPAND 0=a --k=0\n",
+            "EXPAND 0=a --0=0\n",
+            "EXPAND 0=a --='0'\n",
+            "EXPAND 0=a --=\"b c\"\n",
+            "EXPAND 0=--0\n",
+            "EXPAND 0=a--b\n",
+            "EXPAND 0= --=0\n",
+            "EXPAND 0=\"//a\"\n",
+            "EXPAND 0=\"http://example\" 1=c\n",
+            "EXPAND --k='{{ $x }}'\n",
+            "EXPAND 0=a --='{{ $x }}'\n",
+            "EXPAND 0=a --='b c'\n",
+            "EXPAND tmpl 0=a --='b c'\n",
+            "EXPAND --k='a {{ $x }}'\n",
+            "EXPAND --k='C:\\\\foo\\\\{{ $x }}'\n",
+            "EXPAND --k='a\\'b {{ $x }}'\n",
+            "EXPAND k='a K2=v'\n",
+            "EXPAND --k='a K2=v'\n",
+            "EXPAND --k= --x=1\n",
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let roundtrip = steps[0].kind.to_string();
+            let again = parse_script(&roundtrip, lower_command).expect("reparses");
+            assert_eq!(
+                again[0].kind, steps[0].kind,
+                "round-trip {script:?} via {roundtrip:?}"
+            );
+        }
+        // `env:`-led literals never travel bare: `env:FOO` would
+        // reparse as a typed read, so the spelling quotes and the
+        // values stay strings (content parity, never `Expr`).
+        let kind = StepKind::Expand {
+            path: None,
+            overrides: vec![
+                ("0".to_string(), Arg::String("env:FOO".to_string(), false)),
+                ("1".to_string(), Arg::String("env:0".to_string(), false)),
+            ],
+        };
+        let rendered = kind.to_string();
+        let again = parse_script(&rendered, lower_command).expect("reparses");
+        let StepKind::Expand { overrides, .. } = &again[0].kind else {
+            panic!("expected Expand, got {:?}", again[0].kind);
+        };
+        assert_eq!(
+            overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.render()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("0".to_string(), "env:FOO".to_string()),
+                ("1".to_string(), "env:0".to_string()),
+            ],
+            "env-led values stay string content via {rendered:?}"
+        );
+        assert!(
+            overrides.iter().all(|(_, v)| matches!(v, Arg::String(..))),
+            "env-led values must not mutate into Expr: {overrides:?}"
+        );
+        // Single-quoted `--` values keep the normal-key reading
+        // exactly, literal flag included: `--k` and `k` agree value
+        // for value.
+        let dash = parse_script("EXPAND --k='{{ $x }}'\n", lower_command).expect("parses");
+        let plain = parse_script("EXPAND k='{{ $x }}'\n", lower_command).expect("parses");
+        let (
+            StepKind::Expand {
+                overrides: dash_o, ..
+            },
+            StepKind::Expand {
+                overrides: plain_o, ..
+            },
+        ) = (&dash[0].kind, &plain[0].kind)
+        else {
+            panic!("expected Expand");
+        };
+        assert_eq!(dash_o.len(), 1);
+        assert_eq!(dash_o[0].1, plain_o[0].1, "--k and k read identically");
+        // Non-`EXPAND` commands keep `--flag=value` positional on
+        // both lowerings: the token pathway never mints an
+        // assignment for them, so legacy `Arg` lowering agrees.
+        for (name, script) in [
+            ("MKDIR", "MKDIR --foo=bar\n"),
+            ("WORKDIR", "WORKDIR --foo=bar\n"),
+            ("ECHO", "ECHO --foo=bar\n"),
+        ] {
+            let via_tokens = parse_script(script, lower_command).expect("parses");
+            let via_legacy = lower_command(name, vec![Arg::String("--foo=bar".to_string(), false)])
+                .expect("legacy lowers");
+            assert_eq!(
+                via_tokens[0].kind, via_legacy,
+                "{name} pathways agree on --foo=bar"
+            );
+        }
+        // Composite quotes never classify as one literal on either
+        // pathway: `"a"_"b"` starts and ends with a quote but the
+        // opener closes early, so the direct lowering leaves the
+        // flag unset (like the token pathway's multi-token read).
+        assert!(is_single_quoted_raw("\"a\""));
+        assert!(is_single_quoted_raw("'a'"));
+        assert!(is_single_quoted_raw("\"\"\"a\"\"\""));
+        assert!(!is_single_quoted_raw("\"a\"_\"b\""));
+        assert!(!is_single_quoted_raw("\"a\"b\""));
+        assert!(!is_single_quoted_raw("abc"));
+        assert!(!is_single_quoted_raw("\"a\\\""));
+        assert!(!is_single_quoted_raw("\"\"\"a\"\"\"\""));
+        for key in ["--k", "k"] {
+            let lowered = lower_command(
+                "EXPAND",
+                vec![Arg::String(format!("{key}=\"a\"_\"b\""), false)],
+            )
+            .expect("direct lowers");
+            let StepKind::Expand { overrides, .. } = &lowered else {
+                panic!("expected Expand, got {lowered:?}");
+            };
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].0.as_str(), key);
+            assert!(
+                matches!(&overrides[0].1, Arg::String(_, false)),
+                "composite stays unquoted for {key}: {:?}",
+                overrides[0].1
+            );
+            let err = parse_err(&format!("EXPAND {key}=\"a\"_\"b\"\n"));
+            assert!(
+                err.contains("unexpected text after quoted value"),
+                "{key} token path fails like the grammar, got: {err}"
+            );
+        }
+        // Quoted `"--=0"` never triggers the flag break: it joins the
+        // `ENV` value across the gap. `Display` quotes the spaced
+        // value, so the reparse normalizes the quoted flag (content
+        // is the contract here, like every other spaced value).
+        let steps = parse_script("ENV A=a \"--=0\"\n", lower_command).expect("parses");
+        let StepKind::Env { key, value } = &steps[0].kind else {
+            panic!("expected Env, got {:?}", steps[0].kind);
+        };
+        assert_eq!(key, "A");
+        assert_eq!(value.render().as_str(), "a --=0");
+        let roundtrip = steps[0].kind.to_string();
+        let again = parse_script(&roundtrip, lower_command).expect("reparses");
+        let StepKind::Env {
+            key: key2,
+            value: value2,
+        } = &again[0].kind
+        else {
+            panic!("expected Env, got {:?}", again[0].kind);
+        };
+        assert_eq!(key2, key);
+        assert_eq!(
+            value2.render(),
+            value.render(),
+            "ENV spaced value content round-trips"
+        );
+    }
+
+    #[test]
+    fn expand_trailing_gaps_comments_and_nested_quotes() {
+        // Empty `--k=` ends at the whitespace gap: the trailing word
+        // stays the EXPAND path instead of folding into the override.
+        let steps = parse_script("EXPAND --k= tmpl\n", lower_command).expect("parses");
+        let StepKind::Expand { path, overrides } = &steps[0].kind else {
+            panic!("expected Expand, got {:?}", steps[0].kind);
+        };
+        assert!(
+            matches!(path, Some(Arg::String(s, false)) if s == "tmpl"),
+            "path must survive: {path:?}"
+        );
+        assert_eq!(overrides.len(), 1, "one override: {overrides:?}");
+        assert_eq!(overrides[0].0, "--k");
+        assert!(
+            matches!(&overrides[0].1, Arg::String(s, false) if s.is_empty()),
+            "empty --k= value must stay empty: {:?}",
+            overrides[0].1
+        );
+        let roundtrip = steps[0].kind.to_string();
+        let again = parse_script(&roundtrip, lower_command).expect("reparses");
+        assert_eq!(
+            again[0].kind, steps[0].kind,
+            "empty --k= round-trips via {roundtrip:?}"
+        );
+
+        let err = parse_err("EXPAND tmpl --k= extra\n");
+        assert!(
+            err.contains("at most one path"),
+            "extra positional must fail, got: {err}"
+        );
+
+        for (script, expected_override) in [
+            ("EXPAND --k= // comment\n", ""),
+            ("EXPAND --k=//comment\n", ""),
+            ("EXPAND --k=a//comment\n", "a"),
+            ("EXPAND --k='a'//comment\n", "a"),
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let StepKind::Expand { overrides, .. } = &steps[0].kind else {
+                panic!("expected Expand, got {:?}", steps[0].kind);
+            };
+            assert_eq!(
+                overrides.len(),
+                1,
+                "unexpected overrides for {script:?}: {overrides:?}"
+            );
+            assert_eq!(overrides[0].0, "--k");
+            assert_eq!(
+                overrides[0].1.render(),
+                expected_override,
+                "comment leaked for {script:?}: {:?}",
+                overrides[0].1
+            );
+            assert!(!overrides[0].1.render().contains("comment"));
+        }
+
+        // A backslash before whitespace does not escape the closing
+        // quote: both overrides stay separate on the same line.
+        for (script, keys) in [
+            ("EXPAND k='a\\ ' k2='b'\n", ["k", "k2"]),
+            ("EXPAND --k='a\\ ' --x='b'\n", ["--k", "--x"]),
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let StepKind::Expand { path, overrides } = &steps[0].kind else {
+                panic!("expected Expand, got {:?}", steps[0].kind);
+            };
+            assert!(path.is_none(), "unexpected path for {script:?}: {path:?}");
+            assert_eq!(
+                overrides
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+                keys,
+                "overrides must stay separate for {script:?}: {overrides:?}"
+            );
+            assert_eq!(overrides[0].1.render(), "a\\ ");
+            assert_eq!(overrides[1].1.render(), "b");
+        }
+
+        // Nested double-quoted literals inside single quotes keep the
+        // literal flag and round-trip as `Arg::String`, never mutating
+        // into active `Arg::Parts` interpolation.
+        for script in [
+            "EXPAND --k='\"hi\" {{ $x }}'\n",
+            "EXPAND --k='\"a'b\" {{ $x }}'\n",
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let StepKind::Expand { overrides, .. } = &steps[0].kind else {
+                panic!("expected Expand, got {:?}", steps[0].kind);
+            };
+            assert_eq!(overrides.len(), 1);
+            assert!(
+                matches!(&overrides[0].1, Arg::String(_, true)),
+                "literal flag kept for {script:?}: {:?}",
+                overrides[0].1
+            );
+            let roundtrip = steps[0].kind.to_string();
+            let again = parse_script(&roundtrip, lower_command).expect("reparses");
+            assert_eq!(
+                again[0].kind, steps[0].kind,
+                "nested quotes round-trip {script:?} via {roundtrip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_malformed_and_trailing_squote_parity() {
+        for bad in [
+            "ENV K='{a' B='}'\n",
+            "ENV K='(a' B=')'\n",
+            "EXPAND open='{a' close='}'\n",
+            "EXPAND --open='(a' --close=')'\n",
+            "ENV K='{ ' B='}'\n",
+            "EXPAND open='{ ' close='}'\n",
+            "EXPAND --open='( ' --close=')'\n",
+            "EXPAND open='{'a'}'\n",
+            "EXPAND k='a 'b' c'\n",
+            "EXPAND --k='a 'b' c'\n",
+            "ENV K='a 'b' c'\n",
+        ] {
+            let err = parse_err(bad);
+            assert!(!err.is_empty(), "expected failure for {bad:?} got empty");
+        }
+        for bad in [
+            "EXPAND k='a'_'b'\n",
+            "EXPAND --k='a'_'b'\n",
+            "EXPAND --k='unclosed\n",
+            "EXPAND k='unclosed\n",
+            "ENV A=don't B='ok'\n",
+            "ENV A=a 'unclosed B='ok'\n",
+            "EXPAND 0=a 'unclosed\n",
+            "EXPAND 0=a 'b'_'c'\n",
+            "EXPAND 0=a 'unclosed k2='b'\n",
+            "EXPAND 0=a 'unclosed k2=' '\n",
+        ] {
+            let err = parse_err(bad);
+            assert!(
+                err.contains("malformed single-quoted value") || err.contains("ENV requires"),
+                "expected malformed single-quote failure for {bad:?}, got: {err}"
+            );
+        }
+
+        for (script, expected_key) in [
+            ("EXPAND a=don't b='ok'\n", "b"),
+            ("EXPAND a=don't --k='ok'\n", "--k"),
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let StepKind::Expand { path, overrides } = &steps[0].kind else {
+                panic!("expected Expand, got {:?}", steps[0].kind);
+            };
+            assert!(path.is_none(), "unexpected path for {script:?}: {path:?}");
+            assert_eq!(
+                overrides.len(),
+                2,
+                "mid-word apostrophe split for {script:?}: {overrides:?}"
+            );
+            assert_eq!(overrides[0].0, "a");
+            assert_eq!(overrides[0].1.render(), "don't");
+            assert_eq!(overrides[1].0, expected_key);
+            assert_eq!(overrides[1].1.render(), "ok");
+        }
+
+        let steps = parse_script("ENV A=a 'b --=0'\n", lower_command).expect("parses");
+        let StepKind::Env { key, value } = &steps[0].kind else {
+            panic!("expected Env, got {:?}", steps[0].kind);
+        };
+        assert_eq!(key, "A");
+        assert_eq!(value.render(), "a b --=0");
+
+        for (script, expected) in [
+            ("EXPAND 0=a 'b --=0'\n", "a b --=0"),
+            ("EXPAND 0=a 'b K2=v'\n", "a b K2=v"),
+        ] {
+            let steps = parse_script(script, lower_command).expect("parses");
+            let StepKind::Expand { path, overrides } = &steps[0].kind else {
+                panic!("expected Expand, got {:?}", steps[0].kind);
+            };
+            assert!(path.is_none(), "unexpected path for {script:?}: {path:?}");
+            assert_eq!(
+                overrides.len(),
+                1,
+                "single-quoted segment split for {script:?}: {overrides:?}"
+            );
+            assert_eq!(overrides[0].0, "0");
+            assert_eq!(
+                overrides[0].1.render(),
+                expected,
+                "unexpected override for {script:?}: {:?}",
+                overrides[0].1
+            );
+        }
+
+        assert!(is_single_quoted_raw("'\"a'b\" {{ $x }}'"));
+        assert!(!is_single_quoted_raw("'\"a'"));
+        assert!(is_single_quoted_raw("'\"\"\"a\"b'c\"\"\" {{ $x }}'"));
+        let script = "EXPAND --k='\"\"\"a\"b'c\"\"\" {{ $x }}'\n";
+        let steps = parse_script(script, lower_command).expect("parses");
+        let roundtrip = steps[0].kind.to_string();
+        let again = parse_script(&roundtrip, lower_command).expect("reparses");
+        assert_eq!(
+            again[0].kind, steps[0].kind,
+            "nested block string round-trips via {roundtrip:?}"
+        );
+        assert!(try_quote_single_dsl_string("{{ $x }} 'b' c").is_none());
     }
 
     #[test]
@@ -8592,6 +9288,7 @@ mod tests {
                 | StepKind::InheritEnv { .. }
                 | StepKind::Run(_)
                 | StepKind::Echo(_)
+                | StepKind::EchoStderr(_)
                 | StepKind::Copy { .. }
                 | StepKind::Symlink { .. }
                 | StepKind::Mkdir(_)

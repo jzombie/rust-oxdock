@@ -2591,6 +2591,86 @@ fn assert_contains_sees_interpreter_output_without_capture_sink() {
 }
 
 #[test]
+fn echo_stderr_lands_on_stderr() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    // Headless: no sinks configured, so the top-level tees forward
+    // to the real streams. Both assertions must see their own
+    // stream, proving ECHO_STDERR routes to stderr, not stdout.
+    run_script(
+        &root,
+        indoc! {r#"
+            ECHO_STDERR warn-line
+            ECHO info-line
+            ASSERT_CONTAINS stderr warn-line
+            ASSERT_CONTAINS stdout info-line
+        "#},
+    )
+    .expect("stderr output is recorded even with no configured sink");
+}
+
+#[test]
+fn echo_stderr_does_not_touch_stdout() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let (res, out, err) = run_script_captured(&root, "ECHO_STDERR warn-line\n");
+    res.expect("echo_stderr runs");
+    assert!(
+        err.contains("warn-line"),
+        "ECHO_STDERR must land on stderr, got: {err:?}"
+    );
+    assert!(
+        !out.contains("warn-line"),
+        "ECHO_STDERR must not touch stdout, got: {out:?}"
+    );
+}
+
+#[test]
+fn echo_stderr_joins_multiword_message_like_echo() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let (res, out, err) = run_script_captured(
+        &root,
+        indoc! {r#"
+            LET $line: STRING = "here now"
+            ECHO_STDERR Interpolated madness $line
+        "#},
+    );
+    res.expect("multi-word ECHO_STDERR runs");
+    assert!(
+        err.contains("Interpolated madness here now\n"),
+        "ECHO_STDERR must join words and $line like ECHO, got: {err:?}"
+    );
+    assert!(
+        !out.contains("Interpolated"),
+        "ECHO_STDERR must not touch stdout, got: {out:?}"
+    );
+}
+
+/// A `FUNC` body asserting stderr sees it with no capture sink:
+/// nested bodies execute under later generations while inheriting
+/// the top-level handles, so the run boundary must scan whole
+/// trees (not top-level slices) when deciding the stderr tee.
+#[test]
+fn assert_contains_stderr_inside_func_without_capture_sink() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_script(
+        &root,
+        indoc! {r#"
+            FUNC SHOUT(): STRING {
+              ECHO_STDERR warn-line
+              ASSERT_CONTAINS stderr warn-line
+              RETURN "done"
+            }
+            LET $r: STRING = SHOUT()
+            ASSERT_EQ $r "done"
+        "#},
+    )
+    .expect("stderr output is recorded for nested bodies with no configured sink");
+}
+
+#[test]
 fn assert_contains_sees_streamed_child_output() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
@@ -2914,6 +2994,7 @@ fn _assert_step_kind_exhaustiveness(kind: &StepKind) {
         StepKind::Run(_) => {}
         StepKind::RunExec { .. } => {}
         StepKind::Echo(_) => {}
+        StepKind::EchoStderr(_) => {}
         StepKind::AsyncBlock { .. } => {}
         StepKind::Copy { .. } => {}
         StepKind::CopyGit { .. } => {}

@@ -106,6 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         script: ScriptSource::Path(script_path),
         shell: false,
         dry_run: false,
+        call: None,
         endpoints: EndpointFlags::default(),
         remote_serve: false,
         mcp: false,

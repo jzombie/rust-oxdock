@@ -85,6 +85,26 @@ fn macro_emitted_quoting_flags_survive() {
 }
 
 #[test]
+fn macro_echo_stderr_emits_against_reexported_parser() {
+    // Emission fidelity for the stderr twin: the macro product must
+    // carry the EchoStderr variant, and render back to a script that
+    // reparses identically.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO_STDERR "warn-line"
+    };
+    match &steps[0].kind {
+        oxdock_parser::StepKind::EchoStderr(arg) => {
+            assert_eq!(
+                arg,
+                &oxdock_parser::Arg::String("warn-line".to_string(), true)
+            );
+        }
+        other => panic!("expected EchoStderr, got {other:?}"),
+    }
+    assert_macro_string_roundtrip(&steps);
+}
+
+#[test]
 fn macro_append_line_emits_against_reexported_parser() {
     // Emission fidelity for the line-append twin: the macro product
     // must carry the AppendLine variant, and render back to a script
@@ -741,6 +761,7 @@ fn kind_covered(kind: &oxdock_parser::StepKind) -> bool {
     match kind {
         StepKind::Workdir(..)
         | StepKind::Echo(..)
+        | StepKind::EchoStderr(..)
         | StepKind::Run(..)
         | StepKind::Mkdir(..)
         | StepKind::Exit(..)
@@ -807,6 +828,7 @@ fn step_content_eq(a: &oxdock_parser::Step, b: &oxdock_parser::Step) -> bool {
     match (&a.kind, &b.kind) {
         (StepKind::Workdir(x), StepKind::Workdir(y))
         | (StepKind::Echo(x), StepKind::Echo(y))
+        | (StepKind::EchoStderr(x), StepKind::EchoStderr(y))
         | (StepKind::Run(x), StepKind::Run(y))
         | (StepKind::Mkdir(x), StepKind::Mkdir(y))
         | (StepKind::Exit(x), StepKind::Exit(y)) => arg_content_eq(x, y),

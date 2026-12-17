@@ -1,0 +1,6 @@
+# ECHO_STDERR mirrors ECHO onto the error stream: the harness
+# captures stdout only and unset stderr aliases the stdout sink,
+# so the line lands in stdout here. Stream separation itself
+# (stdout stays empty with split buffers) is pinned by core
+# integration tests.
+ECHO_STDERR "hello"

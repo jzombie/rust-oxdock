@@ -59,7 +59,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
 
@@ -69,27 +69,31 @@ jobs:
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
-          LET $lock: STRING = CI_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
 
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = CI_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
+          # Registry caches are safe to share: content is pinned by
+          # Cargo.lock. `target/` and `~/.cargo/bin/` are NOT cached: a
+          # stale target dir once broke `cargo doc` with a phantom E0432,
+          # and a restored bin dir shadows the fresh toolchain. One
+          # shared key: registry content is identical across jobs, so
+          # per-job keys would only duplicate it.
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-lint-${{ steps.hashes.outputs.lockfile_hash }}
+          key: ${{ runner.os }}-cargo-registry-${{ steps.hashes.outputs.lockfile_hash }}
           restore-keys: |
-            ${{ runner.os }}-lint-
+            ${{ runner.os }}-cargo-registry-
 
       - name: Install rustfmt and clippy
         shell: oxdock --script {0}
@@ -206,31 +210,38 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = CI_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = CI_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
+          # Registry-only, like the lint job: a same-lockfile
+          # different-tree `target/` restore can poison incremental
+          # rebuilds with stale rlibs (observed as E0432 on correct
+          # sources), and a restored `~/.cargo/bin/` shadows the
+          # freshly installed toolchain. Shares the single
+          # `<os>-cargo-registry-<lockfile>` key with every other job:
+          # registry content is identical across jobs, so per-job
+          # namespaces only duplicate it. `cargo-udeps` recompiles from
+          # source when missing; correctness beats the saved minutes.
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-udeps-${{ steps.hashes.outputs.lockfile_hash }}
+          key: ${{ runner.os }}-cargo-registry-${{ steps.hashes.outputs.lockfile_hash }}
           restore-keys: |
-            ${{ runner.os }}-udeps-
+            ${{ runner.os }}-cargo-registry-
 
       # One job shares target across both legs below, so the udeps
       # build warms the miri clippy that follows.
@@ -299,34 +310,41 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = CI_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = CI_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
+          # Registry-only, like the lint job: a same-lockfile
+          # different-tree `target/` restore can poison incremental
+          # rebuilds with stale rlibs (observed as E0432 on correct
+          # sources), and a restored `~/.cargo/bin/` shadows the
+          # freshly installed toolchain. Shares the single
+          # `<os>-cargo-registry-<lockfile>` key: registry tarballs
+          # and git objects are arch-, toolchain-, and flag-independent
+          # (the old arch split existed for cached `~/.cargo/bin/`
+          # binaries, which are no longer cached), so segmenting by
+          # arch, rustc, or flags only stored identical copies.
+          # Rebuilding from a warm registry costs minutes; debugging
+          # phantom staleness costs hours.
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          # runner.arch segments ARM from x64: runner.os reports Linux
-          # on both, so without it the ARM legs restore x86_64 cargo
-          # binaries and fail with Exec format error.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.hashes.outputs.rustc_hash }}-${{ steps.hashes.outputs.lockfile_hash }}-${{ matrix.flags }}
+          key: ${{ runner.os }}-cargo-registry-${{ steps.hashes.outputs.lockfile_hash }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.hashes.outputs.rustc_hash }}-${{ steps.hashes.outputs.lockfile_hash }}-
+            ${{ runner.os }}-cargo-registry-
 
       - name: Test workspace
         shell: oxdock --script {0}
@@ -386,31 +404,36 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = CI_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = CI_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
+          # Registry-only, like the lint job: a same-lockfile
+          # different-tree `target/` restore can poison incremental
+          # rebuilds with stale rlibs, and a restored `~/.cargo/bin/`
+          # shadows the freshly installed toolchain. Shares the single
+          # `<os>-cargo-registry-<lockfile>` key with every other job.
+          # The `llvm-cov clean` below already treats restored state as
+          # suspect; this extends that discipline to the cache itself.
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cov-${{ runner.os }}-${{ steps.hashes.outputs.rustc_hash }}-${{ steps.hashes.outputs.lockfile_hash }}
+          key: ${{ runner.os }}-cargo-registry-${{ steps.hashes.outputs.lockfile_hash }}
           restore-keys: |
-            cov-${{ runner.os }}-${{ steps.hashes.outputs.rustc_hash }}-
+            ${{ runner.os }}-cargo-registry-
 
       # Coverage data leg: the suite runs once under `--no-report`,
       # then both reports render from that single run with `--no-run`.
