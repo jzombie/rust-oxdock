@@ -34,6 +34,7 @@ fn startup_descriptors_cover_startup_types() {
             "HANDLE",
             "SEMAPHORE",
             "PERMIT",
+            "NULL",
         ]
     );
     for (name, descriptor) in &descriptors {
@@ -344,6 +345,7 @@ fn startup_directory_lists_startup_types() {
             "HANDLE",
             "SEMAPHORE",
             "PERMIT",
+            "NULL",
         ]
     );
 }

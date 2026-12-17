@@ -37,7 +37,7 @@ fn command_body() -> DiagnosticResult<Value> {
 /// Value types section independently of the command details.
 #[oxdock_func(pure, returns = TypeTag::String)]
 fn value_types() -> DiagnosticResult<Value> {
-    Ok(Value::string(command_ref::render_value_types()))
+    Ok(Value::string(command_ref::render_value_types()?))
 }
 
 /// Generated function reference from the `#[oxdock_func]` registry.
@@ -79,7 +79,7 @@ fn plugin_type_reference(module: String) -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_plugin_types(
         &entry.types,
         &entry.metas,
-    )))
+    )?))
 }
 
 /// Generated environment-variable contract reference from the live

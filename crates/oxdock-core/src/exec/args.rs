@@ -1280,7 +1280,7 @@ pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
-/// only STRING, INT, FLOAT, BOOL, LIST, and MAP survive, plus HANDLE
+/// only STRING, INT, FLOAT, BOOL, NULL, LIST, and MAP survive, plus HANDLE
 /// words, which project as `{"task_id": N}` so task handles cross
 /// JSON boundaries the same shape the typed helpers enforce.
 /// Anything else fails naming the type instead of rendering
@@ -1294,6 +1294,9 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
             serde_json::Value::Number(serde_json::Number::from(id)),
         );
         return Ok(serde_json::Value::Object(map));
+    }
+    if value.is_null() {
+        return Ok(serde_json::Value::Null);
     }
     if let Some(map) = value.as_map() {
         return map
@@ -1722,10 +1725,10 @@ pub fn value_to_json_typed(
 
 /// Convert a `serde_json::Value` to a DSL `Value`. The strict inverse
 /// of [`value_to_json`] over the shapes it emits: numbers that fit
-/// `i64` bind INT, the rest bind FLOAT. Lenient leftovers from foreign
-/// JSON degrade gracefully (unrepresentable numbers and null bind
-/// STRING), matching `PARSE_JSON` file loading. Shared by `PARSE_JSON`
-/// and any host decoding values back across a JSON boundary.
+/// `i64` bind INT, the rest bind FLOAT, and null binds the NULL
+/// word (never a string), so `TO_JSON(PARSE_JSON(s))` round-trips
+/// null exactly. Shared by `PARSE_JSON` and any host decoding
+/// values back across a JSON boundary.
 pub fn json_to_value(v: serde_json::Value) -> Value {
     match v {
         serde_json::Value::String(s) => Value::string(s),
@@ -1745,7 +1748,7 @@ pub fn json_to_value(v: serde_json::Value) -> Value {
                 .map(|(k, v)| (k, json_to_value(v)))
                 .collect(),
         ),
-        serde_json::Value::Null => Value::string(String::new()),
+        serde_json::Value::Null => Value::null(),
     }
 }
 
@@ -2800,8 +2803,8 @@ mod tests {
     fn type_of_names_words_for_branching() {
         use oxdock_parser::{
             BOOL_TYPE_NAME, DURATION_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME, INT_TYPE_NAME,
-            LIST_TYPE_NAME, MAP_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
-            SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
+            LIST_TYPE_NAME, MAP_TYPE_NAME, NULL_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME,
+            PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
         };
         use std::collections::BTreeMap;
         // Table-driven over the startup registry itself: a new word
@@ -2813,6 +2816,7 @@ mod tests {
                 FLOAT_TYPE_NAME => Some(Value::float(1.5)),
                 STRING_TYPE_NAME => Some(Value::string("x".to_string())),
                 BOOL_TYPE_NAME => Some(Value::bool(true)),
+                NULL_TYPE_NAME => Some(Value::null()),
                 LIST_TYPE_NAME => Some(Value::list(vec![])),
                 MAP_TYPE_NAME => Some(Value::map(BTreeMap::new())),
                 PATH_TYPE_NAME => {
@@ -3186,6 +3190,31 @@ mod tests {
         assert!(
             format!("{err:#}").contains("expected INT|FLOAT"),
             "names the set: {err:#}"
+        );
+    }
+
+    #[test]
+    fn coerce_value_never_decodes_the_null_word() {
+        use oxdock_parser::union_tag;
+        // Coercion is boundary-blind by design: the string "null"
+        // stays a string in every slot, CLI argv included. No
+        // boundary rewrites a scalar string into another type.
+        assert!(coerce_value(Value::string("null".to_string()), &TypeTag::Null).is_err());
+        assert!(coerce_value(Value::string("banana".to_string()), &TypeTag::Null).is_err());
+        let string_null = union_tag!(String, Null);
+        assert_eq!(
+            coerce_value(Value::string("null".to_string()), &string_null)
+                .expect("text passes")
+                .as_str(),
+            Some("null")
+        );
+        let int_null = union_tag!(Int, Null);
+        assert!(coerce_value(Value::string("null".to_string()), &int_null).is_err());
+        assert!(coerce_value(Value::string("42".to_string()), &int_null).is_err());
+        assert!(
+            !coerce_value(Value::int(42), &int_null)
+                .expect("int passes")
+                .is_null()
         );
     }
 

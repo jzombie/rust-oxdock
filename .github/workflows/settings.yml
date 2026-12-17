@@ -25,12 +25,13 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
-# Pinned engine, never a source build and never `latest`: this job only
-# runs the convergence script, so compiling the tool would be pure waste,
-# and a moving default would change CI with no repo diff. Bump only after
-# a newer tag proves green.
-env:
-  OXDOCK_PINNED_ENGINE: v0.33.0-alpha
+# Source build, never a pinned release: the applier script uses
+# the newest DSL in this tree (the `null` literal), which no
+# published release can parse yet. Revisit pinning once a release
+# containing NULL ships: switch back to a pinned tag then, bumped
+# only after it proves green.
+# env:
+#   OXDOCK_PINNED_ENGINE: v0.33.0-alpha
 
 jobs:
   settings:
@@ -42,11 +43,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      # The pin lives in top-level `env`, not here.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install OxDock engine
         uses: ./
         with:
-          version: ${{ env.OXDOCK_PINNED_ENGINE }}
+          source: local
 
       - name: Apply settings
         shell: bash

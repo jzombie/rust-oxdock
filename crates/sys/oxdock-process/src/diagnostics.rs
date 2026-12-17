@@ -11,8 +11,8 @@
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_fs::env as oxdock_env;
 use oxdock_parser::{
-    KEYWORD_INHERIT_ENV, KEYWORD_LET, KEYWORD_RUN, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
-    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
+    KEYWORD_INHERIT_ENV, KEYWORD_LET, KEYWORD_RUN, NULL_TYPE_NAME, PERMIT_TYPE_NAME,
+    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -257,6 +257,19 @@ pub fn render_pipe() -> Diagnostic {
         "proc.expand.render_pipe",
         format!(
             "cannot render {PIPE_TYPE_NAME} as {STRING_TYPE_NAME}: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// `NULL` value interpolated as text. Parameterless: null never
+/// renders as "" or "null" in text or paths; test for it instead
+/// (`$x == null`) and handle the absent case explicitly.
+pub fn render_null() -> Diagnostic {
+    Diagnostic::new(
+        "proc.expand.render_null",
+        format!(
+            "cannot render {NULL_TYPE_NAME} as {STRING_TYPE_NAME}: null is the absence of a value, not text. Compare with `== null` and handle the absent case explicitly."
         ),
         Diagnostic::make_fields(&[]),
     )

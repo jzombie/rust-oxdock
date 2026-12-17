@@ -222,7 +222,7 @@ fn render_arg_type(arg_type: &ArgType) -> String {
 /// documented where they are used (LET, MUTATION, ENV). Rendered as its
 /// own generated artifact so templates place it independently of the
 /// command body.
-pub(crate) fn render_value_types() -> String {
+pub(crate) fn render_value_types() -> DiagnosticResult<String> {
     let mut out = String::new();
     out.push_str("## Value types\n\n");
     for (name, descriptor) in startup_descriptors() {
@@ -231,9 +231,12 @@ pub(crate) fn render_value_types() -> String {
             escape_placeholders(&format!("Value type: {name}")),
             escape_placeholders(descriptor.docs),
         ));
+        if !descriptor.examples.is_empty() {
+            out.push_str(&render_examples(descriptor.examples)?);
+        }
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 fn render_meta(meta: &CommandMeta) -> DiagnosticResult<String> {
@@ -621,7 +624,10 @@ pub(crate) fn render_function_reference() -> DiagnosticResult<String> {
 /// derive from function metadata (record returns carrying the handle,
 /// parameters taking it), so the lifecycle story cannot rot apart from
 /// the signatures that enforce it.
-pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[FuncMeta]) -> String {
+pub(crate) fn render_plugin_types(
+    descriptors: &[&TypeDescriptor],
+    metas: &[FuncMeta],
+) -> DiagnosticResult<String> {
     let mut out = String::new();
     out.push_str("## Value types\n\n");
     for descriptor in descriptors {
@@ -630,6 +636,9 @@ pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[Func
             escape_placeholders(&format!("Value type: {}", descriptor.name)),
             escape_placeholders(descriptor.docs),
         ));
+        if !descriptor.examples.is_empty() {
+            out.push_str(&render_examples(descriptor.examples)?);
+        }
         let mut minted: Vec<&str> = Vec::new();
         let mut consumed: Vec<&str> = Vec::new();
         for meta in metas {
@@ -666,7 +675,7 @@ pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[Func
         out.pop();
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 /// Whether a tag carries a custom handle descriptor, recursing through
@@ -690,6 +699,7 @@ fn tag_mentions(tag: &TypeTag, descriptor: &TypeDescriptor) -> bool {
         | TypeTag::Int
         | TypeTag::Float
         | TypeTag::Bool
+        | TypeTag::Null
         | TypeTag::List
         | TypeTag::Map
         | TypeTag::Pipe

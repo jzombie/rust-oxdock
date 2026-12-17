@@ -413,6 +413,7 @@ pub fn resolve_call_arg_vec(
                 ScalarLit::Bool(value) => oxdock_parser::Value::bool(value),
                 ScalarLit::Int(value) => oxdock_parser::Value::int(value),
                 ScalarLit::Float(value) => oxdock_parser::Value::float(value),
+                ScalarLit::Null => oxdock_parser::Value::null(),
             }
         }
         fn map(
@@ -529,6 +530,9 @@ pub fn format_value_for_string(val: &oxdock_parser::Value) -> DiagnosticResult<S
     }
     if let Some(b) = val.as_bool() {
         return Ok(b.to_string());
+    }
+    if val.is_null() {
+        return Err(expand_diag::render_null());
     }
     if val.as_pipe_handle().is_some() {
         return Err(expand_diag::render_pipe());

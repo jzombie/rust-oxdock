@@ -1,6 +1,8 @@
 # Fleet settings applier: converges repo configuration from
 # .github/settings.json with no clicks. Environments (plus reviewers)
-# apply on every run. Secrets apply only when their value is bridged in
+# and branch protection (PR required, strict status checks, gate
+# contexts; admins keep the enforce_admins escape hatch) apply on
+# every run. Secrets apply only when their value is bridged in
 # under the same name; missing values log a skip instead of writing
 # empties. Reviewer IDs are numeric (resolve once with
 # `gh api users/NAME --jq .id`): the API takes IDs, not logins.
@@ -9,22 +11,97 @@ IMPORT [STD]
 
 INHERIT_ENV [CARGO_REGISTRY_TOKEN]
 
+# Typed at both ends: settings.json binds to BRANCH_RULE and the
+# protection PUT body is BRANCH_PROTECTION_BODY, so a key typo or
+# wrong value shape fails at bind time, before `gh api` runs.
+TYPE ENV_REVIEWER = MAP<
+    type: STRING,
+    id: INT
+>
+
+TYPE ENVIRONMENT_RULE = MAP<
+    name: STRING,
+    reviewers: LIST<ENV_REVIEWER>
+>
+
+TYPE ENVIRONMENT_BODY = MAP<
+    reviewers: LIST<ENV_REVIEWER>
+>
+
+TYPE BRANCH_RULE = MAP<
+    name: STRING,
+    strict: BOOL,
+    required_status_checks: LIST<STRING>
+>
+
+TYPE STATUS_CHECKS_BODY = MAP<
+    strict: BOOL,
+    contexts: LIST<STRING>
+>
+
+TYPE PR_REVIEWS_BODY = MAP<
+    dismiss_stale_reviews: BOOL,
+    require_code_owner_reviews: BOOL,
+    required_approving_review_count: INT
+>
+
+TYPE BRANCH_PROTECTION_BODY = MAP<
+    required_status_checks: STATUS_CHECKS_BODY,
+    enforce_admins: BOOL,
+    required_pull_request_reviews: PR_REVIEWS_BODY,
+    required_linear_history: BOOL,
+    allow_force_pushes: BOOL,
+    allow_deletions: BOOL,
+    restrictions: NULL
+>
+
+TYPE REPO_RULE = MAP<
+    name: STRING,
+    environments: LIST<ENVIRONMENT_RULE>,
+    secrets: LIST<STRING>,
+    branches?: LIST<BRANCH_RULE>
+>
+
+TYPE SETTINGS_CONFIG = MAP<
+    repos: LIST<REPO_RULE>
+>
+
 # Pin to the live tree: scripts start in an isolated snapshot, and the
 # settings file lives in the real repo.
 WORKSPACE LOCAL
 
-LET $fleet: MAP<ANY> = LOAD_JSON(".github/settings.json")
-LET $repos: LIST<MAP<ANY>> = $fleet.repos
-FOR $repo: MAP<ANY> IN $repos {
+LET $fleet: SETTINGS_CONFIG = LOAD_JSON(".github/settings.json")
+FOR $repo: REPO_RULE IN $fleet.repos {
     LET $name: STRING = $repo.name
-    LET $envs: LIST<MAP<ANY>> = $repo.environments
-    FOR $env: MAP<ANY> IN $envs {
-        LET $env_name: STRING = $env.name
-        LET $body: MAP<ANY> = {}
-        $body = MAP_SET($body, "reviewers", $env.reviewers)
+    FOR $env: ENVIRONMENT_RULE IN $repo.environments {
+        LET $body: ENVIRONMENT_BODY = {reviewers: $env.reviewers}
         LET $json: STRING = TO_JSON($body)
         WRITE "target/settings-body.json" $json
-        RUN ["gh", "api", "repos/{{ $name }}/environments/{{ $env_name }}", "-X", "PUT", "--input", "target/settings-body.json"]
+        RUN ["gh", "api", "repos/{{ $name }}/environments/{{ $env.name }}", "-X", "PUT", "--input", "target/settings-body.json"]
+    }
+    IF HAS_KEY($repo, "branches") {
+        LET $branches: LIST<BRANCH_RULE> = $repo.branches
+        FOR $branch: BRANCH_RULE IN $branches {
+            LET $body: BRANCH_PROTECTION_BODY = {
+                required_status_checks: {
+                    strict: $branch.strict,
+                    contexts: $branch.required_status_checks
+                },
+                enforce_admins: false,
+                required_pull_request_reviews: {
+                    dismiss_stale_reviews: false,
+                    require_code_owner_reviews: false,
+                    required_approving_review_count: 0
+                },
+                required_linear_history: false,
+                allow_force_pushes: false,
+                allow_deletions: false,
+                restrictions: null
+            }
+            LET $json: STRING = TO_JSON($body)
+            WRITE "target/settings-body.json" $json
+            RUN ["gh", "api", "repos/{{ $name }}/branches/{{ $branch.name }}/protection", "-X", "PUT", "--input", "target/settings-body.json"]
+        }
     }
     LET $secrets: LIST<STRING> = $repo.secrets
     FOR $secret: STRING IN $secrets {

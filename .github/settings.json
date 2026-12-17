@@ -8,7 +8,19 @@
           "reviewers": [{ "type": "User", "id": 1139657 }]
         }
       ],
-      "secrets": ["CARGO_REGISTRY_TOKEN"]
+      "secrets": ["CARGO_REGISTRY_TOKEN"],
+      "branches": [
+        {
+          "name": "main",
+          "strict": true,
+          "required_status_checks": ["verdict", "install verdict"]
+        },
+        {
+          "name": "pre-release",
+          "strict": true,
+          "required_status_checks": ["verdict", "install verdict"]
+        }
+      ]
     }
   ]
 }

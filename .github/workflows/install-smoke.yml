@@ -6,19 +6,21 @@
 name: install-smoke
 
 on:
-  push:
-    branches: [main, pre-release]
   pull_request:
   schedule:
     - cron: "0 7 * * 1"
   workflow_dispatch:
 
 # One run per ref at a time, like rust-checks: rapid pushes cancel the
-# superseded matrix instead of stacking five-platform builds. Push and
-# pull_request runs for one SHA coexist on purpose: the PR run gates
-# the merge (required checks), the push run certifies the branch head
-# being released. Only the release merge-back PR (pre-release to main)
-# fires both, once per release.
+# superseded matrix instead of stacking five-platform builds. No push
+# trigger on purpose: merges land trees the PR run already tested, so
+# a post-merge run would only re-certify identical bytes. The weekly
+# schedule certifies the default branch head (released code only).
+# Every tree-changing commit on `pre-release` (features, bumps,
+# failed-publish fixes) lands through a PR gated here, and
+# promotion to `main` lands through a merge-back PR gated here
+# too. The lightweight cache-seed workflow keeps branch-ref
+# caches warm.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -1485,3 +1487,62 @@ jobs:
         run: |
           oxdock --help
           oxdock-render --help
+
+  # Stable branch-protection context: settings.json requires this
+  # single `install verdict` check instead of every matrix leg name,
+  # so an OS-label change in a leg matrix cannot silently unprotect
+  # the branches. Coverage pinned in settings_script_conformance.
+  verdict:
+    name: install verdict
+    runs-on: ubuntu-latest
+    needs: [parse, build, install, render, pipe, unpacked, default, ephemeral, newest, reuse, offline, isolated, prebuilt, release-path]
+    if: ${{ always() }}
+    permissions:
+      contents: read
+    env:
+      OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install OxDock engine
+        uses: ./
+        with:
+          source: release
+
+      - name: Evaluate all results
+        shell: oxdock --script {0}
+        run: |
+          IMPORT [STD]
+          INHERIT_ENV [GITHUB_WORKSPACE]
+          WORKSPACE SYSTEM
+          WORKDIR {{ env:GITHUB_WORKSPACE }}
+          LET $parse: STRING = "${{ needs.parse.result }}"
+          ASSERT_EQ $parse "success"
+          LET $build: STRING = "${{ needs.build.result }}"
+          ASSERT_EQ $build "success"
+          LET $install: STRING = "${{ needs.install.result }}"
+          ASSERT_EQ $install "success"
+          LET $render: STRING = "${{ needs.render.result }}"
+          ASSERT_EQ $render "success"
+          LET $pipe: STRING = "${{ needs.pipe.result }}"
+          ASSERT_EQ $pipe "success"
+          LET $unpacked: STRING = "${{ needs.unpacked.result }}"
+          ASSERT_EQ $unpacked "success"
+          LET $default: STRING = "${{ needs.default.result }}"
+          ASSERT_EQ $default "success"
+          LET $ephemeral: STRING = "${{ needs.ephemeral.result }}"
+          ASSERT_EQ $ephemeral "success"
+          LET $newest: STRING = "${{ needs.newest.result }}"
+          ASSERT_EQ $newest "success"
+          LET $reuse: STRING = "${{ needs.reuse.result }}"
+          ASSERT_EQ $reuse "success"
+          LET $offline: STRING = "${{ needs.offline.result }}"
+          ASSERT_EQ $offline "success"
+          LET $isolated: STRING = "${{ needs.isolated.result }}"
+          ASSERT_EQ $isolated "success"
+          LET $prebuilt: STRING = "${{ needs.prebuilt.result }}"
+          ASSERT_EQ $prebuilt "success"
+          LET $release_path: STRING = "${{ needs.release-path.result }}"
+          ASSERT_EQ $release_path "success"
+          ECHO "All install smoke checks succeeded."

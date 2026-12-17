@@ -83,11 +83,32 @@
 #
 # Staging branch (issue #214):
 # - Real publishes dispatch from the resolved staging branch.
-# - Bumps and CHANGELOG land on the staging branch.
-# - Green release: merge the branch to `main` by hand, branch kept.
-# - Failed publish: `main` untouched; fix on the branch, re-dispatch there.
+# - Bumps and CHANGELOG land on the staging branch through pull
+#   requests. Every tree-changing commit on this branch (features,
+#   bumps, failed-publish fixes) lands via PR so rust-checks and
+#   install-smoke gate it. Direct tree-changing pushes bypass that
+#   gate and are not certified by this pipeline: validate and build
+#   run no test suites and no installer smoke.
+# - Green release: merge the branch to `main` through a merge-back
+#   PR, branch kept. That PR's run is the final certification of
+#   the promoted tree (required checks on `main` attach to it);
+#   the merge itself triggers no run, since neither CI workflow
+#   has a push trigger.
+# - Failed publish: `main` untouched; fix through a PR to the branch,
+#   then re-dispatch there.
 # - Branch pick: `staging_branch:` input, else the resolve output,
 #   else `pre-release`. Enforced for real publishes only; dry runs skip it.
+#
+# Required repo settings (PR-only CI depends on both, converged
+# from .github/settings.json by the weekly settings job on `main`
+# and this branch; do not hand-edit in the UI):
+# - Pull requests required, no direct pushes: every tree change
+#   lands through a PR gated by rust-checks and install-smoke.
+# - Strict up-to-date merging with gate checks only (`verdict`
+#   from rust-checks, `install verdict` from install-smoke), so
+#   the merged tree equals the PR-tested tree. Context names are
+#   pinned by settings_script_conformance; `enforce_admins: false`
+#   keeps an admin bypass if a context ever drifts.
 #
 # Tag identity (atomicity):
 # - The tag-identity guard runs in validate (before the matrix) and
