@@ -2,7 +2,7 @@
 # Reusable workflow with zero registry secrets: it handles
 # everything up to a verified, checksummed staging directory and
 # uploads it as one `release-bundle` artifact. A caller-side
-# finalize step (`.github/actions/finalize-release`, running in the
+# finalize step (`.github/actions/generic-finalize-release`, running in the
 # caller's own job and environment) downloads the bundle, runs
 # `DO_PUBLISH`, tags, and creates the GitHub release. Downstream
 # repos call this workflow, then finalize with their own env and
@@ -49,6 +49,13 @@
 # BOOL), runs in finalize (the caller's own job), after the bundle
 # download and before git tagging; it performs registry publishing
 # (or no-op) honoring dry_run (true skips, false publishes).
+# Location marks the shared boundary at every call site, with
+# no file reading required: `DO_*` entries are implemented by
+# the downstream `release_oxfile` (the shared contract);
+# scripts under `.github/scripts/internal/` are
+# pipeline-internal glue no caller invokes; `REL::`, `RUST::`,
+# `CHANGELOG::`, and `CARGO::` are shared helper libraries,
+# imported by module alias.
 # The contract validator pins the shape (plain version, leg schema,
 # real branch) so a malformed declaration fails in resolve, never
 # mid-release. OxDock's own release lives in
@@ -111,7 +118,7 @@
 #   `main`). An admin bypass push here is caught after the fact
 #   by the push run; a bypass push to `main` runs nothing.
 # - Strict up-to-date merging, gate checks only: `verdict` and
-#   `install verdict` on this branch, `promotion-gate` on `main`.
+#   `install verdict` on this branch, `promotion-gate / certify` on `main`.
 #   Context names are pinned by settings_script_conformance;
 #   `enforce_admins: false` keeps an admin bypass if a context
 #   ever drifts.
@@ -139,7 +146,7 @@
 # is the pipeline branch. Cross-repo caller shape:
 #
 #   prepare:
-#     uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@<tag-or-sha>
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@<tag-or-sha>
 #     with:
 #       pipeline_ref: <tag-or-sha>  # must match the uses pin
 #
@@ -149,7 +156,7 @@
 #   Empty selects OxDock's own release file from the pipeline
 #   checkout; set-but-missing (or escaping the checkout) fails
 #   naming the file instead of silently building defaults.
-#   Non-Rust repos copy `.github/scripts/release/release-custom-template.oxfile`
+#   Non-Rust repos copy `.github/scripts/release/generic-release-template.oxfile`
 #   from `jzombie/rust-oxdock` and replace the example values with their own.
 #
 # One-time setup here (repo settings, not code): read-and-write
@@ -352,7 +359,7 @@ jobs:
           PIN_REF: ${{ steps.pin.outputs.ref }}
           PIPELINE_SHA: ${{ steps.pin-sha.outputs.sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Custom downstream script wins when set and present in the
       # caller checkout; else OxDock's own release file from the
@@ -368,7 +375,7 @@ jobs:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
+        run: oxdock "$PIPELINE_DIR/.github/scripts/internal/pick-release-script.oxfile"
 
       # Resolve declares the release: version, build legs, and
       # staging branch. The entry returns its plan as JSON on
@@ -403,7 +410,7 @@ jobs:
           RESOLVE_JSON: ${{ steps.phases.outputs.resolve_json }}
           INPUTS_STAGING_BRANCH: ${{ inputs.staging_branch }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
-          SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
+          SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/internal/gha-release-contract.oxfile
         run: oxdock "$SCRIPT_PATH"
 
       - name: Check confirmation and stage notes
@@ -507,7 +514,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Real publishes run from the staging branch, enforced before
       # the matrix so a wrong branch fails fast. Dry runs skip it.
@@ -542,7 +549,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/gha-finalize.oxfile" -- "$RELEASE_VERSION"
+        run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/internal/gha-finalize.oxfile" -- "$RELEASE_VERSION"
 
   build:
     name: build ${{ matrix.leg.name }}
@@ -591,7 +598,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       - name: Pick the release script
         id: script
@@ -611,7 +618,7 @@ jobs:
           PIPELINE_DIR="${PIPELINE_DIR//\\//}"
           GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
           export PIPELINE_DIR GITHUB_WORKSPACE
-          oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
+          oxdock "$PIPELINE_DIR/.github/scripts/internal/pick-release-script.oxfile"
 
       # One leg in, final release files out: the phase writes
       # target-qualified files into the staging dir (outside the
@@ -707,7 +714,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Sweep the staged artifacts: every leg named in the matrix must
       # have arrived as a directory with at least one regular file,
@@ -724,7 +731,7 @@ jobs:
           BY_LEG_DIR: ${{ runner.temp }}/oxdock-release/by-leg
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
           SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
-          SWEEP_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-sweep.oxfile
+          SWEEP_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/internal/gha-release-sweep.oxfile
         run: |
           set -euo pipefail
           oxdock "$SWEEP_SCRIPT"

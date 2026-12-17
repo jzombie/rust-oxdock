@@ -63,7 +63,7 @@ publish = true
 #   release_github_release: tag and GitHub Release in finalize
 #     (default true; false is registry-only. Both toggles false
 #     fails at resolve: nothing would publish or release)
-[workspace.metadata.oxdock]
+[workspace.metadata.release]
 release_branch = "pre-release"
 release_bins = ["oxdock", "oxdock-render"]
 release_targets = [
@@ -78,6 +78,18 @@ release_build_args = ["--all-features"]
 release_first_leg_assets = ["install.sh", "install.ps1", "install.oxfile"]
 release_publish_crates_io = true
 release_github_release = true
+
+# Promotion to main (separate from the release config above): the staging
+# branch promotions originate from, the branch promotions target, and the
+# check-run names (job `name:` fields in .github/workflows) that must have
+# a successful push run there before a promotion is certified. Keep
+# staging_branch in sync with release_branch above, target_branch in sync
+# with the promotion-gate caller workflow triggers, and required_checks
+# in sync with the staging branch's required status checks.
+[workspace.metadata.promotion_gate]
+staging_branch = "pre-release"
+target_branch = "main"
+required_checks = ["verdict", "install verdict"]
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = ["rand_core"] }

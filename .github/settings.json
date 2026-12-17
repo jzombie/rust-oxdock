@@ -13,7 +13,7 @@
         {
           "name": "main",
           "strict": true,
-          "required_status_checks": ["promotion-gate"]
+          "required_status_checks": ["promotion-gate / certify"]
         },
         {
           "name": "pre-release",

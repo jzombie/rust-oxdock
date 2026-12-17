@@ -76,20 +76,20 @@ fn oxdock_script_parses() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolves_without_cargo() -> Result<()> {
-    let text = load_script("release/release-custom-template.oxfile")?;
+    let text = load_script("release/generic-release-template.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}")
+                anyhow::anyhow!("release/generic-release-template.oxfile failed to parse: {err}")
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join(".github/scripts/release/release-custom-template.oxfile")?;
+    let entry = root.join(".github/scripts/release/generic-release-template.oxfile")?;
     setup.create_dir_all(&entry.parent().context("parent")?)?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
@@ -140,20 +140,20 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_build_copies_into_outdir() -> Result<()> {
-    let text = load_script("release/release-custom-template.oxfile")?;
+    let text = load_script("release/generic-release-template.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}")
+                anyhow::anyhow!("release/generic-release-template.oxfile failed to parse: {err}")
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join(".github/scripts/release/release-custom-template.oxfile")?;
+    let entry = root.join(".github/scripts/release/generic-release-template.oxfile")?;
     setup.create_dir_all(&entry.parent().context("parent")?)?;
     setup.write_file(&entry, text.as_bytes())?;
     setup.create_dir_all(&root.join("dist")?)?;
@@ -269,7 +269,7 @@ fn cargo_helpers_parses() -> Result<()> {
     ignore = "reads gha-miri-matrix.oxfile from the repository checkout layout"
 )]
 fn miri_matrix_script_parses() -> Result<()> {
-    let text = load_script("gha-miri-matrix.oxfile")?;
+    let text = load_script("internal/gha-miri-matrix.oxfile")?;
     oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-miri-matrix.oxfile failed to parse: {err}"))?;
     Ok(())
@@ -411,7 +411,7 @@ impl OxdockRun {
 
 fn manifest_with_bins(bins: &str) -> String {
     format!(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [{bins}]\n"
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [{bins}]\n"
     )
 }
 
@@ -441,13 +441,13 @@ fn default_matrix(bins: &[&str]) -> String {
 /// The resolve phase declares the whole release: version from the
 /// manifest, ten build legs (two products by five targets), and the
 /// staging branch. OxDock's own file reads its products and targets
-/// from `[workspace.metadata.oxdock]`; configurability lives in the
+/// from `[workspace.metadata.release]`; configurability lives in the
 /// shared library, tested below through direct calls.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n";
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n";
     let run = oxdock_harness(manifest)?;
     let plan = run.execute()?;
     let expected_legs: serde_json::Value =
@@ -481,7 +481,7 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"raw\"]\nrelease_github_release = false\nrelease_publish_crates_io = true\n";
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"raw\"]\nrelease_github_release = false\nrelease_publish_crates_io = true\n";
     let run = oxdock_harness(manifest)?;
     run.manager.respond(
         "cargo metadata",
@@ -504,7 +504,7 @@ fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_manifest(extra: &str) -> String {
     format!(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\n{extra}"
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\n{extra}"
     )
 }
 
@@ -775,20 +775,20 @@ fn engine_path(path: &GuardedPath) -> String {
     to_forward_slashes(&path.as_path().display().to_string())
 }
 
-/// Minimal manifest value carrying just metadata.oxdock overrides
+/// Minimal manifest value carrying just metadata.release overrides
 /// for the library tests. Set `workspace` false for the
-/// single-crate [package.metadata.oxdock] shape.
+/// single-crate [package.metadata.release] shape.
 fn manifest_value(
     workspace: bool,
-    oxdock_keys: Vec<(&str, oxdock_core::Value)>,
+    release_keys: Vec<(&str, oxdock_core::Value)>,
 ) -> oxdock_core::Value {
     use std::collections::BTreeMap;
-    let mut oxdock = BTreeMap::new();
-    for (key, value) in oxdock_keys {
-        oxdock.insert(key.to_string(), value);
+    let mut release = BTreeMap::new();
+    for (key, value) in release_keys {
+        release.insert(key.to_string(), value);
     }
     let mut metadata = BTreeMap::new();
-    metadata.insert("oxdock".to_string(), oxdock_core::Value::map(oxdock));
+    metadata.insert("release".to_string(), oxdock_core::Value::map(release));
     let mut table = BTreeMap::new();
     if workspace {
         let mut ws = BTreeMap::new();
@@ -1379,7 +1379,7 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_first_leg_assets = [\"install.sh\", \"install.ps1\", \"install.oxfile\"]\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_first_leg_assets = [\"install.sh\", \"install.ps1\", \"install.oxfile\"]\n",
     )?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -1443,7 +1443,7 @@ fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_build_stages_both_formats_and_configured_assets() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"tarball\", \"raw\"]\nrelease_build_args = [\"--no-default-features\"]\nrelease_first_leg_assets = [\"install.sh\", \"extras/NOTICE\"]\n";
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"tarball\", \"raw\"]\nrelease_build_args = [\"--no-default-features\"]\nrelease_first_leg_assets = [\"install.sh\", \"extras/NOTICE\"]\n";
     let run = oxdock_harness(manifest)?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -1745,7 +1745,7 @@ fn oxdock_build_raw_names_binary_not_package() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_publish_dry_run_probes_only() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = true\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_publish_crates_io = true\n",
     )?;
     run.execute_call(
         "DO_PUBLISH",
@@ -1785,7 +1785,7 @@ fn oxdock_publish_dry_run_probes_only() -> Result<()> {
 fn oxdock_publish_skips_when_crates_io_disabled() -> Result<()> {
     for manifest in [
         "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n",
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = false\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_publish_crates_io = false\n",
     ] {
         let run = oxdock_harness(manifest)?;
         run.execute_call(
@@ -1841,7 +1841,7 @@ fn oxdock_publish_rejects_version_mismatch() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_publish_crates_io = true\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_publish_crates_io = true\n",
     )?;
     run.manager.respond(
         "cargo metadata",
@@ -1962,7 +1962,7 @@ fn notes_changelog() -> String {
     ignore = "reads gha-release-contract.oxfile from the repository checkout layout"
 )]
 fn contract_script_parses() -> Result<()> {
-    let text = load_script("gha-release-contract.oxfile")?;
+    let text = load_script("internal/gha-release-contract.oxfile")?;
     oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     Ok(())
@@ -1972,6 +1972,7 @@ struct ContractRun {
     _temp: oxdock_fs::GuardedTempDir,
     root: GuardedPath,
     out: GuardedPath,
+    entry: GuardedPath,
     steps: Vec<oxdock_parser::Step>,
     io: ExecIo,
 }
@@ -1991,7 +1992,7 @@ impl<'a> Default for ContractInput<'a> {
 }
 
 fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
-    let text = load_script("gha-release-contract.oxfile")?;
+    let text = load_script("internal/gha-release-contract.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
@@ -1999,11 +2000,15 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.create_dir_all(&root.join("release/helpers")?)?;
-    setup.write_file(
-        &root.join("release/helpers/release-helpers.oxfile")?,
-        load_helper_file("release-helpers.oxfile")?.as_bytes(),
-    )?;
+    // Mirror the repo layout so the contract script's relative
+    // IMPORT of release-helpers resolves exactly as in CI: the
+    // entry sits under scripts/internal/, helpers beside it
+    // under scripts/release/helpers/.
+    setup.create_dir_all(&root.join(".github/scripts/internal")?)?;
+    let entry = root
+        .join(".github/scripts/internal/gha-release-contract.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    copy_helpers(&setup, &root)?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", input.plan);
@@ -2014,6 +2019,7 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
         _temp: temp,
         root,
         out,
+        entry,
         steps,
         io,
     })
@@ -2021,11 +2027,15 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
 
 impl ContractRun {
     fn execute(&self) -> Result<()> {
-        oxdock_core::run_steps_with_context_result_with_io(
-            &self.root,
+        // Production path with the entry file, like the sweep
+        // harness: the entry carries the relative IMPORT of
+        // release-helpers from scripts/internal/.
+        oxdock_core::run_steps_with_lazy_snapshot_and_modules_and_entry(
             &self.root,
             &self.steps,
             self.io.clone(),
+            Vec::new(),
+            Some(self.entry.clone()),
         )?;
         Ok(())
     }
@@ -2405,7 +2415,7 @@ struct SweepRun {
 type StagedLeg<'a> = (&'a str, &'a [(&'a str, &'a [u8])]);
 
 fn sweep_harness(matrix_json: &str, legs: &[StagedLeg]) -> Result<SweepRun> {
-    let text = load_script("gha-release-sweep.oxfile")?;
+    let text = load_script("internal/gha-release-sweep.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-sweep.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
@@ -2414,7 +2424,7 @@ fn sweep_harness(matrix_json: &str, legs: &[StagedLeg]) -> Result<SweepRun> {
     // Mirror the repo layout so the sweep's relative IMPORT of
     // release-helpers resolves exactly as it does in CI.
     setup.create_dir_all(&root.join(".github/scripts")?)?;
-    let entry = root.join(".github/scripts/gha-release-sweep.oxfile")?;
+    let entry = root.join(".github/scripts/internal/gha-release-sweep.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     copy_helpers(&setup, &root)?;
     for (leg, files) in legs {
@@ -2609,7 +2619,7 @@ struct PickRun {
 }
 
 fn pick_harness(files: &[(&str, &[u8])]) -> Result<PickRun> {
-    let text = load_script("pick-release-script.oxfile")?;
+    let text = load_script("internal/pick-release-script.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("pick-release-script.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
@@ -2755,7 +2765,7 @@ fn pick_rejects_symlinks() -> Result<()> {
     Ok(())
 }
 
-/// Single-crate manifests resolve through [package.metadata.oxdock]:
+/// Single-crate manifests resolve through [package.metadata.release]:
 /// the metadata lookup checks the package table when no workspace
 /// table exists. The bins lookup is exercised here; branch
 /// precedence lives in release-helpers and takes plain strings.
@@ -3249,17 +3259,17 @@ struct CustomResolve {
 }
 
 fn custom_template_resolve() -> Result<CustomResolve> {
-    let text = load_script("release/release-custom-template.oxfile")?;
+    let text = load_script("release/generic-release-template.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}")
+                anyhow::anyhow!("release/generic-release-template.oxfile failed to parse: {err}")
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join(".github/scripts/release/release-custom-template.oxfile")?;
+    let entry = root.join(".github/scripts/release/generic-release-template.oxfile")?;
     setup.create_dir_all(&entry.parent().context("parent")?)?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
@@ -3298,35 +3308,35 @@ fn custom_template_resolve() -> Result<CustomResolve> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolve_passes_contract() -> Result<()> {
     let run = custom_template_resolve()?;
-    let text = load_script("gha-release-contract.oxfile")?;
+    let text = load_script("internal/gha-release-contract.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    setup.create_dir_all(&run.root.join("release/helpers")?)?;
-    setup.write_file(
-        &run.root.join("release/helpers/release-helpers.oxfile")?,
-        load_helper_file("release-helpers.oxfile")?.as_bytes(),
-    )?;
+    // Mirror the repo layout (entry under scripts/internal/,
+    // helpers under scripts/release/helpers/) so the contract
+    // script's relative IMPORT resolves as in CI.
+    setup.create_dir_all(&run.root.join(".github/scripts/internal")?)?;
+    let entry = run
+        .root
+        .join(".github/scripts/internal/gha-release-contract.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    copy_helpers(&setup, &run.root)?;
     let out = run.root.join("contract_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", run.plan.to_string());
     io.insert_inherit_env("INPUTS_STAGING_BRANCH", "");
     io.insert_inherit_env("GITHUB_WORKSPACE", run.root.as_path().display().to_string());
     io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
-    let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(PathResolver::new_guarded(
-        run.root.clone(),
-        run.root.clone(),
-    )?);
-    oxdock_core::run_steps_with_manager_with_modules(
-        fs,
+    oxdock_core::run_steps_with_lazy_snapshot_and_modules_and_entry(
+        &run.root,
         &steps,
-        RecordingManager::new(),
         io,
         Vec::new(),
+        Some(entry),
     )?;
     let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     let contract = reader.read_to_string(&out)?;
@@ -3343,7 +3353,7 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_build_matches_declared_assets() -> Result<()> {
     let run = custom_template_resolve()?;
@@ -3418,20 +3428,20 @@ fn custom_template_build_matches_declared_assets() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
-    let text = load_script("release/release-custom-template.oxfile")?;
+    let text = load_script("release/generic-release-template.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}")
+                anyhow::anyhow!("release/generic-release-template.oxfile failed to parse: {err}")
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join(".github/scripts/release/release-custom-template.oxfile")?;
+    let entry = root.join(".github/scripts/release/generic-release-template.oxfile")?;
     setup.create_dir_all(&entry.parent().context("parent")?)?;
     setup.write_file(&entry, text.as_bytes())?;
     for dry in [true, false] {
@@ -3504,7 +3514,7 @@ fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/generic-release-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolve_without_github_output_prints() -> Result<()> {
     let run = custom_template_resolve()?;
@@ -3566,7 +3576,7 @@ fn module_top_level_env_reaches_imported_funcs() -> Result<()> {
 /// DO_RESOLVE against the repository's real checked-in Cargo.toml:
 /// the release must resolve both products over the default five
 /// targets (10 legs). Synthetic fixtures hide a missing or
-/// mistyped `[workspace.metadata.oxdock]` table; this test fails
+/// mistyped `[workspace.metadata.release]` table; this test fails
 /// if the real manifest stops satisfying its own release.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -3787,17 +3797,17 @@ fn module_top_level_env_reaches_child_processes() -> Result<()> {
 /// Finalize-gate harness: direct calls into gha-finalize.oxfile
 /// with git and gh mocked by the recording manager.
 fn finalize_lib_harness() -> Result<LibRun> {
-    let text = load_script("gha-finalize.oxfile")?;
+    let text = load_script("internal/gha-finalize.oxfile")?;
     let parsed =
         oxdock_core::parse_script_with_modules_and_exports(&text, oxdock_core::std_module_table())
             .map_err(|err| {
-                anyhow::anyhow!(".github/scripts/gha-finalize.oxfile failed to parse: {err}")
+                anyhow::anyhow!(".github/scripts/internal/gha-finalize.oxfile failed to parse: {err}")
             })?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join(".github/scripts/gha-finalize.oxfile")?;
+    let entry = root.join(".github/scripts/internal/gha-finalize.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
@@ -3820,7 +3830,7 @@ fn finalize_lib_harness() -> Result<LibRun> {
     ignore = "reads gha-finalize.oxfile from the repository checkout layout"
 )]
 fn finalize_gates_parse() -> Result<()> {
-    let text = load_script("gha-finalize.oxfile")?;
+    let text = load_script("internal/gha-finalize.oxfile")?;
     oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-finalize.oxfile failed to parse: {err}"))?;
     Ok(())

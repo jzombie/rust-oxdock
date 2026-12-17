@@ -9,11 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
+- Reusable promotion gate (`.github/workflows/generic-promotion-gate.yml`): downstream repos certify a merge to `main` by proving the PR merge tree is bit-identical to the staging branch tip and that the tip already carries successful push runs for every check declared in `[workspace.metadata.promotion_gate]` (`staging_branch`, `target_branch`, `required_checks`; single-crate repos declare the same keys under `[package.metadata.promotion_gate]`). Policy is read from the base commit object, never the checkout tree, and every guard fails closed.
 - `null` literal and `NULL` type across the DSL: `null` is a first-class value in expressions (`LET`, `RETURN`, call arguments, list and map literals, comparisons) and in type declarations (records, `T|NULL` unions), equal only to itself. Typed records can declare `NULL` fields (or `T|NULL` unions), and binding null to any concrete non-null type, or interpolating it into text or paths, fails closed instead of rendering as empty text. Bareword `null` in command-argument position stays the word `null`, exactly like `true`/`false`.
 
 ### Changed
 
 - [breaking] `PARSE_JSON` and `LOAD_JSON` preserve JSON `null` as the `NULL` word instead of coercing it to `""`, so `TO_JSON(PARSE_JSON(s))` round-trips `null` exactly. Scripts that relied on null fields reading as empty strings must now compare against `null` explicitly.
+- [breaking] Release configuration now lives in `[workspace.metadata.release]` in the root `Cargo.toml` (previously `[workspace.metadata.oxdock]`): keys are unchanged, so downstream repos rename only the table header. The promotion gate table `[workspace.metadata.promotion_gate]` is new; there is no predecessor table to migrate from.
+- [breaking] Downstream reusable surfaces moved: `.github/workflows/prepare-release.yml` is now `.github/workflows/generic-prepare-release.yml`, `.github/workflows/docs.yml` is now `.github/workflows/generic-docs.yml`, `.github/actions/finalize-release` is now `.github/actions/generic-finalize-release`, and `.github/scripts/release/release-custom-template.oxfile` is now `.github/scripts/release/generic-release-template.oxfile`. Update `uses:` pins and copied template paths; pipeline-internal scripts moved under `.github/scripts/internal/` and no caller invokes them directly.
 
 ## [0.53.0-alpha] - 2026-12-16
 

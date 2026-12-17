@@ -97,7 +97,7 @@ jobs:
           RUSTFLAGS: "--cfg miri"
         run: |
           set -euo pipefail
-          oxdock ./.github/scripts/gha-miri-matrix.oxfile
+          oxdock ./.github/scripts/internal/gha-miri-matrix.oxfile
 
   miri:
     name: miri shard #${{ matrix.shard.index }} (${{ matrix.shard.package }} ${{ matrix.shard.args }})
@@ -227,7 +227,7 @@ jobs:
           MIRI_FAILED: ${{ needs.miri.result != 'success' }}
         run: |
           set -euo pipefail
-          oxdock ./.github/scripts/gha-miri-badge.oxfile
+          oxdock ./.github/scripts/internal/gha-miri-badge.oxfile
 
       - name: Publish Miri coverage badge
         # Publish on failure too: that is exactly when the badge must flip

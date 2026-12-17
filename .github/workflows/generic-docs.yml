@@ -5,7 +5,7 @@
 # ```yaml
 # jobs:
 #   docs:
-#     uses: jzombie/rust-oxdock/.github/workflows/docs.yml@v0.24.0-alpha
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-docs.yml@v0.24.0-alpha
 # ```
 #
 # The pipeline pin derives from the call itself

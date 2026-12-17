@@ -499,7 +499,7 @@ jobs:
   # same render plus drift check a downstream caller gets.
   docs-fresh:
     name: docs-fresh (oxdock-render output matches checked-in docs)
-    uses: ./.github/workflows/docs.yml
+    uses: ./.github/workflows/generic-docs.yml
     permissions:
       contents: read
 

@@ -27,7 +27,7 @@
 # `workflow_cache_conformance`. rust-checks caches only the shared
 # registry key (four steps, one key), so warming it warms all of
 # them; there is no Miri sysroot cache in rust-checks to seed
-# (miri-nightly.yml owns its own commit-scoped caches).
+# (oxdock-miri-nightly.yml owns its own commit-scoped caches).
 
 name: cache-seed
 

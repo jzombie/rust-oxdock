@@ -14,8 +14,8 @@
 # pipeline-owned via the contract gate, so no output plumbing here.
 # Links:
 # - Inputs: prepare-release.yml workflow inputs.
-# - Contract: gha-release-contract.oxfile leg schema and branch.
-# - Sweep: gha-release-sweep.oxfile filenames and collisions.
+# - Contract: internal/gha-release-contract.oxfile leg schema and branch.
+# - Sweep: internal/gha-release-sweep.oxfile filenames and collisions.
 INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
 IMPORT [STD, "helpers/release-helpers.oxfile" AS REL]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]

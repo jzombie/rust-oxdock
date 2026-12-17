@@ -154,13 +154,16 @@ jobs:
           [os:linux, arch:aarch64] $target = "aarch64-unknown-linux-musl"
           [os:windows, arch:x86_64] $target = "x86_64-pc-windows-msvc"
           [os:windows, arch:aarch64] $target = "aarch64-pc-windows-msvc"
+
           [family:unix] LET $assetbin: STRING = "oxdock"
           [family:windows] LET $assetbin: STRING = "oxdock.exe"
+
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
           LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           MKDIR {{ $stage }}
           LET $stagebin: STRING = PATH_JOIN($stage, $assetbin)
           COPY target/release/{{ $assetbin }} {{ $stagebin }}
+
           # The piped-delivery legs fetch the stubs themselves over
           # loopback, and every leg fetches the oxfile plus the executing
           # stub from the same base: the stage mirrors a real release
@@ -168,6 +171,7 @@ jobs:
           COPY install.sh {{ $stage }}/install.sh
           COPY install.ps1 {{ $stage }}/install.ps1
           COPY install.oxfile {{ $stage }}/install.oxfile
+
           # Renderer product, staged like the release: the package
           # binary at the tarball top level. Members stay relative
           # to this dir so the stub's flat inventory matches the
@@ -179,6 +183,7 @@ jobs:
           MKDIR {{ $cpkg }}
           LET $cb1: STRING = PATH_JOIN($cpkg, $cbin)
           COPY target/release/{{ $cbin }} {{ $cb1 }}
+
           WORKDIR {{ $stage }}
 
           # Self-hosted pack: the pinned engine carries ARCHIVE, so

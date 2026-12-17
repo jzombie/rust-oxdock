@@ -29,7 +29,7 @@ fn repo_root() -> Result<String> {
 /// nightly-only and never gates merges: worst case is one failed
 /// nightly run, not a blocked pull request. `~/.cargo/bin/` stays
 /// banned everywhere, miri included.
-const TARGET_EXEMPT_WORKFLOWS: &[&str] = &["miri-nightly.yml"];
+const TARGET_EXEMPT_WORKFLOWS: &[&str] = &["oxdock-miri-nightly.yml"];
 
 /// Strip one layer of surrounding single or double quotes, then any
 /// leading `./` segments, so quoted or dot-prefixed spellings cannot
@@ -310,8 +310,8 @@ fn cache_seed_shares_registry_key_with_rust_checks() -> Result<()> {
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
     let workflows = resolver.root().join(".github/workflows/")?;
-    let seed = resolver.read_to_string(&workflows.join("cache-seed.yml")?)?;
-    let checks = resolver.read_to_string(&workflows.join("rust-checks.yml")?)?;
+    let seed = resolver.read_to_string(&workflows.join("oxdock-cache-seed.yml")?)?;
+    let checks = resolver.read_to_string(&workflows.join("oxdock-rust-checks.yml")?)?;
     // No key filter: every rust-checks cache step must mirror here.
     let shapes = |text: &str| {
         cache_step_paths(text)

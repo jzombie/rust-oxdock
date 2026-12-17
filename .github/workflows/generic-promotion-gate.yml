@@ -1,0 +1,407 @@
+# Promotion gate: certifies a merge to `main` without CI
+# matrices by proving the PR merge tree is bit-identical to
+# the staging branch tip and that the tip already carries
+# successful gate checks from push runs on the staging branch,
+# so nothing uncertified reaches main.
+#
+# This is the reusable gate downstream repositories call
+# (OxDock's own caller is oxdock-promotion-gate.yml in this repo): the
+# logic lives here once, as an OxDock script over the
+# caller's checkout, reading the staging branch, promotion
+# target, and required check names from the caller's
+# promotion manifest section
+# (`[workspace.metadata.promotion_gate]` in Cargo.toml, separate
+# from the release configuration; single-crate repos declare the
+# same table at `[package.metadata.promotion_gate]`). Downstream
+# callers keep only the triggers, permissions, and this pin:
+#
+#   name: promotion-gate
+#   on:
+#     pull_request_target:
+#       branches: [main]
+#     merge_group:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#     checks: read
+#     actions: read
+#   jobs:
+#     promotion-gate:
+#       name: promotion-gate
+#       uses: jzombie/rust-oxdock/.github/workflows/generic-promotion-gate.yml@<sha>
+#       with:
+#         event_name: ${{ github.event_name }}
+#         base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+#         base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+#         pr_number: ${{ github.event.pull_request.number }}
+#         pr_head_sha: ${{ github.event.pull_request.head.sha }}
+#
+# Caller wrappers trigger under `pull_request_target` and
+# `merge_group` so the workflow definition comes from the
+# base branch, never from the PR being gated. Event facts
+# arrive as inputs: inside a reusable workflow the trigger
+# reads as the call, so only the caller can supply them
+# faithfully. Policy is anchored to the base commit SHA,
+# never read from the checkout tree: under `merge_group`
+# that tree is the queued PR's own merge, and letting it
+# supply the manifest would let a PR rewrite its own gate.
+# The script only reads git objects and the API, never
+# PR-supplied code: the merge tree is computed from
+# immutable SHAs (base tip and trigger head, OID-verified
+# after transport), and `git merge-tree` fails closed on
+# conflicts.
+
+name: promotion-gate
+
+on:
+  workflow_call:
+    inputs:
+      # Event facts supplied by the caller wrapper, whose own
+      # trigger context is faithful. Policy never travels this
+      # way: staging branch, target, and required checks are
+      # read from the manifest anchored at base_sha below.
+      event_name:
+        description: "Caller trigger event name"
+        required: true
+        type: string
+      base_ref:
+        description: "Base branch the event targets"
+        required: true
+        type: string
+      base_sha:
+        description: "Base commit policy and tree identity anchor to"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull request number (pull_request_target only)"
+        required: false
+        default: ""
+        type: string
+      pr_head_sha:
+        description: "Pull request head commit (pull_request_target only)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
+
+jobs:
+  # The callee job name differs from the caller job name on
+  # purpose: GitHub composes reusable-workflow check runs as
+  # "<caller name> / <callee name>", so identical names would
+  # report "promotion-gate / promotion-gate" while branch
+  # protection requires the composed context below.
+  certify:
+    name: certify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Full history is load-bearing, not convenience: the
+      # script below reads the base commit object directly
+      # and fetches the staging tip by ref, so a shallow
+      # checkout would leave policy and tree identity
+      # unreadable before certification even starts.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      # The setup ref and version input below are one literal
+      # pair, bumped together at release time (step `uses:`
+      # cannot take expressions). The explicit version keeps
+      # the installed engine on the pinned release instead of
+      # floating to whatever is newest at run time.
+      - name: Install OxDock engine
+        uses: jzombie/rust-oxdock@c45144a158e070bb9e1525aa0ccc1aa6d55db35c # v0.53.0-alpha
+        with:
+          version: v0.53.0-alpha
+
+      # Event facts ride env only: GitHub expressions stop at
+      # the env mapping below, and the script reads values
+      # back through engine templates, so no expression is
+      # ever spliced into the run body itself. That keeps a
+      # crafted branch or ref name from becoming workflow
+      # syntax inside the certification program.
+      - name: Certify the staging tip
+        shell: oxdock --script {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ inputs.event_name }}
+          BASE_REF: ${{ inputs.base_ref }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD_SHA: ${{ inputs.pr_head_sha }}
+        run: |
+          # Promotion certification over the caller's checkout: read the
+          # promotion manifest section, prove the merge tree equals the
+          # staging tip tree, then prove every required check has a
+          # successful latest push run on that tip. Every guard fails
+          # closed: missing config, a moved tree, or a missing run all
+          # refuse certification rather than guessing.
+          #
+          # This program is read-only with respect to the tree being
+          # gated: it fetches refs, reads git objects, and queries the
+          # API, but it never executes code that tree contains. The
+          # workflow definition itself arrived from the base branch
+          # (see the caller wrapper), so nothing here can be rewritten
+          # by the PR under certification.
+          IMPORT [STD]
+          INHERIT_ENV [GH_TOKEN, GITHUB_REPOSITORY, GITHUB_WORKSPACE, EVENT_NAME, BASE_REF, BASE_SHA, PR_NUMBER, PR_HEAD_SHA]
+          WORKSPACE SYSTEM
+          WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+          # The manifest is the only config source: staging branch and
+          # required checks are declared by the caller repo, never
+          # hardcoded here, so this one gate certifies any repo's set.
+          # It is read from the base commit object, never from the
+          # checkout tree: under merge_group HEAD is the queued PR's
+          # merge tree, and policy sourced there would let the PR
+          # being gated amend its own certification rules.
+          LET $base_sha: STRING = TEXT_TRIM("{{ env:BASE_SHA }}")
+          IF $base_sha == "" {
+            FAIL "no base SHA supplied by the caller: refusing to read promotion policy from the checkout tree"
+          }
+
+          # Object read, not file read: the manifest comes out of
+          # the base commit itself, so working-tree edits in this
+          # checkout (none are expected, but the distinction is
+          # the whole point) can never alter the gate policy.
+          LET $base_toml_raw: STRING = RUN ["git", "show", "{{ $base_sha }}:Cargo.toml"]
+          LET $manifest: MAP<ANY> = PARSE_TOML($base_toml_raw)
+          # Workspace manifests declare the gate under
+          # [workspace.metadata.promotion_gate]; single-crate
+          # manifests have no [workspace] table and declare the
+          # same keys under [package.metadata.promotion_gate].
+          # The workspace table wins when present: a workspace
+          # gate missing a key fails closed instead of silently
+          # falling through to [package].
+          #
+          # `$found_prom` records table presence, not key
+          # presence, because presence is what selects the
+          # table. Selecting by this flag means a present but
+          # incomplete workspace gate fails below on its own
+          # missing key, instead of borrowing whichever keys
+          # a sibling [package] table happens to define. A
+          # root manifest may carry both tables; the workspace
+          # one is the repo-level policy either way.
+          LET $prom: MAP<ANY> = PARSE_JSON("{}")
+          LET $found_prom: BOOL = false
+          IF HAS_KEY($manifest, "workspace") {
+            LET $ws: MAP<ANY> = $manifest.workspace
+            IF HAS_KEY($ws, "metadata") {
+              LET $md: MAP<ANY> = $ws.metadata
+              IF HAS_KEY($md, "promotion_gate") {
+                $prom = $md.promotion_gate
+                $found_prom = true
+              }
+            }
+          }
+
+          IF !$found_prom {
+            IF HAS_KEY($manifest, "package") {
+              LET $pkg: MAP<ANY> = $manifest.package
+              IF HAS_KEY($pkg, "metadata") {
+                LET $pmd: MAP<ANY> = $pkg.metadata
+                IF HAS_KEY($pmd, "promotion_gate") {
+                  $prom = $pmd.promotion_gate
+                  $found_prom = true
+                }
+              }
+            }
+          }
+
+          IF !$found_prom {
+            FAIL "Cargo.toml has no [workspace.metadata.promotion_gate] or [package.metadata.promotion_gate] table: refusing to certify without promotion config"
+          }
+
+          # Each required key is checked exactly once, here,
+          # before any value below is read: a missing key fails
+          # with its own message instead of surfacing later as
+          # a confusing empty-string comparison.
+          IF !HAS_KEY($prom, "staging_branch") {
+            FAIL "promotion_gate table has no staging_branch: refusing to guess the staging branch"
+          }
+          IF !HAS_KEY($prom, "target_branch") {
+            FAIL "promotion_gate table has no target_branch: refusing to guess the promotion target"
+          }
+          IF !HAS_KEY($prom, "required_checks") {
+            FAIL "promotion_gate table has no required_checks: refusing to certify with no gate checks declared"
+          }
+
+          # Values are trimmed before any ref is built from
+          # them: a blank branch would otherwise reach git
+          # fetch as an empty refspec side and fetch nothing
+          # (or the wrong thing), and a padded check name
+          # could never match the name GitHub reports.
+          LET $branch_raw: STRING = $prom.staging_branch
+          LET $branch: STRING = TEXT_TRIM($branch_raw)
+          IF $branch == "" {
+            FAIL "promotion_gate staging_branch is blank: refusing to fetch an unnamed staging branch"
+          }
+
+          LET $target_raw: STRING = $prom.target_branch
+          LET $target: STRING = TEXT_TRIM($target_raw)
+          IF $target == "" {
+            FAIL "promotion_gate target_branch is blank: refusing to certify a promotion to an unnamed target"
+          }
+
+          LET $required_raw: LIST<STRING> = $prom.required_checks
+          IF LEN($required_raw) == 0 {
+            FAIL "promotion_gate table required_checks is empty: refusing to certify with no gate checks"
+          }
+          # Rebuild the list from trimmed entries so the
+          # per-check comparison further below runs on the
+          # exact names GitHub reports, and so a blank entry
+          # (which could never match a real check run) fails
+          # here instead of deadlocking the gate at run time.
+          LET $required: LIST<STRING> = []
+          FOR $entry: STRING IN $required_raw {
+            LET $trimmed_entry: STRING = TEXT_TRIM($entry)
+            IF $trimmed_entry == "" {
+              FAIL "promotion_gate required_checks contains a blank check name: refusing"
+            }
+            LIST_APPEND $required $trimmed_entry
+          }
+
+          # The caller wrapper triggers carry the target branch as
+          # static YAML (GitHub triggers cannot read the manifest);
+          # cross-check it here so trigger/config drift fails closed
+          # instead of certifying promotions to the wrong branch.
+          LET $base_raw: STRING = "{{ env:BASE_REF }}"
+          LET $base: STRING = TEXT_TRIM_PREFIX($base_raw, "refs/heads/")
+          IF $base != $target {
+            FAIL "event targets {{ $base }} not the declared promotion target {{ $target }}: refusing"
+          }
+
+          # Tree identity comes from immutable SHAs only: the staging
+          # tip, the caller-supplied base SHA anchoring policy, and
+          # the exact trigger head. merge-tree fails closed on conflicts.
+          RUN ["git", "fetch", "--no-tags", "origin", "+refs/heads/{{ $branch }}:refs/remotes/origin/{{ $branch }}"]
+          LET $staging_sha_raw: STRING = RUN ["git", "rev-parse", "refs/remotes/origin/{{ $branch }}"]
+          LET $staging_sha: STRING = TEXT_TRIM($staging_sha_raw)
+
+          LET $staging_tree_raw: STRING = RUN ["git", "rev-parse", "{{ $staging_sha }}^{tree}"]
+          LET $staging_tree: STRING = TEXT_TRIM($staging_tree_raw)
+
+          # The two events need different tree sources because
+          # they check out different things: merge_group checks
+          # out the synthetic merge of the queued PRs, so its
+          # HEAD tree already is the merge result.
+          # pull_request_target checks out the base tip, so
+          # its merge tree is computed explicitly below from
+          # immutable SHAs (anchored base, OID-verified head).
+          LET $event: STRING = "{{ env:EVENT_NAME }}"
+          LET $merge_tree: STRING = ""
+          IF $event == "merge_group" {
+            LET $head_tree_raw: STRING = RUN ["git", "rev-parse", "HEAD^{tree}"]
+            $merge_tree = TEXT_TRIM($head_tree_raw)
+          } ELSE IF $event == "pull_request_target" {
+            LET $pr_number: STRING = TEXT_TRIM("{{ env:PR_NUMBER }}")
+            LET $head_sha: STRING = TEXT_TRIM("{{ env:PR_HEAD_SHA }}")
+            IF $pr_number == "" {
+              FAIL "no pull request number supplied by the caller for a pull_request_target event: refusing"
+            }
+            IF $head_sha == "" {
+              FAIL "no pull request head SHA supplied by the caller for a pull_request_target event: refusing"
+            }
+            # Transport only: the fetched OID must equal the trigger
+            # head SHA, so a racing push fails closed here instead
+            # of certifying a commit this check does not attach to.
+            RUN ["git", "fetch", "--no-tags", "origin", "+refs/pull/{{ $pr_number }}/head:refs/remotes/origin/pr-head"]
+            LET $pr_head_oid_raw: STRING = RUN ["git", "rev-parse", "refs/remotes/origin/pr-head"]
+            LET $pr_head_oid: STRING = TEXT_TRIM($pr_head_oid_raw)
+            IF $pr_head_oid != $head_sha {
+              FAIL "fetched PR head {{ $pr_head_oid }} does not match trigger head {{ $head_sha }}: refusing"
+            }
+            # Left parent is the anchored base SHA, not
+            # checkout HEAD: HEAD here is whatever the base
+            # tip happened to be at checkout time, while
+            # base_sha is the commit this event attaches to.
+            LET $merge_tree_raw: STRING = RUN ["git", "merge-tree", "--write-tree", $base_sha, $head_sha]
+            $merge_tree = TEXT_TRIM($merge_tree_raw)
+          } ELSE {
+            FAIL "unsupported gate event {{ $event }}: refusing to certify"
+          }
+          # A mismatch means the promotion as queued does not
+          # reproduce the certified staging tree: a conflict
+          # resolution, extra commits, or a staging tip that
+          # moved after the PR branched. Refuse rather than
+          # certify a tree that was never tested as-is.
+          IF $merge_tree != $staging_tree {
+            FAIL "merge tree {{ $merge_tree }} differs from staging tip {{ $staging_sha }} tree {{ $staging_tree }}"
+          }
+
+          # Bind certification to push runs on the staging branch:
+          # suites from other events (dispatch, PR) or branches that
+          # share the tip SHA never count. The gh --jq filters below
+          # only project fields per page; all selection logic and
+          # assertions stay in this script.
+          #
+          # Suite ids are the binding token: a check run with
+          # the right name on the right SHA, but belonging to a
+          # dispatch run or a same-SHA branch, shares neither
+          # suite nor certification with the staging push runs.
+          # Name plus SHA alone would accept it; suite
+          # membership below is what refuses it.
+          LET $runs_filter: STRING = ".workflow_runs[] | select(.event == \"push\" and .head_branch == \"{{ $branch }}\") | .check_suite_id"
+          LET $runs_raw: STRING = RUN ["gh", "api", "--paginate", "repos/{{ env:GITHUB_REPOSITORY }}/actions/runs?head_sha={{ $staging_sha }}&event=push&branch={{ $branch }}&per_page=100", "--jq", $runs_filter]
+          LET $push_suites: LIST<INT> = []
+          FOR $line: STRING IN TEXT_LINES($runs_raw) {
+            LET $fields: LIST<STRING> = TEXT_FIELDS($line)
+            IF LEN($fields) == 1 {
+              LET $suite_id: INT = INT($fields.0)
+              LIST_APPEND $push_suites $suite_id
+            }
+          }
+
+          IF LEN($push_suites) == 0 {
+            FAIL "no github-actions push runs on {{ $branch }} at {{ $staging_sha }}: refusing to certify"
+          }
+
+          # Latest run per required check, by run id: an older green
+          # attempt must not satisfy the gate while a re-run of the
+          # same check is still queued or running.
+          #
+          # The TSV row shape is fixed by the --jq projection in
+          # the loop: id, status, conclusion, app slug, suite id.
+          # Rows of any other shape are ignored rather than
+          # guessed at, and only github-actions rows inside a
+          # bound push suite can become the best run.
+          FOR $check: STRING IN $required {
+            LET $filter: STRING = ".check_runs[] | select(.name == \"{{ $check }}\") | [.id, .status, (.conclusion // \"null\"), .app.slug, .check_suite.id] | @tsv"
+            LET $raw: STRING = RUN ["gh", "api", "--paginate", "repos/{{ env:GITHUB_REPOSITORY }}/commits/{{ $staging_sha }}/check-runs?per_page=100", "--jq", $filter]
+
+            LET $best_id: INT = 0
+            LET $best_status: STRING = ""
+            LET $best_conclusion: STRING = ""
+            FOR $line: STRING IN TEXT_LINES($raw) {
+              LET $fields: LIST<STRING> = TEXT_FIELDS($line)
+              IF LEN($fields) == 5 {
+                LET $id: INT = INT($fields.0)
+                LET $suite_id: INT = INT($fields.4)
+                LET $in_push: BOOL = false
+                FOR $suite: INT IN $push_suites {
+                  IF $suite == $suite_id {
+                    $in_push = true
+                  }
+                }
+                IF $fields.3 == "github-actions" && $in_push && $id > $best_id {
+                  $best_id = $id
+                  $best_status = $fields.1
+                  $best_conclusion = $fields.2
+                }
+              }
+            }
+
+            IF $best_id == 0 {
+              FAIL "no github-actions push run found for required check {{ $check }} on {{ $branch }} at {{ $staging_sha }}"
+            }
+            ASSERT_EQ $best_status "completed"
+            ASSERT_EQ $best_conclusion "success"
+            ECHO "certified {{ $check }} (run {{ $best_id }}): completed/success"
+          }
+
+          ECHO "promotion certified: merge tree matches {{ $branch }} tip {{ $staging_sha }}"

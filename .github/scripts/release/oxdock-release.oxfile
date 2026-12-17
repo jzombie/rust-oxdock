@@ -1,7 +1,7 @@
 # OxDock's own release: this repo's three-phase implementation of
 # the pipeline contract. Wires the generic Rust blocks in
 # `helpers/rust-helpers.oxfile` with OxDock's exact choices from
-# the root `Cargo.toml` (`[workspace.metadata.oxdock]`):
+# the root `Cargo.toml` (`[workspace.metadata.release]`):
 # `release_bins`, `release_targets`, `release_artifacts`,
 # `release_build_args`, `release_first_leg_assets`,
 # `release_publish_crates_io`, `release_github_release`, and

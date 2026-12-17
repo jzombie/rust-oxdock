@@ -1,0 +1,32 @@
+# Promotion gate: OxDock's own thin caller over the reusable
+# gate in generic-promotion-gate.yml, kept identical in shape
+# to downstream callers. GitHub triggers this workflow directly
+# on PR and merge-group events; its one job calls the reusable
+# workflow in this repo. Triggers and permissions live here;
+# all gate logic lives in the reusable workflow.
+name: promotion-gate
+
+on:
+  pull_request_target:
+    branches: [main]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
+
+jobs:
+  promotion-gate:
+    name: promotion-gate
+    uses: ./.github/workflows/generic-promotion-gate.yml
+    with:
+      # Event facts travel as inputs: inside the reusable
+      # workflow the trigger reads as the call, so this caller
+      # is the only place they are faithful.
+      event_name: ${{ github.event_name }}
+      base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+      base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      pr_number: ${{ github.event.pull_request.number }}
+      pr_head_sha: ${{ github.event.pull_request.head.sha }}

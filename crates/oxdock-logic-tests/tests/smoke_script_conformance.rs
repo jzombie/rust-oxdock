@@ -19,7 +19,7 @@ fn load_workflow() -> Result<String> {
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let workflow_path = resolver
         .root()
-        .join(".github/workflows/install-smoke.yml")?;
+        .join(".github/workflows/oxdock-install-smoke.yml")?;
     Ok(resolver.read_to_string(&workflow_path)?)
 }
 
@@ -77,7 +77,7 @@ fn oxdock_blocks(text: &str) -> Result<Vec<(String, String)>> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads install-smoke.yml from the repository checkout layout"
+    ignore = "reads oxdock-install-smoke.yml from the repository checkout layout"
 )]
 fn smoke_steps_parse_and_cover_all_legs() -> Result<()> {
     let text = load_workflow()?;
@@ -244,7 +244,7 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
     let pipeline = resolver.read_to_string(
         &resolver
             .root()
-            .join(".github/workflows/prepare-release.yml")?,
+            .join(".github/workflows/generic-prepare-release.yml")?,
     )?;
     assert!(
         pipeline.contains("fromJson(needs.resolve.outputs.matrix_json)"),

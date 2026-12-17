@@ -19,7 +19,7 @@ fn load_settings_script() -> Result<String> {
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let script_path = resolver
         .root()
-        .join(".github/scripts/gha-apply-settings.oxfile")?;
+        .join(".github/scripts/internal/gha-apply-settings.oxfile")?;
     Ok(resolver.read_to_string(&script_path)?)
 }
 
@@ -29,12 +29,12 @@ fn load_settings_script() -> Result<String> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/scripts/gha-apply-settings.oxfile from the repository checkout layout"
+    ignore = "reads .github/scripts/internal/gha-apply-settings.oxfile from the repository checkout layout"
 )]
 fn settings_script_parses_and_covers_all_surfaces() -> Result<()> {
     let text = load_settings_script()?;
     oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-apply-settings.oxfile failed to parse: {err}")
+        anyhow::anyhow!(".github/scripts/internal/gha-apply-settings.oxfile failed to parse: {err}")
     })?;
     assert!(
         text.contains("environments"),
@@ -53,7 +53,7 @@ fn settings_script_parses_and_covers_all_surfaces() -> Result<()> {
             && text.contains("required_status_checks"),
         "settings script converges branch protection"
     );
-    let workflow = load_repo_file(".github/workflows/settings.yml")?;
+    let workflow = load_repo_file(".github/workflows/oxdock-settings.yml")?;
     assert!(
         workflow.contains("source: local")
             && workflow
@@ -147,9 +147,13 @@ fn load_repo_file(relative: &str) -> Result<String> {
 /// bypasses. The staging branch therefore requires the two
 /// stable matrix gates (`verdict` / `install verdict`, each
 /// needing every other job in its workflow), while `main`
-/// requires `promotion-gate` only: promotion PRs run no
-/// matrices, and the gate proves the merge tree is bit-identical
-/// to the certified staging tip. Both branches require strict
+/// requires the composed reusable-workflow context only:
+/// promotion PRs run no matrices, and the gate proves the
+/// merge tree is bit-identical to the certified staging tip.
+/// GitHub reports a `workflow_call` job as
+/// `<caller job name> / <callee job name>`, so the required
+/// context is composed here from both files rather than
+/// scraped from either one alone. Both branches require strict
 /// up-to-date merging.
 #[test]
 #[cfg_attr(
@@ -161,7 +165,7 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
         serde_json::from_str(&load_repo_file(".github/settings.json")?)?;
     let manifest = load_repo_file("Cargo.toml")?;
     let manifest_doc = manifest.parse::<toml_edit::DocumentMut>()?;
-    let staging_branch = manifest_doc["workspace"]["metadata"]["oxdock"]["release_branch"]
+    let staging_branch = manifest_doc["workspace"]["metadata"]["release"]["release_branch"]
         .as_str()
         .unwrap_or("pre-release")
         .to_string();
@@ -171,8 +175,8 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
             .collect();
     let mut static_names = std::collections::BTreeSet::new();
     for (workflow, gate_name) in [
-        (".github/workflows/rust-checks.yml", "verdict"),
-        (".github/workflows/install-smoke.yml", "install verdict"),
+        (".github/workflows/oxdock-rust-checks.yml", "verdict"),
+        (".github/workflows/oxdock-install-smoke.yml", "install verdict"),
     ] {
         let text = load_repo_file(workflow)?;
         static_names.extend(static_job_names(&text));
@@ -229,8 +233,11 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
             );
         }
     }
-    let promotion_text = load_repo_file(".github/workflows/promotion-gate.yml")?;
-    static_names.extend(static_job_names(&promotion_text));
+    let promotion_text = load_repo_file(".github/workflows/oxdock-promotion-gate.yml")?;
+    // No static_names harvest from the caller: its only job is
+    // a `uses:` call, so GitHub never emits a standalone
+    // "promotion-gate" context. The composed context below is
+    // the only promotion name protection may require.
     let promotion_jobs: std::collections::BTreeSet<String> = workflow_job_needs(&promotion_text)
         .keys()
         .cloned()
@@ -238,15 +245,46 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
     assert_eq!(
         promotion_jobs,
         ["promotion-gate".to_string()].into_iter().collect(),
-        "promotion-gate.yml must declare only the promotion-gate job"
+        "oxdock-promotion-gate.yml must declare only the promotion-gate job"
     );
+    let caller_name = promotion_text
+        .lines()
+        .find_map(|line| line.strip_prefix("    name: "))
+        .context("oxdock-promotion-gate.yml job must declare a static name")?;
     assert_eq!(
-        promotion_text
-            .lines()
-            .find_map(|line| line.strip_prefix("    name: ")),
-        Some("promotion-gate"),
-        "promotion-gate job must own the promotion-gate context name"
+        caller_name, "promotion-gate",
+        "promotion-gate job must own the promotion-gate caller context name"
     );
+    // The caller job calls a reusable workflow, so GitHub
+    // reports the callee job under the composed name
+    // "<caller> / <callee>", never under either name alone.
+    // Identical caller and callee names would report
+    // "promotion-gate / promotion-gate" and deadlock main
+    // protection, which requires the composed context.
+    let gate_text = load_repo_file(".github/workflows/generic-promotion-gate.yml")?;
+    let gate_jobs: std::collections::BTreeSet<String> = workflow_job_needs(&gate_text)
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        gate_jobs,
+        ["certify".to_string()].into_iter().collect(),
+        "generic-promotion-gate.yml must declare only the certify job: a sibling job would run outside main's required context"
+    );
+    let callee_name = gate_text
+        .lines()
+        .find_map(|line| line.strip_prefix("    name: "))
+        .context("generic-promotion-gate.yml job must declare a static name")?;
+    assert_ne!(
+        callee_name, caller_name,
+        "reusable gate job name must differ from the caller job name or the composed check context deadlocks protection"
+    );
+    let promotion_context = format!("{caller_name} / {callee_name}");
+    assert_eq!(
+        promotion_context, "promotion-gate / certify",
+        "composed promotion context must stay promotion-gate / certify until settings.json moves with it"
+    );
+    static_names.insert(promotion_context.clone());
     let branches = settings["repos"][0]["branches"]
         .as_array()
         .context("settings.json must declare branches")?;
@@ -276,7 +314,7 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
             .collect();
         let expected: std::collections::BTreeSet<String> =
             if branch["name"].as_str() == Some("main") {
-                ["promotion-gate".to_string()].into_iter().collect()
+                [promotion_context.clone()].into_iter().collect()
             } else {
                 expected_contexts.clone()
             };
@@ -288,7 +326,7 @@ fn branch_protection_pins_gate_contexts() -> Result<()> {
         for ctx in &contexts {
             assert!(
                 static_names.contains(ctx),
-                "required context {ctx:?} must be a real static job name in rust-checks, install-smoke, or promotion-gate"
+                "required context {ctx:?} must be a real static job name in oxdock-rust-checks, oxdock-install-smoke, or the composed promotion-gate context"
             );
         }
     }
@@ -316,7 +354,7 @@ fn settings_applier_emits_full_protection_body() -> Result<()> {
     )?;
     let script = load_settings_script()?;
     let steps = oxdock_core::parse_script(&script).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-apply-settings.oxfile failed to parse: {err}")
+        anyhow::anyhow!(".github/scripts/internal/gha-apply-settings.oxfile failed to parse: {err}")
     })?;
     let mut io = oxdock_core::ExecIo::new();
     io.insert_inherit_env("CARGO_REGISTRY_TOKEN", "");
