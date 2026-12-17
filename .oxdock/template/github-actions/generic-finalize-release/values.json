@@ -1,0 +1,4 @@
+{
+  "name": "generic-finalize-release",
+  "description": "Finalize the release: download bundle, publish, tag, create GitHub release."
+}

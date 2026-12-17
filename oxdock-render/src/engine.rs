@@ -189,9 +189,9 @@ mod tests {
         assert_eq!(
             dir(
                 "/repo",
-                "/repo/.oxdock/template/github-actions/setup-action.yml.tmpl"
+                "/repo/.oxdock/template/github-actions/setup-action/action.yml.tmpl"
             ),
-            ".oxdock/template/github-actions"
+            ".oxdock/template/github-actions/setup-action"
         );
         // Trailing slash on the root changes nothing.
         assert_eq!(
@@ -206,11 +206,12 @@ mod tests {
         assert_eq!(
             super::template_dir(
                 "C:\\repo".to_string(),
-                "C:\\repo\\.oxdock\\template\\github-actions\\setup-action.yml.tmpl".to_string()
+                "C:\\repo\\.oxdock\\template\\github-actions\\setup-action\\action.yml.tmpl"
+                    .to_string()
             )
             .expect("backslash root")
             .as_str(),
-            Some(".oxdock/template/github-actions")
+            Some(".oxdock/template/github-actions/setup-action")
         );
         assert_eq!(
             super::template_dir("C:\\".to_string(), "C:\\a.tmpl".to_string())

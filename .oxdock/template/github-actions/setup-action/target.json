@@ -1,0 +1,13 @@
+{
+  "targets": [
+    {
+      "name": "setup-action",
+      "out": "action.yml",
+      "values": ".oxdock/template/github-actions/setup-action/values.json",
+      "template": ".oxdock/template/github-actions/setup-action/action.yml.tmpl",
+      "fragments": {
+        "local": []
+      }
+    }
+  ]
+}

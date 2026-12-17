@@ -1,0 +1,13 @@
+{
+  "targets": [
+    {
+      "name": "generic-finalize-release-action",
+      "out": ".github/actions/generic-finalize-release/action.yml",
+      "values": ".oxdock/template/github-actions/generic-finalize-release/values.json",
+      "template": ".oxdock/template/github-actions/generic-finalize-release/action.yml.tmpl",
+      "fragments": {
+        "local": []
+      }
+    }
+  ]
+}
