@@ -132,23 +132,28 @@
 #   already points at HEAD instead of aborting on `tag already exists`.
 #
 # The pipeline pin is resolved once in `resolve` and consumed
-# downstream as needs.resolve.outputs.pipeline_ref. Cross-repo
-# callers MUST pass it explicitly via the `pipeline_ref` input
-# (the same tag, branch, or SHA their `uses:` line pins): for a
-# cross-repo call, `github.workflow_ref` carries the CALLER
-# workflow ref, not the `uses:` ref, and the standard caller
-# dispatch branches (`main`, `pre-release`) exist in this
-# repository too, so deriving the pin from it would silently
-# check out that moving branch tip instead of the pinned ref.
-# An empty input on a cross-repo call therefore fails closed.
-# The derivation remains only as the empty-input fallback for
-# same-repo calls (OxDock's own caller), where the caller branch
-# is the pipeline branch. Cross-repo caller shape:
+# downstream as needs.resolve.outputs.pipeline_ref. The pin
+# derives from the called workflow's own identity
+# (`job.workflow_ref` / `job.workflow_sha`), which GitHub sets
+# to this workflow as invoked, in any caller repository, so
+# the `uses:` ref is the single source of truth and GitHub.com
+# callers pass no pin input. (`github.workflow_ref` still
+# names the CALLER workflow, which is why it is never used
+# here: its dispatch branches exist in this repository too
+# and would silently unpin to a moving branch tip.)
+# Called-workflow identity is a GitHub.com feature: GitHub
+# Enterprise Server and old self-hosted runners leave
+# `job.workflow_*` empty. There the optional `pipeline_ref`
+# input is required and must match the `uses:` pin (the pin
+# step fails closed when both identity and input are empty
+# rather than guessing); when identity is present the
+# derived pin wins, a disagreeing input fails, and the
+# checked-out SHA is verified against `job.workflow_sha`.
 #
 #   prepare:
 #     uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@<tag-or-sha>
-#     with:
-#       pipeline_ref: <tag-or-sha>  # must match the uses pin
+#     # GitHub Enterprise Server / old runners only:
+#     # pipeline_ref: <tag-or-sha>  # must match the uses pin
 #
 # Explicit behavior contract:
 # - `release_oxfile` (workspace-relative path in the caller
@@ -193,7 +198,7 @@ on:
         default: ""
         type: string
       pipeline_ref:
-        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
+        description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
         required: false
         default: ""
         type: string
@@ -219,7 +224,7 @@ on:
         default: ""
         type: string
       pipeline_ref:
-        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
+        description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
         required: false
         default: ""
         type: string
@@ -265,15 +270,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # The pipeline pin: the explicit pipeline_ref input wins.
-      # Cross-repo callers MUST pass it matching their uses pin:
-      # their workflow ref names THEIR dispatch branch, and the
-      # standard names (main, pre-release) exist in this
-      # repository too, so deriving from it would silently check
-      # out that moving branch tip instead of the pinned uses
-      # ref. Derivation therefore runs only for same-repo calls
-      # (OxDock's own caller), where the caller branch IS the
-      # pipeline branch; an empty input cross-repo fails closed.
+      # The pipeline pin: the called workflow's own identity
+      # (`job.workflow_*`) names it, so the `uses:` ref is the
+      # single source of truth in any caller repository. A
+      # caller-supplied override could only disagree with
+      # that identity, so it is accepted only where identity
+      # is absent (GitHub Enterprise Server and old
+      # self-hosted runners leave `job.workflow_*` empty):
+      # there `pipeline_ref` is required and must match the
+      # `uses:` pin, and pin-sha has no called-workflow SHA
+      # to verify against (finalize's `github.action_ref`
+      # parity check still applies downstream). When
+      # identity is present the derived pin wins, a
+      # disagreeing input fails here, and the checked-out
+      # SHA is verified against `job.workflow_sha` in the
+      # pin-sha step, which also catches a tag that moved
+      # between invocation and checkout. The caller-side
+      # `github.workflow_ref` is never used: it names the
+      # caller dispatch branch, and the standard names
+      # (main, pre-release) exist in this repository too, so
+      # deriving from it would silently check out that
+      # moving branch tip instead of the pinned ref.
       # The resolved ref is validated as a plain tag, branch, or
       # SHA before it reaches GITHUB_OUTPUT or actions/checkout,
       # under the same rules finalize enforces. Resolved once
@@ -284,21 +301,47 @@ jobs:
         shell: bash
         env:
           PIPELINE_REF_INPUT: ${{ inputs.pipeline_ref }}
-          CALLER_REPO: ${{ github.repository }}
+          JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          JOB_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
         run: |
           set -euo pipefail
-          ref="$PIPELINE_REF_INPUT"
-          if [ -z "$ref" ]; then
-            if [ "$CALLER_REPO" != "jzombie/rust-oxdock" ]; then
-              echo "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin" >&2
+          if [ -n "$JOB_WORKFLOW_REPOSITORY" ] && [ "$JOB_WORKFLOW_REPOSITORY" != "jzombie/rust-oxdock" ]; then
+            echo "job.workflow_repository is '$JOB_WORKFLOW_REPOSITORY', not this pipeline: refusing to derive a pin from a foreign workflow identity" >&2
+            exit 1
+          fi
+          if [ -n "$JOB_WORKFLOW_REF" ] && [[ "$JOB_WORKFLOW_REF" != jzombie/rust-oxdock/*@* ]]; then
+            echo "job.workflow_ref '$JOB_WORKFLOW_REF' is not a jzombie/rust-oxdock workflow ref with an @ref suffix: refusing to derive a pin from it" >&2
+            exit 1
+          fi
+          if [ -z "$JOB_WORKFLOW_SHA" ]; then
+            # No called-workflow identity (GitHub Enterprise
+            # Server, old runner): the explicit input is the
+            # only pin source, and it must match the uses pin.
+            if [ -z "$PIPELINE_REF_INPUT" ]; then
+              echo "job.workflow_sha is empty and pipeline_ref is not set (GitHub Enterprise Server or an old runner without called-workflow identity): pass pipeline_ref matching the uses pin, or upgrade the runner" >&2
               exit 1
             fi
-            ref="${GITHUB_WORKFLOW_REF##*@}"
+            if [[ "$PIPELINE_REF_INPUT" == refs/tags/* || "$PIPELINE_REF_INPUT" == refs/heads/* ]]; then
+              echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$PIPELINE_REF_INPUT'" >&2
+              exit 1
+            fi
+            ref="$PIPELINE_REF_INPUT"
+          else
+            if [ "$JOB_WORKFLOW_REPOSITORY" != "jzombie/rust-oxdock" ]; then
+              echo "job.workflow_repository is '$JOB_WORKFLOW_REPOSITORY', not this pipeline, although job.workflow_sha is set: refusing to trust a partial called-workflow identity" >&2
+              exit 1
+            fi
+            ref="${JOB_WORKFLOW_REF##*@}"
             ref="${ref#refs/tags/}"
             ref="${ref#refs/heads/}"
-          elif [[ "$ref" == refs/tags/* || "$ref" == refs/heads/* ]]; then
-            echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$ref'" >&2
-            exit 1
+            if [ -z "$ref" ]; then
+              ref="$JOB_WORKFLOW_SHA"
+            fi
+            if [ -n "$PIPELINE_REF_INPUT" ] && [ "$PIPELINE_REF_INPUT" != "$ref" ]; then
+              echo "pipeline_ref '$PIPELINE_REF_INPUT' disagrees with the pin derived from job.workflow_ref ('$ref'): the uses pin that invoked this workflow is the single source of truth on runners with called-workflow identity" >&2
+              exit 1
+            fi
           fi
           if [ -z "$ref" ]; then
             echo "pipeline_ref resolved empty: refusing to check out an unpinned engine" >&2
@@ -326,9 +369,21 @@ jobs:
       - name: Pin the pipeline SHA
         id: pin-sha
         shell: bash
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
-          echo "sha=$(git -C .oxdock-pipeline-tmp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          sha="$(git -C .oxdock-pipeline-tmp rev-parse HEAD)"
+          # Empty job.workflow_sha means the pin step took the
+          # explicit pipeline_ref fallback (it fails closed when
+          # that input is also empty); there is no
+          # called-workflow SHA to verify against here, and
+          # finalize parity still applies downstream.
+          if [ -n "$JOB_WORKFLOW_SHA" ] && [ "$sha" != "$JOB_WORKFLOW_SHA" ]; then
+            echo "checked-out pipeline SHA $sha does not match job.workflow_sha $JOB_WORKFLOW_SHA: the pinned ref moved between invocation and checkout" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       # The caller's tree stays pristine for clean-tree publishers
       # (cargo publish, np, goreleaser): the pipeline checkout moves

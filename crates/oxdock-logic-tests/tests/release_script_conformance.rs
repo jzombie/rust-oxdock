@@ -280,7 +280,7 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 }
 
 /// The pin is derived once and the engine is bootstrapped from one
-/// script: per-job `GITHUB_WORKFLOW_REF` derivations and inline tar
+/// script: per-job `job.workflow_ref` derivations and inline tar
 /// extractions drift, so they fail here.
 #[test]
 #[cfg_attr(
@@ -290,7 +290,7 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
     assert_eq!(
-        text.matches("GITHUB_WORKFLOW_REF##").count(),
+        text.matches("JOB_WORKFLOW_REF##").count(),
         1,
         "the pipeline pin derives exactly once, in resolve"
     );
@@ -332,46 +332,96 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     Ok(())
 }
 
-/// Cross-repo callers cannot derive the pipeline pin from the
-/// caller workflow ref (that names the caller dispatch branch,
-/// and `main`/`pre-release` exist here too, so derivation would
-/// silently unpin to a moving branch tip): `pipeline_ref` is
-/// declared on both triggers, the empty-input fallback is
-/// guarded to same-repo calls, the resolved ref is validated
-/// before it reaches `GITHUB_OUTPUT`, and finalize checks its
-/// own `uses:` ref (`github.action_ref`) against the pin prepare
-/// recorded, so automated pin bumps cannot drift apart.
+/// The pipeline pin derives from the called workflow's own
+/// identity (`job.workflow_ref` / `job.workflow_sha`), which
+/// GitHub sets to this workflow as invoked in any caller
+/// repository, so the `uses:` ref is the single source of
+/// truth on GitHub.com and callers pass no pin input there.
+/// `pipeline_ref` remains as the fallback for runners
+/// without called-workflow identity (GitHub Enterprise
+/// Server, old self-hosted runners, which leave
+/// `job.workflow_*` empty): the pin step requires it
+/// exactly when `job.workflow_sha` is empty and fails
+/// closed when both are empty, rather than guessing from
+/// the caller workflow ref. When identity is present a
+/// disagreeing input fails in the pin step and pin-sha
+/// verifies the checkout against `job.workflow_sha`; on
+/// the fallback path there is no called-workflow SHA to
+/// verify against, and finalize's `github.action_ref`
+/// parity check still applies downstream. The resolved
+/// ref is validated before it reaches `GITHUB_OUTPUT`, so
+/// automated pin bumps cannot drift apart.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads .github/workflows/generic-prepare-release.yml from the repository checkout layout"
 )]
-fn pipeline_ref_input_fails_closed_cross_repo() -> Result<()> {
+fn pipeline_pin_derives_from_called_workflow_identity() -> Result<()> {
     let prepare = read_repo(".github/workflows/generic-prepare-release.yml")?;
     assert_eq!(
         prepare
-            .matches("description: \"Pipeline tag or branch in jzombie/rust-oxdock to check out")
+            .matches("description: \"Pipeline ref override required only where job.workflow_* is unavailable")
             .count(),
         2,
         "pipeline_ref must be declared under both workflow_dispatch and workflow_call"
     );
     assert!(
-        prepare.contains("CALLER_REPO: ${{ github.repository }}"),
-        "the pin step must know whether the caller is this repository"
+        prepare.contains("PIPELINE_REF_INPUT: ${{ inputs.pipeline_ref }}"),
+        "the pin step must receive the optional pipeline_ref fallback input"
+    );
+    for pin in [
+        "JOB_WORKFLOW_REF: ${{ job.workflow_ref }}",
+        "JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}",
+        "JOB_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}",
+        "ref=\"${JOB_WORKFLOW_REF##*@}\"",
+    ] {
+        assert!(
+            prepare.contains(pin),
+            "the pin step must derive from called-workflow identity: {pin:?} missing"
+        );
+    }
+    assert!(
+        prepare.contains("[ \"$JOB_WORKFLOW_REPOSITORY\" != \"jzombie/rust-oxdock\" ]"),
+        "a job context naming a different repository means this runner cannot identify the called workflow: fail closed"
+    );
+    // The conditional guards are the fallback contract, and
+    // the two halves must stay paired: empty job.workflow_sha
+    // is reachable in pin-sha only because the pin step
+    // requires pipeline_ref in exactly that case, and
+    // whenever job.workflow_sha is present pin-sha must
+    // verify the checkout against it unconditionally.
+    assert!(
+        prepare.contains("[ -z \"$JOB_WORKFLOW_SHA\" ]")
+            && prepare.contains("job.workflow_sha is empty and pipeline_ref is not set"),
+        "empty job.workflow_sha must require an explicit pipeline_ref and fail closed when both are empty"
     );
     assert!(
-        prepare.contains("\"$CALLER_REPO\" != \"jzombie/rust-oxdock\""),
-        "the workflow-ref fallback must be guarded to same-repo calls"
+        prepare.contains("[ -n \"$JOB_WORKFLOW_SHA\" ] && [ \"$sha\" != \"$JOB_WORKFLOW_SHA\" ]"),
+        "pin-sha must verify the checkout against job.workflow_sha whenever identity is present"
     );
     assert!(
-        prepare.contains(
-            "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin"
-        ),
-        "an empty cross-repo pipeline_ref must fail closed, never derive"
+        prepare.contains("disagrees with the pin derived from job.workflow_ref"),
+        "a supplied pipeline_ref must fail when it disagrees with the derived pin on identity-capable runners"
     );
     assert!(
-        prepare.contains("refs/tags/* || \"$ref\" == refs/heads/*"),
-        "explicit pipeline_ref values must reject refs/tags/ and refs/heads/ prefixes"
+        prepare.contains("jzombie/rust-oxdock/*@*"),
+        "the pin step must reject a job.workflow_ref without the pipeline prefix and @ref suffix before stripping"
+    );
+    assert!(
+        prepare.contains("pass pipeline_ref matching the uses pin, or upgrade the runner"),
+        "no called-workflow identity without pipeline_ref must fail closed, never fall back to the caller workflow ref"
+    );
+    assert!(
+        !prepare.contains("CALLER_REPO"),
+        "the pin must not branch on caller identity: job.workflow_* describes this workflow in any caller repository"
+    );
+    assert!(
+        prepare.contains("does not match job.workflow_sha"),
+        "a checked-out SHA that moved from job.workflow_sha must fail the pin-sha step"
+    );
+    assert!(
+        prepare.contains("ref=\"${ref#refs/tags/}\"") && prepare.contains("ref=\"${ref#refs/heads/}\""),
+        "the derived ref must strip refs/tags/ and refs/heads/ prefixes from job.workflow_ref"
     );
     let validated_at = prepare
         .find("pipeline_ref must be a plain tag, branch, or commit SHA")
@@ -384,8 +434,9 @@ fn pipeline_ref_input_fails_closed_cross_repo() -> Result<()> {
         "ref validation must run before the GITHUB_OUTPUT write"
     );
     assert!(
-        prepare.contains("pipeline_ref: <tag-or-sha>"),
-        "the header caller example must show pipeline_ref matching the uses pin"
+        prepare.contains("# pipeline_ref: <tag-or-sha>  # must match the uses pin")
+            && prepare.contains("GitHub Enterprise Server / old runners only"),
+        "the header caller example must show pipeline_ref only as the GHES/old-runner fallback, not a GitHub.com requirement"
     );
     let finalize = read_repo(".github/actions/generic-finalize-release/action.yml")?;
     assert!(

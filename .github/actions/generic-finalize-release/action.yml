@@ -30,8 +30,11 @@
 #
 # prepare:
 #   uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@<tag-or-sha>
-#   with:
-#     pipeline_ref: <tag-or-sha>  # must match the uses pin
+#   # No pipeline_ref input on GitHub.com: prepare derives its
+#   # pin from the called workflow's own
+#   # job.workflow_ref/job.workflow_sha, so the uses ref above
+#   # is the single source of truth. GitHub Enterprise Server
+#   # and old runners pass pipeline_ref matching this pin.
 #
 # release:
 #   if: ${{ !inputs.dry_run }}
