@@ -842,6 +842,20 @@ pub fn check_template_arg_depth() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_RENDER_NULL: &str = "dsl.check.render_null";
+
+/// Statically-null value interpolated into a template. Null never
+/// renders as text: branch on `== null` and handle absence first.
+pub fn check_render_null(var: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_CHECK_RENDER_NULL,
+        format!(
+            "cannot render NULL as STRING inside a template: `${var}` is statically null. Compare with `== null` and handle the absent case explicitly."
+        ),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
 pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG: &str = "dsl.check.empty_placeholder_arg";
 
 /// Static empty template call argument. Parameterless: fixed wording.

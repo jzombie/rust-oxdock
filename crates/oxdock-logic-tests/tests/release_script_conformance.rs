@@ -443,22 +443,86 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
     Ok(())
 }
 
-/// Push-trigger parity with the resolved staging branch: releases
-/// dispatch from the branch DO_RESOLVE actually returns (the
-/// pipeline default when no input or manifest key names another),
-/// so rust-checks and install-smoke must list exactly that branch
-/// under on.push.branches (alongside main, which covers the
-/// merge-back). A staging-branch rename without a trigger update
-/// would silently stop post-merge CI on the staging branch. The
-/// branch comes from executing the real resolve entry, not from a
-/// hardcoded literal: changing the default breaks this test.
+/// Pull-request-only CI for `rust-checks` and `install-smoke`.
+///
+/// Neither workflow may declare an `on.push` trigger, because:
+///
+/// - Merges land the tree the PR run already tested, provided
+///   branches stay up to date before merging. A post-merge push
+///   run would only re-certify identical bytes.
+/// - Under the old triggers, landing a feature PR or a version
+///   bump on `pre-release`, and promoting `main`, each paid a
+///   second full matrix.
+///
+/// The staging model is unchanged:
+///
+/// - Features and bumps land on `pre-release` through PRs.
+/// - Real publishes dispatch from `pre-release`.
+/// - `main` shows released code only and takes no direct
+///   pushes: promotion lands through a merge-back PR.
+///
+/// Freshness outside PRs:
+///
+/// - The weekly smoke schedule certifies the default branch.
+/// - `cache-seed` keeps the shared registry cache warm on both
+///   branch refs.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn ci_workflows_run_on_pull_requests_only() -> Result<()> {
+    for workflow in [
+        ".github/workflows/rust-checks.yml",
+        ".github/workflows/install-smoke.yml",
+    ] {
+        let text = read_repo(workflow)?;
+        let (children, values) = scan_workflow_header(&text);
+        let triggers = children.get("on").cloned().unwrap_or_default();
+        assert!(
+            !triggers.iter().any(|trigger| trigger == "push"),
+            "{workflow} must not declare an on.push trigger: merged trees are already PR-tested"
+        );
+        assert!(
+            triggers.iter().any(|trigger| trigger == "pull_request"),
+            "{workflow} must declare on.pull_request so PRs gate merges"
+        );
+        assert!(
+            children
+                .get("on.pull_request")
+                .is_none_or(|sub| sub.is_empty()),
+            "{workflow} on.pull_request must remain unfiltered (no branches/paths restrictions)"
+        );
+        assert!(
+            !values
+                .keys()
+                .any(|k| k == "on.pull_request" || k.starts_with("on.pull_request.")),
+            "{workflow} must not filter on.pull_request: {values:?}"
+        );
+        assert!(
+            !values.contains_key("on.push.branches"),
+            "{workflow} must not list on.push.branches"
+        );
+    }
+    Ok(())
+}
+
+/// Cache-seed branch parity follows the resolved staging branch:
+/// releases dispatch from the branch DO_RESOLVE actually returns
+/// (the pipeline default when no input or manifest key names
+/// another), so cache-seed must seed that branch (alongside main)
+/// on push. A `release_branch` rename in the manifest without a
+/// trigger update would leave the renamed staging branch's cache
+/// to evict. The branch comes from executing the real resolve
+/// entry, not from a hardcoded literal: changing the default
+/// breaks this test.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads the repository workflows and scripts from the checkout layout"
 )]
 #[cfg(feature = "markdown")]
-fn push_triggers_track_manifest_release_branch() -> Result<()> {
+fn cache_seed_push_branches_track_resolved_staging_branch() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
@@ -482,6 +546,12 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
         &fixture.join("CHANGELOG.md")?,
         b"# Changelog\n\n## [1.0.0-t] - 2026-12-15\n\n### Added\n\n- Thing.\n",
     )?;
+    for name in ["install.sh", "install.ps1", "install.oxfile"] {
+        let source = resolver
+            .read_to_string(&resolver.root().join(name)?)
+            .context(format!("{name} must exist at the repository root"))?;
+        setup.write_file(&fixture.join(name)?, source.as_bytes())?;
+    }
     setup.create_dir_all(&fixture.join(".github/scripts/release/helpers")?)?;
     for name in [
         "release-helpers.oxfile",
@@ -539,30 +609,26 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     let branch = plan["staging_branch"]
         .as_str()
         .context("resolve must return a staging branch")?;
-    for workflow in [
-        ".github/workflows/rust-checks.yml",
-        ".github/workflows/install-smoke.yml",
-    ] {
-        let text = resolver.read_to_string(&resolver.root().join(workflow)?)?;
-        let (_, values) = scan_workflow_header(&text);
-        let branches = values
-            .get("on.push.branches")
-            .context(format!("{workflow} must declare on.push.branches"))?;
-        let listed: Vec<String> = branches
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .split(',')
-            .map(|part| part.trim().to_string())
-            .collect();
-        assert!(
-            listed.iter().any(|i| i == branch),
-            "{workflow} on.push.branches {listed:?} must list the resolved staging branch '{branch}'"
-        );
-        assert!(
-            listed.iter().any(|i| i == "main"),
-            "{workflow} on.push.branches {listed:?} must keep main for merge-back coverage"
-        );
-    }
+    let text =
+        resolver.read_to_string(&resolver.root().join(".github/workflows/cache-seed.yml")?)?;
+    let (_, values) = scan_workflow_header(&text);
+    let branches = values
+        .get("on.push.branches")
+        .context("cache-seed must declare on.push.branches")?;
+    let listed: Vec<String> = branches
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|part| part.trim().to_string())
+        .collect();
+    assert!(
+        listed.iter().any(|i| i == branch),
+        "cache-seed on.push.branches {listed:?} must list the resolved staging branch '{branch}'"
+    );
+    assert!(
+        listed.iter().any(|i| i == "main"),
+        "cache-seed on.push.branches {listed:?} must keep main"
+    );
     Ok(())
 }
 

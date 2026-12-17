@@ -3395,8 +3395,8 @@ fn base64_decode(
 /// Encode a script value as JSON with one trailing newline.
 ///
 /// Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-/// BOOL, LIST, MAP) survive, anything else fails here instead of
-/// rendering as a silent empty.
+/// BOOL, NULL, LIST, MAP) survive, anything else fails here instead
+/// of rendering as a silent empty.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -3409,11 +3409,15 @@ fn base64_decode(
 )]
 fn to_json(
     /// Value to encode as JSON.
-    #[union(String, Int, Float, Bool, List, Map)]
+    #[union(String, Int, Float, Bool, Null, List, Map)]
     value: Value,
 ) -> DiagnosticResult<Value> {
     super::args::to_json_from_value(value)
 }
+
+/// Registered spelling of [`type_of`] below: static narrowing
+/// matches on this owner, never a literal.
+pub(crate) const TYPE_OF_NAME: &str = "TYPE_OF";
 
 /// Name the word a value holds, for data-driven branching.
 ///

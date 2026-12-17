@@ -8,8 +8,6 @@
 name: rust-checks
 
 on:
-  push:
-    branches: [main, pre-release]
   pull_request:
   workflow_dispatch:
 
@@ -612,7 +610,7 @@ jobs:
       - name: Install OxDock engine
         uses: ./
         with:
-          source: ${{ env.OXDOCK_ENGINE_SOURCE }}
+          source: release
 
       - name: Evaluate all results
         shell: oxdock --script {0}

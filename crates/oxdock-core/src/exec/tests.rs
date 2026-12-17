@@ -6039,7 +6039,10 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::FLOAT"), "FLOAT|INT|STRING");
     assert_eq!(signature("STD::FORMAT_BYTE_COUNT"), "INT");
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
-    assert_eq!(signature("STD::TO_JSON"), "STRING|INT|FLOAT|BOOL|LIST|MAP");
+    assert_eq!(
+        signature("STD::TO_JSON"),
+        "STRING|INT|FLOAT|BOOL|NULL|LIST|MAP"
+    );
 }
 
 #[test]

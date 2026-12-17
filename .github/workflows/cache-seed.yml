@@ -1,0 +1,102 @@
+# Cache seed: keep the rust-checks caches warm on the branch refs.
+# rust-checks and install-smoke run on pull requests only, and
+# caches written by PR runs are scoped to `refs/pull/N/merge`:
+# other PRs cannot read them, they can only seed from their base
+# branch or the default branch. Without this workflow no run ever
+# writes those keys on `refs/heads/main` or
+# `refs/heads/pre-release`, and branch entries age out under
+# GitHub's 7-day unused eviction.
+#
+# The lockfile hash is computed by the prebuilt release engine
+# (`source: release`), never a source build: installing it
+# downloads a release binary without touching `~/.cargo/`, so the
+# registry stays clean until `actions/cache` restores it. The hash
+# itself comes from the single owner, CARGO_HELPERS::LOCKFILE_HASH,
+# on each leg's local checkout, exactly as rust-checks computes it.
+# Population (toolchain install plus `cargo fetch`) runs only on
+# an exact cache miss.
+#
+# Every push to either branch re-seeds (no paths filter): a weekly
+# schedule alone only touches `main`, leaving a diverged
+# `pre-release` lockfile entry to evict while `main` stays warm.
+#
+# Every actions/cache step here mirrors its rust-checks counterpart
+# exactly (path, key, restore-keys); parity is pinned by
+# `workflow_cache_conformance`. rust-checks caches only the shared
+# registry key (four steps, one key), so warming it warms all of
+# them; there is no Miri sysroot cache in rust-checks to seed
+# (miri-nightly.yml owns its own commit-scoped caches).
+
+name: cache-seed
+
+on:
+  push:
+    branches: [main, pre-release]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OXDOCK_ENGINE_SOURCE: release
+
+jobs:
+  seed:
+    name: seed registry cache (OS=${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install OxDock engine
+        uses: ./
+        with:
+          source: ${{ env.OXDOCK_ENGINE_SOURCE }}
+
+      - name: Hash lockfile
+        id: hashes
+        shell: oxdock --script {0}
+        run: |
+          INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
+          WORKSPACE SYSTEM
+          WORKDIR {{ env:GITHUB_WORKSPACE }}
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
+          ECHO "lockfile: {{ $lock }}"
+          APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
+
+      - name: Cache Cargo dependencies
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ steps.hashes.outputs.lockfile_hash }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Install Rust
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch locked dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: oxdock --script {0}
+        run: |
+          IMPORT [STD]
+          INHERIT_ENV [GITHUB_WORKSPACE]
+          WORKSPACE SYSTEM
+          WORKDIR {{ env:GITHUB_WORKSPACE }}
+          RUN ["cargo", "fetch", "--locked"]

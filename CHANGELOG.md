@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `null` literal and `NULL` type across the DSL: `null` is a first-class value in expressions (`LET`, `RETURN`, call arguments, list and map literals, comparisons) and in type declarations (records, `T|NULL` unions), equal only to itself. Typed records can declare `NULL` fields (or `T|NULL` unions), and binding null to any concrete non-null type, or interpolating it into text or paths, fails closed instead of rendering as empty text. Bareword `null` in command-argument position stays the word `null`, exactly like `true`/`false`.
+
+### Changed
+
+- [breaking] `PARSE_JSON` and `LOAD_JSON` preserve JSON `null` as the `NULL` word instead of coercing it to `""`, so `TO_JSON(PARSE_JSON(s))` round-trips `null` exactly. Scripts that relied on null fields reading as empty strings must now compare against `null` explicitly.
+
+- CI no longer re-tests merged trees: `rust-checks` and `install-smoke` drop their `push` triggers on `main` and `pre-release`, so a merge never re-runs suites the PR run already passed on the identical tree. The staging model is unchanged: features and bumps land on `pre-release` through PRs, real publishes dispatch from `pre-release`, and `main` still only ever shows released code: promotion lands through a merge-back PR after a green release, and that PR's run is the final certification of the promoted tree. All tree-changing commits on `pre-release` land through PRs (including failed-publish fixes), and a lightweight `cache-seed` workflow keeps every rust-checks cache warm on both branch refs without running the test matrices. Branch protection on `main` and `pre-release` now converges from `.github/settings.json` (PR required, strict up-to-date, stable gate checks only, admin bypass retained) so the tested-tree guarantee is enforced by GitHub rather than only documented.
+
 ## [0.53.0-alpha] - 2026-12-16
 
 ### Added

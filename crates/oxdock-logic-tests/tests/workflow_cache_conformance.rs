@@ -79,9 +79,9 @@ fn indent_of(line: &str) -> usize {
 }
 
 /// Every `path:` entry of every `actions/cache` step in one workflow
-/// file, paired with the step name and the step's `key:` (empty when
-/// absent) for actionable failures.
-fn cache_step_paths(text: &str) -> Vec<(String, String, String)> {
+/// file, paired with the step name, the step's `key:` and
+/// `restore-keys:` (empty when absent) for actionable failures.
+fn cache_step_paths(text: &str) -> Vec<(String, String, String, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     let mut step = "<unnamed>".to_string();
@@ -140,6 +140,36 @@ fn cache_step_paths(text: &str) -> Vec<(String, String, String)> {
                 break;
             }
         }
+        // `restore-keys:` gets the same whole-body treatment: inline
+        // scalar, or the following more-indented block lines joined.
+        let mut restore_keys = String::new();
+        for idx in (i + 1)..body_end {
+            let candidate = lines[idx].trim_start();
+            if candidate.is_empty() || candidate.starts_with('#') {
+                continue;
+            }
+            if candidate == "restore-keys:" || candidate.starts_with("restore-keys: ") {
+                let rest = candidate["restore-keys:".len()..].trim();
+                if rest.is_empty() || rest.starts_with('|') || rest.starts_with('>') {
+                    let restore_indent = indent_of(lines[idx]);
+                    let mut parts: Vec<&str> = Vec::new();
+                    for follow in lines.iter().skip(idx + 1).take(body_end - idx - 1) {
+                        let entry = follow.trim_start();
+                        if entry.is_empty() || entry.starts_with('#') {
+                            continue;
+                        }
+                        if indent_of(follow) <= restore_indent {
+                            break;
+                        }
+                        parts.push(entry.trim());
+                    }
+                    restore_keys = parts.join("\n");
+                } else {
+                    restore_keys = rest.to_string();
+                }
+                break;
+            }
+        }
         let mut j = i + 1;
         while j < body_end {
             let inner = lines[j].trim_start();
@@ -159,7 +189,12 @@ fn cache_step_paths(text: &str) -> Vec<(String, String, String)> {
                 // counts as an entry here.
                 let rest = inner["path:".len()..].trim();
                 if !rest.is_empty() && !rest.starts_with('|') && !rest.starts_with('>') {
-                    found.push((step.clone(), rest.to_string(), key.clone()));
+                    found.push((
+                        step.clone(),
+                        rest.to_string(),
+                        key.clone(),
+                        restore_keys.clone(),
+                    ));
                 }
                 j += 1;
                 while j < lines.len() {
@@ -175,7 +210,12 @@ fn cache_step_paths(text: &str) -> Vec<(String, String, String)> {
                     // sequence would hold `- ` items. Accept both so the
                     // guard cannot be dodged by restyling the list.
                     let item = entry.strip_prefix("- ").unwrap_or(entry);
-                    found.push((step.clone(), item.trim().to_string(), key.clone()));
+                    found.push((
+                        step.clone(),
+                        item.trim().to_string(),
+                        key.clone(),
+                        restore_keys.clone(),
+                    ));
                     j += 1;
                 }
                 break;
@@ -219,7 +259,7 @@ fn workflow_cache_excludes_build_outputs() -> Result<()> {
     for name in &names {
         let target_exempt = TARGET_EXEMPT_WORKFLOWS.contains(&name.as_str());
         let text = resolver.read_to_string(&workflows.join(name)?)?;
-        for (step, entry, key) in cache_step_paths(&text) {
+        for (step, entry, key, _restore_keys) in cache_step_paths(&text) {
             checked += 1;
             assert!(
                 !is_bin_entry(&entry),
@@ -244,6 +284,109 @@ fn workflow_cache_excludes_build_outputs() -> Result<()> {
     assert!(
         checked > 0,
         "expected at least one actions/cache step in .github/workflows"
+    );
+    Ok(())
+}
+
+/// The cache-seed workflow writes the rust-checks caches on
+/// branch refs: PR-run caches are scoped to `refs/pull/N/merge` and
+/// cannot seed sibling PRs, which restore only from their base
+/// branch or the default branch. Every rust-checks cache step must
+/// have an exact (path, key, restore-keys) mirror here, or PRs
+/// restore from a cache the seed never refreshes. The seed triggers
+/// on every push to both branch refs (no paths filter: a filtered
+/// trigger leaves a diverged `pre-release` entry to evict while
+/// `main` stays warm) plus a weekly schedule, installs only the
+/// prebuilt release engine before the restore, and populates
+/// only on a cache miss.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/*.yml from the repository checkout layout"
+)]
+fn cache_seed_shares_registry_key_with_rust_checks() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let workflows = resolver.root().join(".github/workflows/")?;
+    let seed = resolver.read_to_string(&workflows.join("cache-seed.yml")?)?;
+    let checks = resolver.read_to_string(&workflows.join("rust-checks.yml")?)?;
+    // No key filter: every rust-checks cache step must mirror here.
+    let shapes = |text: &str| {
+        cache_step_paths(text)
+            .into_iter()
+            .map(|(_, entry, key, restore_keys)| (key, entry, restore_keys))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let seed_shapes = shapes(&seed);
+    let check_shapes = shapes(&checks);
+    assert!(
+        !check_shapes.is_empty(),
+        "rust-checks must declare at least one cache step to seed"
+    );
+    assert_eq!(
+        seed_shapes, check_shapes,
+        "cache-seed must mirror every rust-checks cache step (key, path, restore-keys) exactly"
+    );
+    assert!(
+        !seed.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("paths:") || trimmed.starts_with("paths-ignore:")
+        }),
+        "cache-seed must not filter pushes by paths: a diverged pre-release entry would evict while main stays warm"
+    );
+    let cache_at = seed
+        .find("uses: actions/cache@v4")
+        .context("cache-seed must declare an actions/cache step")?;
+    let fetch_at = seed
+        .find("cargo\", \"fetch\"")
+        .context("cache-seed must populate via cargo fetch")?;
+    assert!(
+        cache_at < fetch_at,
+        "cache-seed must restore the cache before fetching"
+    );
+    let toolchain_at = seed
+        .find("uses: dtolnay/rust-toolchain")
+        .context("cache-seed must install Rust to fetch on miss")?;
+    assert!(
+        cache_at < toolchain_at && toolchain_at < fetch_at,
+        "cache-seed must install Rust after the restore and before fetching"
+    );
+    assert_eq!(
+        seed.matches("steps.cache.outputs.cache-hit != 'true'")
+            .count(),
+        2,
+        "both cache-seed population steps (toolchain, fetch) must gate on exact cache miss"
+    );
+    assert!(
+        seed.contains("CARGO_HELPERS::LOCKFILE_HASH()"),
+        "cache-seed must hash via the single owner CARGO_HELPERS::LOCKFILE_HASH"
+    );
+    assert!(
+        seed.contains("OXDOCK_ENGINE_SOURCE: release")
+            && !seed.contains("OXDOCK_ENGINE_SOURCE: local")
+            && !seed.contains("hashFiles("),
+        "cache-seed must use the prebuilt release engine, never a local source build or a hash shim"
+    );
+    let engine_at = seed
+        .find("Install OxDock engine")
+        .context("cache-seed must install the engine to hash the lockfile")?;
+    assert!(
+        engine_at < cache_at,
+        "cache-seed installs the release engine before the cache restore; release binaries never touch the registry"
+    );
+    let helpers = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+    )?;
+    assert!(
+        helpers.contains("HASH_SHA256(PATH_JOIN(env:GITHUB_WORKSPACE, \"Cargo.lock\"))"),
+        "LOCKFILE_HASH must stay the raw-file SHA-256 so seed and rust-checks keys coincide"
+    );
+    assert!(
+        !seed.contains("cargo test") && !seed.contains("cargo clippy"),
+        "cache-seed must stay lightweight: fetch only, no test matrices"
     );
     Ok(())
 }
@@ -277,6 +420,7 @@ fn cache_step_paths_stops_at_sibling_boundary() {
             "<unnamed>".to_string(),
             "~/.cargo/registry/index/".to_string(),
             "cache-key".to_string(),
+            String::new(),
         )],
         "sibling step paths must not leak into the unnamed cache step"
     );

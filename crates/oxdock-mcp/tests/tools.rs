@@ -52,6 +52,7 @@ fn schema_leaves_map_to_json_types() {
         (TypeTag::Int, "integer"),
         (TypeTag::Float, "number"),
         (TypeTag::Bool, "boolean"),
+        (TypeTag::Null, "null"),
         (TypeTag::List, "array"),
         (TypeTag::Map, "object"),
     ];
@@ -60,6 +61,28 @@ fn schema_leaves_map_to_json_types() {
         assert_eq!(schema["type"], expected, "{tag:?}");
     }
     assert!(schema_for_tag(&TypeTag::Any).expect("any").is_object());
+    assert!(is_json_compatible(&TypeTag::Null));
+}
+
+#[test]
+fn schema_null_and_nullable_union() {
+    assert_eq!(
+        schema_for_tag(&TypeTag::Null).expect("null schema"),
+        json!({"type": "null"})
+    );
+    let nullable = TypeTag::Union(
+        "STRING|NULL".into(),
+        vec![TypeTag::String, TypeTag::Null].into(),
+    );
+    assert!(is_json_compatible(&nullable));
+    assert_eq!(
+        schema_for_tag(&nullable).expect("union schema"),
+        json!({"anyOf": [{"type": "string"}, {"type": "null"}]})
+    );
+    assert_eq!(
+        schema_for_tag(&TypeTag::ListOf(Arc::new(TypeTag::Null))).expect("list schema")["items"],
+        json!({"type": "null"})
+    );
 }
 
 #[test]
@@ -229,6 +252,31 @@ fn map_json_args_orders_and_fills() {
     map_json_args(&params, &json!({"a": 1})).expect_err("missing required must fail");
     map_json_args(&params, &json!({"a": 1, "b": 2, "c": 3})).expect_err("surplus must fail");
     map_json_args(&params, &json!([1, 2])).expect_err("non-object must fail");
+}
+
+#[test]
+fn map_json_args_distinguishes_json_null_from_string_null() {
+    // JSON-RPC args arrive typed: `json_to_value` keeps JSON `null`
+    // and the JSON string `"null"` apart, and dispatch must too.
+    let params = vec![param(
+        "x",
+        TypeTag::Union(
+            "STRING|NULL".into(),
+            vec![TypeTag::String, TypeTag::Null].into(),
+        ),
+    )];
+    let null_values = map_json_args(&params, &json!({"x": null})).expect("json null maps");
+    assert!(
+        null_values[0].is_null(),
+        "JSON null stays null: {:?}",
+        null_values[0]
+    );
+    let string_values = map_json_args(&params, &json!({"x": "null"})).expect("json string maps");
+    assert_eq!(
+        string_values[0].as_str(),
+        Some("null"),
+        "JSON string stays the word"
+    );
 }
 
 #[test]
