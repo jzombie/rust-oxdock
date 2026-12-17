@@ -124,6 +124,38 @@ fn call_dispatches_math_and_truncates_captures() {
     assert_eq!(one.value.as_str(), Some("x"));
 }
 
+#[test]
+fn null_and_nullable_string_dispatch_preserve_typed_values() {
+    // MCP args arrive already typed (`json_to_value`): JSON `null`
+    // is `Value::null()` and JSON `"null"` is the string. Dispatch
+    // preserves both verbatim, exactly like every other boundary.
+    let mut session = init_session(indoc! {r#"
+        FUNC G($x: STRING|NULL): STRING {
+        IF $x == null { RETURN "was-null" }
+        RETURN $x
+        }
+        FUNC F($x: NULL): STRING {
+        IF $x == null { RETURN "was-null" }
+        RETURN "other"
+        }
+        EXPORT [FUNC F, FUNC G]
+    "#});
+    let null_arg = session.call("G", vec![Value::null()]).expect("call");
+    assert_eq!(null_arg.value.as_str(), Some("was-null"));
+    let string_arg = session
+        .call("G", vec![Value::string("null".to_string())])
+        .expect("call");
+    assert_eq!(string_arg.value.as_str(), Some("null"));
+    assert!(
+        session
+            .call("F", vec![Value::string("null".to_string())])
+            .is_err(),
+        "bare NULL rejects the typed string"
+    );
+    let bare = session.call("F", vec![Value::null()]).expect("call");
+    assert_eq!(bare.value.as_str(), Some("was-null"));
+}
+
 const STREAM_DEMO: &str = indoc! {r#"
     # Says two lines, then returns. Both lines stream live.
     FUNC CHATTY(): STRING {

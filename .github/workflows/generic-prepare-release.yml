@@ -2,7 +2,7 @@
 # Reusable workflow with zero registry secrets: it handles
 # everything up to a verified, checksummed staging directory and
 # uploads it as one `release-bundle` artifact. A caller-side
-# finalize step (`.github/actions/finalize-release`, running in the
+# finalize step (`.github/actions/generic-finalize-release`, running in the
 # caller's own job and environment) downloads the bundle, runs
 # `DO_PUBLISH`, tags, and creates the GitHub release. Downstream
 # repos call this workflow, then finalize with their own env and
@@ -49,6 +49,13 @@
 # BOOL), runs in finalize (the caller's own job), after the bundle
 # download and before git tagging; it performs registry publishing
 # (or no-op) honoring dry_run (true skips, false publishes).
+# Location marks the shared boundary at every call site, with
+# no file reading required: `DO_*` entries are implemented by
+# the downstream `release_oxfile` (the shared contract);
+# scripts under `.github/scripts/internal/` are
+# pipeline-internal glue no caller invokes; `REL::`, `RUST::`,
+# `CHANGELOG::`, and `CARGO::` are shared helper libraries,
+# imported by module alias.
 # The contract validator pins the shape (plain version, leg schema,
 # real branch) so a malformed declaration fails in resolve, never
 # mid-release. OxDock's own release lives in
@@ -83,11 +90,38 @@
 #
 # Staging branch (issue #214):
 # - Real publishes dispatch from the resolved staging branch.
-# - Bumps and CHANGELOG land on the staging branch.
-# - Green release: merge the branch to `main` by hand, branch kept.
-# - Failed publish: `main` untouched; fix on the branch, re-dispatch there.
+# - Bumps and CHANGELOG land on the staging branch through pull
+#   requests. Every tree-changing commit on this branch (features,
+#   bumps, failed-publish fixes) lands via PR so rust-checks and
+#   install-smoke gate it before landing. Direct tree-changing
+#   pushes bypass that pre-merge gate, so push-triggered runs on
+#   this branch certify or fail the landed tree after the fact.
+#   This pipeline itself certifies nothing: validate and build
+#   run no test suites and no installer smoke, so never dispatch
+#   a publish from a tip whose push runs are red or still queued.
+# - Green release: merge the branch to `main` through a merge-back
+#   PR, branch kept. No CI matrices run for that PR or for the
+#   merge push. The promotion-gate job runs on the PR instead:
+#   it proves the merge tree is bit-identical to this branch tip
+#   and that both gate verdicts already passed on that exact
+#   commit, so the promoted tree is the certified tree.
+# - Failed publish: `main` untouched; fix through a PR to the branch,
+#   then re-dispatch there.
 # - Branch pick: `staging_branch:` input, else the resolve output,
 #   else `pre-release`. Enforced for real publishes only; dry runs skip it.
+#
+# Required repo settings (the gate checks depend on both, converged
+# from .github/settings.json by the weekly settings job on `main`
+# and this branch; do not hand-edit in the UI):
+# - Pull requests required, no direct pushes: every tree change
+#   lands through a PR (the matrices here, promotion-gate on
+#   `main`). An admin bypass push here is caught after the fact
+#   by the push run; a bypass push to `main` runs nothing.
+# - Strict up-to-date merging, gate checks only: `verdict` and
+#   `install verdict` on this branch, `promotion-gate / certify` on `main`.
+#   Context names are pinned by settings_script_conformance;
+#   `enforce_admins: false` keeps an admin bypass if a context
+#   ever drifts.
 #
 # Tag identity (atomicity):
 # - The tag-identity guard runs in validate (before the matrix) and
@@ -98,23 +132,28 @@
 #   already points at HEAD instead of aborting on `tag already exists`.
 #
 # The pipeline pin is resolved once in `resolve` and consumed
-# downstream as needs.resolve.outputs.pipeline_ref. Cross-repo
-# callers MUST pass it explicitly via the `pipeline_ref` input
-# (the same tag, branch, or SHA their `uses:` line pins): for a
-# cross-repo call, `github.workflow_ref` carries the CALLER
-# workflow ref, not the `uses:` ref, and the standard caller
-# dispatch branches (`main`, `pre-release`) exist in this
-# repository too, so deriving the pin from it would silently
-# check out that moving branch tip instead of the pinned ref.
-# An empty input on a cross-repo call therefore fails closed.
-# The derivation remains only as the empty-input fallback for
-# same-repo calls (OxDock's own caller), where the caller branch
-# is the pipeline branch. Cross-repo caller shape:
+# downstream as needs.resolve.outputs.pipeline_ref. The pin
+# derives from the called workflow's own identity
+# (`job.workflow_ref` / `job.workflow_sha`), which GitHub sets
+# to this workflow as invoked, in any caller repository, so
+# the `uses:` ref is the single source of truth and GitHub.com
+# callers pass no pin input. (`github.workflow_ref` still
+# names the CALLER workflow, which is why it is never used
+# here: its dispatch branches exist in this repository too
+# and would silently unpin to a moving branch tip.)
+# Called-workflow identity is a GitHub.com feature: GitHub
+# Enterprise Server and old self-hosted runners leave
+# `job.workflow_*` empty. There the optional `pipeline_ref`
+# input is required and must match the `uses:` pin (the pin
+# step fails closed when both identity and input are empty
+# rather than guessing); when identity is present the
+# derived pin wins, a disagreeing input fails, and the
+# checked-out SHA is verified against `job.workflow_sha`.
 #
 #   prepare:
-#     uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@<tag-or-sha>
-#     with:
-#       pipeline_ref: <tag-or-sha>  # must match the uses pin
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@<tag-or-sha>
+#     # GitHub Enterprise Server / old runners only:
+#     # pipeline_ref: <tag-or-sha>  # must match the uses pin
 #
 # Explicit behavior contract:
 # - `release_oxfile` (workspace-relative path in the caller
@@ -122,7 +161,7 @@
 #   Empty selects OxDock's own release file from the pipeline
 #   checkout; set-but-missing (or escaping the checkout) fails
 #   naming the file instead of silently building defaults.
-#   Non-Rust repos copy `.github/scripts/release/release-custom-template.oxfile`
+#   Non-Rust repos copy `.github/scripts/release/generic-release-template.oxfile`
 #   from `jzombie/rust-oxdock` and replace the example values with their own.
 #
 # One-time setup here (repo settings, not code): read-and-write
@@ -159,7 +198,7 @@ on:
         default: ""
         type: string
       pipeline_ref:
-        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
+        description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
         required: false
         default: ""
         type: string
@@ -185,7 +224,7 @@ on:
         default: ""
         type: string
       pipeline_ref:
-        description: "Pipeline tag or branch in jzombie/rust-oxdock to check out (must match the uses pin; required for cross-repo calls, empty derives it from the caller workflow ref for same-repo calls only)"
+        description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
         required: false
         default: ""
         type: string
@@ -229,17 +268,29 @@ jobs:
       commit_sha: ${{ github.sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      # The pipeline pin: the explicit pipeline_ref input wins.
-      # Cross-repo callers MUST pass it matching their uses pin:
-      # their workflow ref names THEIR dispatch branch, and the
-      # standard names (main, pre-release) exist in this
-      # repository too, so deriving from it would silently check
-      # out that moving branch tip instead of the pinned uses
-      # ref. Derivation therefore runs only for same-repo calls
-      # (OxDock's own caller), where the caller branch IS the
-      # pipeline branch; an empty input cross-repo fails closed.
+      # The pipeline pin: the called workflow's own identity
+      # (`job.workflow_*`) names it, so the `uses:` ref is the
+      # single source of truth in any caller repository. A
+      # caller-supplied override could only disagree with
+      # that identity, so it is accepted only where identity
+      # is absent (GitHub Enterprise Server and old
+      # self-hosted runners leave `job.workflow_*` empty):
+      # there `pipeline_ref` is required and must match the
+      # `uses:` pin, and pin-sha has no called-workflow SHA
+      # to verify against (finalize's `github.action_ref`
+      # parity check still applies downstream). When
+      # identity is present the derived pin wins, a
+      # disagreeing input fails here, and the checked-out
+      # SHA is verified against `job.workflow_sha` in the
+      # pin-sha step, which also catches a tag that moved
+      # between invocation and checkout. The caller-side
+      # `github.workflow_ref` is never used: it names the
+      # caller dispatch branch, and the standard names
+      # (main, pre-release) exist in this repository too, so
+      # deriving from it would silently check out that
+      # moving branch tip instead of the pinned ref.
       # The resolved ref is validated as a plain tag, branch, or
       # SHA before it reaches GITHUB_OUTPUT or actions/checkout,
       # under the same rules finalize enforces. Resolved once
@@ -250,21 +301,47 @@ jobs:
         shell: bash
         env:
           PIPELINE_REF_INPUT: ${{ inputs.pipeline_ref }}
-          CALLER_REPO: ${{ github.repository }}
+          JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          JOB_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
         run: |
           set -euo pipefail
-          ref="$PIPELINE_REF_INPUT"
-          if [ -z "$ref" ]; then
-            if [ "$CALLER_REPO" != "jzombie/rust-oxdock" ]; then
-              echo "pipeline_ref is empty: cross-repo callers ($CALLER_REPO) must pass pipeline_ref matching their uses pin" >&2
+          if [ -n "$JOB_WORKFLOW_REPOSITORY" ] && [ "$JOB_WORKFLOW_REPOSITORY" != "jzombie/rust-oxdock" ]; then
+            echo "job.workflow_repository is '$JOB_WORKFLOW_REPOSITORY', not this pipeline: refusing to derive a pin from a foreign workflow identity" >&2
+            exit 1
+          fi
+          if [ -n "$JOB_WORKFLOW_REF" ] && [[ "$JOB_WORKFLOW_REF" != jzombie/rust-oxdock/*@* ]]; then
+            echo "job.workflow_ref '$JOB_WORKFLOW_REF' is not a jzombie/rust-oxdock workflow ref with an @ref suffix: refusing to derive a pin from it" >&2
+            exit 1
+          fi
+          if [ -z "$JOB_WORKFLOW_SHA" ]; then
+            # No called-workflow identity (GitHub Enterprise
+            # Server, old runner): the explicit input is the
+            # only pin source, and it must match the uses pin.
+            if [ -z "$PIPELINE_REF_INPUT" ]; then
+              echo "job.workflow_sha is empty and pipeline_ref is not set (GitHub Enterprise Server or an old runner without called-workflow identity): pass pipeline_ref matching the uses pin, or upgrade the runner" >&2
               exit 1
             fi
-            ref="${GITHUB_WORKFLOW_REF##*@}"
+            if [[ "$PIPELINE_REF_INPUT" == refs/tags/* || "$PIPELINE_REF_INPUT" == refs/heads/* ]]; then
+              echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$PIPELINE_REF_INPUT'" >&2
+              exit 1
+            fi
+            ref="$PIPELINE_REF_INPUT"
+          else
+            if [ "$JOB_WORKFLOW_REPOSITORY" != "jzombie/rust-oxdock" ]; then
+              echo "job.workflow_repository is '$JOB_WORKFLOW_REPOSITORY', not this pipeline, although job.workflow_sha is set: refusing to trust a partial called-workflow identity" >&2
+              exit 1
+            fi
+            ref="${JOB_WORKFLOW_REF##*@}"
             ref="${ref#refs/tags/}"
             ref="${ref#refs/heads/}"
-          elif [[ "$ref" == refs/tags/* || "$ref" == refs/heads/* ]]; then
-            echo "pipeline_ref must be a plain tag, branch, or commit SHA without refs/tags/ or refs/heads/: got '$ref'" >&2
-            exit 1
+            if [ -z "$ref" ]; then
+              ref="$JOB_WORKFLOW_SHA"
+            fi
+            if [ -n "$PIPELINE_REF_INPUT" ] && [ "$PIPELINE_REF_INPUT" != "$ref" ]; then
+              echo "pipeline_ref '$PIPELINE_REF_INPUT' disagrees with the pin derived from job.workflow_ref ('$ref'): the uses pin that invoked this workflow is the single source of truth on runners with called-workflow identity" >&2
+              exit 1
+            fi
           fi
           if [ -z "$ref" ]; then
             echo "pipeline_ref resolved empty: refusing to check out an unpinned engine" >&2
@@ -277,7 +354,7 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ steps.pin.outputs.ref }}
@@ -292,9 +369,21 @@ jobs:
       - name: Pin the pipeline SHA
         id: pin-sha
         shell: bash
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
-          echo "sha=$(git -C .oxdock-pipeline-tmp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          sha="$(git -C .oxdock-pipeline-tmp rev-parse HEAD)"
+          # Empty job.workflow_sha means the pin step took the
+          # explicit pipeline_ref fallback (it fails closed when
+          # that input is also empty); there is no
+          # called-workflow SHA to verify against here, and
+          # finalize parity still applies downstream.
+          if [ -n "$JOB_WORKFLOW_SHA" ] && [ "$sha" != "$JOB_WORKFLOW_SHA" ]; then
+            echo "checked-out pipeline SHA $sha does not match job.workflow_sha $JOB_WORKFLOW_SHA: the pinned ref moved between invocation and checkout" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       # The caller's tree stays pristine for clean-tree publishers
       # (cargo publish, np, goreleaser): the pipeline checkout moves
@@ -325,7 +414,7 @@ jobs:
           PIN_REF: ${{ steps.pin.outputs.ref }}
           PIPELINE_SHA: ${{ steps.pin-sha.outputs.sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Custom downstream script wins when set and present in the
       # caller checkout; else OxDock's own release file from the
@@ -341,7 +430,7 @@ jobs:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
+        run: oxdock "$PIPELINE_DIR/.github/scripts/internal/pick-release-script.oxfile"
 
       # Resolve declares the release: version, build legs, and
       # staging branch. The entry returns its plan as JSON on
@@ -376,7 +465,7 @@ jobs:
           RESOLVE_JSON: ${{ steps.phases.outputs.resolve_json }}
           INPUTS_STAGING_BRANCH: ${{ inputs.staging_branch }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
-          SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
+          SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/internal/gha-release-contract.oxfile
         run: oxdock "$SCRIPT_PATH"
 
       - name: Check confirmation and stage notes
@@ -449,10 +538,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
@@ -480,7 +569,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Real publishes run from the staging branch, enforced before
       # the matrix so a wrong branch fails fast. Dry runs skip it.
@@ -515,7 +604,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/gha-finalize.oxfile" -- "$RELEASE_VERSION"
+        run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/internal/gha-finalize.oxfile" -- "$RELEASE_VERSION"
 
   build:
     name: build ${{ matrix.leg.name }}
@@ -530,10 +619,10 @@ jobs:
         leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
@@ -564,7 +653,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       - name: Pick the release script
         id: script
@@ -573,7 +662,18 @@ jobs:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
+        run: |
+          set -euo pipefail
+          # Native oxdock.exe receives arguments through Git
+          # Bash MSYS2 path conversion, which interprets
+          # backslash escapes in drive-letter paths (`D:\a\...`
+          # arrives mangled); forward slashes cannot be mangled
+          # and are a no-op on Linux/macOS paths (see
+          # bootstrap-engine.sh).
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE
+          oxdock "$PIPELINE_DIR/.github/scripts/internal/pick-release-script.oxfile"
 
       # One leg in, final release files out: the phase writes
       # target-qualified files into the staging dir (outside the
@@ -591,6 +691,14 @@ jobs:
           OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
+          # Same MSYS2 conversion guard as the pick step above:
+          # SCRIPT_PATH, OUT_DIR, and GITHUB_WORKSPACE ride to
+          # native oxdock.exe, where backslash drive-letter paths
+          # would arrive escape-mangled on Windows runners.
+          SCRIPT_PATH="${SCRIPT_PATH//\\//}"
+          OUT_DIR="${OUT_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export SCRIPT_PATH OUT_DIR GITHUB_WORKSPACE
           oxdock --call DO_BUILD "$SCRIPT_PATH" -- "$LEG_JSON" "$OUT_DIR"
 
       - name: Upload the leg artifacts
@@ -616,10 +724,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
@@ -661,7 +769,7 @@ jobs:
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+        run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Sweep the staged artifacts: every leg named in the matrix must
       # have arrived as a directory with at least one regular file,
@@ -678,7 +786,7 @@ jobs:
           BY_LEG_DIR: ${{ runner.temp }}/oxdock-release/by-leg
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
           SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
-          SWEEP_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-sweep.oxfile
+          SWEEP_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/internal/gha-release-sweep.oxfile
         run: |
           set -euo pipefail
           oxdock "$SWEEP_SCRIPT"

@@ -2845,17 +2845,17 @@ ASSERT_EQ $msg "bare:archive.tar"
 Encode a script value as JSON with one trailing newline.
 
 Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, LIST, MAP) survive, anything else fails here instead of
-rendering as a silent empty.
+BOOL, NULL, LIST, MAP) survive, anything else fails here instead
+of rendering as a silent empty.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|LIST|MAP): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
-- `$value` (`STRING|INT|FLOAT|BOOL|LIST|MAP`): Value to encode as JSON.
+- `$value` (`STRING|INT|FLOAT|BOOL|NULL|LIST|MAP`): Value to encode as JSON.
 
 **Returns:** `STRING`
 

@@ -1,5 +1,8 @@
 # Finalize gates, pipeline-owned: bundle verification, tag
-# identity, tagging, and GitHub release creation. Each FUNC runs on
+# identity, tagging, and GitHub release creation. This file
+# lives under scripts/internal/: every FUNC here is a
+# pipeline-internal --call target (contrast the downstream
+# DO_* entries). Each FUNC runs on
 # the pinned engine via `oxdock --call`, after the bundle arrives.
 # Git and gh stay the transport for tagging and release creation;
 # every bundle byte is checked natively first, so hostile
@@ -9,7 +12,7 @@
 # polarity, staging branch) stay bash: they must fail fast before
 # the pipeline checkout exists.
 INHERIT_ENV [GITHUB_WORKSPACE, GH_TOKEN]
-IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL]
+IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL]
 
 WORKSPACE SYSTEM
 

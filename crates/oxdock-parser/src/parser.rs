@@ -7398,6 +7398,7 @@ fn parse_bare_atom(
     match text.as_str() {
         "true" => Ok(Expr::Literal(Value::bool(true))),
         "false" => Ok(Expr::Literal(Value::bool(false))),
+        "null" => Ok(Expr::Literal(Value::null())),
         _ => Ok(Expr::Literal(Value::string(text))),
     }
 }

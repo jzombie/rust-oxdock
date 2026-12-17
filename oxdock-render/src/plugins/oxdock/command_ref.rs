@@ -222,7 +222,7 @@ fn render_arg_type(arg_type: &ArgType) -> String {
 /// documented where they are used (LET, MUTATION, ENV). Rendered as its
 /// own generated artifact so templates place it independently of the
 /// command body.
-pub(crate) fn render_value_types() -> String {
+pub(crate) fn render_value_types() -> DiagnosticResult<String> {
     let mut out = String::new();
     out.push_str("## Value types\n\n");
     for (name, descriptor) in startup_descriptors() {
@@ -231,9 +231,12 @@ pub(crate) fn render_value_types() -> String {
             escape_placeholders(&format!("Value type: {name}")),
             escape_placeholders(descriptor.docs),
         ));
+        if !descriptor.examples.is_empty() {
+            out.push_str(&render_examples(descriptor.examples)?);
+        }
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 fn render_meta(meta: &CommandMeta) -> DiagnosticResult<String> {
@@ -295,7 +298,50 @@ fn render_meta(meta: &CommandMeta) -> DiagnosticResult<String> {
     Ok(out)
 }
 
-/// Render executable examples as ```oxdock fences: shared by command
+/// Inline code span for prose: the delimiter is one backtick
+/// longer than the longest backtick run inside the text, padded
+/// with a space on each side when the text starts or ends with
+/// a backtick, so diagnostics quoting backticked names stay a
+/// single code span under CommonMark.
+fn code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
+/// Fence delimiter for one example. Backtick fences cannot carry
+/// backticks in the info string (CommonMark inverts the fence), so
+/// a needle quoting backticked names rides a tilde fence instead.
+/// The run is longer than any same-char run inside the code body.
+fn fence_delimiter(info: &str, code: &str) -> String {
+    let ch = if info.contains('`') { '~' } else { '`' };
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in code.chars() {
+        if c == ch {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    ch.to_string().repeat((longest + 1).max(3))
+}
+
+/// Render executable examples as oxdock fences: shared by command
 /// and function references, so both execute under docs_conformance.
 /// Fences that must fail print their needle as prose: readers see the
 /// expected error, and the conformance runner pins it.
@@ -314,9 +360,9 @@ fn render_examples(examples: &[Example]) -> DiagnosticResult<String> {
             .strip_prefix('\n')
             .unwrap_or(example.code)
             .trim_end();
+        let delimiter = fence_delimiter(&fence, code);
         out.push_str(&format!(
-            "```{}\n{}\n```\n\n",
-            fence,
+            "{delimiter}{fence}\n{}\n{delimiter}\n\n",
             escape_placeholders(code)
         ));
         // Fences that must fail carry their needle in the info string
@@ -326,8 +372,8 @@ fn render_examples(examples: &[Example]) -> DiagnosticResult<String> {
             let needle = oxdock_parser::expect_error_from_info(&format!("oxdock {fence_meta}"))?;
             if let Some(needle) = needle {
                 out.push_str(&format!(
-                    "**Expected error:** `{}`\n\n",
-                    escape_placeholders(&needle)
+                    "**Expected error:** {}\n\n",
+                    code_span(&escape_placeholders(&needle))
                 ));
             }
         }
@@ -621,7 +667,10 @@ pub(crate) fn render_function_reference() -> DiagnosticResult<String> {
 /// derive from function metadata (record returns carrying the handle,
 /// parameters taking it), so the lifecycle story cannot rot apart from
 /// the signatures that enforce it.
-pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[FuncMeta]) -> String {
+pub(crate) fn render_plugin_types(
+    descriptors: &[&TypeDescriptor],
+    metas: &[FuncMeta],
+) -> DiagnosticResult<String> {
     let mut out = String::new();
     out.push_str("## Value types\n\n");
     for descriptor in descriptors {
@@ -630,6 +679,9 @@ pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[Func
             escape_placeholders(&format!("Value type: {}", descriptor.name)),
             escape_placeholders(descriptor.docs),
         ));
+        if !descriptor.examples.is_empty() {
+            out.push_str(&render_examples(descriptor.examples)?);
+        }
         let mut minted: Vec<&str> = Vec::new();
         let mut consumed: Vec<&str> = Vec::new();
         for meta in metas {
@@ -666,7 +718,7 @@ pub(crate) fn render_plugin_types(descriptors: &[&TypeDescriptor], metas: &[Func
         out.pop();
     }
     out.push('\n');
-    out
+    Ok(out)
 }
 
 /// Whether a tag carries a custom handle descriptor, recursing through
@@ -690,6 +742,7 @@ fn tag_mentions(tag: &TypeTag, descriptor: &TypeDescriptor) -> bool {
         | TypeTag::Int
         | TypeTag::Float
         | TypeTag::Bool
+        | TypeTag::Null
         | TypeTag::List
         | TypeTag::Map
         | TypeTag::Pipe
@@ -885,6 +938,85 @@ mod tests {
             body.contains("**Expected error:** `EXIT requested with code 0`"),
             "EXIT example must print its needle"
         );
+    }
+
+    #[test]
+    fn expected_error_code_span_survives_inner_backticks() {
+        assert_eq!(code_span("undefined variable"), "`undefined variable`");
+        assert_eq!(
+            code_span("TypeMismatch: expected `STRING`, got `NULL`"),
+            "`` TypeMismatch: expected `STRING`, got `NULL` ``"
+        );
+        assert_eq!(code_span("`already quoted`"), "`` `already quoted` ``");
+        assert_eq!(code_span("run ``x`` now"), "```run ``x`` now```");
+    }
+
+    #[test]
+    fn backticked_needle_renders_tilde_fence_and_round_trips() {
+        // A needle quoting backticked names cannot ride a backtick
+        // fence: CommonMark inverts it, blinding extraction and
+        // handing rustdoc an unlabeled block. The tilde fence keeps
+        // the full needle in the info string.
+        let rendered = render_examples(&[Example {
+            name: "binding fails",
+            fence_meta: Some("expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\""),
+            code: "\nLET $s: STRING = null\nECHO $s\n",
+        }])
+        .expect("render");
+        assert!(
+            rendered.starts_with("**Example: binding fails**\n\n~~~oxdock expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"\n"),
+            "backticked needle must ride a tilde fence: {rendered}"
+        );
+        let blocks = oxdock_parser::extract_fenced_blocks(&rendered, "oxdock").expect("extract");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].body, "LET $s: STRING = null\nECHO $s");
+        assert_eq!(
+            blocks[0].metadata.expect_error.as_deref(),
+            Some("TypeMismatch: expected `STRING`, got `NULL`")
+        );
+        let plain = render_examples(&[Example {
+            name: "plain",
+            fence_meta: Some("expect_error:\"undefined variable\""),
+            code: "\nECHO $missing\n",
+        }])
+        .expect("render");
+        assert!(
+            plain.contains("\n```oxdock expect_error:\"undefined variable\"\n"),
+            "plain needle must keep the backtick fence: {plain}"
+        );
+        // Bodies carrying a fence run widen the delimiter past it,
+        // on both fence characters, or the body line would close
+        // the block early.
+        let tilde_body = render_examples(&[Example {
+            name: "tilde body",
+            fence_meta: Some("expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\""),
+            code: "\nECHO before\n~~~\nECHO after\n",
+        }])
+        .expect("render");
+        assert!(
+            tilde_body.contains(
+                "\n~~~~oxdock expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"\n"
+            ),
+            "tilde run in body must widen the tilde fence: {tilde_body}"
+        );
+        let tilde_blocks =
+            oxdock_parser::extract_fenced_blocks(&tilde_body, "oxdock").expect("extract");
+        assert_eq!(tilde_blocks.len(), 1);
+        assert_eq!(tilde_blocks[0].body, "ECHO before\n~~~\nECHO after");
+        let tick_body = render_examples(&[Example {
+            name: "tick body",
+            fence_meta: Some("expect_error:\"undefined variable\""),
+            code: "\nECHO before\n```\nECHO after\n",
+        }])
+        .expect("render");
+        assert!(
+            tick_body.contains("\n````oxdock expect_error:\"undefined variable\"\n"),
+            "backtick run in body must widen the backtick fence: {tick_body}"
+        );
+        let tick_blocks =
+            oxdock_parser::extract_fenced_blocks(&tick_body, "oxdock").expect("extract");
+        assert_eq!(tick_blocks.len(), 1);
+        assert_eq!(tick_blocks[0].body, "ECHO before\n```\nECHO after");
     }
 
     #[test]

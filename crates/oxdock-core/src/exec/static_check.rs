@@ -1903,6 +1903,7 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
             | TypeTag::Int
             | TypeTag::Float
             | TypeTag::Bool
+            | TypeTag::Null
             | TypeTag::List
             | TypeTag::Map
             | TypeTag::Pipe
@@ -3389,6 +3390,238 @@ impl Env {
             );
         }
     }
+
+    /// Shadow `key` in the top frame with its null-narrowed tag
+    /// after a `$key == null` / `$key != null` branch or guard.
+    /// No-op when the current tag carries no null shape to narrow.
+    fn narrow_null_var(&mut self, key: &str, known_null: bool, site: Option<&GuardExpr>) {
+        let Ok((tag, guard)) = self.read_entry_guarded(key, site) else {
+            return;
+        };
+        let Some(narrowed) = narrow_tag_for_null(&tag, known_null) else {
+            return;
+        };
+        if tags_equal(&narrowed, &tag) {
+            return;
+        }
+        let is_const = self.is_const(key, site);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.insert(
+                key.to_string(),
+                vec![Binding {
+                    tag: narrowed,
+                    guard,
+                    is_const,
+                }],
+            );
+        }
+    }
+
+    /// Field-level twin of [`Env::narrow_null_var`]: rebuilds the
+    /// base binding's record with the named field narrowed, so
+    /// `$r.val` reads cast after the branch. Homogeneous `MAP<..>`
+    /// bindings never narrow here: one checked key says nothing
+    /// about its siblings.
+    fn narrow_null_keypath(
+        &mut self,
+        base: &str,
+        field: &str,
+        known_null: bool,
+        site: Option<&GuardExpr>,
+    ) {
+        let Ok((tag, guard)) = self.read_entry_guarded(base, site) else {
+            return;
+        };
+        let narrowed_base = match &tag {
+            TypeTag::Record(fields) => {
+                let mut changed = false;
+                let new_fields: Vec<oxdock_parser::Field> = fields
+                    .iter()
+                    .map(|f| {
+                        if f.name == field
+                            && let Some(nt) = narrow_tag_for_null(&f.ty, known_null)
+                        {
+                            changed = true;
+                            oxdock_parser::Field {
+                                ty: nt,
+                                ..f.clone()
+                            }
+                        } else {
+                            f.clone()
+                        }
+                    })
+                    .collect();
+                if !changed {
+                    return;
+                }
+                TypeTag::Record(new_fields.into())
+            }
+            _ => return,
+        };
+        let is_const = self.is_const(base, site);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.insert(
+                base.to_string(),
+                vec![Binding {
+                    tag: narrowed_base,
+                    guard,
+                    is_const,
+                }],
+            );
+        }
+    }
+}
+
+/// Null-shape narrowing for one tag: known-null collapses a
+/// null-carrying union to `Null`; known-non-null strips `Null`
+/// from it (single remainder unwraps). Tags without a null shape
+/// return `None` so callers leave bindings untouched.
+fn narrow_tag_for_null(tag: &TypeTag, known_null: bool) -> Option<TypeTag> {
+    match tag {
+        TypeTag::Null => {
+            if known_null {
+                Some(TypeTag::Null)
+            } else {
+                None
+            }
+        }
+        TypeTag::Union(_, members) => {
+            if !members.iter().any(|m| matches!(m, TypeTag::Null)) {
+                return None;
+            }
+            if known_null {
+                return Some(TypeTag::Null);
+            }
+            let rest: Vec<TypeTag> = members
+                .iter()
+                .filter(|m| !matches!(m, TypeTag::Null))
+                .cloned()
+                .collect();
+            match rest.len() {
+                0 => None,
+                1 => rest.into_iter().next(),
+                _ => Some(TypeTag::union(rest)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What a null comparison can narrow: a plain variable, or one
+/// record field (`$r.val`).
+enum NullTarget {
+    Var(String),
+    KeyPath { base: String, field: String },
+}
+
+/// Extract the narrowable side of `$x == null`, `null != $r.val`,
+/// and their `TYPE_OF($x) == "NULL"` spellings. The bool reports
+/// whether the comparison asserts equality with null.
+fn null_compare_target(cond: &Expr) -> Option<(NullTarget, bool)> {
+    fn target_of(expr: &Expr) -> Option<NullTarget> {
+        match expr {
+            Expr::Var { name } => Some(NullTarget::Var(clean_var(name))),
+            Expr::KeyPath { base, keys } if keys.len() == 1 => Some(NullTarget::KeyPath {
+                base: clean_var(base),
+                field: keys[0].clone(),
+            }),
+            _ => None,
+        }
+    }
+    fn is_null_literal(expr: &Expr) -> bool {
+        matches!(expr, Expr::Literal(v) if v.is_null())
+    }
+    fn is_null_typeof(expr: &Expr) -> Option<NullTarget> {
+        let Expr::Call { name, args } = expr else {
+            return None;
+        };
+        if base_name(name) == super::native::TYPE_OF_NAME && args.len() == 1 {
+            target_of(&args[0])
+        } else {
+            None
+        }
+    }
+    match cond {
+        Expr::Compare { op, left, right } => {
+            let is_eq = match op {
+                CompareOp::Eq => true,
+                CompareOp::Ne => false,
+                _ => return None,
+            };
+            if is_null_literal(right) {
+                target_of(left).map(|target| (target, is_eq))
+            } else if is_null_literal(left) {
+                target_of(right).map(|target| (target, is_eq))
+            } else if matches!(right.as_ref(), Expr::Literal(v) if v.as_str() == Some("NULL")) {
+                is_null_typeof(left).map(|target| (target, is_eq))
+            } else if matches!(left.as_ref(), Expr::Literal(v) if v.as_str() == Some("NULL")) {
+                is_null_typeof(right).map(|target| (target, is_eq))
+            } else {
+                None
+            }
+        }
+        // Comparisons between loads and constants compile to RPN:
+        // `[Load, PushConst(null), Ne]` in either operand order.
+        // `TYPE_OF($x)` comparisons carry one more op for the call:
+        // `[Load, Call{TYPE_OF}, PushConst("NULL"), Ne]`.
+        Expr::CompiledMath(ops) => {
+            let is_eq = match ops.last() {
+                Some(MathOp::Eq) => true,
+                Some(MathOp::Ne) => false,
+                _ => return None,
+            };
+            let operand_target = |op: &MathOp| match op {
+                MathOp::Load { name } => Some(NullTarget::Var(clean_var(name))),
+                MathOp::LoadKeyPath { base, keys } if keys.len() == 1 => {
+                    Some(NullTarget::KeyPath {
+                        base: clean_var(base),
+                        field: keys[0].clone(),
+                    })
+                }
+                _ => None,
+            };
+            let is_null_const = |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.is_null());
+            let is_null_word_const =
+                |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.as_str() == Some("NULL"));
+            let is_typeof_call = |op: &MathOp| matches!(op, MathOp::Call { name, .. } if base_name(name) == super::native::TYPE_OF_NAME);
+            if ops.len() == 3 {
+                if is_null_const(&ops[1]) {
+                    operand_target(&ops[0]).map(|target| (target, is_eq))
+                } else if is_null_const(&ops[0]) {
+                    operand_target(&ops[1]).map(|target| (target, is_eq))
+                } else {
+                    None
+                }
+            } else if ops.len() == 4 {
+                if is_null_word_const(&ops[2]) && is_typeof_call(&ops[1]) {
+                    operand_target(&ops[0]).map(|target| (target, is_eq))
+                } else if is_null_word_const(&ops[0]) && is_typeof_call(&ops[2]) {
+                    operand_target(&ops[1]).map(|target| (target, is_eq))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Apply `== null` / `!= null` narrowing to `env` for the path
+/// where `cond` evaluates to `cond_true`.
+fn apply_null_narrowing(env: &mut Env, cond: &Expr, cond_true: bool, site: Option<&GuardExpr>) {
+    let Some((target, is_eq)) = null_compare_target(cond) else {
+        return;
+    };
+
+    let known_null = is_eq == cond_true;
+    match target {
+        NullTarget::Var(key) => env.narrow_null_var(&key, known_null, site),
+        NullTarget::KeyPath { base, field } => {
+            env.narrow_null_keypath(&base, &field, known_null, site)
+        }
+    }
 }
 
 /// Per-file precomputed harvest-gate inputs: guard-blind defined
@@ -3747,7 +3980,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let Some(path) = parse_var_path(rest) else {
                         return Err(check_diag::check_empty_placeholder_var());
                     };
-                    self.check_template_var(&TemplateVar::Path(path), env, scope, depth)?;
+                    self.check_template_var(&TemplateVar::Path(path), true, env, scope, depth)?;
                 }
                 PlaceholderKey::Invalid(rest) => {
                     return Err(check_diag::check_invalid_placeholder_key(rest));
@@ -3765,6 +3998,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     // restate the same single `Bare` var.
                     self.check_template_var(
                         &TemplateVar::Bare(bare.to_string()),
+                        true,
                         env,
                         scope,
                         depth,
@@ -3781,7 +4015,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let args = split_placeholder_args(call.args_raw);
                     for arg in &args {
                         for var in call_arg_vars(arg) {
-                            self.check_template_var(&var, env, scope, depth)?;
+                            // Call arguments are inputs, not rendered
+                            // output: no render gate here. Null args
+                            // are legal wherever the callee admits
+                            // them (`TO_JSON($x)`, `TYPE_OF($x)`).
+                            self.check_template_var(&var, false, env, scope, depth)?;
                         }
                     }
                     let Some(module) = call.module else {
@@ -3800,10 +4038,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// resolve: only call-arg nesting reaches them here (top-level
     /// bare keys fail in `check_template_env`), and they fail with
     /// the same `$` hint as everywhere else. Non-identifier keys
-    /// (`Bare`) read as plain undeclared variable reads.
+    /// (`Bare`) read as plain undeclared variable reads. `rendered`
+    /// marks top-level output positions, where a statically null
+    /// read fails closed; call arguments pass `false` because they
+    /// are inputs to the callee, never rendered text.
     fn check_template_var(
         &mut self,
         var: &oxdock_parser::template::TemplateVar,
+        rendered: bool,
         env: &mut Env,
         scope: &Scope,
         depth: usize,
@@ -3839,7 +4081,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             TemplateVar::Bare(name) => Expr::Var { name: name.clone() },
         };
         let idx = scope.idx;
-        let _ = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
+        let ty = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
+        if rendered && matches!(ty, StaticTy::Ty(TypeTag::Null)) {
+            let name = match var {
+                TemplateVar::Path(parts) => parts.first().map_or("", String::as_str),
+                TemplateVar::Bare(name) => name,
+                _ => "",
+            };
+            return Err(check_diag::check_render_null(name));
+        }
         Ok(())
     }
 
@@ -3929,6 +4179,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Err(check_diag::check_placeholder_unknown(&qualified));
         };
+        // The call result is rendered output: a statically null
+        // return can never render as text.
+        if matches!(meta.returns, Some(TypeTag::Null)) {
+            return Err(check_diag::check_render_null(name));
+        }
         if let Some(host_params) = meta.params.as_deref() {
             let required = super::required_arity(host_params);
             let total = host_params.len();
@@ -4036,8 +4291,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         keys: segs.to_vec(),
                     }
                 };
-                self.checker
-                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
+                // Call arguments are inputs, not rendered output: a
+                // null argument is legal wherever the callee admits
+                // it. The render gate lives on bare variables
+                // (`check_template_var`) and on call results below.
+                let ty = self.checker.infer_expr(
+                    &expr,
+                    self.env,
+                    self.scope,
+                    self.scope.idx,
+                    self.depth + 1,
+                )?;
+                Ok(ty)
             }
             fn dollar_qualified(
                 &mut self,
@@ -4052,8 +4317,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     name: name.to_string(),
                     keys: keys.to_vec(),
                 };
-                self.checker
-                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
+                let ty = self.checker.infer_expr(
+                    &expr,
+                    self.env,
+                    self.scope,
+                    self.scope.idx,
+                    self.depth + 1,
+                )?;
+                Ok(ty)
             }
             fn string(&mut self, value: String) -> StaticTy {
                 let _ = value;
@@ -4064,6 +4335,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     ScalarLit::Bool(_) => TypeTag::Bool,
                     ScalarLit::Int(_) => TypeTag::Int,
                     ScalarLit::Float(_) => TypeTag::Float,
+                    ScalarLit::Null => TypeTag::Null,
                 })
             }
             fn map(&mut self, entries: Vec<(String, StaticTy)>) -> DiagnosticResult<StaticTy> {
@@ -5568,13 +5840,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 let mut arms_terminal = true;
                 let mut out = live;
                 let mut arms = vec![then_body];
+                let mut conds: Vec<&Expr> = vec![cond];
                 for (else_cond, arm) in else_ifs {
                     self.infer_expr(else_cond, env, scope, idx, depth + 1)?;
+                    conds.push(else_cond);
                     arms.push(arm);
                 }
-                for arm in arms {
+                let site = scope.site.as_ref();
+                let mut arm_falls_through: Vec<bool> = Vec::new();
+                for (arm_idx, arm) in arms.into_iter().enumerate() {
                     let mut fork = env.fork();
+                    for prev in &conds[..arm_idx] {
+                        apply_null_narrowing(&mut fork, prev, false, site);
+                    }
+                    if let Some(own) = conds.get(arm_idx) {
+                        apply_null_narrowing(&mut fork, own, true, site);
+                    }
                     let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
+                    arm_falls_through.push(arm_out.falls_through);
                     out.has_return |= arm_out.has_return;
                     out.bare_return |= arm_out.bare_return;
                     out.types.extend(arm_out.types);
@@ -5583,13 +5866,27 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 match else_body {
                     Some(arm) => {
                         let mut fork = env.fork();
+                        for prev in &conds {
+                            apply_null_narrowing(&mut fork, prev, false, site);
+                        }
                         let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
+                        arm_falls_through.push(arm_out.falls_through);
                         out.has_return |= arm_out.has_return;
                         out.bare_return |= arm_out.bare_return;
                         out.types.extend(arm_out.types);
                         arms_terminal &= !arm_out.falls_through;
                     }
-                    None => arms_terminal = false,
+                    None => {
+                        arms_terminal = false;
+                        // Past the IF every condition was false: when
+                        // all present arms terminate, narrow the live
+                        // env for the steps that follow.
+                        if arm_falls_through.iter().all(|falls| !falls) {
+                            for prev in &conds {
+                                apply_null_narrowing(env, prev, false, site);
+                            }
+                        }
+                    }
                 }
                 out.falls_through = !arms_terminal;
                 Ok(out)
@@ -6067,6 +6364,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             | TypeTag::Int
                             | TypeTag::Float
                             | TypeTag::Bool
+                            | TypeTag::Null
                             | TypeTag::Map
                             | TypeTag::Pipe
                             | TypeTag::Handle
@@ -8102,7 +8400,7 @@ mod tests {
         }
     }
     tag_coverage! {
-        units: [String, Int, Float, Bool, List, Map, Pipe, Handle, Void, Duration, Path, Semaphore, Permit, Any],
+        units: [String, Int, Float, Bool, Null, List, Map, Pipe, Handle, Void, Duration, Path, Semaphore, Permit, Any],
         shaped: [HandleOf(String, Int, Void, Any), ListOf(Int), MapOf(String)],
         special: [Custom, Record, Union]
     }
@@ -8546,5 +8844,54 @@ mod tests {
             !cut.contains_key("M"),
             "post-call import stays out of the truncated overlay"
         );
+    }
+
+    #[test]
+    fn null_compare_target_rejects_ordering_and_reads_typeof_rpn() {
+        let var_x = || Expr::Var {
+            name: "$x".to_string(),
+        };
+        // AST ordering comparisons never narrow: only Eq/Ne assert
+        // or deny equality with null.
+        for op in [CompareOp::Lt, CompareOp::Le, CompareOp::Gt, CompareOp::Ge] {
+            let cond = Expr::Compare {
+                op,
+                left: Box::new(var_x()),
+                right: Box::new(Expr::Literal(Value::null())),
+            };
+            assert!(
+                null_compare_target(&cond).is_none(),
+                "{op:?} must not narrow"
+            );
+        }
+        let cond = Expr::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(var_x()),
+            right: Box::new(Expr::Literal(Value::null())),
+        };
+        assert!(matches!(
+            null_compare_target(&cond),
+            Some((NullTarget::Var(_), true))
+        ));
+        // `TYPE_OF($x)` comparisons compile to four-op RPN with a
+        // qualified call head.
+        let typeof_rpn = |op: MathOp| {
+            Expr::CompiledMath(vec![
+                MathOp::Load {
+                    name: "$x".to_string(),
+                },
+                MathOp::Call {
+                    name: "STD::TYPE_OF".to_string(),
+                    arity: 1,
+                },
+                MathOp::PushConst(Value::string("NULL".to_string())),
+                op,
+            ])
+        };
+        assert!(matches!(
+            null_compare_target(&typeof_rpn(MathOp::Ne)),
+            Some((NullTarget::Var(_), false))
+        ));
+        assert!(null_compare_target(&typeof_rpn(MathOp::Lt)).is_none());
     }
 }

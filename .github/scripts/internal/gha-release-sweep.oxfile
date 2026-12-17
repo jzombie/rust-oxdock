@@ -14,7 +14,7 @@
 # right after this script for determinism (the DSL has no string
 # sort; ordering comparisons require Int/Float).
 INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST]
-IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL]
+IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL]
 
 WORKSPACE SYSTEM
 

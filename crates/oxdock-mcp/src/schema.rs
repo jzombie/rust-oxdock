@@ -7,8 +7,8 @@
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, DURATION_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME,
-    INT_TYPE_NAME, LIST_TYPE_NAME, MAP_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
-    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME,
+    INT_TYPE_NAME, LIST_TYPE_NAME, MAP_TYPE_NAME, NULL_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME,
+    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME,
 };
 use serde_json::{Map, Value};
 
@@ -21,6 +21,7 @@ fn leaf_type(tag: &TypeTag) -> Option<&'static str> {
         TypeTag::Int => Some("integer"),
         TypeTag::Float => Some("number"),
         TypeTag::Bool => Some("boolean"),
+        TypeTag::Null => Some("null"),
         TypeTag::List => Some("array"),
         TypeTag::Map => Some("object"),
         TypeTag::Any => None,
@@ -33,7 +34,7 @@ fn leaf_type(tag: &TypeTag) -> Option<&'static str> {
 /// caller fails fast before serving.
 pub fn schema_for_tag(tag: &TypeTag) -> DiagnosticResult<Value> {
     match tag {
-        TypeTag::String | TypeTag::Int | TypeTag::Float | TypeTag::Bool => {
+        TypeTag::String | TypeTag::Int | TypeTag::Float | TypeTag::Bool | TypeTag::Null => {
             let mut map = Map::new();
             map.insert(
                 "type".to_string(),
@@ -123,6 +124,7 @@ fn tag_name(tag: &TypeTag) -> String {
         TypeTag::Int => INT_TYPE_NAME.to_string(),
         TypeTag::Float => FLOAT_TYPE_NAME.to_string(),
         TypeTag::Bool => BOOL_TYPE_NAME.to_string(),
+        TypeTag::Null => NULL_TYPE_NAME.to_string(),
         TypeTag::List => LIST_TYPE_NAME.to_string(),
         TypeTag::Map => MAP_TYPE_NAME.to_string(),
         TypeTag::Pipe => PIPE_TYPE_NAME.to_string(),
@@ -163,6 +165,7 @@ pub fn is_json_compatible(tag: &TypeTag) -> bool {
         | TypeTag::Int
         | TypeTag::Float
         | TypeTag::Bool
+        | TypeTag::Null
         | TypeTag::List
         | TypeTag::Map
         | TypeTag::Any

@@ -7,18 +7,16 @@ name: install-smoke
 
 on:
   push:
-    branches: [main, pre-release]
+    branches: [pre-release]
   pull_request:
+    branches-ignore: [main]
   schedule:
     - cron: "0 7 * * 1"
   workflow_dispatch:
 
-# One run per ref at a time, like rust-checks: rapid pushes cancel the
-# superseded matrix instead of stacking five-platform builds. Push and
-# pull_request runs for one SHA coexist on purpose: the PR run gates
-# the merge (required checks), the push run certifies the branch head
-# being released. Only the release merge-back PR (pre-release to main)
-# fires both, once per release.
+# One run per ref: new pushes cancel older runs. PRs to
+# main skip the matrices; promotion-gate covers them. The
+# weekly schedule smoke-tests the default branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -50,7 +48,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Static gate before any download runs: shell natively, PowerShell
       # through its own parser API (single quotes keep bash from eating
@@ -85,7 +83,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -156,13 +154,16 @@ jobs:
           [os:linux, arch:aarch64] $target = "aarch64-unknown-linux-musl"
           [os:windows, arch:x86_64] $target = "x86_64-pc-windows-msvc"
           [os:windows, arch:aarch64] $target = "aarch64-pc-windows-msvc"
+
           [family:unix] LET $assetbin: STRING = "oxdock"
           [family:windows] LET $assetbin: STRING = "oxdock.exe"
+
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
           LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           MKDIR {{ $stage }}
           LET $stagebin: STRING = PATH_JOIN($stage, $assetbin)
           COPY target/release/{{ $assetbin }} {{ $stagebin }}
+
           # The piped-delivery legs fetch the stubs themselves over
           # loopback, and every leg fetches the oxfile plus the executing
           # stub from the same base: the stage mirrors a real release
@@ -170,6 +171,7 @@ jobs:
           COPY install.sh {{ $stage }}/install.sh
           COPY install.ps1 {{ $stage }}/install.ps1
           COPY install.oxfile {{ $stage }}/install.oxfile
+
           # Renderer product, staged like the release: the package
           # binary at the tarball top level. Members stay relative
           # to this dir so the stub's flat inventory matches the
@@ -181,6 +183,7 @@ jobs:
           MKDIR {{ $cpkg }}
           LET $cb1: STRING = PATH_JOIN($cpkg, $cbin)
           COPY target/release/{{ $cbin }} {{ $cb1 }}
+
           WORKDIR {{ $stage }}
 
           # Self-hosted pack: the pinned engine carries ARCHIVE, so
@@ -343,7 +346,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -443,7 +446,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -534,7 +537,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -650,7 +653,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -742,7 +745,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -834,7 +837,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -921,7 +924,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1025,7 +1028,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1141,7 +1144,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1238,7 +1241,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1369,7 +1372,7 @@ jobs:
       OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download staged release
         uses: actions/download-artifact@v4
@@ -1458,7 +1461,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Live release path: default `release` source against the real
       # network, executing the authenticated stub fetch from the root
@@ -1485,3 +1488,62 @@ jobs:
         run: |
           oxdock --help
           oxdock-render --help
+
+  # Stable branch-protection context: settings.json requires this
+  # single `install verdict` check instead of every matrix leg name,
+  # so an OS-label change in a leg matrix cannot silently unprotect
+  # the branches. Coverage pinned in settings_script_conformance.
+  verdict:
+    name: install verdict
+    runs-on: ubuntu-latest
+    needs: [parse, build, install, render, pipe, unpacked, default, ephemeral, newest, reuse, offline, isolated, prebuilt, release-path]
+    if: ${{ always() }}
+    permissions:
+      contents: read
+    env:
+      OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install OxDock engine
+        uses: ./
+        with:
+          source: release
+
+      - name: Evaluate all results
+        shell: oxdock --script {0}
+        run: |
+          IMPORT [STD]
+          INHERIT_ENV [GITHUB_WORKSPACE]
+          WORKSPACE SYSTEM
+          WORKDIR {{ env:GITHUB_WORKSPACE }}
+          LET $parse: STRING = "${{ needs.parse.result }}"
+          ASSERT_EQ $parse "success"
+          LET $build: STRING = "${{ needs.build.result }}"
+          ASSERT_EQ $build "success"
+          LET $install: STRING = "${{ needs.install.result }}"
+          ASSERT_EQ $install "success"
+          LET $render: STRING = "${{ needs.render.result }}"
+          ASSERT_EQ $render "success"
+          LET $pipe: STRING = "${{ needs.pipe.result }}"
+          ASSERT_EQ $pipe "success"
+          LET $unpacked: STRING = "${{ needs.unpacked.result }}"
+          ASSERT_EQ $unpacked "success"
+          LET $default: STRING = "${{ needs.default.result }}"
+          ASSERT_EQ $default "success"
+          LET $ephemeral: STRING = "${{ needs.ephemeral.result }}"
+          ASSERT_EQ $ephemeral "success"
+          LET $newest: STRING = "${{ needs.newest.result }}"
+          ASSERT_EQ $newest "success"
+          LET $reuse: STRING = "${{ needs.reuse.result }}"
+          ASSERT_EQ $reuse "success"
+          LET $offline: STRING = "${{ needs.offline.result }}"
+          ASSERT_EQ $offline "success"
+          LET $isolated: STRING = "${{ needs.isolated.result }}"
+          ASSERT_EQ $isolated "success"
+          LET $prebuilt: STRING = "${{ needs.prebuilt.result }}"
+          ASSERT_EQ $prebuilt "success"
+          LET $release_path: STRING = "${{ needs.release-path.result }}"
+          ASSERT_EQ $release_path "success"
+          ECHO "All install smoke checks succeeded."

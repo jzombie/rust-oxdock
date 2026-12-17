@@ -17,8 +17,8 @@
 //! Descriptors are canonical singletons: each `#[oxdock_type]` struct gets
 //! one `&'static TypeDescriptor` (built at compile time, shared by every
 //! word of that type), so words carry their own vtable and no registry of
-//! any kind exists. The twelve startup types (`INT`, `FLOAT`, `STRING`, `BOOL`,
-//! `LIST`, `MAP`, `PATH`, `DURATION`, `PIPE`, `HANDLE`, `SEMAPHORE`, `PERMIT`)
+//! any kind exists. The thirteen startup types (`INT`, `FLOAT`, `STRING`, `BOOL`,
+//! `LIST`, `MAP`, `PATH`, `DURATION`, `PIPE`, `HANDLE`, `SEMAPHORE`, `PERMIT`, `NULL`)
 //! are ordinary Rust structs annotated with `#[oxdock_type]`, exactly as host
 //! types are. Name directories (which descriptor answers for `"TAG"`) live per execution
 //! state in `oxdock-core`, never here: this module knows types, not names.
@@ -59,8 +59,8 @@ use oxdock_pipe::{PipeHandle, new_handle_in_task};
 
 use crate::tag::{
     BOOL_TYPE_NAME, DURATION_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME, INT_TYPE_NAME,
-    LIST_TYPE_NAME, MAP_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
-    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
+    LIST_TYPE_NAME, MAP_TYPE_NAME, NULL_TYPE_NAME, PATH_TYPE_NAME, PERMIT_TYPE_NAME,
+    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
 };
 
 /// Anchor of a type's reference section, derived from its name the way the
@@ -69,10 +69,10 @@ pub fn type_anchor(name: &str) -> String {
     format!("value-type-{}", name.to_lowercase())
 }
 
-/// Canonical descriptors of the twelve startup types, in a fixed order, for
+/// Canonical descriptors of the thirteen startup types, in a fixed order, for
 /// seeding per-state name directories and static rendering (oxdock-render).
 /// Each entry is the payload struct's own singleton: no table, no lock.
-pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 12] {
+pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
     [
         (INT_TYPE_NAME, IntValue::descriptor()),
         (FLOAT_TYPE_NAME, FloatValue::descriptor()),
@@ -86,6 +86,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 12] {
         (HANDLE_TYPE_NAME, HandleValue::descriptor()),
         (SEMAPHORE_TYPE_NAME, SemaphoreValue::descriptor()),
         (PERMIT_TYPE_NAME, SemaphorePermit::descriptor()),
+        (NULL_TYPE_NAME, NullValue::descriptor()),
     ]
 }
 
@@ -122,6 +123,85 @@ struct StringValue(pub String);
 #[oxdock_type(crate_path = "::oxdock_types", name = "BOOL", inline)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BoolValue(pub bool);
+
+/// The absence of a value, spelled `null` in expressions and
+/// declared as `NULL` in types. Equal only to `null`; binding a
+/// null to any concrete non-null type fails closed, as does
+/// interpolating one into text or paths. Arithmetic on null fails
+/// too: it does not count as zero. Compare with `== null`
+/// and handle the absent case explicitly. JSON is one boundary
+/// that carries it: `PARSE_JSON` and `LOAD_JSON` produce it,
+/// `TO_JSON` emits it.
+#[oxdock_type(crate_path = "::oxdock_types", name = "NULL", inline)]
+#[example(
+    name = "bind and compare null",
+    code = r###"
+    LET $x: NULL = null
+    ASSERT_EQ $x null
+    IF $x == null { ECHO "was-null" }
+    "###
+)]
+#[example(
+    name = "null in typed records and JSON",
+    code = r###"
+    IMPORT [STD]
+    TYPE MAYBE = MAP<val: STRING|NULL>
+    LET $r: MAYBE = PARSE_JSON("{\"val\":null}")
+    LET $j: STRING = TO_JSON($r)
+    ASSERT_CONTAINS $j "\"val\":null"
+    "###
+)]
+#[example(
+    name = "narrowing after a null check",
+    code = r###"
+    LET $x: STRING|NULL = "hi"
+    IF $x != null { LET $s: STRING = $x
+    ECHO $s }
+    "###
+)]
+#[example(
+    name = "binding null to a concrete type fails",
+    fence_meta = "expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"",
+    code = r###"
+    # Binding null to a concrete type fails instead of becoming empty text.
+    LET $s: STRING = null
+    ECHO $s
+    "###
+)]
+#[example(
+    name = "interpolating null into text fails",
+    fence_meta = "expect_error:\"cannot render NULL as STRING inside a template\"",
+    code = r###"
+    # Interpolating null into text fails instead of rendering empty.
+    LET $x: NULL = null
+    LET $s: STRING = "value={{ $x }}"
+    ECHO $s
+    "###
+)]
+#[example(
+    name = "interpolating null into a path fails",
+    fence_meta = "expect_error:\"cannot render NULL as STRING inside a template\"",
+    code = r###"
+    # Interpolating null into a path fails instead of naming nothing.
+    LET $x: NULL = null
+    LET $p: PATH = "dir/{{ $x }}"
+    ECHO $p
+    "###
+)]
+#[example(
+    name = "arithmetic on null fails",
+    fence_meta = "expect_error:\"arithmetic requires Int or Float\"",
+    code = r###"
+    # Null in arithmetic fails instead of counting as zero.
+    LET $x: NULL = null
+    LET $y: INT = $x + 1
+    ECHO $y
+    "###
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+// The payload below is always zero and never read: descriptor
+// identity is the whole meaning.
+struct NullValue(pub u8);
 
 /// Ordered list of values. Shared heap: cloning bumps a refcount.
 /// A `CONST`-owned list is deeply immutable: `LIST_APPEND` on it,
@@ -346,6 +426,12 @@ impl fmt::Display for FloatValue {
 impl fmt::Display for BoolValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for NullValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("null")
     }
 }
 
@@ -593,6 +679,18 @@ impl Value {
     /// Construct a boolean word (inline, zero allocation).
     pub fn bool(b: bool) -> Self {
         Self::mint_inline(BoolValue::descriptor(), BoolValue(b))
+    }
+
+    /// Construct the null word (inline, zero allocation): JSON
+    /// null, equal only to null.
+    pub fn null() -> Self {
+        Self::mint_inline(NullValue::descriptor(), NullValue(0))
+    }
+
+    /// True only for the null word.
+    pub fn is_null(&self) -> bool {
+        self.read_inline::<NullValue>(NullValue::descriptor())
+            .is_some()
     }
 
     /// Construct a task-handle word (inline, zero allocation).
@@ -910,6 +1008,7 @@ pub struct TypeDescriptor {
     pub name: &'static str,
     pub summary: &'static str,
     pub docs: &'static str,
+    pub examples: &'static [crate::command::Example],
     pub clone: unsafe fn(ValuePayload) -> ValuePayload,
     pub drop: unsafe fn(ValuePayload),
     pub eq: unsafe fn(ValuePayload, ValuePayload) -> bool,

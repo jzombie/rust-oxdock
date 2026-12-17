@@ -20,7 +20,7 @@
 
 INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, RUSTFLAGS]
 
-IMPORT [STD, "helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
+IMPORT [STD, "../helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
 
 # Unconfined: this script only writes outside the checkout
 # (GITHUB_OUTPUT) and shells out for the rest. WORKSPACE LOCAL would

@@ -493,6 +493,7 @@ fn sample_tag(tag: &TypeTag) -> Option<Value> {
         TypeTag::Int => Some(Value::int(1)),
         TypeTag::Float => Some(Value::float(1.5)),
         TypeTag::Bool => Some(Value::bool(true)),
+        TypeTag::Null => Some(Value::null()),
         TypeTag::List => Some(Value::list(Vec::new())),
         TypeTag::Map => Some(Value::map(BTreeMap::new())),
         TypeTag::Path => {

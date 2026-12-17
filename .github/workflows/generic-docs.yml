@@ -5,7 +5,7 @@
 # ```yaml
 # jobs:
 #   docs:
-#     uses: jzombie/rust-oxdock/.github/workflows/docs.yml@v0.24.0-alpha
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-docs.yml@v0.24.0-alpha
 # ```
 #
 # The pipeline pin derives from the call itself
@@ -45,7 +45,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # The pipeline pin is the call itself: the ref this file was
       # loaded at.
@@ -60,7 +60,7 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ steps.pin.outputs.ref }}

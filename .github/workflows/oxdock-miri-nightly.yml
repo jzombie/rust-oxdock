@@ -43,7 +43,7 @@ jobs:
       cache_key: ${{ steps.shards.outputs.cache_key }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Follow the triggering ref, not a pinned branch: scheduled
           # runs trigger on the default branch (main), while manual
@@ -97,7 +97,7 @@ jobs:
           RUSTFLAGS: "--cfg miri"
         run: |
           set -euo pipefail
-          oxdock ./.github/scripts/gha-miri-matrix.oxfile
+          oxdock ./.github/scripts/internal/gha-miri-matrix.oxfile
 
   miri:
     name: miri shard #${{ matrix.shard.index }} (${{ matrix.shard.package }} ${{ matrix.shard.args }})
@@ -112,7 +112,7 @@ jobs:
         shard: ${{ fromJSON(needs.enumerate.outputs.matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Same ref rule as enumerate: manual dispatches test the
           # selected branch, not main.
@@ -173,7 +173,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
 
@@ -227,7 +227,7 @@ jobs:
           MIRI_FAILED: ${{ needs.miri.result != 'success' }}
         run: |
           set -euo pipefail
-          oxdock ./.github/scripts/gha-miri-badge.oxfile
+          oxdock ./.github/scripts/internal/gha-miri-badge.oxfile
 
       - name: Publish Miri coverage badge
         # Publish on failure too: that is exactly when the badge must flip

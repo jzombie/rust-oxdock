@@ -79,4 +79,84 @@ Opaque admission permit minted by `SEMAPHORE_TRY_ACQUIRE`. Cloning
 shares the release obligation (first drops release nothing, the last
 releases once); equality is handle identity.
 
+### Value type: NULL
+
+The absence of a value, spelled `null` in expressions and
+declared as `NULL` in types. Equal only to `null`; binding a
+null to any concrete non-null type fails closed, as does
+interpolating one into text or paths. Arithmetic on null fails
+too: it does not count as zero. Compare with `== null`
+and handle the absent case explicitly. JSON is one boundary
+that carries it: `PARSE_JSON` and `LOAD_JSON` produce it,
+`TO_JSON` emits it.
+
+**Example: bind and compare null**
+
+```oxdock
+LET $x: NULL = null
+ASSERT_EQ $x null
+IF $x == null { ECHO "was-null" }
+```
+
+**Example: null in typed records and JSON**
+
+```oxdock
+IMPORT [STD]
+TYPE MAYBE = MAP<val: STRING|NULL>
+LET $r: MAYBE = PARSE_JSON("{\"val\":null}")
+LET $j: STRING = TO_JSON($r)
+ASSERT_CONTAINS $j "\"val\":null"
+```
+
+**Example: narrowing after a null check**
+
+```oxdock
+LET $x: STRING|NULL = "hi"
+IF $x != null { LET $s: STRING = $x
+ECHO $s }
+```
+
+**Example: binding null to a concrete type fails**
+
+~~~oxdock expect_error:"TypeMismatch: expected `STRING`, got `NULL`"
+# Binding null to a concrete type fails instead of becoming empty text.
+LET $s: STRING = null
+ECHO $s
+~~~
+
+**Expected error:** `` TypeMismatch: expected `STRING`, got `NULL` ``
+
+**Example: interpolating null into text fails**
+
+```oxdock expect_error:"cannot render NULL as STRING inside a template"
+# Interpolating null into text fails instead of rendering empty.
+LET $x: NULL = null
+LET $s: STRING = "value=\{{ $x }}"
+ECHO $s
+```
+
+**Expected error:** `cannot render NULL as STRING inside a template`
+
+**Example: interpolating null into a path fails**
+
+```oxdock expect_error:"cannot render NULL as STRING inside a template"
+# Interpolating null into a path fails instead of naming nothing.
+LET $x: NULL = null
+LET $p: PATH = "dir/\{{ $x }}"
+ECHO $p
+```
+
+**Expected error:** `cannot render NULL as STRING inside a template`
+
+**Example: arithmetic on null fails**
+
+```oxdock expect_error:"arithmetic requires Int or Float"
+# Null in arithmetic fails instead of counting as zero.
+LET $x: NULL = null
+LET $y: INT = $x + 1
+ECHO $y
+```
+
+**Expected error:** `arithmetic requires Int or Float`
+
 

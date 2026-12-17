@@ -11,7 +11,7 @@
 # workflow conditions and bash gates read them through env, never
 # by interpolating matrix_json into shell.
 INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
-IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL_HELPERS]
+IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL_HELPERS]
 
 WORKSPACE SYSTEM
 

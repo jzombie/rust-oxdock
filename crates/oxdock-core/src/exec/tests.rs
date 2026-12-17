@@ -6039,7 +6039,10 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::FLOAT"), "FLOAT|INT|STRING");
     assert_eq!(signature("STD::FORMAT_BYTE_COUNT"), "INT");
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
-    assert_eq!(signature("STD::TO_JSON"), "STRING|INT|FLOAT|BOOL|LIST|MAP");
+    assert_eq!(
+        signature("STD::TO_JSON"),
+        "STRING|INT|FLOAT|BOOL|NULL|LIST|MAP"
+    );
 }
 
 #[test]
@@ -24326,7 +24329,12 @@ fn workflow_inline_scripts_pass_static_gate() {
     let repo_root = GuardedPath::new_root_from_str(&repo).expect("repo root");
     let repo_fs =
         oxdock_fs::PathResolver::new_guarded(repo_root.clone(), repo_root.clone()).expect("fs");
-    for workflow in ["rust-checks.yml", "miri-nightly.yml"] {
+    for workflow in [
+        "oxdock-rust-checks.yml",
+        "oxdock-miri-nightly.yml",
+        "generic-promotion-gate.yml",
+        "oxdock-cache-seed.yml",
+    ] {
         let workflow_path = repo_fs
             .root()
             .join(".github/workflows")
@@ -24371,7 +24379,7 @@ fn workflow_inline_scripts_pass_static_gate() {
             }
         }
         assert!(
-            !blocks.is_empty() || workflow == "miri-nightly.yml",
+            !blocks.is_empty() || workflow == "oxdock-miri-nightly.yml",
             "no blocks in {workflow}"
         );
         if blocks.is_empty() {
