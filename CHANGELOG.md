@@ -14,8 +14,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Changed
 
 - [breaking] `PARSE_JSON` and `LOAD_JSON` preserve JSON `null` as the `NULL` word instead of coercing it to `""`, so `TO_JSON(PARSE_JSON(s))` round-trips `null` exactly. Scripts that relied on null fields reading as empty strings must now compare against `null` explicitly.
-- CI now runs on pull requests only. `rust-checks` and `install-smoke` no longer run on pushes to `main` or `pre-release`, so a merge does not repeat tests that the pull request already passed on the same tree. The release flow is unchanged. Features and version bumps land on `pre-release` through pull requests. Real publishes dispatch from `pre-release`. `main` still shows released code only. After a green release, a merge-back pull request promotes the code to `main`, and that pull request's run is the final check of the promoted tree. Every code change on `pre-release`, including fixes for a failed publish, lands through a pull request. A lightweight `cache-seed` workflow keeps the `rust-checks` cache warm on both branches without running the test suites.
-- Branch protection for `main` and `pre-release` now comes from `.github/settings.json`. A pull request is required. The branch must be up to date before merging. Only the stable gate checks are required: `verdict` from `rust-checks` and `install verdict` from `install-smoke`. Admins can still bypass protection if a check name ever drifts. GitHub now enforces the tested-tree rule instead of the rule living only in documentation.
 
 ## [0.53.0-alpha] - 2026-12-16
 

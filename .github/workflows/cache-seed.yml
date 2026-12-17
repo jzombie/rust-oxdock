@@ -1,11 +1,10 @@
 # Cache seed: keep the rust-checks caches warm on the branch refs.
-# rust-checks and install-smoke run on pull requests only, and
-# caches written by PR runs are scoped to `refs/pull/N/merge`:
+# Caches written by PR runs are scoped to `refs/pull/N/merge`:
 # other PRs cannot read them, they can only seed from their base
-# branch or the default branch. Without this workflow no run ever
-# writes those keys on `refs/heads/main` or
-# `refs/heads/pre-release`, and branch entries age out under
-# GitHub's 7-day unused eviction.
+# branch or the default branch. Push runs on `main` and
+# `pre-release` write the branch keys, but `main` changes only at
+# promotion time, so without this workflow its entry ages out
+# under GitHub's 7-day unused eviction between releases.
 #
 # The lockfile hash is computed by the prebuilt release engine
 # (`source: release`), never a source build: installing it
@@ -16,9 +15,12 @@
 # Population (toolchain install plus `cargo fetch`) runs only on
 # an exact cache miss.
 #
-# Every push to either branch re-seeds (no paths filter): a weekly
-# schedule alone only touches `main`, leaving a diverged
-# `pre-release` lockfile entry to evict while `main` stays warm.
+# Weekly schedule plus manual dispatch only: scheduled runs
+# execute on the default branch, so this refreshes the `main`
+# entry between promotions. Push runs belong to rust-checks,
+# which already writes the branch keys; seeding on push here
+# too would race its reservations for the same key whenever
+# `Cargo.lock` changes.
 #
 # Every actions/cache step here mirrors its rust-checks counterpart
 # exactly (path, key, restore-keys); parity is pinned by
@@ -30,8 +32,6 @@
 name: cache-seed
 
 on:
-  push:
-    branches: [main, pre-release]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:

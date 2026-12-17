@@ -288,17 +288,18 @@ fn workflow_cache_excludes_build_outputs() -> Result<()> {
     Ok(())
 }
 
-/// The cache-seed workflow writes the rust-checks caches on
-/// branch refs: PR-run caches are scoped to `refs/pull/N/merge` and
-/// cannot seed sibling PRs, which restore only from their base
-/// branch or the default branch. Every rust-checks cache step must
-/// have an exact (path, key, restore-keys) mirror here, or PRs
-/// restore from a cache the seed never refreshes. The seed triggers
-/// on every push to both branch refs (no paths filter: a filtered
-/// trigger leaves a diverged `pre-release` entry to evict while
-/// `main` stays warm) plus a weekly schedule, installs only the
-/// prebuilt release engine before the restore, and populates
-/// only on a cache miss.
+/// The cache-seed workflow refreshes the rust-checks caches on
+/// the default branch weekly: PR-run caches are scoped to
+/// `refs/pull/N/merge` and cannot seed sibling PRs, which
+/// restore only from their base branch or the default branch.
+/// Every rust-checks cache step must have an exact (path, key,
+/// restore-keys) mirror here, or PRs restore from a cache the
+/// seed never refreshes. The seed runs on schedule and manual
+/// dispatch only: push runs belong to rust-checks, which writes
+/// the branch keys itself, and a second writer racing it for
+/// the same key on lockfile changes gains nothing. It installs
+/// only the prebuilt release engine before the restore, and
+/// populates only on a cache miss.
 #[test]
 #[cfg_attr(
     miri,
@@ -328,12 +329,30 @@ fn cache_seed_shares_registry_key_with_rust_checks() -> Result<()> {
         seed_shapes, check_shapes,
         "cache-seed must mirror every rust-checks cache step (key, path, restore-keys) exactly"
     );
+    let mut on_lines = Vec::new();
+    let mut in_on = false;
+    for line in seed.lines() {
+        if !in_on {
+            in_on = line == "on:";
+            continue;
+        }
+        if !line.trim().is_empty() && !line.trim_start().starts_with('#') && indent_of(line) == 0 {
+            break;
+        }
+        on_lines.push(line);
+    }
+    assert!(in_on, "cache-seed must declare an on: trigger block");
     assert!(
-        !seed.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("paths:") || trimmed.starts_with("paths-ignore:")
-        }),
-        "cache-seed must not filter pushes by paths: a diverged pre-release entry would evict while main stays warm"
+        on_lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("schedule:")),
+        "cache-seed must run on a weekly schedule to refresh the default branch entry"
+    );
+    assert!(
+        !on_lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("push:")),
+        "cache-seed must not declare a push trigger: rust-checks push runs already write the branch keys, and concurrent saves race on the same key"
     );
     let cache_at = seed
         .find("uses: actions/cache@v4")

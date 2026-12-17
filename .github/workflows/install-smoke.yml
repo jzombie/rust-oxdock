@@ -6,21 +6,25 @@
 name: install-smoke
 
 on:
+  push:
+    branches: [main, pre-release]
   pull_request:
   schedule:
     - cron: "0 7 * * 1"
   workflow_dispatch:
 
 # One run per ref at a time, like rust-checks: rapid pushes cancel the
-# superseded matrix instead of stacking five-platform builds. No push
-# trigger on purpose: merges land trees the PR run already tested, so
-# a post-merge run would only re-certify identical bytes. The weekly
-# schedule certifies the default branch head (released code only).
+# superseded matrix instead of stacking five-platform builds. Push
+# runs on `main` and `pre-release` certify the merged tree: they
+# catch direct pushes, admin bypass merges, and conflict edits the
+# PR run never saw, and they report the gate contexts on every
+# branch tip. PR runs gate merges before landing. The weekly
+# schedule certifies the default branch head between promotions.
 # Every tree-changing commit on `pre-release` (features, bumps,
 # failed-publish fixes) lands through a PR gated here, and
 # promotion to `main` lands through a merge-back PR gated here
 # too. The lightweight cache-seed workflow keeps branch-ref
-# caches warm.
+# caches warm between pushes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

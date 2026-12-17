@@ -8,6 +8,8 @@
 name: rust-checks
 
 on:
+  push:
+    branches: [main, pre-release]
   pull_request:
   workflow_dispatch:
 
