@@ -298,6 +298,30 @@ fn render_meta(meta: &CommandMeta) -> DiagnosticResult<String> {
     Ok(out)
 }
 
+/// Inline code span for prose: the delimiter is one backtick
+/// longer than the longest backtick run inside the text, padded
+/// with a space on each side when the text starts or ends with
+/// a backtick, so diagnostics quoting backticked names stay a
+/// single code span under CommonMark.
+fn code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
 /// Render executable examples as ```oxdock fences: shared by command
 /// and function references, so both execute under docs_conformance.
 /// Fences that must fail print their needle as prose: readers see the
@@ -329,8 +353,8 @@ fn render_examples(examples: &[Example]) -> DiagnosticResult<String> {
             let needle = oxdock_parser::expect_error_from_info(&format!("oxdock {fence_meta}"))?;
             if let Some(needle) = needle {
                 out.push_str(&format!(
-                    "**Expected error:** `{}`\n\n",
-                    escape_placeholders(&needle)
+                    "**Expected error:** {}\n\n",
+                    code_span(&escape_placeholders(&needle))
                 ));
             }
         }
@@ -895,6 +919,17 @@ mod tests {
             body.contains("**Expected error:** `EXIT requested with code 0`"),
             "EXIT example must print its needle"
         );
+    }
+
+    #[test]
+    fn expected_error_code_span_survives_inner_backticks() {
+        assert_eq!(code_span("undefined variable"), "`undefined variable`");
+        assert_eq!(
+            code_span("TypeMismatch: expected `STRING`, got `NULL`"),
+            "`` TypeMismatch: expected `STRING`, got `NULL` ``"
+        );
+        assert_eq!(code_span("`already quoted`"), "`` `already quoted` ``");
+        assert_eq!(code_span("run ``x`` now"), "```run ``x`` now```");
     }
 
     #[test]

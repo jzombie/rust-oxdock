@@ -4771,7 +4771,7 @@ LET $s: STRING = null
 ECHO $s
 ```
 
-**Expected error:** `TypeMismatch: expected `STRING`, got `NULL``
+**Expected error:** `` TypeMismatch: expected `STRING`, got `NULL` ``
 
 **Example: interpolating null into text fails**
 
