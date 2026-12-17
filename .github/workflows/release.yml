@@ -1,0 +1,69 @@
+# OxDock's own release: the caller-side workflow. Dispatches the
+# reusable `prepare-release.yml` (resolve, validate, build,
+# stage), then finalizes in its own job under the `release`
+# environment: download the bundle, `cargo publish`, tag, and
+# create the GitHub release.
+#
+# Downstream repos copy this pattern with their own
+# `release_oxfile` and their own `env:` secrets: prepare stays
+# untouched, and finalize inherits whatever the repo's release job
+# maps. See `.github/actions/finalize-release/action.yml` for the
+# documented caller shape.
+#
+# One-time setup here (repo settings, not code): the `release`
+# environment with required reviewers, and read-and-write workflow
+# permissions for direct dispatches.
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_version:
+        description: "Version to release (must equal the resolved version)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (no publish, tag, or release)"
+        required: false
+        default: true
+        type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  prepare:
+    uses: ./.github/workflows/prepare-release.yml
+    with:
+      confirm_version: ${{ inputs.confirm_version }}
+      dry_run: ${{ inputs.dry_run }}
+      release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
+      staging_branch: ${{ inputs.staging_branch }}
+
+  release:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Finalize the release
+        uses: ./.github/actions/finalize-release
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
+          dry_run: ${{ inputs.dry_run }}
+          release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
+          pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: ${{ needs.prepare.outputs.commit_sha }}
