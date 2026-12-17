@@ -420,7 +420,8 @@ fn pipeline_pin_derives_from_called_workflow_identity() -> Result<()> {
         "a checked-out SHA that moved from job.workflow_sha must fail the pin-sha step"
     );
     assert!(
-        prepare.contains("ref=\"${ref#refs/tags/}\"") && prepare.contains("ref=\"${ref#refs/heads/}\""),
+        prepare.contains("ref=\"${ref#refs/tags/}\"")
+            && prepare.contains("ref=\"${ref#refs/heads/}\""),
         "the derived ref must strip refs/tags/ and refs/heads/ prefixes from job.workflow_ref"
     );
     let validated_at = prepare
