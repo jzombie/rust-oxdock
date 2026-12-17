@@ -1,1 +1,1 @@
-{"color":"green","label":"miri coverage","message":"84.0% (2685/3198)","schemaVersion":1}
+{"color":"red","label":"miri coverage","message":"failing","schemaVersion":1}
