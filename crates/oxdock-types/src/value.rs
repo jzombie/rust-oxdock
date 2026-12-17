@@ -160,6 +160,35 @@ struct BoolValue(pub bool);
     "###
 )]
 #[example(
+    name = "binding null to a concrete type fails",
+    fence_meta = "expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"",
+    code = r###"
+    # Binding null to a concrete type fails instead of becoming empty text.
+    LET $s: STRING = null
+    ECHO $s
+    "###
+)]
+#[example(
+    name = "interpolating null into text fails",
+    fence_meta = "expect_error:\"cannot render NULL as STRING inside a template\"",
+    code = r###"
+    # Interpolating null into text fails instead of rendering empty.
+    LET $x: NULL = null
+    LET $s: STRING = "value={{ $x }}"
+    ECHO $s
+    "###
+)]
+#[example(
+    name = "interpolating null into a path fails",
+    fence_meta = "expect_error:\"cannot render NULL as STRING inside a template\"",
+    code = r###"
+    # Interpolating null into a path fails instead of naming nothing.
+    LET $x: NULL = null
+    LET $p: PATH = "dir/{{ $x }}"
+    ECHO $p
+    "###
+)]
+#[example(
     name = "arithmetic on null fails",
     fence_meta = "expect_error:\"arithmetic requires Int or Float\"",
     code = r###"

@@ -254,6 +254,56 @@ fn null_interpolation_fails_closed_but_command_word_stays() {
 }
 
 #[test]
+fn null_literal_binding_and_interpolation_fail_closed() {
+    // The README examples, encoded: a literal null bound to a
+    // concrete type, or interpolated into text or a path, fails
+    // closed instead of degrading to empty text.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            LET $s: STRING = null
+            ECHO $s
+        "#},
+    )
+    .expect_err("binding literal null to STRING must fail closed");
+    let message = format!("{err}");
+    assert!(
+        message.contains("TypeMismatch: expected `STRING`, got `NULL`"),
+        "literal binding error must name the mismatch: {message}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            LET $x: NULL = null
+            LET $s: STRING = "value={{ $x }}"
+            ECHO $s
+        "#},
+    )
+    .expect_err("interpolating null into text must fail closed");
+    let message = format!("{err}");
+    assert!(
+        message.contains("cannot render NULL as STRING inside a template"),
+        "text interpolation error must name the render refusal: {message}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            LET $x: NULL = null
+            LET $p: PATH = "dir/{{ $x }}"
+            ECHO $p
+        "#},
+    )
+    .expect_err("interpolating null into a path must fail closed");
+    let message = format!("{err}");
+    assert!(
+        message.contains("cannot render NULL as STRING inside a template"),
+        "path interpolation error must name the render refusal: {message}"
+    );
+}
+
+#[test]
 fn null_union_record_json_round_trip() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = temp.as_guarded_path().clone();

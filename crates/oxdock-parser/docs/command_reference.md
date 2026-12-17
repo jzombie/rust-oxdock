@@ -4214,6 +4214,38 @@ IF $x != null { LET $s: STRING = $x
 ECHO $s }
 ```
 
+**Example: binding null to a concrete type fails**
+
+```oxdock expect_error:"TypeMismatch: expected `STRING`, got `NULL`"
+# Binding null to a concrete type fails instead of becoming empty text.
+LET $s: STRING = null
+ECHO $s
+```
+
+**Expected error:** `TypeMismatch: expected `STRING`, got `NULL``
+
+**Example: interpolating null into text fails**
+
+```oxdock expect_error:"cannot render NULL as STRING inside a template"
+# Interpolating null into text fails instead of rendering empty.
+LET $x: NULL = null
+LET $s: STRING = "value={{ $x }}"
+ECHO $s
+```
+
+**Expected error:** `cannot render NULL as STRING inside a template`
+
+**Example: interpolating null into a path fails**
+
+```oxdock expect_error:"cannot render NULL as STRING inside a template"
+# Interpolating null into a path fails instead of naming nothing.
+LET $x: NULL = null
+LET $p: PATH = "dir/{{ $x }}"
+ECHO $p
+```
+
+**Expected error:** `cannot render NULL as STRING inside a template`
+
 **Example: arithmetic on null fails**
 
 ```oxdock expect_error:"arithmetic requires Int or Float"
