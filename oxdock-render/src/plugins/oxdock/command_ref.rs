@@ -322,7 +322,26 @@ fn code_span(text: &str) -> String {
     }
 }
 
-/// Render executable examples as ```oxdock fences: shared by command
+/// Fence delimiter for one example. Backtick fences cannot carry
+/// backticks in the info string (CommonMark inverts the fence), so
+/// a needle quoting backticked names rides a tilde fence instead.
+/// The run is longer than any same-char run inside the code body.
+fn fence_delimiter(info: &str, code: &str) -> String {
+    let ch = if info.contains('`') { '~' } else { '`' };
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in code.chars() {
+        if c == ch {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    ch.to_string().repeat((longest + 1).max(3))
+}
+
+/// Render executable examples as oxdock fences: shared by command
 /// and function references, so both execute under docs_conformance.
 /// Fences that must fail print their needle as prose: readers see the
 /// expected error, and the conformance runner pins it.
@@ -341,9 +360,9 @@ fn render_examples(examples: &[Example]) -> DiagnosticResult<String> {
             .strip_prefix('\n')
             .unwrap_or(example.code)
             .trim_end();
+        let delimiter = fence_delimiter(&fence, code);
         out.push_str(&format!(
-            "```{}\n{}\n```\n\n",
-            fence,
+            "{delimiter}{fence}\n{}\n{delimiter}\n\n",
             escape_placeholders(code)
         ));
         // Fences that must fail carry their needle in the info string
@@ -930,6 +949,74 @@ mod tests {
         );
         assert_eq!(code_span("`already quoted`"), "`` `already quoted` ``");
         assert_eq!(code_span("run ``x`` now"), "```run ``x`` now```");
+    }
+
+    #[test]
+    fn backticked_needle_renders_tilde_fence_and_round_trips() {
+        // A needle quoting backticked names cannot ride a backtick
+        // fence: CommonMark inverts it, blinding extraction and
+        // handing rustdoc an unlabeled block. The tilde fence keeps
+        // the full needle in the info string.
+        let rendered = render_examples(&[Example {
+            name: "binding fails",
+            fence_meta: Some("expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\""),
+            code: "\nLET $s: STRING = null\nECHO $s\n",
+        }])
+        .expect("render");
+        assert!(
+            rendered.starts_with("**Example: binding fails**\n\n~~~oxdock expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"\n"),
+            "backticked needle must ride a tilde fence: {rendered}"
+        );
+        let blocks = oxdock_parser::extract_fenced_blocks(&rendered, "oxdock").expect("extract");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].body, "LET $s: STRING = null\nECHO $s");
+        assert_eq!(
+            blocks[0].metadata.expect_error.as_deref(),
+            Some("TypeMismatch: expected `STRING`, got `NULL`")
+        );
+        let plain = render_examples(&[Example {
+            name: "plain",
+            fence_meta: Some("expect_error:\"undefined variable\""),
+            code: "\nECHO $missing\n",
+        }])
+        .expect("render");
+        assert!(
+            plain.contains("\n```oxdock expect_error:\"undefined variable\"\n"),
+            "plain needle must keep the backtick fence: {plain}"
+        );
+        // Bodies carrying a fence run widen the delimiter past it,
+        // on both fence characters, or the body line would close
+        // the block early.
+        let tilde_body = render_examples(&[Example {
+            name: "tilde body",
+            fence_meta: Some("expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\""),
+            code: "\nECHO before\n~~~\nECHO after\n",
+        }])
+        .expect("render");
+        assert!(
+            tilde_body.contains(
+                "\n~~~~oxdock expect_error:\"TypeMismatch: expected `STRING`, got `NULL`\"\n"
+            ),
+            "tilde run in body must widen the tilde fence: {tilde_body}"
+        );
+        let tilde_blocks =
+            oxdock_parser::extract_fenced_blocks(&tilde_body, "oxdock").expect("extract");
+        assert_eq!(tilde_blocks.len(), 1);
+        assert_eq!(tilde_blocks[0].body, "ECHO before\n~~~\nECHO after");
+        let tick_body = render_examples(&[Example {
+            name: "tick body",
+            fence_meta: Some("expect_error:\"undefined variable\""),
+            code: "\nECHO before\n```\nECHO after\n",
+        }])
+        .expect("render");
+        assert!(
+            tick_body.contains("\n````oxdock expect_error:\"undefined variable\"\n"),
+            "backtick run in body must widen the backtick fence: {tick_body}"
+        );
+        let tick_blocks =
+            oxdock_parser::extract_fenced_blocks(&tick_body, "oxdock").expect("extract");
+        assert_eq!(tick_blocks.len(), 1);
+        assert_eq!(tick_blocks[0].body, "ECHO before\n```\nECHO after");
     }
 
     #[test]

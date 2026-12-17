@@ -305,38 +305,50 @@ fn readme_snippets_parse_and_cover_every_command() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn example_fence_meta_contains_no_backticks() -> Result<()> {
-    // CommonMark §4.5: info strings on backtick code fences cannot
-    // contain backticks. A backtick inside `fence_meta` inverts the
-    // fence (the intended closer opens an unlabeled Rust block),
-    // corrupting rendered docs and blinding `extract_fenced_blocks`.
-    // Every command, structural statement, and builtin function
-    // example rides this one owner so no future example can rebreak
-    // the fence.
-    for meta in oxdock_parser::all_metadata() {
-        for example in meta.examples {
-            if let Some(fence) = example.fence_meta {
-                assert!(
-                    !fence.contains('`'),
-                    "command '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
-                    meta.name,
-                    example.name
-                );
-            }
-        }
+/// True when a line opens an oxdock fence: a run of 3+ backticks
+/// or tildes (the emitter widens past runs inside the body), then
+/// optional whitespace, then exactly `oxdock` as the first info
+/// token.
+fn is_oxdock_fence_opener(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(fence_ch) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') else {
+        return false;
+    };
+    let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    if run < 3 {
+        return false;
     }
-    for meta in oxdock_core::builtin_function_metas() {
-        for example in meta.examples {
-            if let Some(fence) = example.fence_meta {
-                assert!(
-                    !fence.contains('`'),
-                    "function '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
-                    meta.name,
-                    example.name
-                );
-            }
-        }
+    trimmed[run..].split_whitespace().next() == Some("oxdock")
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires CARGO_MANIFEST_DIR and host filesystem for README resolution"
+)]
+fn example_fences_extract_completely() -> Result<()> {
+    // Every oxdock fence opener in the documents must extract as
+    // exactly one block. A backtick inside a backtick fence's info
+    // string inverts the fence (CommonMark §4.5): extraction
+    // silently loses the block and rustdoc inherits an unlabeled
+    // block it tries to parse as Rust. `render_examples` rides
+    // tilde fences for needles quoting backticked names; this
+    // count pins that no opener is ever lost on any surface.
+    for name in FENCE_DOCUMENTS
+        .iter()
+        .chain(std::iter::once(&CRATE_DOCS_NAME))
+    {
+        let markdown = load_markdown(name)?;
+        let openers = markdown
+            .lines()
+            .filter(|line| is_oxdock_fence_opener(line))
+            .count();
+        let blocks = extract_fenced_blocks(&markdown, "oxdock")?;
+        assert_eq!(
+            blocks.len(),
+            openers,
+            "{name}: every oxdock fence opener must extract exactly one block"
+        );
     }
     Ok(())
 }

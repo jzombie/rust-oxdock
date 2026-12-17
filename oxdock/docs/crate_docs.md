@@ -5424,11 +5424,11 @@ ECHO $s }
 
 **Example: binding null to a concrete type fails**
 
-```oxdock expect_error:"TypeMismatch: expected `STRING`, got `NULL`"
+~~~oxdock expect_error:"TypeMismatch: expected `STRING`, got `NULL`"
 # Binding null to a concrete type fails instead of becoming empty text.
 LET $s: STRING = null
 ECHO $s
-```
+~~~
 
 **Expected error:** `` TypeMismatch: expected `STRING`, got `NULL` ``
 
