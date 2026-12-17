@@ -10,7 +10,7 @@ binder programs with no parser in scope. Its manifest lists no
 constructors stay private to the binder, so fabricated programs
 fail on privacy.
 
-See [rustdoc](https://docs.rs/oxdock-exec/0.53.0-alpha/) for the item-level API.
+See [rustdoc](https://docs.rs/oxdock-exec/0.54.0-alpha/) for the item-level API.
 
 ```oxdock
 # Executor input is always bound: plain values run unchanged.
