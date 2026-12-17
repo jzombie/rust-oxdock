@@ -45,6 +45,20 @@ case "$(uname -s)/$(uname -m)" in
   MINGW*/aarch64|MSYS*/aarch64|CYGWIN*/aarch64) asset="oxdock-aarch64-pc-windows-msvc.tar.gz"; exe=".exe"; tar_flags="--force-local" ;;
   *) echo "unsupported runner $(uname -s)/$(uname -m): refusing to guess" >&2; exit 1 ;;
 esac
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Git Bash hands arguments to native tools (gh, tar, cargo)
+    # through MSYS2 path conversion, which interprets backslash
+    # escapes in drive-letter paths: `D:\a\_temp\pipeline-bin`
+    # arrives at native tar as `D:<BEL>\_temp\pipeline-bin`
+    # ("tar: D\:\a\\_temp/pipeline-bin: Cannot open"), while MSYS
+    # tools (mkdir) create the unmangled directory. Forward
+    # slashes cannot be escape-mangled and every tool involved
+    # accepts them; --force-local above still covers the colon.
+    RUNNER_TEMP="${RUNNER_TEMP//\\//}"
+    pipeline_dir="${pipeline_dir//\\//}"
+    ;;
+esac
 bin_dir="$RUNNER_TEMP/pipeline-bin"
 mkdir -p "$bin_dir" "$RUNNER_TEMP/pipeline-dl"
 if [ -n "$asset" ] && [ -n "$tag_sha" ] && [ "$tag_sha" = "$pipeline_sha" ] && gh release download "$pin_ref" -R jzombie/rust-oxdock -p "$asset" -D "$RUNNER_TEMP/pipeline-dl" --clobber; then

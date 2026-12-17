@@ -769,7 +769,7 @@ fn release_pick_script_is_single_owner() -> Result<()> {
     let prepare = read_repo(".github/workflows/prepare-release.yml")?;
     assert_eq!(
         prepare
-            .matches("run: oxdock \"$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile\"")
+            .matches("oxdock \"$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile\"")
             .count(),
         2,
         "resolve and build must both call the pick script on the pinned engine"

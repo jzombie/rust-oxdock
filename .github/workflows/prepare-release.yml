@@ -573,7 +573,18 @@ jobs:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
+        run: |
+          set -euo pipefail
+          # Native oxdock.exe receives arguments through Git
+          # Bash MSYS2 path conversion, which interprets
+          # backslash escapes in drive-letter paths (`D:\a\...`
+          # arrives mangled); forward slashes cannot be mangled
+          # and are a no-op on Linux/macOS paths (see
+          # bootstrap-engine.sh).
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE
+          oxdock "$PIPELINE_DIR/.github/scripts/pick-release-script.oxfile"
 
       # One leg in, final release files out: the phase writes
       # target-qualified files into the staging dir (outside the
@@ -591,6 +602,14 @@ jobs:
           OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
+          # Same MSYS2 conversion guard as the pick step above:
+          # SCRIPT_PATH, OUT_DIR, and GITHUB_WORKSPACE ride to
+          # native oxdock.exe, where backslash drive-letter paths
+          # would arrive escape-mangled on Windows runners.
+          SCRIPT_PATH="${SCRIPT_PATH//\\//}"
+          OUT_DIR="${OUT_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export SCRIPT_PATH OUT_DIR GITHUB_WORKSPACE
           oxdock --call DO_BUILD "$SCRIPT_PATH" -- "$LEG_JSON" "$OUT_DIR"
 
       - name: Upload the leg artifacts
