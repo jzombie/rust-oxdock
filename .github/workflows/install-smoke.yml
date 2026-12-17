@@ -14,18 +14,9 @@ on:
     - cron: "0 7 * * 1"
   workflow_dispatch:
 
-# One run per ref at a time, like rust-checks: rapid pushes cancel the
-# superseded matrix instead of stacking five-platform builds. Push
-# runs on `pre-release` certify the merged tree: they catch direct
-# pushes, admin bypass merges, and conflict edits the PR run never
-# saw, and they report the gate context on every staging tip. PRs
-# to `pre-release` gate merges here; PRs to `main` run no matrices
-# and are gated by promotion-gate instead. The weekly schedule
-# certifies the default branch head between promotions. Every
-# tree-changing commit on `pre-release` (features, bumps,
-# failed-publish fixes) lands through a PR gated here. The
-# lightweight cache-seed workflow keeps branch-ref caches warm
-# between pushes.
+# One run per ref: new pushes cancel older runs. PRs to
+# main skip the matrices; promotion-gate covers them. The
+# weekly schedule smoke-tests the default branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

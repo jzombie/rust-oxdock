@@ -25,11 +25,16 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
-# Source build, never a pinned release: the applier script uses
-# the newest DSL in this tree (the `null` literal), which no
-# published release can parse yet. Revisit pinning once a release
-# containing NULL ships: switch back to a pinned tag then, bumped
-# only after it proves green.
+# Pinned engine, never a source build and never `latest`: this job only
+# runs the convergence script, so compiling the tool would be pure waste,
+# and a moving default would change CI with no repo diff. Bump only after
+# a newer tag proves green.
+#
+# TODO: temporary deviation. The applier script uses the `null`
+# literal, which no published release can parse yet, so the job
+# builds from source for now. Once a release containing NULL
+# ships, remove the source-build steps, uncomment the env below,
+# and delete this TODO.
 # env:
 #   OXDOCK_PINNED_ENGINE: v0.33.0-alpha
 
