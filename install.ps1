@@ -51,6 +51,12 @@
 
 $ErrorActionPreference = 'Stop'
 
+# PowerShell 5.1 defaults to TLS protocols modern servers
+# reject; the connection then stalls silently.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
 $LatestBase = 'https://github.com/jzombie/rust-oxdock/releases/latest/download'
 
 $TagBase = 'https://github.com/jzombie/rust-oxdock/releases/download'

@@ -72,6 +72,12 @@
 #@section always
 $ErrorActionPreference = 'Stop'
 
+# PowerShell 5.1 defaults to TLS protocols modern servers
+# reject; the connection then stalls silently.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
 #@end
 #@section plain
 $Product = '__OXDOCK_PRODUCT__'
@@ -195,9 +201,9 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) "installer-install-$([Guid]::NewGuid
 
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
-  Invoke-WebRequest "$Base/$Asset" -UseBasicParsing -OutFile (Join-Path $tmp $Asset)
+  Invoke-WebRequest "$Base/$Asset" -UseBasicParsing -TimeoutSec 60 -OutFile (Join-Path $tmp $Asset)
 
-  Invoke-WebRequest "$Base/SHA256SUMS" -UseBasicParsing -OutFile (Join-Path $tmp 'SHA256SUMS')
+  Invoke-WebRequest "$Base/SHA256SUMS" -UseBasicParsing -TimeoutSec 60 -OutFile (Join-Path $tmp 'SHA256SUMS')
 
   # Exact-field checksum lookup: the name field must equal the
   # asset (after the optional `*` binary marker), never merely

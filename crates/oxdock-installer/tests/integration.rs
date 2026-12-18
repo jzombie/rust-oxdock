@@ -125,6 +125,18 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         ps1_text.contains("ensure $Dest is on PATH"),
         "generic ps1 must warn when Dest is off PATH: {ps1_text}"
     );
+    // PowerShell 5.1 defaults stall silently against TLS-1.2-only
+    // hosts, and an unbounded download stalls forever: force
+    // TLS 1.2 on 5.1 and time out both generic downloads.
+    assert!(
+        ps1_text.contains("[Net.SecurityProtocolType]::Tls12"),
+        "generic ps1 must force TLS 1.2 on PowerShell 5.1: {ps1_text}"
+    );
+    assert_eq!(
+        ps1_text.matches("-TimeoutSec 60").count(),
+        2,
+        "both generic ps1 downloads must time out instead of hanging: {ps1_text}"
+    );
 
     // Parse gate first: a script bash cannot read never downloads.
     parse_and_run(&root, &bash_n_script(&install_sh), &[])
