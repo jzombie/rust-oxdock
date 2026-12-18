@@ -134,6 +134,7 @@ pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
         | (TypeTag::Int, TypeTag::Int)
         | (TypeTag::Float, TypeTag::Float)
         | (TypeTag::Bool, TypeTag::Bool)
+        | (TypeTag::Null, TypeTag::Null)
         | (TypeTag::List, TypeTag::List)
         | (TypeTag::Map, TypeTag::Map)
         | (TypeTag::Pipe, TypeTag::Pipe)
@@ -1528,6 +1529,7 @@ impl TypeSnapshot {
             | TypeTag::Int
             | TypeTag::Float
             | TypeTag::Bool
+            | TypeTag::Null
             | TypeTag::List
             | TypeTag::Map
             | TypeTag::Pipe

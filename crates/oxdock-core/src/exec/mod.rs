@@ -882,11 +882,14 @@ pub fn call_result_json(value: &Value) -> DiagnosticResult<String> {
 
 /// Single owner for exported-function invocation: resolve through
 /// [`resolve_exported_func`], JSON-decode string args targeting
-/// compound params, build args as bound literals, share the stream
-/// builder, and dispatch through the normal call path with standard
-/// safe borrows. Fails closed with `dsl.call.unknown_export` when
-/// `base` is not exported, and with the `PARSE_JSON` diagnostic
-/// when a compound-targeted string is not valid JSON.
+/// compound params, pass every scalar value through untouched
+/// (a string `"null"` stays a string, so it binds `STRING|NULL`
+/// and fails a bare `NULL`), build args as bound literals, share
+/// the stream builder, and dispatch through the normal call path
+/// with standard safe borrows. Fails closed with
+/// `dsl.call.unknown_export` when `base` is not exported, and with
+/// the `PARSE_JSON` diagnostic when a compound-targeted string is
+/// not valid JSON.
 pub fn call_exported_func<P: ProcessManager>(
     state: &mut ExecState<P>,
     process: &mut P,
@@ -906,11 +909,13 @@ pub fn call_exported_func<P: ProcessManager>(
         .unwrap_or_default();
     let mut values = Vec::with_capacity(args.len());
     for (idx, value) in args.into_iter().enumerate() {
-        let compound = tags
-            .get(idx)
-            .and_then(|tag| tag.as_ref())
-            .is_some_and(wants_json_arg);
-        if compound && let Some(text) = value.as_str() {
+        let Some(tag) = tags.get(idx).and_then(|tag| tag.as_ref()) else {
+            values.push(value);
+            continue;
+        };
+        if wants_json_arg(tag)
+            && let Some(text) = value.as_str()
+        {
             let text = text.to_string();
             values.push(self::args::parse_json_from_value(Value::string(text))?);
             continue;
@@ -927,7 +932,10 @@ pub fn call_exported_func<P: ProcessManager>(
 /// by bare base name. Unlike the persistent MCP session, the caller
 /// supplies the full [`ExecIo`] (script args, stdin, stdout/stderr
 /// sinks, remote runners), so CLI output streams directly instead of
-/// draining into tail rings.
+/// draining into tail rings. Arguments bind verbatim on every path,
+/// CLI argv included: scalar strings never rewrite to other types,
+/// so `-- null` reaches `STRING|NULL` as the string and fails a
+/// bare `NULL`; absent values cross only inside compound JSON.
 pub fn call_once<P: ProcessManager>(
     input: CallOnceInput<'_, P>,
 ) -> DiagnosticResult<(Value, GuardedPath)> {

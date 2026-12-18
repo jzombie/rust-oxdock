@@ -9,7 +9,7 @@
 # downstream Rust repo) wires these together in its three exported
 # entries and declares its bins, targets, formats, build args,
 # first-leg assets, and publish toggles in the manifest
-# [workspace.metadata.oxdock] table, read through the RESOLVE_*
+# [workspace.metadata.release] table, read through the RESOLVE_*
 # functions below. Absent keys resolve to the documented defaults
 # there; nothing is hardcoded per repo.
 #
@@ -158,10 +158,10 @@ FUNC ENSURE_TOOLCHAIN(): STRING {
 }
 
 # Release metadata table, the single owner behind manifest lookups:
-# $manifest.workspace.metadata.oxdock when present, else
-# $manifest.package.metadata.oxdock (single-crate repos have no
-# [workspace] table), else empty. The `oxdock` table name is the
-# on-disk contract downstream repos already declare; every Rust
+# $manifest.workspace.metadata.release when present, else
+# $manifest.package.metadata.release (single-crate repos have no
+# [workspace] table), else empty. The `release` table name is the
+# on-disk contract downstream repos declare; every Rust
 # release FUNC below reads through here, so both manifest shapes
 # behave identically with no per-site fallback restating.
 FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
@@ -169,8 +169,8 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
     LET $ws: MAP<ANY> = $manifest.workspace
     IF HAS_KEY($ws, "metadata") {
       LET $md: MAP<ANY> = $ws.metadata
-      IF HAS_KEY($md, "oxdock") {
-        LET $ox: MAP<ANY> = $md.oxdock
+      IF HAS_KEY($md, "release") {
+        LET $ox: MAP<ANY> = $md.release
         RETURN $ox
       }
     }
@@ -179,8 +179,8 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
     LET $pkg: MAP<ANY> = $manifest.package
     IF HAS_KEY($pkg, "metadata") {
       LET $pmd: MAP<ANY> = $pkg.metadata
-      IF HAS_KEY($pmd, "oxdock") {
-        LET $pox: MAP<ANY> = $pmd.oxdock
+      IF HAS_KEY($pmd, "release") {
+        LET $pox: MAP<ANY> = $pmd.release
         RETURN $pox
       }
     }
@@ -202,7 +202,7 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
     LET $raw: STRING = $ox.release_branch
     LET $t: STRING = TEXT_TRIM($raw)
     IF $t == "" {
-      FAIL "workspace.metadata.oxdock.release_branch is set but blank: name a branch or remove the key for the default"
+      FAIL "workspace.metadata.release.release_branch is set but blank: name a branch or remove the key for the default"
     }
     $from = $t
   }
@@ -271,7 +271,7 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
 # Release target resolution, the single owner behind every Rust
 # Rust-block phase. $override is the targets input (blank means unset);
 # $manifest is the already-loaded root Cargo.toml. Precedence:
-# override, else workspace.metadata.oxdock.release_targets, else the
+# override, else workspace.metadata.release.release_targets, else the
 # default five. Each entry is a triple or triple@os: the five
 # well-known triples infer their runner, anything else must name
 # its runner inline (so a Rust release is never capped at five
@@ -432,7 +432,7 @@ FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STR
   }
   IF LEN($parts) == 0 {
     IF $want {
-      FAIL "no release products: set bins: or add workspace.metadata.oxdock release_bins to the root Cargo.toml"
+      FAIL "no release products: set bins: or add workspace.metadata.release release_bins to the root Cargo.toml"
     }
   }
   FOR $p: STRING IN $parts {
@@ -490,7 +490,7 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
   }
   IF LEN($seen) == 0 {
     IF $want {
-      FAIL "no artifact formats resolved: set artifacts: or add workspace.metadata.oxdock release_artifacts to the root Cargo.toml"
+      FAIL "no artifact formats resolved: set artifacts: or add workspace.metadata.release release_artifacts to the root Cargo.toml"
     }
     RETURN ["tarball"]
   }

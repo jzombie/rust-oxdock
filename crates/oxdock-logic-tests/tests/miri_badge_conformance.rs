@@ -19,7 +19,7 @@ fn load_badge_script() -> Result<String> {
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let script_path = resolver
         .root()
-        .join(".github/scripts/gha-miri-badge.oxfile")?;
+        .join(".github/scripts/internal/gha-miri-badge.oxfile")?;
     Ok(resolver.read_to_string(&script_path)?)
 }
 
@@ -28,12 +28,12 @@ fn load_badge_script() -> Result<String> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/scripts/gha-miri-badge.oxfile from the repository checkout layout"
+    ignore = "reads .github/scripts/internal/gha-miri-badge.oxfile from the repository checkout layout"
 )]
 fn badge_script_parses_and_covers_all_surfaces() -> Result<()> {
     let text = load_badge_script()?;
     oxdock_core::parse_script(&text).map_err(|err| {
-        anyhow::anyhow!(".github/scripts/gha-miri-badge.oxfile failed to parse: {err}")
+        anyhow::anyhow!(".github/scripts/internal/gha-miri-badge.oxfile failed to parse: {err}")
     })?;
     assert!(
         text.contains("miri-coverage.json"),

@@ -1,0 +1,65 @@
+# Custom release script template: minimal three-entry contract
+# for any ecosystem with no Cargo.toml. Copy this file plus
+# helpers/release-helpers.oxfile into the caller repo, point
+# release_oxfile at it, fill in the three customize spots.
+# Pipeline shapes stay local so legs need no vendored types.
+# The pipeline owns engine bootstrap, branch guard, tag identity,
+# matrix fan-out, sweep, SHA256SUMS, tagging, gh release create.
+# This file owns WHAT/HOW/WHERE plus the notes text.
+# DO_RESOLVE answers version, legs, staging branch, the optional
+# github_release toggle (false skips tagging and GitHub Release
+# creation in finalize), and writes the notes file. DO_BUILD
+# stages one leg. DO_PUBLISH publishes.
+# Invoked once per step via oxdock --call. GITHUB_OUTPUT stays
+# pipeline-owned via the contract gate, so no output plumbing here.
+# Links:
+# - Inputs: prepare-release.yml workflow inputs.
+# - Contract: internal/gha-release-contract.oxfile leg schema and branch.
+# - Sweep: internal/gha-release-sweep.oxfile filenames and collisions.
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
+IMPORT [STD, "helpers/release-helpers.oxfile" AS REL]
+EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
+
+# Pipeline shapes, declared locally so this file stands alone.
+TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>>
+
+WORKSPACE SYSTEM
+
+# Resolve: declare WHAT ships and write the release notes file.
+FUNC DO_RESOLVE(): RELEASE_PLAN {
+  # CUSTOMIZE (1/3): set the version and the build legs.
+  LET $version: STRING = "0.1.0"
+  LET $commit_msg: STRING = REL::GET_GIT_COMMIT_NOTES()
+  REL::WRITE_RELEASE_NOTES("Release {{ $version }}.\n\n{{ $commit_msg }}\n")
+  RETURN {
+    version: $version,
+    staging_branch: "pre-release",
+    # CUSTOMIZE: false for registry-only releases (no tag, no
+    # GitHub Release); the contract gate defaults true when a
+    # script omits the key entirely.
+    github_release: true,
+    legs: [
+      {name: "example-ubuntu", os: "ubuntu-latest"},
+      {name: "example-macos", os: "macos-latest"},
+      {name: "example-windows", os: "windows-latest"}
+    ]
+  }
+}
+
+# Build: HOW is one leg built.
+FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
+  # CUSTOMIZE (2/3): build one leg and stage finished files.
+  LET $name: STRING = $leg.name
+  MKDIR $out_dir
+  RUN ["make", "release"]
+  COPY "dist/{{ $name }}.tar.gz" "{{ $out_dir }}/"
+}
+
+# Publish: WHERE does it go.
+FUNC DO_PUBLISH($version: STRING, $artifact_dir: STRING, $dry_run: BOOL): VOID {
+  # CUSTOMIZE (3/3): publish the swept artifacts to the registry.
+  IF $dry_run {
+    ECHO "dry run: would publish {{ $version }} from {{ $artifact_dir }}"
+  }
+}

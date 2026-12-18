@@ -374,6 +374,7 @@ fn union_member_tag(ty: &Type, nested: bool) -> syn::Result<TokenStream2> {
             "Int" | "i64" => Ok(quote! { ::oxdock_core::TypeTag::Int }),
             "Float" | "f64" => Ok(quote! { ::oxdock_core::TypeTag::Float }),
             "Bool" | "bool" => Ok(quote! { ::oxdock_core::TypeTag::Bool }),
+            "Null" => Ok(quote! { ::oxdock_core::TypeTag::Null }),
             "Path" => Ok(quote! { ::oxdock_core::TypeTag::Path }),
             "Pipe" => Ok(quote! { ::oxdock_core::TypeTag::Pipe }),
             "Duration" => Ok(quote! { ::oxdock_core::TypeTag::Duration }),
@@ -386,7 +387,7 @@ fn union_member_tag(ty: &Type, nested: bool) -> syn::Result<TokenStream2> {
             )),
             _ => Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "unknown union member; expected String, Int, Float, Bool, Path, Pipe, Duration, List, Map, or a List<...>/Map<...> nesting",
+                "unknown union member; expected String, Int, Float, Bool, Null, Path, Pipe, Duration, List, Map, or a List<...>/Map<...> nesting",
             )),
         },
         syn::PathArguments::AngleBracketed(args) => match name.as_str() {
@@ -2123,6 +2124,42 @@ fn expand_type(options: TypeOptions, target: syn::ItemStruct) -> syn::Result<Tok
             "oxdock_type markers must not be generic",
         ));
     }
+    // `#[example(...)]` is macro input too: parse every entry off
+    // the struct, then strip the attributes so rustc never sees
+    // them. Same owner as function examples, so types render
+    // through the one examples pipeline.
+    let mut type_examples = Vec::new();
+    for attr in &target.attrs {
+        if attr.path().is_ident("example") {
+            type_examples.push(parse_example_attr(attr)?);
+        }
+    }
+    let mut emitted = target.clone();
+    emitted
+        .attrs
+        .retain(|attr| !attr.path().is_ident("example"));
+    let crate_path_for_examples = options.crate_path.clone();
+    let example_metas: Vec<TokenStream2> = type_examples
+        .iter()
+        .map(|example| {
+            let name = LitStr::new(&example.name, proc_macro2::Span::call_site());
+            let code = LitStr::new(&example.code, proc_macro2::Span::call_site());
+            let fence_meta = match &example.fence_meta {
+                Some(meta) => {
+                    let lit = LitStr::new(meta, proc_macro2::Span::call_site());
+                    quote! { Some(#lit) }
+                }
+                None => quote! { None },
+            };
+            quote! {
+                #crate_path_for_examples::Example {
+                    name: #name,
+                    fence_meta: #fence_meta,
+                    code: #code,
+                }
+            }
+        })
+        .collect();
     let struct_ident = target.ident.clone();
     let docs = doc_lines(&target.attrs);
     let summary = options.summary.unwrap_or_else(|| {
@@ -2168,7 +2205,7 @@ fn expand_type(options: TypeOptions, target: syn::ItemStruct) -> syn::Result<Tok
     };
 
     Ok(quote! {
-        #target
+        #emitted
 
         impl #crate_path::OxDockType for #struct_ident {
             fn descriptor() -> &'static #crate_path::TypeDescriptor {
@@ -2176,6 +2213,7 @@ fn expand_type(options: TypeOptions, target: syn::ItemStruct) -> syn::Result<Tok
                     name: #name,
                     summary: #summary,
                     docs: #docs_text,
+                    examples: &[#(#example_metas),*],
                     clone: #clone_hook,
                     drop: #drop_hook,
                     eq: #eq_hook,

@@ -1,0 +1,120 @@
+# Release contract validator, pipeline-owned: runs right after
+# the resolve phase and before the matrix fans out. The downstream
+# script returns its plan as JSON on stdout (RESOLVE_JSON); this
+# gate proves the shape before anything builds, publishes, or tags,
+# so a malformed declaration fails here instead of crashing a
+# later job mid-release. Emits the canonical version,
+# matrix_json, staging_branch, has_artifacts ("true" when the
+# legs list is non-empty), and github_release ("false" only when
+# the plan declares it; absent defaults true). has_artifacts and
+# github_release are the pipeline's build/release switches:
+# workflow conditions and bash gates read them through env, never
+# by interpolating matrix_json into shell.
+INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
+IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL_HELPERS]
+
+WORKSPACE SYSTEM
+
+# The resolve answer parses as one map: version, legs, and staging
+# branch ride inside it, so no output key can disagree with another
+# (single JSON document, not three env vars).
+LET $raw_plan: STRING = "{{ env:RESOLVE_JSON }}"
+LET $plan: MAP<ANY> = PARSE_JSON($raw_plan)
+IF !HAS_KEY($plan, "version") {
+  FAIL "resolve plan is missing the version key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+IF !HAS_KEY($plan, "legs") {
+  FAIL "resolve plan is missing the legs key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+IF !HAS_KEY($plan, "staging_branch") {
+  FAIL "resolve plan is missing the staging_branch key: DO_RESOLVE must return {version, staging_branch, legs}"
+}
+
+# Versions are plain triples with an optional pre-release or build
+# suffix: no leading v (the pipeline tags v prefix itself), no
+# whitespace, nothing else. Bound as STRING straight from the plan:
+# a non-string JSON value fails closed here instead of stringifying
+# into a bogus branch or version. Shape owned by REL_HELPERS.
+LET $version: STRING = $plan.version
+REL_HELPERS::ASSERT_RELEASE_VERSION($version)
+
+# Legs parse as a list of maps; every leg carries a non-empty os
+# runner label and a unique slug-safe name (upload-artifact names
+# and shell handling both break on anything else). Extra leg keys
+# ride along untouched: the pipeline only reads name and os.
+LET $legs_raw: ANY = $plan.legs
+LET $legs: LIST<MAP<ANY>> = $legs_raw
+# TO_JSON emits a trailing newline; the runner parses GITHUB_OUTPUT
+# before this gate runs, so flatten-then-trim keeps the value to
+# one line with no trailing space.
+LET $matrix: STRING = TO_JSON($legs)
+LET $flat_matrix: STRING = TEXT_TRIM(STD::TEXT_REPLACE_REGEX($matrix, "[\\r\\n]+", " "))
+LET $names: LIST<STRING> = []
+FOR $leg: MAP<ANY> IN $legs {
+  IF !HAS_KEY($leg, "name") {
+    FAIL "resolve leg is missing the name key: every leg needs {name, os, ...} with a unique slug-safe name"
+  }
+  LET $lname: STRING = $leg.name
+  IF !TEXT_MATCH($lname, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+    FAIL "resolve leg name '{{ $lname }}' must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (unique, slug-safe for artifact upload)"
+  }
+  IF !HAS_KEY($leg, "os") {
+    FAIL "resolve leg '{{ $lname }}' needs a non-empty os runner label"
+  }
+  LET $raw_os: STRING = $leg.os
+  # Single-label runner: spaces, newlines, quotes, and slashes
+  # would break `runs-on: ${{ matrix.leg.os }}` or smuggle YAML
+  # metacharacters into the fan-out. Leading alphanumerics keep
+  # the label from parsing as a flag downstream.
+  IF !TEXT_MATCH($raw_os, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+    FAIL "resolve leg '{{ $lname }}' os '{{ $raw_os }}' must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (one bare runner label)"
+  }
+  FOR $seen: STRING IN $names {
+    IF $seen == $lname {
+      FAIL "duplicate resolve leg name '{{ $lname }}': names must be unique"
+    }
+  }
+  LIST_APPEND $names $lname
+}
+LET $has: STRING = "false"
+IF LEN($legs) > 0 {
+  $has = "true"
+}
+# Attached files are swept from the build legs, not pre-declared:
+# the sweep step fails a leg that staged nothing, a filename two
+# legs share, and names outside the bare-filename allow-list, so no
+# script ever spells an artifact filename in two places.
+
+# Staging branch: the dispatch input wins, else the resolve output.
+# Both bind as STRING straight from their sources, so a non-string
+# JSON value fails closed instead of stringifying into GITHUB_OUTPUT.
+# The plan branch always validates, even on override runs: a broken
+# DO_RESOLVE returning blank or malformed staging_branch fails here
+# instead of hiding behind a dispatch input.
+# A blank resolve output with no dispatch input fails here instead
+# of silently defaulting: every DO_RESOLVE must declare its branch.
+LET $input_branch: STRING = TEXT_TRIM("{{ env:INPUTS_STAGING_BRANCH }}")
+LET $plan_branch: STRING = $plan.staging_branch
+LET $plan_checked: STRING = REL_HELPERS::VALIDATE_STAGING_BRANCH($plan_branch)
+LET $branch: STRING = REL_HELPERS::RESOLVE_STAGING_BRANCH($plan_checked, $input_branch)
+
+# GitHub release toggle: an optional BOOL plan key. Absent means
+# cut the tag and release (backwards compatible for scripts that
+# declare only the core three keys). Present rides the engine
+# BOOL binding (the single owner every typed BOOL parameter
+# uses): real bools pass through, string spellings convert, and
+# unconvertible values fail closed at the binding.
+LET $gh_release: STRING = "true"
+IF HAS_KEY($plan, "github_release") {
+  LET $want_release: BOOL = $plan.github_release
+  IF !$want_release {
+    $gh_release = "false"
+  }
+}
+
+LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
+APPEND_LINE $gh_out "version={{ $version }}"
+APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
+APPEND_LINE $gh_out "staging_branch={{ $branch }}"
+APPEND_LINE $gh_out "has_artifacts={{ $has }}"
+APPEND_LINE $gh_out "github_release={{ $gh_release }}"

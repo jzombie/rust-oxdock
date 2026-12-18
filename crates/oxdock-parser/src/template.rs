@@ -941,14 +941,16 @@ pub enum ScalarLit {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Null,
 }
 
-/// Parse one bare scalar literal: `true`/`false`, then int, then
-/// float. `None` means not scalar-shaped at all.
+/// Parse one bare scalar literal: `true`/`false`, `null`, then int,
+/// then float. `None` means not scalar-shaped at all.
 pub fn parse_scalar_literal(src: &str) -> Option<ScalarLit> {
     match src {
         "true" => Some(ScalarLit::Bool(true)),
         "false" => Some(ScalarLit::Bool(false)),
+        "null" => Some(ScalarLit::Null),
         _ => src
             .parse::<i64>()
             .map(ScalarLit::Int)
@@ -1763,6 +1765,7 @@ mod tests {
                     ScalarLit::Bool(value) => value.to_string(),
                     ScalarLit::Int(value) => value.to_string(),
                     ScalarLit::Float(value) => value.to_string(),
+                    ScalarLit::Null => "null".to_string(),
                 }
             }
             fn map(&mut self, entries: Vec<(String, String)>) -> Result<String, Diagnostic> {

@@ -1,0 +1,133 @@
+# OxDock's own release: the caller-side workflow. Dispatches the
+# reusable `generic-prepare-release.yml` (resolve, validate, build,
+# stage), then finalizes in its own job under the `release`
+# environment: download the bundle, `cargo publish`, tag, and
+# create the GitHub release.
+#
+# Downstream repos copy this pattern with their own
+# `release_oxfile` and their own step-level `env:` secrets:
+# prepare stays untouched, and finalize inherits whatever the
+# repo's finalize step maps. See
+# `.github/actions/generic-finalize-release/action.yml` for the
+# documented caller shape.
+#
+# One-time setup here (repo settings, not code): the `release`
+# environment with required reviewers, and read-and-write workflow
+# permissions for direct dispatches.
+#
+# The finalize jobs split on `inputs.dry_run` only, never on
+# `github.ref`. Real publishes dispatch from the resolved staging
+# branch (default `pre-release`), so a `main` ref gate here would
+# block them. Branch correctness is enforced inside prepare and
+# finalize against the resolved `staging_branch`. The tests in
+# `release_script_conformance.rs` pin this split.
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_version:
+        description: "Version to release (must equal the resolved version)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (no publish, tag, or release)"
+        required: false
+        default: true
+        type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
+        required: false
+        default: ""
+        type: string
+
+# One release at a time per mode: concurrent dispatches must
+# never race on crates.io publication, tagging, or GitHub
+# Release creation, and dry runs queue separately from live
+# publishes so a trial can never head-of-line block (or be
+# replaced by) a real release.
+concurrency:
+  group: release-${{ inputs.dry_run && 'dry-run' || 'live' }}
+  cancel-in-progress: false
+
+# The default token stays read-only for the whole workflow.
+# Only the real release job widens it, and only for itself.
+permissions:
+  contents: read
+
+# Release jobs use no cache, on live or dry runs.
+# Denied by the backend. CodeQL ignores this setting: [github/codeql#23006](https://github.com/github/codeql/issues/23006).
+cache-mode: none
+
+jobs:
+  prepare:
+    uses: ./.github/workflows/generic-prepare-release.yml
+    with:
+      confirm_version: ${{ inputs.confirm_version }}
+      dry_run: ${{ inputs.dry_run }}
+      release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
+      staging_branch: ${{ inputs.staging_branch }}
+
+  # Real publishes only: a dry run never enters the release
+  # environment or loads the publish token. The token is scoped
+  # to the finalize step alone, never to the whole job.
+  release:
+    if: ${{ !inputs.dry_run }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Finalize the release
+        uses: ./.github/actions/generic-finalize-release
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
+          dry_run: "false"
+          release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
+          pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: ${{ needs.prepare.outputs.commit_sha }}
+
+  # Dry runs exercise the same finalize action end to end (bundle
+  # verification, publish probe) with no environment gate, no
+  # write permission, and no publish token loaded.
+  release-dry-run:
+    if: ${{ inputs.dry_run }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Prepare recorded this SHA. Read-only job, no token.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Finalize the release (dry run)
+        uses: ./.github/actions/generic-finalize-release
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
+          dry_run: "true"
+          release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
+          pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: ${{ needs.prepare.outputs.commit_sha }}

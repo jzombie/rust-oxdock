@@ -1765,6 +1765,8 @@ fn lower_assert_operand(arg: Arg) -> Arg {
                 Arg::Expr(Expr::Literal(Value::bool(true)))
             } else if text == "false" {
                 Arg::Expr(Expr::Literal(Value::bool(false)))
+            } else if text == "null" {
+                Arg::Expr(Expr::Literal(Value::null()))
             } else {
                 Arg::String(text, false)
             }

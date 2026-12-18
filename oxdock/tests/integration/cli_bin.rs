@@ -1,3 +1,4 @@
+use indoc::indoc;
 use oxdock::{GuardedPath, PathResolver};
 use oxdock_process::CommandBuilder;
 
@@ -62,6 +63,80 @@ fn cli_exit_code_is_one_on_plain_failure() {
     cmd.env(oxdock_fs::env::oxdock::WORKSPACE_ROOT, root.display());
     let status = cmd.status().expect("run cli");
     assert_eq!(status.code(), Some(1), "non-exit failures stay at 1");
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "spawns the CLI binary; Miri does not support process execution"
+)]
+#[test]
+fn cli_call_argv_binds_verbatim() {
+    // Scalar argv binds verbatim like every other boundary: the
+    // word `null` stays a string (it passes `STRING|NULL` and
+    // fails bare `NULL`). Absent values cross only inside
+    // compound JSON arguments, which decode by type.
+    let tempdir = GuardedPath::tempdir().expect("tempdir");
+    let root = tempdir.as_guarded_path().clone();
+    let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolver");
+    let script = root.join("callfn.oxfile").expect("script path");
+    resolver
+        .write_file(
+            &script,
+            indoc! {r#"
+                FUNC F($x: NULL): STRING {
+                IF $x == null { RETURN "was-null" }
+                RETURN "other"
+                }
+                FUNC G($x: STRING|NULL): STRING {
+                IF $x == null { RETURN "was-null" }
+                RETURN $x
+                }
+                FUNC P($p: MAP<a: STRING|NULL, b: STRING|NULL>): STRING {
+                IF $p.a == null { IF $p.b == null { RETURN "null/null" }
+                RETURN "null/word" }
+                IF $p.b == null { RETURN "word/null" }
+                RETURN "word/word"
+                }
+                EXPORT [FUNC F, FUNC G, FUNC P]
+            "#}
+            .as_bytes(),
+        )
+        .expect("write script");
+
+    let call = |func: &str, arg: &str| {
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_oxdock"));
+        cmd.arg("--call").arg(func);
+        cmd.arg("--script").arg("callfn.oxfile");
+        cmd.arg("--").arg(arg);
+        cmd.env(oxdock_fs::env::oxdock::WORKSPACE_ROOT, root.display());
+        cmd.output().expect("run cli --call")
+    };
+    let union_word = call("G", "null");
+    assert!(
+        union_word.success(),
+        "argv word passes STRING|NULL as a string: {:?}",
+        union_word.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&union_word.stdout).trim(),
+        "\"null\""
+    );
+    let bare = call("F", "null");
+    assert!(
+        !bare.success(),
+        "argv word fails a bare NULL param with a type mismatch"
+    );
+    let compound = call("P", "{\"a\":null,\"b\":\"null\"}");
+    assert!(
+        compound.success(),
+        "compound JSON argv decodes by field type: {:?}",
+        compound.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&compound.stdout).trim(),
+        "\"null/word\"",
+        "field a binds NULL and field b binds the string"
+    );
 }
 
 #[cfg_attr(

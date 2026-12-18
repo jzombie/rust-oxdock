@@ -373,7 +373,7 @@ fn load_json_boolean() {
 }
 
 #[test]
-fn load_json_null_becomes_empty_string() {
+fn load_json_null_binds_null_word() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = temp.as_guarded_path().clone();
     write_file(&root, "t.json", b"{\"n\": null}");
@@ -382,11 +382,11 @@ fn load_json_null_becomes_empty_string() {
         &root,
         indoc! {r#"
         LET $d: MAP<ANY> = LOAD_JSON("t.json")
-        LET $v: STRING = $d.n
+        LET $v: ANY = $d.n
     "#},
     )
     .unwrap();
-    assert_eq!(scope["v"], Value::string(String::new()));
+    assert_eq!(scope["v"], Value::null());
 }
 
 #[test]

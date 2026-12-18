@@ -79,6 +79,7 @@ pub enum TypeTag {
     Int,
     Float,
     Bool,
+    Null,
     List,
     Map,
     Pipe,
@@ -146,6 +147,9 @@ pub const FLOAT_TYPE_NAME: &str = "FLOAT";
 
 /// The canonical source spelling of the bool word.
 pub const BOOL_TYPE_NAME: &str = "BOOL";
+
+/// The canonical source spelling of the null word.
+pub const NULL_TYPE_NAME: &str = "NULL";
 
 /// The canonical source spelling of the pipe word.
 pub const PIPE_TYPE_NAME: &str = "PIPE";
@@ -224,6 +228,7 @@ impl TypeTag {
             TypeTag::Int => INT_TYPE_NAME,
             TypeTag::Float => FLOAT_TYPE_NAME,
             TypeTag::Bool => BOOL_TYPE_NAME,
+            TypeTag::Null => NULL_TYPE_NAME,
             TypeTag::List => LIST_TYPE_NAME,
             TypeTag::Map => MAP_TYPE_NAME,
             TypeTag::Pipe => PIPE_TYPE_NAME,
@@ -254,6 +259,7 @@ impl TypeTag {
             INT_TYPE_NAME => Some(TypeTag::Int),
             FLOAT_TYPE_NAME => Some(TypeTag::Float),
             BOOL_TYPE_NAME => Some(TypeTag::Bool),
+            NULL_TYPE_NAME => Some(TypeTag::Null),
             LIST_TYPE_NAME => Some(TypeTag::List),
             MAP_TYPE_NAME => Some(TypeTag::Map),
             PIPE_TYPE_NAME => Some(TypeTag::Pipe),
@@ -279,6 +285,7 @@ impl TypeTag {
             | TypeTag::Int
             | TypeTag::Float
             | TypeTag::Bool
+            | TypeTag::Null
             | TypeTag::List
             | TypeTag::Map
             | TypeTag::Pipe
@@ -380,6 +387,7 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticRes
         TypeTag::Int if value.as_i64().is_some() => Ok(()),
         TypeTag::Float if value.as_f64().is_some() => Ok(()),
         TypeTag::Bool if value.as_bool().is_some() => Ok(()),
+        TypeTag::Null if value.is_null() => Ok(()),
         TypeTag::Pipe if value.as_pipe_handle().is_some() => Ok(()),
         TypeTag::Handle if value.as_handle().is_some() => Ok(()),
         TypeTag::HandleOf(_) if value.as_handle().is_some() => Ok(()),
@@ -507,6 +515,7 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticRes
         | TypeTag::Int
         | TypeTag::Float
         | TypeTag::Bool
+        | TypeTag::Null
         | TypeTag::Pipe
         | TypeTag::Handle
         | TypeTag::HandleOf(_)
