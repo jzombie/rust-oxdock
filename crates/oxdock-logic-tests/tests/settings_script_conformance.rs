@@ -66,6 +66,21 @@ fn settings_script_parses_and_covers_all_surfaces() -> Result<()> {
         workflow.contains("#   OXDOCK_PINNED_ENGINE: v0.33.0-alpha"),
         "previous pinned engine value stays as a commented placeholder for the eventual re-pin"
     );
+    assert!(
+        workflow.contains("GH_TOKEN: ${{ secrets.SETTINGS_PAT }}"),
+        "settings workflow must bridge SETTINGS_PAT as GH_TOKEN for the applier"
+    );
+    // Child env is scrubbed to INHERIT_ENV names, so GH_TOKEN
+    // must be declared here or every `gh` child starts
+    // unauthenticated (the live settings run failed with
+    // exit 4 exactly this way). The declaration is pinned
+    // textually because this harness seeds io inherit
+    // overrides unconditionally; the live CLI only copies
+    // declared names from the host env.
+    assert!(
+        text.contains("INHERIT_ENV [CARGO_REGISTRY_TOKEN, GH_TOKEN]"),
+        "settings script must inherit GH_TOKEN so scrubbed gh children stay authenticated"
+    );
     Ok(())
 }
 

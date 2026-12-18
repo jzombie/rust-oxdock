@@ -9,7 +9,8 @@
 
 IMPORT [STD]
 
-INHERIT_ENV [CARGO_REGISTRY_TOKEN]
+# Child env is scrubbed: `gh` only sees tokens listed here.
+INHERIT_ENV [CARGO_REGISTRY_TOKEN, GH_TOKEN]
 
 # Typed at both ends: settings.json binds to BRANCH_RULE and the
 # protection PUT body is BRANCH_PROTECTION_BODY, so a key typo or
