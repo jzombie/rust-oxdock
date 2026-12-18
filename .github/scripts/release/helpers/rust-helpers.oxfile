@@ -52,13 +52,15 @@ IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxf
 TYPE RELEASE_LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
 
 # Resolve answer: version, staging branch, GitHub-release toggle,
-# legs, and the declared extras the preview narrates
+# legs, the crates.io publish toggle echo (absent reads false at
+# the contract gate; it only gates the wrapper's crates.io OIDC
+# exchange), and the declared extras the preview narrates
 # (first-leg assets and the installer generation coordinates).
 # The extras are optional so existing scripts that omit them keep
 # binding; absent reads as none/off at the contract gate. A typo
 # like staging_brach or a leg missing a field fails at bind time,
 # before the contract gate runs.
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, first_leg_assets?: LIST<STRING>, installer_variant?: STRING, installer_product?: STRING, installer_latest_base?: STRING, installer_tag_base?: STRING>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, publish_crates_io?: BOOL, first_leg_assets?: LIST<STRING>, installer_variant?: STRING, installer_product?: STRING, installer_latest_base?: STRING, installer_tag_base?: STRING>
 
 # Known runner OS per well-known triple, the single owner behind
 # the default matrix. One row per triple; custom triples skip this

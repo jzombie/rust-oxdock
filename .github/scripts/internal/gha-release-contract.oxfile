@@ -5,8 +5,11 @@
 # so a malformed declaration fails here instead of crashing a
 # later job mid-release. Emits the canonical version,
 # matrix_json, staging_branch, has_artifacts ("true" when the
-# legs list is non-empty), and github_release ("false" only when
-# the plan declares it; absent defaults true). has_artifacts and
+# legs list is non-empty), github_release ("false" only when
+# the plan declares it; absent defaults true), and
+# publish_crates_io ("true" only when the plan declares it;
+# absent defaults false, so non-Rust plans never trigger the
+# wrapper's crates.io OIDC exchange). has_artifacts and
 # github_release are the pipeline's build/release switches:
 # workflow conditions and bash gates read them through env, never
 # by interpolating matrix_json into shell.
@@ -14,6 +17,19 @@ INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
 IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL_HELPERS]
 
 WORKSPACE SYSTEM
+
+# Single owner for plan-bool to GHA-output conversion: absent
+# keys read as $default, present keys bind BOOL (string
+# spellings convert, unconvertible values fail closed), and
+# the result is the canonical "true"/"false" text that
+# GITHUB_OUTPUT and workflow `== 'true'` checks consume.
+FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING {
+  LET $want: BOOL = GET($plan, $key, $default)
+  IF $want {
+    RETURN "true"
+  }
+  RETURN "false"
+}
 
 # The resolve answer parses as one map: version, legs, and staging
 # branch ride inside it, so no output key can disagree with another
@@ -98,19 +114,12 @@ LET $plan_branch: STRING = $plan.staging_branch
 LET $plan_checked: STRING = REL_HELPERS::VALIDATE_STAGING_BRANCH($plan_branch)
 LET $branch: STRING = REL_HELPERS::RESOLVE_STAGING_BRANCH($plan_checked, $input_branch)
 
-# GitHub release toggle: an optional BOOL plan key. Absent means
-# cut the tag and release (backwards compatible for scripts that
-# declare only the core three keys). Present rides the engine
-# BOOL binding (the single owner every typed BOOL parameter
-# uses): real bools pass through, string spellings convert, and
-# unconvertible values fail closed at the binding.
-LET $gh_release: STRING = "true"
-IF HAS_KEY($plan, "github_release") {
-  LET $want_release: BOOL = $plan.github_release
-  IF !$want_release {
-    $gh_release = "false"
-  }
-}
+# GHA toggles: github_release defaults on (scripts declaring
+# only the core keys still cut tag and release);
+# publish_crates_io defaults off (absent must never trigger
+# the wrapper's crates.io OIDC exchange).
+LET $gha_github_release: STRING = GHA_BOOL($plan, "github_release", true)
+LET $gha_publish_crates_io: STRING = GHA_BOOL($plan, "publish_crates_io", false)
 
 # Declared extras for the preview: first-leg assets and the
 # installer coordinates are optional plan keys (absent reads as
@@ -160,7 +169,8 @@ APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
 APPEND_LINE $gh_out "staging_branch={{ $branch }}"
 APPEND_LINE $gh_out "has_artifacts={{ $has }}"
-APPEND_LINE $gh_out "github_release={{ $gh_release }}"
+APPEND_LINE $gh_out "github_release={{ $gha_github_release }}"
+APPEND_LINE $gh_out "publish_crates_io={{ $gha_publish_crates_io }}"
 APPEND_LINE $gh_out "first_leg_assets={{ $assets_out }}"
 APPEND_LINE $gh_out "installer_variant={{ $installer_variant_out }}"
 APPEND_LINE $gh_out "installer_product={{ $installer_product_out }}"

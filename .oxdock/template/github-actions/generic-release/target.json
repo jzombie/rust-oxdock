@@ -1,0 +1,13 @@
+{
+  "targets": [
+    {
+      "name": "generic-release-workflow",
+      "out": ".github/workflows/generic-release.yml",
+      "values": ".oxdock/template/github-actions/generic-release/values.json",
+      "template": ".oxdock/template/github-actions/generic-release/generic-release.yml.tmpl",
+      "fragments": {
+        "local": []
+      }
+    }
+  ]
+}

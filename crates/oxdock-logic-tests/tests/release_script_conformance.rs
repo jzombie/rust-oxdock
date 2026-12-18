@@ -460,9 +460,14 @@ fn pipeline_pin_derives_from_called_workflow_identity() -> Result<()> {
         .and_then(|pkg| pkg.get("version"))
         .and_then(toml_edit::Item::as_str)
         .context("[workspace.package] version must be a string")?;
-    assert!(
-        finalize.contains(&format!("generic-finalize-release@v{version}")),
-        "caller example pin must render the workspace version dynamically"
+    assert_eq!(
+        finalize
+            .matches(&format!(
+                "generic-finalize-release@v{version}  # or-custom-pin"
+            ))
+            .count(),
+        2,
+        "both caller example pins must render the workspace version and allow a custom pin"
     );
     assert!(
         finalize.contains("ACTION_REF: ${{ github.action_ref }}"),
@@ -1502,6 +1507,220 @@ fn release_pipeline_names_no_registries() -> Result<()> {
     assert!(
         caller.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}"),
         "OxDock's own caller maps its crates.io token explicitly"
+    );
+    Ok(())
+}
+
+/// The end-to-end wrapper nests prepare locally (same repo, same
+/// ref) under a read ceiling and runs both finalize shapes
+/// itself: live finalize behind the caller repo's `release`
+/// environment with the publish token mapped onto its step
+/// alone, dry-run finalize with no credential loaded. The
+/// finalize action is called from the pipeline checkout at the
+/// SHA prepare recorded, because a local action path resolves
+/// in the caller workspace and `uses:` refs cannot carry
+/// expressions. The live job carries no permissions block (it
+/// inherits the caller job's declared map exactly), and the
+/// crates.io OIDC exchange runs only when prepare's
+/// publish_crates_io output is true, so non-crates.io callers
+/// mint their own tokens in DO_PUBLISH without contacting
+/// crates.io.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/generic-release.yml from the repository checkout layout"
+)]
+fn generic_release_wraps_prepare_and_finalize() -> Result<()> {
+    let text = read_repo(".github/workflows/generic-release.yml")?;
+    assert!(
+        text.contains("uses: ./.github/workflows/generic-prepare-release.yml"),
+        "prepare must be nested by local path so it resolves at the caller's pinned ref"
+    );
+    assert_eq!(
+        text.matches("uses: ./.oxdock-pipeline/.github/actions/generic-finalize-release")
+            .count(),
+        2,
+        "both finalize jobs must call the action from the pinned pipeline checkout"
+    );
+    let dry_at = text.find("\n  release-dry-run:").context("dry-run job")?;
+    let release_at = text.find("\n  release:\n").context("live release job")?;
+    let live = &text[release_at..dry_at];
+    assert!(
+        live.contains("environment: release"),
+        "live finalize must keep the caller environment gate"
+    );
+    // No permissions block on the live job: it inherits the
+    // caller job's exact map. A static id-token: write request
+    // would fail validation for every {contents: write} caller.
+    assert!(
+        !live.contains("\n    permissions:"),
+        "live job must omit permissions so it inherits the caller map exactly"
+    );
+    assert!(
+        !text[dry_at..].contains("CARGO_REGISTRY_TOKEN"),
+        "the dry-run job must never load the publish token"
+    );
+    // Token arrives step-scoped: stored secret first, else the
+    // crates.io OIDC exchange step's output. Never $GITHUB_ENV,
+    // which would expose it to every later step in the job.
+    assert!(
+        text.contains("rust-lang/crates-io-auth-action")
+            && text.contains(
+                "CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.oidc.outputs.token }}"
+            )
+            && !text.contains(">> \"$GITHUB_ENV\"")
+            && !text.contains("secrets.CARGO_REGISTRY_TOKEN =="),
+        "registry token must map onto the finalize step only, from secret or OIDC exchange"
+    );
+    // The exchange is gated on the resolve plan declaring
+    // crates.io publishing: non-Rust OIDC callers and
+    // crates-off Rust repos must reach DO_PUBLISH (minting
+    // their own tokens there) without ever contacting
+    // crates.io, where an unregistered repo would 4xx and
+    // abort the job before finalize ran.
+    let creds_body =
+        yaml_step_section(&text, "Check registry credentials").context("creds probe step")?;
+    let exchange_body = yaml_step_section(
+        &text,
+        "Exchange OIDC token for a crates.io token when none is present",
+    )
+    .context("OIDC exchange step")?;
+    assert!(
+        creds_body.contains("needs.prepare.outputs.publish_crates_io == 'true'"),
+        "credential probe must skip when the plan did not declare crates.io publishing"
+    );
+    assert!(
+        exchange_body.contains(
+            "needs.prepare.outputs.publish_crates_io == 'true' && steps.creds.outputs.has_token == 'false' && steps.creds.outputs.has_oidc_url == 'true'"
+        ),
+        "OIDC exchange must require declared crates.io publishing plus no token secret"
+    );
+    // Every external action is pinned to a full commit SHA,
+    // mirroring actions/checkout: a floating tag or branch in
+    // the privileged release environment would run unreviewed
+    // code with write and OIDC minting privileges. Local
+    // checkouts and the pipeline action resolve in-tree.
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("uses:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.starts_with("./") {
+            continue;
+        }
+        let pin = rest
+            .split('@')
+            .nth(1)
+            .and_then(|tail| tail.split_whitespace().next())
+            .unwrap_or("");
+        assert!(
+            pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+            "external uses: must pin a full commit SHA: {line}"
+        );
+    }
+    let template = read_repo(".github/scripts/release/generic-release-template.oxfile")?;
+    assert!(
+        template.contains("ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            && template.contains("generic-prepare-release.yml workflow inputs"),
+        "custom scripts must whitelist OIDC request vars and name the right prepare file"
+    );
+    // The pipeline checkout lives inside the caller tree: it is
+    // git-excluded so cargo publish stays clean, and sparse so
+    // only the finalize action definition materializes.
+    assert_eq!(
+        text.matches("echo '.oxdock-pipeline/' >> .git/info/exclude")
+            .count(),
+        2,
+        "both finalize jobs must exclude the pipeline checkout from git status"
+    );
+    assert_eq!(
+        text.matches("sparse-checkout: .github/actions/generic-finalize-release")
+            .count(),
+        2,
+        "both pipeline checkouts must sparse-checkout only the finalize action"
+    );
+    // Empty confirmation is the wrapper's explicit opt-in, never
+    // prepare's default: direct callers stay fail-closed.
+    assert!(
+        text.contains("allow_empty_confirm: true"),
+        "the wrapper must pass allow_empty_confirm to prepare explicitly"
+    );
+    let prepare = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    assert!(
+        prepare.contains("allow_empty_confirm:")
+            && prepare.contains("confirm_version is empty")
+            && prepare.contains("\"$ALLOW_EMPTY_CONFIRM\" != \"true\""),
+        "prepare must fail closed on empty confirm unless allow_empty_confirm is true"
+    );
+    // publish_crates_io threads manifest toggle to the wrapper
+    // gate: Rust resolve declares it, the contract gate passes
+    // it through (absent defaults false for non-Rust plans),
+    // prepare re-exports it, and the wrapper re-exports it to
+    // its own callers.
+    assert!(
+        prepare.contains("publish_crates_io: ${{ steps.contract.outputs.publish_crates_io }}")
+            && prepare.contains("value: ${{ jobs.resolve.outputs.publish_crates_io }}")
+            && text.contains("value: ${{ jobs.prepare.outputs.publish_crates_io }}"),
+        "publish_crates_io must thread contract gate through prepare into the wrapper"
+    );
+    let contract = read_repo(".github/scripts/internal/gha-release-contract.oxfile")?;
+    // Both GHA toggles flow through the one GHA_BOOL wrapper
+    // with $gha_-prefixed outputs: no inline STRING-default
+    // toggle blocks restating the conversion per key.
+    assert!(
+        contract.contains("FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING")
+            && contract.contains(
+                "LET $gha_publish_crates_io: STRING = GHA_BOOL($plan, \"publish_crates_io\", false)"
+            )
+            && contract.contains(
+                "LET $gha_github_release: STRING = GHA_BOOL($plan, \"github_release\", true)"
+            )
+            && contract.contains("publish_crates_io={{ $gha_publish_crates_io }}")
+            && !contract.contains("HAS_KEY($plan, \"publish_crates_io\")")
+            && !contract.contains("HAS_KEY($plan, \"github_release\")"),
+        "contract gate must convert plan bools to GHA outputs only through GHA_BOOL"
+    );
+    let own_release = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
+    let helpers = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
+    assert!(
+        own_release.contains("publish_crates_io: $publish_crates_io")
+            && helpers.contains("publish_crates_io?: BOOL"),
+        "Rust resolve must declare publish_crates_io and RELEASE_PLAN must carry it optionally"
+    );
+    for output in ["version", "pipeline_ref", "pipeline_sha", "commit_sha"] {
+        assert!(
+            text.contains(&format!("value: ${{{{ jobs.prepare.outputs.{output} }}}}")),
+            "wrapper outputs must re-export prepare's: {output}"
+        );
+    }
+    // The wrapper is generated from its oxdock template: the
+    // banner expands via $template_dir, and the caller example
+    // pin renders from CRATE_VERSION.
+    assert!(
+        text.contains(
+            "GENERATED by oxdock-render from `.oxdock/template/github-actions/generic-release/`"
+        ) && !text.contains("{{ COMMENT::BANNER"),
+        "wrapper banner must expand with its template dir, not leak the template macro"
+    );
+    assert!(
+        !text.contains("each job narrows")
+            && text.contains("narrow to `contents: read`")
+            && text.contains("has no permissions block: it inherits the caller"),
+        "banner must state prepare and dry-run narrow while release inherits the caller map"
+    );
+    let manifest_text = read_repo("Cargo.toml")?;
+    let manifest: toml_edit::DocumentMut = manifest_text
+        .parse()
+        .context("Cargo.toml must parse as TOML")?;
+    let version = manifest
+        .get("workspace")
+        .and_then(|ws| ws.get("package"))
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(toml_edit::Item::as_str)
+        .context("[workspace.package] version must be a string")?;
+    assert!(
+        text.contains(&format!("generic-release.yml@v{version}  # or-custom-pin")),
+        "caller example pin must render the workspace version dynamically and allow a custom pin"
     );
     Ok(())
 }

@@ -18,8 +18,11 @@
 # `workflow_dispatch` runs have no caller, so the repo default
 # applies: keep Settings > Actions > General > Workflow
 # permissions at read-and-write (see one-time setup below).
-# Registry and release grants (`contents: write`, `id-token:
-# write`) belong to the caller's finalize job, never here.
+# Registry and release grants belong to the caller's finalize
+# job, never here: `contents: write` for tags and releases,
+# the publish token secret mapped onto the finalize step alone,
+# and `id-token: write` only when publishing via OIDC trusted
+# publishing instead of a token secret.
 #
 # Staging: every pipeline-staged file (leg artifacts, SHA256SUMS,
 # installer copies, release notes) lives under
@@ -35,7 +38,10 @@
 # `oxdock --call`:
 # - DO_RESOLVE(): returns {version, staging_branch, legs}, plus an
 #   optional github_release BOOL (absent defaults true; false skips
-#   tagging and GitHub Release creation in finalize). Legs is
+#   tagging and GitHub Release creation in finalize) and an
+#   optional publish_crates_io BOOL (absent defaults false; true
+#   only for crates.io publishers, where it gates the wrapper's
+#   crates.io OIDC exchange in finalize). Legs is
 #   an array of build legs, each {name, os, ...} with a unique
 #   slug-safe name and a single-label GitHub runner OS; the build
 #   job fans out over them. staging_branch is the branch real
@@ -221,9 +227,15 @@ on:
   workflow_call:
     inputs:
       confirm_version:
-        description: "Version to release (must equal the resolved version)"
-        required: true
+        description: "Version being released. Must match the version in Cargo.toml. Leave blank only when called via generic-release.yml."
+        required: false
+        default: ""
         type: string
+      allow_empty_confirm:
+        description: "When on, a blank confirm_version is accepted and the version in DO_RESOLVE's release plan is used instead of being typed by the caller. The generic-release wrapper sets this; leave off for direct calls."
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: "Dry run only (no publish, binaries, tag, or release)"
         required: false
@@ -257,6 +269,9 @@ on:
       github_release:
         description: "Whether finalize tags and creates the GitHub release"
         value: ${{ jobs.resolve.outputs.github_release }}
+      publish_crates_io:
+        description: "Whether the resolve plan declared crates.io publishing (gates the wrapper's crates.io OIDC exchange)"
+        value: ${{ jobs.resolve.outputs.publish_crates_io }}
       first_leg_assets:
         description: "Comma-joined first-leg asset paths declared at resolve (empty when none)"
         value: ${{ jobs.resolve.outputs.first_leg_assets }}
@@ -298,6 +313,7 @@ jobs:
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
       github_release: ${{ steps.contract.outputs.github_release }}
+      publish_crates_io: ${{ steps.contract.outputs.publish_crates_io }}
       first_leg_assets: ${{ steps.contract.outputs.first_leg_assets }}
       installer_variant: ${{ steps.contract.outputs.installer_variant }}
       installer_product: ${{ steps.contract.outputs.installer_product }}
@@ -514,10 +530,15 @@ jobs:
         shell: bash
         env:
           RELEASE_CONFIRM: ${{ inputs.confirm_version }}
+          ALLOW_EMPTY_CONFIRM: ${{ inputs.allow_empty_confirm }}
           RELEASE_VERSION: ${{ steps.contract.outputs.version }}
         run: |
           set -euo pipefail
-          if [ "$RELEASE_CONFIRM" != "$RELEASE_VERSION" ]; then
+          if [ -z "$RELEASE_CONFIRM" ] && [ "$ALLOW_EMPTY_CONFIRM" != "true" ]; then
+            echo "confirm_version is empty: refusing to guess the version (pass confirm_version, or allow_empty_confirm from a wrapper that accepts the resolved version)" >&2
+            exit 1
+          fi
+          if [ -n "$RELEASE_CONFIRM" ] && [ "$RELEASE_CONFIRM" != "$RELEASE_VERSION" ]; then
             echo "confirm_version '$RELEASE_CONFIRM' does not match resolved version '$RELEASE_VERSION'" >&2
             exit 1
           fi

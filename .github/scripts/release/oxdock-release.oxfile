@@ -107,6 +107,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
     staging_branch: RUST::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
     github_release: $github_release,
     legs: RUST::BUILD_LEGS($bins, $specs, $want_bins),
+    publish_crates_io: $publish_crates_io,
     first_leg_assets: $assets,
     installer_variant: $installer_variant,
     installer_product: $installer_product,

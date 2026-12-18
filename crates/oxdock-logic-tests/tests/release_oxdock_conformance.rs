@@ -463,6 +463,7 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": true,
             "legs": expected_legs,
+            "publish_crates_io": false,
             "first_leg_assets": [],
             "installer_variant": "",
             "installer_product": "",
@@ -485,7 +486,9 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
 /// OxDock's resolve reads the whole manifest surface: raw-only
 /// formats pass the single-binary raw check at resolve, and
 /// release_github_release=false rides the plan to the contract
-/// gate (finalize then skips tag and release creation).
+/// gate (finalize then skips tag and release creation) while
+/// release_publish_crates_io=true rides it too (the wrapper
+/// then permits its crates.io OIDC exchange in finalize).
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
@@ -505,6 +508,7 @@ fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": false,
             "legs": expected_legs,
+            "publish_crates_io": true,
             "first_leg_assets": [],
             "installer_variant": "",
             "installer_product": "",
@@ -538,6 +542,7 @@ fn oxdock_resolve_library_only_has_no_legs() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": true,
             "legs": [],
+            "publish_crates_io": true,
             "first_leg_assets": [],
             "installer_variant": "",
             "installer_product": "",
@@ -1664,6 +1669,7 @@ fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": true,
             "legs": serde_json::from_str::<serde_json::Value>(&default_matrix(&["demo"]))?,
+            "publish_crates_io": false,
             "first_leg_assets": ["NOTICE.txt", "extras/demo.bash"],
             "installer_variant": "generic",
             "installer_product": "demo",
@@ -2298,7 +2304,7 @@ fn contract_accepts_well_formed_resolve() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\ngithub_release=true\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
+        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\ngithub_release=true\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     Ok(())
 }
@@ -2314,7 +2320,7 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=true\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=true\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     Ok(())
 }
@@ -2333,7 +2339,7 @@ fn contract_github_release_toggle() -> Result<()> {
     off.execute()?;
     assert_eq!(
         off.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=false\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     let spelled = contract_harness(ContractInput {
         plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"github_release\":\"false\",\"legs\":[]}",
@@ -2350,6 +2356,51 @@ fn contract_github_release_toggle() -> Result<()> {
     })?;
     bad.execute()
         .expect_err("unconvertible github_release must fail closed");
+    Ok(())
+}
+
+/// The plan publish_crates_io key defaults false when absent (so
+/// non-Rust plans never trigger the wrapper's crates.io OIDC
+/// exchange) and rides through when true. The inverse default
+/// to github_release: absence is the safe shape here. String
+/// spellings convert through the engine BOOL binding like every
+/// typed BOOL parameter; unconvertible values fail closed there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_publish_crates_io_toggle() -> Result<()> {
+    let absent = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    absent.execute()?;
+    assert!(
+        absent.outputs()?.contains("publish_crates_io=false\n"),
+        "absent publish_crates_io must default false"
+    );
+    let on = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":true,\"legs\":[]}",
+        ..Default::default()
+    })?;
+    on.execute()?;
+    assert!(
+        on.outputs()?.contains("publish_crates_io=true\n"),
+        "declared publish_crates_io must ride through true"
+    );
+    let spelled = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":\"true\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    spelled.execute()?;
+    assert!(
+        spelled.outputs()?.contains("publish_crates_io=true\n"),
+        "string spelling converts through the BOOL binding"
+    );
+    let bad = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":\"maybe\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    bad.execute()
+        .expect_err("unconvertible publish_crates_io must fail closed");
     Ok(())
 }
 
@@ -2663,7 +2714,7 @@ fn contract_flattens_multiline_matrix_json() -> Result<()> {
     run.execute()?;
     let out = run.outputs()?;
     assert!(
-        out.lines().count() == 10,
+        out.lines().count() == 11,
         "contract outputs stay single-line: {out:?}"
     );
     assert!(
