@@ -584,6 +584,11 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
 /// `DO_RESOLVE` output in
 /// `release_branch_push_triggers_track_resolved_staging_branch`;
 /// this test pins `main` exclusion and the trigger shapes.
+/// `on.push.branches` lists that single staging branch and
+/// never `main`: certifying `main` instead would leave the
+/// branch real publishes dispatch from unverified, and
+/// running these matrices on promotion PRs would duplicate
+/// the certification `promotion-gate` already performs.
 #[test]
 #[cfg_attr(
     miri,
@@ -645,7 +650,11 @@ fn ci_workflows_run_on_pull_requests_and_release_branch_pushes() -> Result<()> {
 /// update would leave the renamed staging branch uncertified
 /// after merges. The branch comes from executing the real
 /// resolve entry, not from a hardcoded literal: changing the
-/// default breaks this test.
+/// default breaks this test. Hardcoding `main` in any of
+/// these places, or letting either manifest key drift from
+/// the resolved branch, either blocks valid staging
+/// dispatches or certifies a branch releases never dispatch
+/// from.
 #[test]
 #[cfg_attr(
     miri,
@@ -1844,6 +1853,18 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
 /// `dry_run: "true"` but carries `contents: read`, no
 /// environment, and no token, so a trial can never load a
 /// credential. Concurrency queues the two modes separately.
+/// The job conditions stay mode-driven (`inputs.dry_run`),
+/// never ref-driven: gating `release` on
+/// `github.ref == 'refs/heads/main'` would block every real
+/// publish dispatched from the resolved staging branch
+/// (`pre-release` here, a downstream caller's configured
+/// branch there), and gating `release-dry-run` on `main`
+/// would break tokenless trials from staging branches.
+/// Branch correctness is enforced at runtime inside
+/// `generic-prepare-release.yml` and the finalize action
+/// against the resolved `staging_branch`, for real publishes
+/// only. A ref-based condition here must fail this test
+/// instead of failing on release day.
 /// Removing the dry job, leaking the token into it, or
 /// collapsing the groups must fail here, not on release day.
 #[test]

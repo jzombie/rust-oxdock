@@ -252,7 +252,7 @@ on:
         value: ${{ jobs.resolve.outputs.commit_sha }}
 
 # No job here uses the Actions cache, on live or dry runs.
-# Denied by the backend. CodeQL ignores this setting: github/codeql#23006.
+# Denied by the backend. CodeQL ignores this setting: [github/codeql#23006](https://github.com/github/codeql/issues/23006).
 cache-mode: none
 
 jobs:
@@ -361,6 +361,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
+          # Pin derived from workflow identity, shape-validated.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
           ref: ${{ steps.pin.outputs.ref }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
@@ -548,6 +550,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
+          # Pinned SHA recorded by resolve, verified there.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
@@ -629,6 +633,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
+          # Pinned SHA recorded by resolve, verified there.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
@@ -734,6 +740,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
+          # Pinned SHA recorded by resolve, verified there.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false

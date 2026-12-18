@@ -234,6 +234,8 @@ runs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         repository: jzombie/rust-oxdock
+        # Prepare recorded this SHA; bootstrap rechecks it.
+        # Caller job denies cache; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
         ref: $\{{ inputs.pipeline_sha }}
         path: .oxdock-pipeline-tmp
         persist-credentials: false

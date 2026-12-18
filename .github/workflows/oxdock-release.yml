@@ -14,6 +14,13 @@
 # One-time setup here (repo settings, not code): the `release`
 # environment with required reviewers, and read-and-write workflow
 # permissions for direct dispatches.
+#
+# The finalize jobs split on `inputs.dry_run` only, never on
+# `github.ref`. Real publishes dispatch from the resolved staging
+# branch (default `pre-release`), so a `main` ref gate here would
+# block them. Branch correctness is enforced inside prepare and
+# finalize against the resolved `staging_branch`. The tests in
+# `release_script_conformance.rs` pin this split.
 
 name: release
 
@@ -50,7 +57,7 @@ permissions:
   contents: read
 
 # Release jobs use no cache, on live or dry runs.
-# Denied by the backend. CodeQL ignores this setting: github/codeql#23006.
+# Denied by the backend. CodeQL ignores this setting: [github/codeql#23006](https://github.com/github/codeql/issues/23006).
 cache-mode: none
 
 jobs:
@@ -108,6 +115,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Prepare recorded this SHA. Read-only job, no token.
+          # Cache denied above; CodeQL ignores `cache-mode` ([github/codeql#23006](https://github.com/github/codeql/issues/23006)).
           ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Finalize the release (dry run)
