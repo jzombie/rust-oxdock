@@ -251,6 +251,10 @@ on:
         description: "Commit SHA validated and built by prepare"
         value: ${{ jobs.resolve.outputs.commit_sha }}
 
+# No job here uses the Actions cache. Deny cache access for
+# the whole workflow so executed pipeline code cannot use it.
+cache-mode: none
+
 jobs:
   resolve:
     name: resolve

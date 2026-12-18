@@ -44,6 +44,15 @@ concurrency:
   group: release-${{ inputs.dry_run && 'dry-run' || 'live' }}
   cancel-in-progress: false
 
+# The default token stays read-only for the whole workflow.
+# Only the real release job widens it, and only for itself.
+permissions:
+  contents: read
+
+# Release jobs use no cache and real publishes hold the
+# registry token. Deny cache access for every job here.
+cache-mode: none
+
 jobs:
   prepare:
     uses: ./.github/workflows/generic-prepare-release.yml

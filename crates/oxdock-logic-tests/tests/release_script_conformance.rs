@@ -1969,6 +1969,70 @@ fn release_prepare_reexports_consumed_outputs() -> Result<()> {
     Ok(())
 }
 
+/// Release workflows deny Actions cache access at the workflow
+/// level. Prepare and finalize execute checked-out pipeline code,
+/// and real publishes hold the registry token, so the cache
+/// service must refuse every job here: no step in either workflow
+/// restores or saves a cache today, and a future step must not
+/// silently gain that reach. Cache-using workflows such as
+/// rust-checks keep their own cache steps outside this rule: the
+/// pin covers only the release path, where no cache is needed.
+/// The caller workflow also declares a read-only default token:
+/// only its real release job widens permissions, for itself only.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn release_workflows_deny_cache_access() -> Result<()> {
+    let prepare = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    let (_, prepare_values) = scan_workflow_header(&prepare);
+    assert_eq!(
+        prepare_values.get("cache-mode").map(String::as_str),
+        Some("none"),
+        "prepare must set cache-mode: none at workflow level, before jobs"
+    );
+    let caller = read_repo(".github/workflows/oxdock-release.yml")?;
+    let (caller_children, caller_values) = scan_workflow_header(&caller);
+    assert_eq!(
+        caller_values.get("cache-mode").map(String::as_str),
+        Some("none"),
+        "caller must set cache-mode: none at workflow level, before jobs"
+    );
+    assert_eq!(
+        caller_children
+            .get("permissions")
+            .cloned()
+            .unwrap_or_default(),
+        vec!["contents".to_string()],
+        "caller workflow-level permissions must declare only contents"
+    );
+    assert_eq!(
+        caller_values
+            .get("permissions.contents")
+            .map(String::as_str),
+        Some("read"),
+        "caller workflow-level permissions.contents must be read"
+    );
+    // Both example jobs in the finalize caller shape deny cache
+    // too: downstream callers copy that shape, and the composite
+    // action itself cannot set a job-level key.
+    let finalize = read_repo(".github/actions/generic-finalize-release/action.yml")?;
+    assert_eq!(
+        finalize.matches("#   cache-mode: none").count(),
+        2,
+        "both finalize example jobs must set cache-mode: none"
+    );
+    let template =
+        read_repo(".oxdock/template/github-actions/generic-finalize-release/action.yml.tmpl")?;
+    assert_eq!(
+        template.matches("#   cache-mode: none").count(),
+        2,
+        "the finalize template example must stay in step with the generated action"
+    );
+    Ok(())
+}
+
 /// Computed values cross the shell boundary through env only:
 /// `${{ }}` inside a `run:` script interpolates untrusted values
 /// (matrix legs, version strings) into shell, where a single quote
