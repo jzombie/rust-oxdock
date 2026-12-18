@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_installer::{InstallerConfig, Variant, write_assets};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 fn escape_dsl_string(value: &str) -> String {
@@ -63,9 +64,20 @@ fn stage_bundle(
     bundle: &GuardedPath,
     lying: bool,
 ) -> Result<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let target = "aarch64-apple-darwin";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let target = "x86_64-apple-darwin";
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = "aarch64-unknown-linux-musl";
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let target = "x86_64-unknown-linux-musl";
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     let target = "x86_64-unknown-linux-musl";
     let asset = format!("demo-{target}.tar.gz");
     let stage = bundle.join("stage")?;
@@ -96,6 +108,7 @@ fn stage_bundle(
     Ok(asset)
 }
 
+#[cfg(unix)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

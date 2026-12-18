@@ -963,7 +963,11 @@ jobs:
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
       # TODO: consolidate on exact `--version` once the newest published
-      # release supports the flag. This leg leaves VERSION unset so the
+      # release supports the flag, and tighten the installed announcement
+      # assert below to the single `latest` spelling once the first
+      # release carrying the #383 bundled installers is published (until
+      # then the handed-off pre-#383 stub announces `v<version>` instead).
+      # This leg leaves VERSION unset so the
       # stub's latest-base path executes for real; the payload is
       # whatever is newest, checked via its `--help` menu against the
       # independently resolved tag above. Published everything (no
@@ -990,8 +994,13 @@ jobs:
           # Full-content match: the announcement is not guaranteed to be
           # the first stderr line on every stub path and platform, so a
           # first-line read goes flaky where a substring holds steady.
+          # The installed announcement's version word differs by stub
+          # era (`latest` from the #383 bundled stub, `v<version>` from
+          # the transitional handed-off stub), so assert the common
+          # prefix here; the dest asserts below and the `--help` version
+          # assert pin the rest. See the TODO above.
           ASSERT_CONTAINS $e "downloading oxdock latest"
-          ASSERT_CONTAINS $o "installed oxdock latest to "
+          ASSERT_CONTAINS $o "installed oxdock "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
