@@ -1,0 +1,157 @@
+# Release sweep, pipeline-owned: flattens per-leg build outputs into
+# the attach set. Runs in the release job after the leg download,
+# before checksums. Verifies every `leg-<name>` from
+# RESOLVE_MATRIX_JSON arrived as a directory with at least one
+# regular file, rejects unexpected entries, bare-filename violations,
+# reserved names, and cross-leg collisions. Copies approved files
+# into ARTIFACT_DIR and writes SWEEP_LIST (one basename per line).
+# Paths resolve from the caller's working directory (no WORKDIR
+# switch), so relative ARTIFACT_DIR/SWEEP_LIST never nest inside
+# BY_LEG_DIR. `GLOB("*")` already matches dotfiles in this engine;
+# `.*` is also scanned (filtering `.`, `..`, and the self entry) so
+# hidden files cannot slip past on any glob implementation. SWEEP_LIST
+# order is matrix order; the workflow sorts it (`LC_ALL=C sort -u`)
+# right after this script for determinism (the DSL has no string
+# sort; ordering comparisons require Int/Float).
+INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST]
+IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL]
+
+WORKSPACE SYSTEM
+
+LET $by_leg: STRING = TEXT_TRIM("{{ env:BY_LEG_DIR }}")
+IF $by_leg == "" {
+  FAIL "BY_LEG_DIR is empty: the pipeline must set the per-leg staging directory"
+}
+LET $art_dir: STRING = TEXT_TRIM("{{ env:ARTIFACT_DIR }}")
+IF $art_dir == "" {
+  FAIL "ARTIFACT_DIR is empty: the pipeline must set the per-leg artifact directory"
+}
+LET $sweep_list: STRING = TEXT_TRIM("{{ env:SWEEP_LIST }}")
+IF $sweep_list == "" {
+  FAIL "SWEEP_LIST is empty: the pipeline must set the swept-assets list path"
+}
+LET $raw_matrix: STRING = "{{ env:RESOLVE_MATRIX_JSON }}"
+LET $legs: LIST<MAP<ANY>> = PARSE_JSON($raw_matrix)
+IF LEN($legs) == 0 {
+  FAIL "sweep needs a non-empty matrix: empty releases attach nothing"
+}
+LET $expected: LIST<STRING> = []
+FOR $leg: MAP<ANY> IN $legs {
+  LET $lname: STRING = $leg.name
+  LIST_APPEND $expected "leg-{{ $lname }}"
+}
+MKDIR $art_dir
+LET $by_base: STRING = PATH_BASE($by_leg)
+LET $all_star: LIST<STRING> = GLOB("{{ $by_leg }}/*")
+LET $all_dot: LIST<STRING> = GLOB("{{ $by_leg }}/.*")
+LET $all: LIST<STRING> = []
+FOR $e: STRING IN $all_star {
+  LIST_APPEND $all $e
+}
+FOR $e: STRING IN $all_dot {
+  LET $b: STRING = PATH_BASE($e)
+  IF $b == "." {
+  } ELSE {
+    IF $b == ".." {
+    } ELSE {
+      IF $b == $by_base {
+      } ELSE {
+        LET $dup: BOOL = false
+        FOR $s: STRING IN $all {
+          IF $s == $e {
+            $dup = true
+          }
+        }
+        IF !$dup {
+          LIST_APPEND $all $e
+        }
+      }
+    }
+  }
+}
+IF TEXT_MATCH($by_base, "^\\.") {
+  LET $same_dot: STRING = PATH_JOIN($by_leg, $by_base)
+  LET $same_kind: STRING = PATH_TYPE($same_dot)
+  IF $same_kind != "absent" {
+    LIST_APPEND $all $same_dot
+  }
+}
+FOR $entry: STRING IN $all {
+  LET $known: BOOL = false
+  LET $base: STRING = PATH_BASE($entry)
+  FOR $want: STRING IN $expected {
+    IF $base == $want {
+      $known = true
+    }
+  }
+  IF !$known {
+    FAIL "unexpected entry under by-leg: '{{ $base }}' (want one dir per matrix leg)"
+  }
+  LET $etype: STRING = PATH_TYPE($entry)
+  IF $etype != "dir" {
+    FAIL "leg entry is not a directory: '{{ $base }}'"
+  }
+}
+LET $seen: LIST<STRING> = []
+FOR $leg: MAP<ANY> IN $legs {
+  LET $lname: STRING = $leg.name
+  LET $ldir: STRING = "{{ $by_leg }}/leg-{{ $lname }}"
+  LET $ldir_base: STRING = PATH_BASE($ldir)
+  LET $ldir_type: STRING = PATH_TYPE($ldir)
+  IF $ldir_type != "dir" {
+    FAIL "leg is missing: 'leg-{{ $lname }}' (every matrix leg must upload)"
+  }
+  LET $star: LIST<STRING> = GLOB("{{ $ldir }}/*")
+  LET $dot: LIST<STRING> = GLOB("{{ $ldir }}/.*")
+  LET $files: LIST<STRING> = []
+  FOR $e: STRING IN $star {
+    LIST_APPEND $files $e
+  }
+  FOR $e: STRING IN $dot {
+    LET $b: STRING = PATH_BASE($e)
+    IF $b == "." {
+    } ELSE {
+      IF $b == ".." {
+      } ELSE {
+        IF $b == $ldir_base {
+        } ELSE {
+          LET $dup: BOOL = false
+          FOR $s: STRING IN $files {
+            IF $s == $e {
+              $dup = true
+            }
+          }
+          IF !$dup {
+            LIST_APPEND $files $e
+          }
+        }
+      }
+    }
+  }
+  IF LEN($files) == 0 {
+    FAIL "leg staged no files: 'leg-{{ $lname }}'"
+  }
+  FOR $f: STRING IN $files {
+    LET $ftype: STRING = PATH_TYPE($f)
+    IF $ftype != "file" {
+      FAIL "unexpected non-regular entry in leg output: '{{ $f }}'"
+    }
+    LET $base: STRING = PATH_BASE($f)
+    REL::ASSERT_ASSET_NAME($base)
+    FOR $s: STRING IN $seen {
+      IF $s == $base {
+        FAIL "filename collision across legs: '{{ $base }}'"
+      }
+    }
+    LIST_APPEND $seen $base
+    COPY "{{ $ldir }}/{{ $base }}" "{{ $art_dir }}/"
+  }
+}
+LET $sweep_parent: STRING = STD::TEXT_REPLACE_REGEX($sweep_list, "[/\\\\][^/\\\\]+$", "")
+IF $sweep_parent != $sweep_list {
+  MKDIR $sweep_parent
+}
+WRITE $sweep_list ""
+FOR $s: STRING IN $seen {
+  APPEND_LINE $sweep_list "{{ $s }}"
+}
