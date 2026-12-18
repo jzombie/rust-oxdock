@@ -120,6 +120,16 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         sh_text.contains("is not on PATH"),
         "generic sh must warn when DEST is off PATH: {sh_text}"
     );
+    // The warning must be copy-pastable: the export stands alone on
+    // its own line, with a ready-made append for the platform shell
+    // profile (macOS login zsh, otherwise bash).
+    assert!(
+        sh_text.contains("this shell: export PATH=")
+            && sh_text.contains("future shells: echo 'export PATH=")
+            && sh_text.contains("profile='~/.zprofile'")
+            && sh_text.contains("profile='~/.bashrc'"),
+        "generic sh PATH warning must give copy-pastable commands with literal ~/ profiles: {sh_text}"
+    );
     let ps1_text = resolver.read_to_string(&scripts.join("install.ps1")?)?;
     assert!(
         ps1_text.contains("ensure $Dest is on PATH"),
@@ -185,6 +195,33 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
                 .context("the placed binary must be executable")?;
         }
     }
+
+    // The off-PATH notice runs under set -u after placement: with
+    // HOME unset (explicit INSTALL_DIR, minimal environments) it
+    // must not abort a successful install, and its profile path is
+    // a literal ~/ that survives spaces in the home directory.
+    let no_home_dest = root.join("dest-no-home")?;
+    let bundle_ok = root.join("bundle-ok")?;
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION]
+        WORKSPACE SYSTEM
+        RUN ["env", "-u", "HOME", "bash", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    let envs = [
+        ("INSTALL_DIR", no_home_dest.as_path().display().to_string()),
+        (
+            "INSTALL_RELEASE_BASE",
+            format!("file://{}", bundle_ok.display()),
+        ),
+        ("VERSION", "test-tag".to_string()),
+    ];
+    parse_and_run(&root, &run_script, &envs)
+        .context("install with HOME unset and off-PATH destination must succeed")?;
+    assert!(
+        no_home_dest.join("demo")?.exists(),
+        "the binary must be placed even when HOME is unset"
+    );
     Ok(())
 }
 

@@ -495,7 +495,18 @@ case "$(uname -s)" in
     case ":${PATH:-}:" in
       *":${DEST%/}:"*) ;;
 
-      *) echo "note: $DEST is not on PATH: add export PATH=\"$DEST:\$PATH\" to your shell profile, or reinstall with INSTALL_DIR set to a directory on PATH" >&2 ;;
+      *)
+        case "$(uname -s)" in
+          Darwin*) profile='~/.zprofile' ;;
+          *) profile='~/.bashrc' ;;
+        esac
+        {
+          echo "note: $DEST is not on PATH"
+          echo "this shell: export PATH=\"$DEST:\$PATH\""
+          echo "future shells: echo 'export PATH=\"$DEST:\$PATH\"' >> $profile"
+          echo "or reinstall with INSTALL_DIR set to a directory on PATH"
+        } >&2
+        ;;
     esac
     ;;
 esac
