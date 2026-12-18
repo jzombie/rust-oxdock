@@ -112,6 +112,20 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
     write_assets(&generic_config(), &scripts).context("generate installers")?;
     let install_sh = scripts.join("install.sh")?;
 
+    // Both generic scripts warn when the destination is off PATH:
+    // the default ~/.local/bin is absent from stock macOS PATH,
+    // and a silently unfindable binary looks like a broken install.
+    let sh_text = resolver.read_to_string(&install_sh)?;
+    assert!(
+        sh_text.contains("is not on PATH"),
+        "generic sh must warn when DEST is off PATH: {sh_text}"
+    );
+    let ps1_text = resolver.read_to_string(&scripts.join("install.ps1")?)?;
+    assert!(
+        ps1_text.contains("ensure $Dest is on PATH"),
+        "generic ps1 must warn when Dest is off PATH: {ps1_text}"
+    );
+
     // Parse gate first: a script bash cannot read never downloads.
     parse_and_run(&root, &bash_n_script(&install_sh), &[])
         .context("bash -n on the generic installer")?;

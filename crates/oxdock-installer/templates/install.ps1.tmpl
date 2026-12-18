@@ -61,7 +61,7 @@
 # Pin an exact release by taking the script and the assets from
 # the same tag (otherwise VERSION alone pins just the assets):
 #
-#   $env:VERSION = 'v1.2.3'; (irm '__OXDOCK_TAG_BASE__/v1.2.3/install.ps1') | iex
+#   $env:VERSION = 'v__OXDOCK_VERSION_EXAMPLE__'; (irm '__OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.ps1') | iex
 #
 # Pass INSTALL_DIR to choose the destination (default
 # %LOCALAPPDATA%\Microsoft\WindowsApps). Point
@@ -407,6 +407,10 @@ if ((Test-CachedAsset) -and -not $LatestStale) {
   $members | Copy-Item -Destination $Dest -Force
 
   Write-Output "installed $Product to $Dest"
+
+  if (($env:PATH -split ';') -notcontains $Dest) {
+    Write-Warning "ensure $Dest is on PATH: add it to your user PATH, or reinstall with INSTALL_DIR set to a directory on PATH"
+  }
 } finally {
   Remove-Item -Recurse -Force $tmp
 

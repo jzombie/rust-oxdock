@@ -63,7 +63,7 @@
 # Pin an exact release by taking the script and the assets from
 # the same tag (otherwise VERSION alone pins just the assets):
 #
-#   (export VERSION=v1.2.3; curl -fsSL __OXDOCK_TAG_BASE__/v1.2.3/install.sh | bash)
+#   (export VERSION=v__OXDOCK_VERSION_EXAMPLE__; curl -fsSL __OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.sh | bash)
 #
 # Pass INSTALL_DIR to choose the destination (default
 # $HOME/.local/bin on Unix, %LOCALAPPDATA%\Microsoft\WindowsApps
@@ -483,6 +483,22 @@ done
 [ "$placed" = 1 ] || { echo "no binaries unpacked from $ASSET" >&2; exit 1; }
 
 echo "installed $PRODUCT to $DEST"
+
+# The default destination ($HOME/.local/bin) is not on the
+# stock macOS PATH: say so instead of leaving a binary the
+# shell cannot find by name. Windows (Git Bash) PATH entries
+# use a different spelling than DEST, so stay silent there.
+case "$(uname -s)" in
+  MINGW64*|MSYS*|CYGWIN*) ;;
+
+  *)
+    case ":${PATH:-}:" in
+      *":${DEST%/}:"*) ;;
+
+      *) echo "note: $DEST is not on PATH: add export PATH=\"$DEST:\$PATH\" to your shell profile, or reinstall with INSTALL_DIR set to a directory on PATH" >&2 ;;
+    esac
+    ;;
+esac
 #@end
 #@section engine
 # Provenance for smoke forensics: which oxfile payload executes below

@@ -27,8 +27,9 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     \n\
     The latest base serves the newest release directly. Per-tag\n\
     releases live at <tag-base>/<tag>/. The oxdock variant renders\n\
-    OxDock's installer trio instead and also takes\n\
-    --pinned-version for its header example.\n\
+    OxDock's installer trio instead. Both variants take\n\
+    --pinned-version for the header pin example; without it the\n\
+    generic example falls back to a placeholder version.\n\
     \n\
     usage: oxdock-installer --product SLUG [--variant generic|oxdock] \\\n\
     \x20 --latest-base URL --tag-base URL [--pinned-version VERSION] --out-dir DIR";

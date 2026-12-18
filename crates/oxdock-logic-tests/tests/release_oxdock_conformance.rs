@@ -1555,7 +1555,11 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
             "argv must carry {expected}: {argv:?}"
         );
     }
-    for banned in ["--repo", "--pinned-version", "github.com"] {
+    assert!(
+        argv.contains("--pinned-version 9.9.9-t"),
+        "generic argv carries the release version for its header example: {argv:?}"
+    );
+    for banned in ["--repo", "github.com"] {
         assert!(
             !argv.contains(banned),
             "generic argv must not carry {banned}: {argv:?}"

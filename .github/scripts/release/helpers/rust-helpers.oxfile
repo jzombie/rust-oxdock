@@ -1081,10 +1081,8 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $varian
     $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
   }
   LET $argv: LIST<STRING> = ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest_base, "--tag-base", $tag_base]
-  IF $variant == "oxdock" {
-    LIST_APPEND $argv "--pinned-version"
-    LIST_APPEND $argv $version
-  }
+  LIST_APPEND $argv "--pinned-version"
+  LIST_APPEND $argv $version
   LIST_APPEND $argv "--out-dir"
   LIST_APPEND $argv $out_dir
   # Isolated generation build: run from the pipeline checkout

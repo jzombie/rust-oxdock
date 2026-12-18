@@ -76,10 +76,10 @@ pub struct InstallerConfig {
     /// Which template family renders.
     pub variant: Variant,
     /// Bare version for the header pin example (for example
-    /// `0.54.0-alpha`). Required by the `Oxdock` variant, whose
-    /// header shows a pinned one-liner; optional and unused by
-    /// `Generic`, whose header example stays version-free so a
-    /// committed copy never goes stale.
+    /// `0.54.0-alpha`). Required by the `Oxdock` variant.
+    /// `Generic` accepts it the same way (the pipeline passes
+    /// the release version): when absent, the header example
+    /// falls back to the placeholder `1.2.3`.
     pub pinned_version: Option<String>,
 }
 
@@ -168,12 +168,6 @@ impl InstallerConfig {
             bail!(
                 "invalid installer tag base '{}' (want an http(s) directory URL holding per-tag asset directories, like 'https://example.com/demo/releases/download')",
                 self.tag_base
-            );
-        }
-        if self.variant == Variant::Generic && self.pinned_version.is_some() {
-            bail!(
-                "the generic variant takes no pinned version (got {:?}): its header example stays version-free",
-                self.pinned_version
             );
         }
         if !is_product_slug(&self.product) {
@@ -310,7 +304,7 @@ fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
         .replace(TOKEN_PRODUCT, &cfg.product)
         .replace(
             TOKEN_VERSION_EXAMPLE,
-            cfg.pinned_version.as_deref().unwrap_or_default(),
+            cfg.pinned_version.as_deref().unwrap_or("1.2.3"),
         )
         .replace("\r\n", "\n")
         .replace('\r', "\n");
@@ -543,11 +537,14 @@ mod tests {
         let err = cfg.validate().expect_err("slash version");
         assert!(format!("{err:#}").contains("invalid pinned version"));
 
-        // The generic variant takes no pinned version at all.
+        // Generic accepts a pinned version the same way: the
+        // header example shows it instead of the placeholder.
         let mut cfg = generic();
-        cfg.pinned_version = Some("1.2.3".to_string());
-        let err = cfg.validate().expect_err("generic pinned version");
-        assert!(format!("{err:#}").contains("generic variant takes no pinned version"));
+        cfg.pinned_version = Some("2.0.0".to_string());
+        cfg.validate().expect("generic pinned version validates");
+        let sh = cfg.render_sh().expect("generic renders");
+        assert!(sh.contains("VERSION=v2.0.0"), "{sh}");
+        assert!(sh.contains("/v2.0.0/install.sh"), "{sh}");
     }
 
     #[test]
