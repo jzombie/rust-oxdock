@@ -229,7 +229,7 @@ jobs:
       commit_sha: ${{ github.sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # The pipeline pin: the explicit pipeline_ref input wins.
       # Cross-repo callers MUST pass it matching their uses pin:
@@ -277,7 +277,7 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ steps.pin.outputs.ref }}
@@ -449,10 +449,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
@@ -530,10 +530,10 @@ jobs:
         leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
@@ -616,10 +616,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout pipeline source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_sha }}
