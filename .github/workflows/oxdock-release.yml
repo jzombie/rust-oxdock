@@ -49,8 +49,8 @@ concurrency:
 permissions:
   contents: read
 
-# Release jobs use no cache and real publishes hold the
-# registry token. Deny cache access for every job here.
+# Release jobs use no cache, on live or dry runs.
+# Denied by the backend. CodeQL ignores this setting: github/codeql#23006.
 cache-mode: none
 
 jobs:

@@ -251,8 +251,8 @@ on:
         description: "Commit SHA validated and built by prepare"
         value: ${{ jobs.resolve.outputs.commit_sha }}
 
-# No job here uses the Actions cache. Deny cache access for
-# the whole workflow so executed pipeline code cannot use it.
+# No job here uses the Actions cache, on live or dry runs.
+# Denied by the backend. CodeQL ignores this setting: github/codeql#23006.
 cache-mode: none
 
 jobs:
