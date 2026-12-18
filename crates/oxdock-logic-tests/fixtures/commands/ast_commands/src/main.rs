@@ -1,11 +1,12 @@
 #![doc = include_str!("../README.md")]
-//! Thin wrapper around [`oxdock_logic_tests::ast_runner`].
-//!
-//! The case-spec loading, execution, and verification logic lives in the
-//! `oxdock-logic-tests` library so the `commands_harness` trials can run
-//! cases in-process. This binary preserves the historical `cargo run`
-//! behavior (env-var dispatch, `fixture failed:` stderr format) for manual
-//! debugging.
+
+// Thin wrapper around `oxdock_logic_tests::ast_runner`.
+//
+// The case-spec loading, execution, and verification logic lives in the
+// `oxdock-logic-tests` library so the `commands_harness` trials can run
+// cases in-process. This binary preserves the historical `cargo run`
+// behavior (env-var dispatch, `fixture failed:` stderr format) for manual
+// debugging.
 use anyhow::{Context, Result};
 use oxdock_fs::PathResolver;
 use oxdock_fs::env as oxdock_env;

@@ -71,6 +71,13 @@ gh_curl() {
   local url="$1"
   local server="${GITHUB_SERVER_URL:-https://github.com}"
   server="${server%/}"
+  # Only an https origin with a host may receive the token: an
+  # http:// server or a bare https:// falls to an origin no
+  # download URL starts with.
+  case "$server" in
+    https://?*) ;;
+    *) server='https://invalid.invalid' ;;
+  esac
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     case "$url" in
       https://github.com/* | "$server"/*) curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
@@ -185,11 +192,13 @@ verify_asset() {
   asset="$1"
   # Exact-field lookup: the name field must equal the asset (or
   # carry the `*` binary marker), never merely end with it, so a
-  # suffix-colliding sibling asset cannot verify ours.
+  # suffix-colliding sibling asset cannot verify ours. The awk
+  # END guard fails unless exactly one entry matched: zero
+  # matches must not pass as an empty successful check.
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
   else
-    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
 
   fi
 }
@@ -311,17 +320,17 @@ else
 
   gh_curl "$base/install.ps1" -o "$tmp/install.ps1"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null)
   else
-    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
   fi
 
   if [ "$NEEDS_ENGINE" = true ]; then
     if command -v sha256sum >/dev/null 2>&1; then
-      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null)
     else
-      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
     fi
   fi
@@ -490,9 +499,9 @@ fi
 # missing or mismatched.
 if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
   else
-    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
 
   fi
 

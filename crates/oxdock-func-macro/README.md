@@ -53,7 +53,7 @@ Contract for the annotated function:
   comes from `returns = TypeTag::...` (a `TypeTag` expression) and
   defaults to none.
 - `template = path::to::twin` links a pure string projection for
-  `{{ \}}` placeholder calls: the twin takes the same parameters
+  `{{ }}` placeholder calls: the twin takes the same parameters
   minus `cx` and answers strings, bailing on words that need step
   IO. Valid only on stateful functions; pure functions already run
   in templates.

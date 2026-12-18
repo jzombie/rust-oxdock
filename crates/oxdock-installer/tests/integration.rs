@@ -162,6 +162,152 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
     Ok(())
 }
 
+/// A bundle whose name is absent from `SHA256SUMS` must fail
+/// closed: the awk END guard exits nonzero on zero matches, so
+/// an empty verification pipeline cannot pass (BusyBox
+/// `sha256sum -c` accepts empty input with exit 0). Every
+/// verification site in both variants carries the guard; the
+/// adjacent legal case passes in the install test above.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "needs host processes (tar, bash) and a tempdir")]
+fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    let scripts = root.join("scripts-missing")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+
+    for (cfg_name, cfg, guards) in [
+        ("generic", generic_config(), 2usize),
+        ("oxdock", oxdock_config(), 8usize),
+    ] {
+        let dir = root.join(&format!("guard-{cfg_name}"))?;
+        write_assets(&cfg, &dir).context("generate installers")?;
+        let sh = resolver.read_to_string(&dir.join("install.sh")?)?;
+        assert_eq!(
+            sh.matches("END { exit (n != 1) }").count(),
+            guards,
+            "{cfg_name} install.sh must guard every verification site"
+        );
+    }
+
+    let bundle = root.join("bundle-missing")?;
+    resolver.create_dir_all(&bundle)?;
+    stage_bundle(&root, &resolver, &bundle, false)?;
+    resolver.write_file(
+        &bundle.join("SHA256SUMS")?,
+        format!("{}  {}\n", "0".repeat(64), "demo-other.tar.gz").as_bytes(),
+    )?;
+    let dest = root.join("dest-missing")?;
+    let cache = root.join("cache-missing")?;
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION, OXDOCK_CACHE_DIR]
+        WORKSPACE SYSTEM
+        RUN ["bash", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    let envs = [
+        ("INSTALL_DIR", dest.as_path().display().to_string()),
+        (
+            "INSTALL_RELEASE_BASE",
+            format!("file://{}", bundle.display()),
+        ),
+        ("VERSION", "test-tag-missing".to_string()),
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+    ];
+    let outcome = parse_and_run(&root, &run_script, &envs);
+    assert!(
+        outcome.is_err(),
+        "a missing SHA256SUMS entry must fail closed, got success"
+    );
+    assert!(
+        !dest.join("demo")?.exists(),
+        "nothing may be placed when verification finds no entry"
+    );
+    Ok(())
+}
+
+/// `gh_curl` in the engine variant sends the token only over
+/// https to github.com or to a hosted `$GITHUB_SERVER_URL`: an
+/// http:// server and a bare https:// server receive nothing,
+/// while both eligible origins still authenticate.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "needs host processes (bash) and a tempdir")]
+fn oxdock_sh_gh_curl_sends_token_only_to_https_origins() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    let scripts = root.join("scripts-ghcurl")?;
+    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    let sh = resolver.read_to_string(&scripts.join("install.sh")?)?;
+    let start = sh.find("gh_curl() {").context("gh_curl definition")?;
+    let rest = &sh[start..];
+    let rel_end = rest.find("\n}\n").context("gh_curl definition end")?;
+    let mut probe = rest[..rel_end + 3].to_string();
+    for line in [
+        "curl() { printf '%s\\n' \"$*\"; }",
+        "export GITHUB_TOKEN=secret-token",
+        "export GITHUB_SERVER_URL=http://git.example.com",
+        "gh_curl http://git.example.com/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+        "gh_curl https://github.com/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+        "export GITHUB_SERVER_URL=https://",
+        "gh_curl https://evil.example/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+        "export GITHUB_SERVER_URL=https://git.example.com",
+        "gh_curl https://git.example.com/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+        "gh_curl https://evil.example/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+    ] {
+        probe.push_str(line);
+        probe.push('\n');
+    }
+    let probe_path = root.join("gh_curl_probe.sh")?;
+    resolver.write_file(&probe_path, probe.as_bytes())?;
+    let probe_out = root.join("gh_curl_probe.out")?;
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [PROBE_OUT]
+        WORKSPACE SYSTEM
+        RUN ["bash", "__PROBE__"]
+    "#}
+    .replace("__PROBE__", &escape_dsl_string(&probe_path.display()));
+    let envs = [("PROBE_OUT", probe_out.as_path().display().to_string())];
+    parse_and_run(&root, &run_script, &envs).context("gh_curl probe")?;
+
+    let text = resolver.read_to_string(&probe_out)?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "one recorded curl call per probe: {text}");
+    let auth = "Authorization: Bearer secret-token";
+    assert!(
+        !lines[0].contains(auth),
+        "http server must never receive the token: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(auth),
+        "github.com over https still authenticates: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[2].contains(auth),
+        "bare https:// server must never receive the token: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains(auth),
+        "matching https server still authenticates: {}",
+        lines[3]
+    );
+    assert!(
+        !lines[4].contains(auth),
+        "non-matching https origin must not receive the token: {}",
+        lines[4]
+    );
+    Ok(())
+}
+
 #[test]
 #[cfg(unix)]
 #[cfg_attr(miri, ignore = "needs host processes (bash) and a tempdir")]
@@ -233,7 +379,7 @@ fn generated_ps1_parses_under_pwsh_when_present() -> Result<()> {
         return Ok(());
     }
     for cfg in [generic_config(), oxdock_config()] {
-        let scripts = root.join(format!("scripts-{}", cfg.variant.as_str()))?;
+        let scripts = root.join(&format!("scripts-{}", cfg.variant.as_str()))?;
         write_assets(&cfg, &scripts).context("generate installers")?;
         let ps1 = scripts.join("install.ps1")?;
         let forward = ps1.display().replace('\\', "/");

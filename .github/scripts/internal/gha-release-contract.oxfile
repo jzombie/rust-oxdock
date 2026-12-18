@@ -145,6 +145,16 @@ IF HAS_KEY($plan, "installer_tag_base") {
   $installer_tag_out = $it
 }
 
+# The declared extras each land in GITHUB_OUTPUT as one
+# key=value line: a newline in any of them would split into
+# forged extra outputs, so the boundary rejects them here.
+LET $extras_out: LIST<STRING> = [$assets_out, $installer_variant_out, $installer_product_out, $installer_latest_out, $installer_tag_out]
+FOR $extra_out: STRING IN $extras_out {
+  IF TEXT_MATCH($extra_out, "[\\r\\n]") {
+    FAIL "resolve plan installer extras must be single-line GITHUB_OUTPUT values without newlines"
+  }
+}
+
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"

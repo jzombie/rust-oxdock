@@ -1091,15 +1091,12 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $varian
   # itself so the caller's cwd toolchain and .cargo/config
   # cannot contaminate the build (--manifest-path alone does not
   # stop rustup or cargo walking up from cwd), into the explicit
-  # target dir above, with caller cargo/rust overrides scrubbed
-  # empty so the pipeline lockfile and its own toolchain file
-  # govern. Env and cwd are function-scoped and restore on
-  # return.
+  # target dir above. Caller cargo/rust overrides stay unset:
+  # INHERIT_ENV above excludes them, and ENV KEY= would pass an
+  # empty value cargo and rustup reject outright, so the
+  # pipeline lockfile and its own toolchain file govern. Env
+  # and cwd are function-scoped and restore on return.
   WORKDIR "{{ $pipeline }}"
-  ENV CARGO_BUILD_TARGET=
-  ENV RUSTFLAGS=
-  ENV CARGO_ENCODED_RUSTFLAGS=
-  ENV RUSTUP_TOOLCHAIN=
   RUN $argv
 }
 

@@ -1474,23 +1474,23 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         [expected.join(" ")],
         "only the first leg generates, with the exact cargo invocation"
     );
-    // Caller cargo/rust overrides are scrubbed empty for the
-    // generation build, so the pipeline checkout's own toolchain
-    // and lockfile govern it from its own directory.
-    assert!(
-        run.manager
-            .call_envs()
-            .iter()
-            .any(|env| env.get("CARGO_BUILD_TARGET").is_some_and(|v| v.is_empty())),
-        "generation must scrub CARGO_BUILD_TARGET"
-    );
-    assert!(
-        run.manager
-            .call_envs()
-            .iter()
-            .any(|env| env.get("RUSTUP_TOOLCHAIN").is_some_and(|v| v.is_empty())),
-        "generation must scrub RUSTUP_TOOLCHAIN"
-    );
+    // Caller cargo/rust overrides stay unset for the generation
+    // build: an ENV KEY= scrub would pass empty values real
+    // cargo and rustup reject, so absence is the scrub.
+    for key in [
+        "CARGO_BUILD_TARGET",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        assert!(
+            run.manager
+                .call_envs()
+                .iter()
+                .all(|env| !env.contains_key(key)),
+            "generation must leave {key} unset, never empty"
+        );
+    }
     Ok(())
 }
 
@@ -2382,6 +2382,48 @@ fn contract_declared_extras_ride_to_outputs() -> Result<()> {
     })?;
     bad.execute()
         .expect_err("a string first_leg_assets must fail closed at the binding");
+    Ok(())
+}
+
+/// A newline in any declared extra would split its GITHUB_OUTPUT
+/// line into forged outputs, so each of the five new outputs
+/// fails closed at the contract boundary. Legal single-line
+/// values still ride through (the test above).
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_rejects_newline_in_declared_extras() -> Result<()> {
+    for key in [
+        "first_leg_assets",
+        "installer_variant",
+        "installer_product",
+        "installer_latest_base",
+        "installer_tag_base",
+    ] {
+        let value = if key == "first_leg_assets" {
+            "[\"x\\ny\"]".to_string()
+        } else {
+            "\"x\\ny\"".to_string()
+        };
+        let plan = format!(
+            "{{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[],\"{key}\":{value}}}"
+        );
+        let run = contract_harness(ContractInput {
+            plan: &plan,
+            ..Default::default()
+        })?;
+        let err = run
+            .execute()
+            .expect_err(&format!("newline in {key} must fail closed"));
+        assert!(
+            format!("{err:#}").contains("EXIT requested with code 1"),
+            "{key}: newlines must fail the single-line guard: {err:#}"
+        );
+        let outputs = run.outputs().unwrap_or_default();
+        assert!(
+            !outputs.lines().any(|line| line == "y"),
+            "{key}: no forged GITHUB_OUTPUT line may be written: {outputs}"
+        );
+    }
     Ok(())
 }
 
