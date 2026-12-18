@@ -24,19 +24,6 @@ See rustdoc for the item-level API.
 
 ## Design notes
 
-Small shared leaf utilities for OxDock.
-
-Dependency-light helpers used by more than one crate live here, so a
-single helper never costs a new crate: new one-off utilities land as
-modules. The crate stays a leaf (third-party deps plus the
-dependency-free diagnostics transport only, never workspace crates
-with their own dependencies), so anything can depend on it without a
-cycle.
-
-Current residents: streaming tarball pack/unpack (`tar`, shared by
-local archive commands and remote declared transfers alike) and the
-canonical SHA-256 hex digest (`sha256_hex`).
-
 Handles, never bytes: the tar helpers take caller-held readers and
 stage archives in spill files, so memory stays flat at chunk size
 whether moving 1 MiB or 100 GiB. This crate never touches the

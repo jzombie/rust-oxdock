@@ -438,38 +438,70 @@ fn cli_writes_assets_and_fails_closed_on_a_bad_base() -> Result<()> {
     Ok(())
 }
 
-/// The PowerShell scripts must parse under pwsh when the host has
-/// one (CI Windows legs do). Absent pwsh skips instead of failing:
-/// the parse gate lives in install-smoke for the shipped copies.
+/// Run one PowerShell program's parser over `ps1` and fail on any
+/// parse error. The path rides a single-quoted literal (doubled
+/// quote escape) so a `$` in a temp path never interpolates, the
+/// token out-parameter binds a real variable on both grammars, and
+/// errors reach the console with their extents intact.
+fn run_powershell_parse(root: &GuardedPath, program: &str, ps1: &GuardedPath) -> Result<()> {
+    let literal = ps1.display().replace('\'', "''");
+    let probe = format!(
+        "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{literal}', [ref]$t, [ref]$e); if ($e.Count -gt 0) {{ foreach ($err in $e) {{ [Console]::Error.WriteLine($err.ToString()) }}; exit 1 }}"
+    );
+    let script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["__PROG__", "-NoProfile", "-NonInteractive", "-Command", "__PROBE__"]
+    "#}
+    .replace("__PROG__", program)
+    .replace("__PROBE__", &escape_dsl_string(&probe));
+    parse_and_run(root, &script, &[])
+}
+
+fn pwsh_present(root: &GuardedPath) -> bool {
+    let probe = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["pwsh", "--version"]
+    "#};
+    parse_and_run(root, probe, &[]).is_ok()
+}
+
+/// The generated scripts must parse under Windows PowerShell 5.1
+/// (their documented runtime) and under pwsh 7 when the host has
+/// one: 5.1 rejects PS7-only syntax (ternary, `??`, `&&`/`||`
+/// chains) that pwsh accepts, so a pwsh-only gate passes scripts
+/// that crash on stock Windows. pwsh runs wherever it is
+/// installed; `powershell.exe` is mandatory on Windows. Off
+/// Windows without pwsh there is nothing to run here, so the test
+/// returns before generating assets (the install-smoke parse
+/// jobs gate the shipped copies under both grammars).
 #[test]
-#[cfg(windows)]
-#[cfg_attr(miri, ignore = "needs host processes (pwsh) and a tempdir")]
-fn generated_ps1_parses_under_pwsh_when_present() -> Result<()> {
+#[cfg_attr(miri, ignore = "needs host processes (powershell) and a tempdir")]
+fn generated_ps1_parses_under_powershell_grammars() -> Result<()> {
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
-    let where_script = indoc::indoc! {r#"
-        WORKSPACE SYSTEM
-        RUN ["where", "pwsh"]
-    "#};
-    if parse_and_run(&root, where_script, &[]).is_err() {
+    let with_pwsh = pwsh_present(&root);
+    #[cfg(windows)]
+    let ps51_mandatory = true;
+    #[cfg(not(windows))]
+    let ps51_mandatory = false;
+    if !ps51_mandatory && !with_pwsh {
         return Ok(());
     }
     for cfg in [generic_config(), oxdock_config()] {
         let scripts = root.join(&format!("scripts-{}", cfg.variant.as_str()))?;
         write_assets(&cfg, &scripts).context("generate installers")?;
         let ps1 = scripts.join("install.ps1")?;
-        let forward = ps1.display().replace('\\', "/");
-        let probe = format!(
-            "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile(\"{}\", [ref]$e); if ($e.Count -gt 0) {{ $e | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}",
-            forward.replace('"', "\\\"")
-        );
-        let script = indoc::indoc! {r#"
-            WORKSPACE SYSTEM
-            RUN ["pwsh", "-NoProfile", "-Command", "__PROBE__"]
-        "#}
-        .replace("__PROBE__", &escape_dsl_string(&probe));
-        parse_and_run(&root, &script, &[])
-            .with_context(|| format!("pwsh parse check for {}", cfg.variant.as_str()))?;
+        #[cfg(windows)]
+        run_powershell_parse(&root, "powershell.exe", &ps1).with_context(|| {
+            format!(
+                "Windows PowerShell 5.1 parse check for {}",
+                cfg.variant.as_str()
+            )
+        })?;
+        if with_pwsh {
+            run_powershell_parse(&root, "pwsh", &ps1)
+                .with_context(|| format!("pwsh parse check for {}", cfg.variant.as_str()))?;
+        }
     }
     Ok(())
 }

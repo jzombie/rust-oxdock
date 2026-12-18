@@ -27,17 +27,11 @@ guarded containment, and execution isolation stays with the operator and OS.
 
 ## Design notes
 
-Contract for OxDock sealed remote execution (`REMOTE` blocks).
-
-Three stable muxio methods (`methods`), a content-derived protocol
-digest (no manual version), JSON control types (`types`), and the
-chunk/exclusion constants both ends enforce. Dependency-light by design
-(`serde`, `serde_json`, `sha2`, `muxio-rpc-service`, plus the
-leaf `oxdock-utils` for digest hex):
-usable from the NET plugin, the guest serve loop, and minimal test
-harnesses. Never depends on `oxdock-core`, `oxdock-parser`, or
-`oxdock-fs`, so filesystem application stays with the caller under
-[GuardedPath](https://github.com/jzombie/rust-oxdock) containment.
+Three stable muxio methods (`methods`), JSON control types (`types`),
+and the chunk/exclusion constants both ends enforce. Dependencies
+stay leaf-level (`serde`, `serde_json`, `sha2`, `muxio-rpc-service`,
+plus `oxdock-utils` for digest hex), never `oxdock-core`,
+`oxdock-parser`, or `oxdock-fs`.
 
 Streaming tarball pack/unpack and byte digests live in
 `oxdock-utils`, shared with local archive commands: the wire format

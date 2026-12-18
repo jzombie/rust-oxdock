@@ -42,6 +42,16 @@ numbers, so items survive edits to the templates.
   or an unbounded stall remains possible there. Done when: every engine
   download carries `-UseBasicParsing` and the shared timeout (see
   Verification prerequisite).
+- [ ] **Engine downloads may forward the auth header across redirects
+  on PS 5.1.** `Get-AuthHeaders` in `install.ps1.tmpl` attaches
+  `Authorization: Bearer` only for the configured server origin (the
+  sh `gh_curl` rule), but the initial request then follows redirects
+  (release assets redirect to a CDN host) under `Invoke-WebRequest`,
+  whose PS 5.1 header handling on redirect differs from PS 7.
+  Verify on a 5.1 host whether the header reaches the redirect
+  target; if it does, stop attaching it across the redirect (manual
+  redirect leg or a request API that drops it on host change) with a
+  loopback probe asserting the target never sees the token.
 - [ ] **`$ProgressPreference` is not silenced.** PS 5.1 renders IWR
   progress on every receive chunk; on multi-megabyte downloads that
   rendering alone can crawl and present as a hang or trigger false

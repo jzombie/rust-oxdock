@@ -1463,20 +1463,26 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "--out-dir".to_string(),
         first_out.as_path().display().to_string(),
     ];
-    // A variable argv lowers through the shell form, so the
-    // recorded call is the exact joined command string.
-    let generations: Vec<String> = run
+    // A literal argv records each element separately: assert the
+    // structured argv so element boundaries are part of the proof.
+    let generations: Vec<Vec<String>> = run
         .manager
         .calls()
         .iter()
         .filter_map(|call| match call {
-            Call::Shell(script) if script.contains("-p oxdock-installer") => Some(script.clone()),
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         generations,
-        [expected.join(" ")],
+        [expected],
         "only the first leg generates, with the exact cargo invocation"
     );
     // Caller cargo/rust overrides stay unset for the generation
@@ -1525,7 +1531,7 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
         "cargo metadata",
         "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
     );
-    let out = root.join("target/artifacts-generic")?;
+    let out = root.join("target/artifacts generic")?;
     run.execute_call(
         "DO_BUILD",
         vec![
@@ -1536,40 +1542,58 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
             oxdock_core::Value::string(out.as_path().display().to_string()),
         ],
     )?;
-    // A variable argv lowers through the shell form, so the
-    // recorded call is the joined command string.
-    let generations: Vec<String> = run
+    // A literal argv records each element separately: assert
+    // structured flag/value pairs, including the spaced out-dir
+    // as a single element.
+    let generations: Vec<Vec<String>> = run
         .manager
         .calls()
         .iter()
         .filter_map(|call| match call {
-            Call::Shell(script) if script.contains("-p oxdock-installer") => Some(script.clone()),
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
             _ => None,
         })
         .collect();
     assert_eq!(generations.len(), 1, "one generation: {generations:?}");
     let argv = &generations[0];
-    for expected in [
-        "--latest-base https://git.example.com/acme/demo/releases/latest/download",
-        "--tag-base https://git.example.com/acme/demo/releases/download",
-        "--product demo",
-        "--variant generic",
+    let out_display = out.as_path().display().to_string();
+    let has_pair = |flag: &str, value: &str| {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    for (flag, value) in [
+        (
+            "--latest-base",
+            "https://git.example.com/acme/demo/releases/latest/download",
+        ),
+        (
+            "--tag-base",
+            "https://git.example.com/acme/demo/releases/download",
+        ),
+        ("--product", "demo"),
+        ("--variant", "generic"),
+        ("--pinned-version", "9.9.9-t"),
+        ("--out-dir", out_display.as_str()),
     ] {
         assert!(
-            argv.contains(expected),
-            "argv must carry {expected}: {argv:?}"
+            has_pair(flag, value),
+            "argv must carry {flag} {value} as a pair: {argv:?}"
         );
     }
     assert!(
-        argv.contains("--pinned-version 9.9.9-t"),
-        "generic argv carries the release version for its header example: {argv:?}"
+        !argv.iter().any(|arg| arg == "--repo"),
+        "generic argv must not carry --repo: {argv:?}"
     );
-    for banned in ["--repo", "github.com"] {
-        assert!(
-            !argv.contains(banned),
-            "generic argv must not carry {banned}: {argv:?}"
-        );
-    }
+    assert!(
+        !argv.iter().any(|arg| arg.contains("github.com")),
+        "generic argv must not carry a github.com host: {argv:?}"
+    );
     Ok(())
 }
 

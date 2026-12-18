@@ -1082,11 +1082,6 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $varian
   IF $runner_tmp != "" {
     $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
   }
-  LET $argv: LIST<STRING> = ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest_base, "--tag-base", $tag_base]
-  LIST_APPEND $argv "--pinned-version"
-  LIST_APPEND $argv $version
-  LIST_APPEND $argv "--out-dir"
-  LIST_APPEND $argv $out_dir
   # Isolated generation build: run from the pipeline checkout
   # itself so the caller's cwd toolchain and .cargo/config
   # cannot contaminate the build (--manifest-path alone does not
@@ -1094,10 +1089,13 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $varian
   # target dir above. Caller cargo/rust overrides stay unset:
   # INHERIT_ENV above excludes them, and ENV KEY= would pass an
   # empty value cargo and rustup reject outright, so the
-  # pipeline lockfile and its own toolchain file govern. Env
-  # and cwd are function-scoped and restore on return.
+  # pipeline lockfile governs the build. Env
+  # and cwd are function-scoped and restore on return. The argv
+  # is a literal list, never a built list variable: RUN $argv
+  # lowers through the shell form and splits path elements that
+  # contain spaces, while every element here is a known scalar.
   WORKDIR "{{ $pipeline }}"
-  RUN $argv
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest_base, "--tag-base", $tag_base, "--pinned-version", $version, "--out-dir", $out_dir]
 }
 
 # Registry convergence: one dry-run probe, then the 10-round

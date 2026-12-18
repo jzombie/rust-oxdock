@@ -1,14 +1,3 @@
-//! CLI: render installer assets for one config into one directory.
-//!
-//! `oxdock-installer --product SLUG --variant generic|oxdock
-//! --latest-base URL --tag-base URL [--pinned-version VERSION]
-//! --out-dir DIR` writes `install.sh` and `install.ps1` (plus
-//! `install.oxfile` for the oxdock variant), overwriting
-//! same-named files. No host is assumed: the two bases are the
-//! configuration. The release pipeline calls this binary from
-//! its pinned checkout on the first build leg; the dev flow calls
-//! it to regenerate this repo's committed entry copies.
-
 use anyhow::{Context, Result, bail};
 use oxdock_installer::{InstallerConfig, Variant, write_assets};
 
