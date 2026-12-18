@@ -11,21 +11,12 @@ const README_NAME: &str = "README.md";
 const OXDOCK_README_NAME: &str = "oxdock/README.md";
 const CRATE_DOCS_NAME: &str = "oxdock/docs/crate_docs.md";
 
-/// Documents under conformance: the workspace README carries the full
-/// command reference, the `oxdock` README mirrors the shared sections
-/// without bundling it, and the crate docs feed rustdoc.
+/// Main documents whose relative references must resolve: the
+/// workspace README carries the full command reference, and the
+/// `oxdock` README mirrors the shared sections without bundling
+/// it. Fence execution discovery does not use this list: see
+/// `discovered_readme_documents`.
 const FENCE_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME];
-/// Leaf-crate READMEs under conformance: generated crate references
-/// whose oxdock fences execute end to end with the standard module
-/// set. Kept separate from FENCE_DOCUMENTS (workspace command
-/// reference) and from the plugin table (HostModule fences need their
-/// modules and network): these crates document leaf vocabulary, so
-/// plain execution proves their fences.
-const CRATE_FENCE_DOCUMENTS: &[&str] = &[
-    "crates/oxdock-types/README.md",
-    "crates/oxdock-binder/README.md",
-    "crates/oxdock-exec/README.md",
-];
 const ANCHOR_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME, CRATE_DOCS_NAME];
 
 fn repo_root() -> Result<String> {
@@ -51,6 +42,48 @@ fn load_markdown(name: &str) -> Result<String> {
 
 fn load_blocks(name: &str) -> Result<Vec<FencedBlock>> {
     Ok(extract_fenced_blocks(&load_markdown(name)?, "oxdock")?)
+}
+
+/// Every `README.md` in the checkout carrying `oxdock` fences,
+/// discovered by walking the tree. Adding a fence to any README
+/// puts it under conformance with no list to update here.
+/// Build output (`target/`), VCS and hidden directories, and
+/// test fixtures never count as documents.
+fn discovered_readme_documents() -> Result<Vec<String>> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let mut found = Vec::new();
+    let mut stack = vec![(resolver.root().clone(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        for entry in resolver.read_dir_entries(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type()?.is_dir() {
+                if name != "target"
+                    && child_rel != "crates/oxdock-logic-tests/fixtures"
+                    && !child_rel.starts_with("crates/oxdock-logic-tests/fixtures/")
+                {
+                    stack.push((dir.join(&name)?, child_rel));
+                }
+            } else if name == "README.md" {
+                let path = dir.join(&name)?;
+                let text = resolver.read_to_string(&path)?;
+                if text.lines().any(is_oxdock_fence_opener) {
+                    found.push(child_rel);
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 fn load_readme_blocks() -> Result<Vec<FencedBlock>> {
@@ -175,32 +208,26 @@ fn plugin_readme_snippets_cover_every_function() -> Result<()> {
     // Same parity per plugin module: every registered function appears
     // in an executed fence of its own README, which the plugin fence
     // executor runs end to end.
-    let modules: Vec<(&str, &str)> = {
-        let mut docs = vec![
-            ("SSH", "crates/plugins/oxdock-ssh-plugin/README.md"),
-            ("NET", "crates/plugins/oxdock-net-plugin/README.md"),
-        ];
-        #[cfg(feature = "markdown")]
-        docs.push((
-            "MARKDOWN",
-            "crates/plugins/oxdock-markdown-plugin/README.md",
-        ));
-        docs
-    };
-    for (module, name) in modules {
-        let blocks = load_blocks(name)?;
+    // Modules and their functions come live from the registry;
+    // each module's README follows the plugin directory
+    // convention, so no per-plugin site list exists here either.
+    for (module, metas) in plugin_modules_for_metas() {
+        let name = format!(
+            "crates/plugins/oxdock-{}-plugin/README.md",
+            module.to_lowercase()
+        );
+        let blocks = load_blocks(&name)?;
         let bodies: String = blocks
             .iter()
             .map(|b| b.body.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let metas = plugin_module_metas(module);
         assert!(
             !metas.is_empty(),
             "{name}: no registered functions found for {module}"
         );
-        for qualified in metas {
-            let keyword = base_name(&qualified);
+        for qualified in &metas {
+            let keyword = base_name(qualified);
             assert!(
                 contains_keyword(&bodies, keyword),
                 "{name}: no executable example demonstrates the '{keyword}' function"
@@ -210,17 +237,8 @@ fn plugin_readme_snippets_cover_every_function() -> Result<()> {
     Ok(())
 }
 
-/// Qualified names registered by one plugin module, read live from the
-/// module under test instead of a parallel list.
-fn plugin_module_metas(module: &str) -> Vec<String> {
-    let modules = plugin_modules_for_metas();
-    modules
-        .into_iter()
-        .find(|candidate| candidate.0 == module)
-        .map(|(_, registrations)| registrations)
-        .unwrap_or_default()
-}
-
+/// Qualified names registered by each plugin module, read live
+/// from the modules under test instead of a parallel list.
 fn plugin_modules_for_metas() -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let ssh = oxdock_ssh_plugin::module();
@@ -334,9 +352,10 @@ fn example_fences_extract_completely() -> Result<()> {
     // block it tries to parse as Rust. `render_examples` rides
     // tilde fences for needles quoting backticked names; this
     // count pins that no opener is ever lost on any surface.
-    for name in FENCE_DOCUMENTS
+    for name in discovered_readme_documents()?
         .iter()
-        .chain(std::iter::once(&CRATE_DOCS_NAME))
+        .map(String::as_str)
+        .chain(std::iter::once(CRATE_DOCS_NAME))
     {
         let markdown = load_markdown(name)?;
         let openers = markdown
@@ -387,16 +406,19 @@ fn oxdock_readme_snippets_parse() -> Result<()> {
 /// socket tests). Kept separate from FENCE_DOCUMENTS: that list feeds
 /// the module-unaware STD-only executor, while plugin fences need their
 /// modules and network.
-fn plugin_fence_documents() -> Vec<&'static str> {
-    let mut docs = vec![
-        "crates/plugins/oxdock-ssh-plugin/README.md",
-        "crates/plugins/oxdock-net-plugin/README.md",
-    ];
+fn plugin_fence_documents() -> Result<Vec<String>> {
+    let docs: Vec<String> = discovered_readme_documents()?
+        .into_iter()
+        .filter(|name| name.starts_with("crates/plugins/"))
+        .collect();
     // Optional dependency: minimal builds skip the markdown fences
     // instead of failing to link the plugin.
-    #[cfg(feature = "markdown")]
-    docs.push("crates/plugins/oxdock-markdown-plugin/README.md");
-    docs
+    #[cfg(not(feature = "markdown"))]
+    let docs = docs
+        .into_iter()
+        .filter(|name| name != "crates/plugins/oxdock-markdown-plugin/README.md")
+        .collect();
+    Ok(docs)
 }
 
 fn plugin_module_table() -> oxdock_parser::ModuleTable {
@@ -415,9 +437,9 @@ fn plugin_module_table() -> oxdock_parser::ModuleTable {
 )]
 fn plugin_readme_snippets_execute() -> Result<()> {
     pin_doc_cache_dir()?;
-    for name in plugin_fence_documents() {
-        for block in load_blocks(name)? {
-            execute_plugin_block(&block, name)?;
+    for name in plugin_fence_documents()? {
+        for block in load_blocks(&name)? {
+            execute_plugin_block(&block, &name)?;
         }
     }
     Ok(())
@@ -637,29 +659,15 @@ fn readme_anchors_resolve() -> Result<()> {
 )]
 fn readme_snippets_execute_as_documented() -> Result<()> {
     pin_doc_cache_dir()?;
-    for name in FENCE_DOCUMENTS {
-        for block in load_blocks(name)? {
-            execute_block(&block, name).with_context(|| {
-                format!(
-                    "{name}: while executing example opened at line {}",
-                    block.line_no
-                )
-            })?;
+    // Discovery, not a list: every README with oxdock fences runs
+    // here except plugin READMEs, which need their modules and
+    // network (`plugin_readme_snippets_execute`).
+    for name in discovered_readme_documents()? {
+        if name.starts_with("crates/plugins/") {
+            continue;
         }
-    }
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "examples execute real processes (RUN/ASYNC RUN/git) against host tempdirs"
-)]
-fn crate_readme_snippets_execute_as_documented() -> Result<()> {
-    pin_doc_cache_dir()?;
-    for name in CRATE_FENCE_DOCUMENTS {
-        for block in load_blocks(name)? {
-            execute_block(&block, name).with_context(|| {
+        for block in load_blocks(&name)? {
+            execute_block(&block, &name).with_context(|| {
                 format!(
                     "{name}: while executing example opened at line {}",
                     block.line_no

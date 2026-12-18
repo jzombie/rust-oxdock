@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 extern crate self as oxdock_core;
 
 pub mod exec;

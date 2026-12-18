@@ -22,6 +22,18 @@ LET $m: INT = 40 + 2
 ASSERT_EQ $m 42
 ```
 
+
+## Design notes
+
+Compile-time binder for OxDock.
+
+This crate consumes parser steps and mints sealed bound programs.
+Constructors stay `pub(crate)` to this crate, so only the binder
+can create bound handles. Read-only views are public for the
+executor. It owns `CompileEnv` and bind inputs instead of
+`ExecState`. It never depends on `oxdock-process` or `oxdock-pty`:
+that direction is load bearing for the Cargo DAG lock in issue 373.
+
 ## License
 
 `oxdock-binder` is distributed under the terms of the [Apache License (Version 2.0)](https://github.com/jzombie/rust-oxdock/blob/main/LICENSE).

@@ -1,4 +1,8 @@
-{{ COMMENT::BANNER("Installs the downloaded OxDock release binary.", "Piped stdin runs instead of installing.", "#", "") }}
+# =====================================================================
+# Installs the downloaded OxDock release binary.
+#
+# Piped stdin runs instead of installing.
+# =====================================================================
 
 IMPORT [STD]
 
@@ -21,8 +25,8 @@ FUNC PRODUCT_CHECKS_VERSION($product: STRING): BOOL {
 # by name with no special cases. Unknown names fail listing the
 # tarball members.
 FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
-    LET $members_raw: STRING = "\{{ env:OXDOCK_MEMBERS }}"
-    LET $want_raw: STRING = "\{{ env:OXDOCK_BINS }}"
+    LET $members_raw: STRING = "{{ env:OXDOCK_MEMBERS }}"
+    LET $want_raw: STRING = "{{ env:OXDOCK_BINS }}"
     IF $members_raw == "" {
         # No inventory: local and prebuilt legs run this file directly
         # against a binary instead of a tarball, so the bridged binary
@@ -31,19 +35,19 @@ FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
         IF $want_raw != "" {
             FAIL "OXDOCK_BINS needs a tarball install: local builds bridge no member inventory"
         }
-        LET $local: BOOL = BOOL_OR("\{{ env:OXDOCK_SKIP_DOWNLOAD }}", false)
+        LET $local: BOOL = BOOL_OR("{{ env:OXDOCK_SKIP_DOWNLOAD }}", false)
         IF !$local {
             FAIL "release tarball held no binaries"
         }
-        LET $bin: STRING = "\{{ env:OXDOCK_BIN }}"
+        LET $bin: STRING = "{{ env:OXDOCK_BIN }}"
         LET $primary_dest: STRING = PATH_JOIN($dir, $destname)
         INSTALL $bin $primary_dest
         RETURN
     }
     LET $members: LIST<STRING> = TEXT_LINES($members_raw)
-    LET $primary: STRING = "\{{ env:OXDOCK_PRIMARY }}"
-    LET $bin: STRING = "\{{ env:OXDOCK_BIN }}"
-    LET $sibdir: STRING = "\{{ env:OXDOCK_SIBLING_DIR }}"
+    LET $primary: STRING = "{{ env:OXDOCK_PRIMARY }}"
+    LET $bin: STRING = "{{ env:OXDOCK_BIN }}"
+    LET $sibdir: STRING = "{{ env:OXDOCK_SIBLING_DIR }}"
     IF $want_raw == "" {
         LET $primary_dest: STRING = PATH_JOIN($dir, $destname)
         INSTALL $bin $primary_dest
@@ -79,28 +83,28 @@ FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
             }
         }
         IF !$matched {
-            FAIL "unknown binary \{{ $w }}: tarball holds \{{ $known }}"
+            FAIL "unknown binary {{ $w }}: tarball holds {{ $known }}"
         }
     }
     RETURN
 }
 
 # Piped input runs under this interpreter.
-LET $piped: STRING = "\{{ env:OXDOCK_PIPED_SCRIPT }}"
+LET $piped: STRING = "{{ env:OXDOCK_PIPED_SCRIPT }}"
 LET $has_piped: BOOL = $piped != ""
 
 IF $has_piped {
     LET $interp: STRING = INTERPRETER()
-    RUN [$interp, "\{{ env:OXDOCK_PIPED_SCRIPT }}"]
+    RUN [$interp, "{{ env:OXDOCK_PIPED_SCRIPT }}"]
 } ELSE {
-    LET $asset: STRING = "\{{ env:OXDOCK_ASSET }}"
-    LET $want: STRING = "\{{ env:OXDOCK_SHA }}"
-    LET $bin: STRING = "\{{ env:OXDOCK_BIN }}"
-    LET $dir: STRING = "\{{ env:OXDOCK_DIR }}"
+    LET $asset: STRING = "{{ env:OXDOCK_ASSET }}"
+    LET $want: STRING = "{{ env:OXDOCK_SHA }}"
+    LET $bin: STRING = "{{ env:OXDOCK_BIN }}"
+    LET $dir: STRING = "{{ env:OXDOCK_DIR }}"
 
     # Install name, default `oxdock`. The stub passes the stem through
     # untouched; the single strip lives here.
-    LET $rawstem: STRING = "\{{ env:OXDOCK_BINARY_NAME }}"
+    LET $rawstem: STRING = "{{ env:OXDOCK_BINARY_NAME }}"
     LET $stem: STRING = TEXT_TRIM_SUFFIX($rawstem, ".exe")
     LET $missing_stem: BOOL = $stem == ""
 
@@ -109,13 +113,13 @@ IF $has_piped {
     }
 
     # Skip flag for `local` builds: absent means download normally.
-    LET $skip: BOOL = BOOL_OR("\{{ env:OXDOCK_SKIP_DOWNLOAD }}", false)
+    LET $skip: BOOL = BOOL_OR("{{ env:OXDOCK_SKIP_DOWNLOAD }}", false)
 
     # Interactive destination prompt: strict flag, absent means
     # non-interactive. An explicit "false" no longer prompts.
-    LET $interactive: BOOL = BOOL_OR("\{{ env:OXDOCK_INTERACTIVE }}", false)
+    LET $interactive: BOOL = BOOL_OR("{{ env:OXDOCK_INTERACTIVE }}", false)
     IF $interactive {
-        PROMPT $dir "Install destination?" "\{{ env:OXDOCK_DIR }}"
+        PROMPT $dir "Install destination?" "{{ env:OXDOCK_DIR }}"
 
         WHILE true {
             LET $kind: STRING = PATH_TYPE($dir)
@@ -133,31 +137,31 @@ IF $has_piped {
 
     # Missing dir fails naming the override.
     IF $dir == "" {
-        [family:unix] LET $home: STRING = "\{{ env:HOME }}"
-        [family:windows] LET $home: STRING = "\{{ env:USERPROFILE }}"
+        [family:unix] LET $home: STRING = "{{ env:HOME }}"
+        [family:windows] LET $home: STRING = "{{ env:USERPROFILE }}"
 
         IF $home == "" {
-            [family:unix] FAIL "no install directory: HOME is unset, so set INSTALL_DIR (example: INSTALL_DIR=\"$HOME/{{ $global.unix_default_suffix }}\")"
-            [family:windows] FAIL "no install directory: USERPROFILE is unset, so set INSTALL_DIR (example: $env:INSTALL_DIR = \"{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}\")"
+            [family:unix] FAIL "no install directory: HOME is unset, so set INSTALL_DIR (example: INSTALL_DIR=\"$HOME/.local/bin\")"
+            [family:windows] FAIL "no install directory: USERPROFILE is unset, so set INSTALL_DIR (example: $env:INSTALL_DIR = \"%LOCALAPPDATA%\Microsoft\WindowsApps\")"
         }
 
-        [family:unix] FAIL "no install directory: set INSTALL_DIR (example: INSTALL_DIR=\"$HOME/{{ $global.unix_default_suffix }}\")"
-        [family:windows] FAIL "no install directory: set INSTALL_DIR (example: $env:INSTALL_DIR = \"{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}\")"
+        [family:unix] FAIL "no install directory: set INSTALL_DIR (example: INSTALL_DIR=\"$HOME/.local/bin\")"
+        [family:windows] FAIL "no install directory: set INSTALL_DIR (example: $env:INSTALL_DIR = \"%LOCALAPPDATA%\Microsoft\WindowsApps\")"
     }
 
     # Destination derives after the prompt: PROMPT mutates $dir in
     # place, and placing before it would strand the binary at the
     # pre-prompt default while reporting the prompted dir.
-    LET $filename: STRING = "\{{ $stem }}"
-    [family:windows] $filename = "\{{ $stem }}.exe"
+    LET $filename: STRING = "{{ $stem }}"
+    [family:windows] $filename = "{{ $stem }}.exe"
     LET $dest: STRING = PATH_JOIN($dir, $filename)
 
     # One summary block: shared indent dedents to the closing
     # baseline, the deeper detail lines keep their offset.
     LET $summary: STRING = """
-        installed \{{ $stem }} \{{ env:OXDOCK_VERSION }} to \{{ $dir }}
-          binary: \{{ $dest }}
-          ensure \{{ $dir }} is on PATH
+        installed {{ $stem }} {{ env:OXDOCK_VERSION }} to {{ $dir }}
+          binary: {{ $dest }}
+          ensure {{ $dir }} is on PATH
         """
 
     # Verify and place. The CI tail runs only on the fresh pass
@@ -173,7 +177,7 @@ IF $has_piped {
 
         # CI smoke and PATH publish, fresh engine only. Strict nest:
         # assert + APPENDs together or not at all.
-        LET $ghpath: STRING = "\{{ env:GITHUB_PATH }}"
+        LET $ghpath: STRING = "{{ env:GITHUB_PATH }}"
         LET $has_ghpath: BOOL = $ghpath != ""
 
         IF $has_ghpath {
@@ -184,44 +188,54 @@ IF $has_piped {
             # gated branch above, other products publish PATH with no
             # version gate. Extend PRODUCT_CHECKS_VERSION and the branch
             # below when a new product arrives.
-            LET $product: STRING = "\{{ env:OXDOCK_PRODUCT }}"
+            LET $product: STRING = "{{ env:OXDOCK_PRODUCT }}"
             IF $product == "" {
                 FAIL "OXDOCK_PRODUCT is unset: bridge the product name (example: oxdock)"
             }
             LET $checks_version: BOOL = PRODUCT_CHECKS_VERSION($product)
             IF $checks_version {
                 IF $is_ghfile {
-                    # Expected version, one rule: a `v`-tagged bridge wins
-                    # (real tags gate hard); anything else derives from the
-                    # placed binary itself. Legs ride fictitious versions,
-                    # so only real tags assert.
-                    LET $bridge: STRING = "\{{ env:OXDOCK_EXPECTED_VERSION }}"
+                    # Expected version, one rule: a real tag bridge wins
+                    # (v-prefixed or bare semver; real tags gate hard
+                    # against the placed binary). "latest" derives from
+                    # the placed binary but must report a semver-shaped
+                    # version, never merely agreeing with itself. Other
+                    # fictitious bridges (local smoke legs) derive
+                    # silently as before.
+                    LET $bridge: STRING = "{{ env:OXDOCK_EXPECTED_VERSION }}"
                     LET $use_bridge: BOOL = TEXT_STARTS_WITH($bridge, "v")
+                    LET $is_semver_bridge: BOOL = TEXT_MATCH($bridge, "^[0-9]+\\.[0-9]+\\.[0-9]+")
                     LET $expected: STRING = ""
 
                     IF $use_bridge {
                         $expected = TEXT_TRIM_PREFIX($bridge, "v")
+                    } ELSE IF $is_semver_bridge {
+                        $expected = $bridge
                     } ELSE {
                         LET $bv: PIPE
-                        WITH_IO [stdout=$bv] RUN ["\{{ $dest }}", "--version"]
+                        WITH_IO [stdout=$bv] RUN ["{{ $dest }}", "--version"]
                         WITH_IO [stdin=$bv] READ_LINE $rawver
                         $expected = TEXT_TRIM_PREFIX($rawver, "oxdock ")
+                        IF $bridge == "latest" {
+                            LET $semver_ok: BOOL = TEXT_MATCH($expected, "^[0-9]+\\.[0-9]+\\.[0-9]+")
+                            ASSERT_EQ $semver_ok true
+                        }
                     }
 
                     LET $has_expected: BOOL = $expected != ""
 
                     IF $has_expected {
-                        LET $tailkind: STRING = PATH_TYPE("\{{ $dest }}")
+                        LET $tailkind: STRING = PATH_TYPE("{{ $dest }}")
                         ASSERT_EQ $tailkind "file"
 
                         LET $v: PIPE
-                        WITH_IO [stdout=$v] RUN ["\{{ $dest }}", "--version"]
+                        WITH_IO [stdout=$v] RUN ["{{ $dest }}", "--version"]
                         WITH_IO [stdin=$v] READ_LINE $reported
-                        ASSERT_EQ $reported "oxdock \{{ $expected }}"
+                        ASSERT_EQ $reported "oxdock {{ $expected }}"
 
-                        APPEND_LINE "\{{ env:GITHUB_PATH }}" "\{{ $dir }}"
+                        APPEND_LINE "{{ env:GITHUB_PATH }}" "{{ $dir }}"
 
-                        LET $ghenv: STRING = "\{{ env:GITHUB_ENV }}"
+                        LET $ghenv: STRING = "{{ env:GITHUB_ENV }}"
                         LET $has_ghenv: BOOL = $ghenv != ""
 
                         IF $has_ghenv {
@@ -229,20 +243,20 @@ IF $has_piped {
                             LET $is_envfile: BOOL = $envkind == "file"
 
                             IF $is_envfile {
-                                APPEND_LINE "\{{ env:GITHUB_ENV }}" "OXDOCK_ENGINE_DIR=\{{ $dir }}"
+                                APPEND_LINE "{{ env:GITHUB_ENV }}" "OXDOCK_ENGINE_DIR={{ $dir }}"
                             }
                         }
                     }
                 }
             } ELSE {
                 IF $is_ghfile {
-                    APPEND_LINE "\{{ env:GITHUB_PATH }}" "\{{ $dir }}"
+                    APPEND_LINE "{{ env:GITHUB_PATH }}" "{{ $dir }}"
                 }
             }
         }
     } ELSE {
         LET $actual: STRING = HASH_SHA256($asset)
-        ASSERT_EQ $actual "\{{ $want }}"
+        ASSERT_EQ $actual "{{ $want }}"
 
         INSTALL_SELECTED($dir, $filename)
 

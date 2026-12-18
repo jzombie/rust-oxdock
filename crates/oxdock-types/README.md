@@ -24,6 +24,18 @@ LET $b: DURATION = 90000ms
 ASSERT_EQ $a $b
 ```
 
+
+## Design notes
+
+Leaf DSL value and type vocabulary for OxDock.
+
+This crate owns the dependency-free vocabulary that both the parser
+and the executor share: naming constants, values, tags, guards,
+and module tables. It depends only on `oxdock-diagnostics`,
+`oxdock-func-macro`, and `oxdock-pipe`: never on `oxdock-parser`,
+`oxdock-binder`, or `oxdock-exec`. That direction is load bearing
+for the Cargo DAG lock in issue 373.
+
 ## License
 
 `oxdock-types` is distributed under the terms of the [Apache License (Version 2.0)](https://github.com/jzombie/rust-oxdock/blob/main/LICENSE).

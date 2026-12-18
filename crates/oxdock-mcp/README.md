@@ -86,6 +86,18 @@ LET $sum: INT = ADD(2, 3)
 ASSERT_EQ $sum 5
 ```
 
+
+## Design notes
+
+MCP tool hosting for exported OxDock script functions.
+
+The reactor keeps one `oxdock_core::McpSession` for the process lifetime: linear
+init once, then `tools/list` serves the precomputed table and each
+`tools/call` dispatches through the live state. Capture sinks drain
+into the response and truncate to zero after every call. With watching
+enabled the server polls the script file and hot-swaps the session on
+change; broken edits keep serving the old tools.
+
 ## OpenCode setup
 
 To drive a script from OpenCode, build the binary (MCP hosting

@@ -5,7 +5,8 @@
     "oxdock-render",
     "crates",
     "oxdock",
-    "tests"
+    "tests",
+    "xtask"
   ],
   "generated": [
     {

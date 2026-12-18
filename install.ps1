@@ -13,12 +13,12 @@
 # =====================================================================
 # Install with the default product, or set $env:OXDOCK_PRODUCT.
 #
-#   (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+#   (irm 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1') | iex
 #
-# Pin explicitly with VERSION (a tag: the API's "latest" skips
-# pre-releases, and every release here is `-alpha` until stable):
+# Pin explicitly with VERSION (a tag name). The script rides
+# the release bundle, so take it from the same tag:
 #
-#   $env:VERSION = 'v0.54.0-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+#   $env:VERSION = 'v0.54.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.ps1') | iex
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.
@@ -51,21 +51,47 @@
 
 $ErrorActionPreference = 'Stop'
 
-$Repo = "jzombie/rust-oxdock"
+$LatestBase = 'https://github.com/jzombie/rust-oxdock/releases/latest/download'
+
+$TagBase = 'https://github.com/jzombie/rust-oxdock/releases/download'
 
 $Version = $env:VERSION
 
 $CacheRoot = if ($env:OXDOCK_CACHE_DIR) { $env:OXDOCK_CACHE_DIR } else { Join-Path $HOME '.cache\oxdock' }
 
-# Shared runner IPs burn the anonymous API quota: authenticate reads
-# when a token is present (CI bridges GITHUB_TOKEN; users never need
-# one). An empty table sends no headers.
-$ApiHeaders = @{}
-if ($env:GITHUB_TOKEN) { $ApiHeaders['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+# Authenticate downloads only to the configured server origin
+# (CI bridges GITHUB_TOKEN; users never need one). The bases are
+# configuration and may point at any host or mirror, so the
+# token must never ride to an arbitrary origin: it attaches only
+# over https to github.com or to $env:GITHUB_SERVER_URL (default
+# https://github.com), and to nothing else, http included. An
+# empty table sends no headers.
+function Get-AuthHeaders {
+  param([string]$Url)
+  $headers = @{}
+  if (-not $env:GITHUB_TOKEN) { return $headers }
+  $server = if ($env:GITHUB_SERVER_URL) { $env:GITHUB_SERVER_URL.TrimEnd('/') } else { 'https://github.com' }
+  $toServer = $server.StartsWith('https://') -and $Url.StartsWith("$server/")
+  if ($Url -like 'https://github.com/*' -or $toServer) { $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+  return $headers
+}
 
+# Unset or "latest" installs from the latest base under the
+# literal "latest" cache key; anything else pins that exact tag
+# under the tag base. An explicit OXDOCK_RELEASE_BASE wins both.
+# The sums refresh before the warm check below keeps the latest
+# cache honest: its key never changes, so without it a warm run
+# would serve the first release it ever fetched, forever.
 if (-not $Version -or $Version -eq 'latest') {
-  $Version = (Invoke-RestMethod "https://api.github.com/repos/$REPO/releases?per_page=1" -Headers $ApiHeaders)[0].tag_name
+  $Version = 'latest'
+}
 
+if ($env:OXDOCK_RELEASE_BASE) {
+  $Base = $env:OXDOCK_RELEASE_BASE.TrimEnd('/')
+} elseif ($Version -eq 'latest') {
+  $Base = $LatestBase
+} else {
+  $Base = "$TagBase/$Version"
 }
 
 # Install name and expected version ride through untouched: the
@@ -76,12 +102,17 @@ if (-not $Version -or $Version -eq 'latest') {
 $Product = if ($env:OXDOCK_PRODUCT) { $env:OXDOCK_PRODUCT } else { 'oxdock' }
 $RawName = if ($env:OXDOCK_BINARY_NAME) { $env:OXDOCK_BINARY_NAME } else { $Product }
 
-$ArchTarget = switch ($env:PROCESSOR_ARCHITECTURE) {
+# Emulated x64 PowerShell on ARM64 Windows reports AMD64 through
+# PROCESSOR_ARCHITECTURE; the W6432 variable carries the native
+# architecture underneath emulation, so it wins when present.
+$Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+
+$ArchTarget = switch ($Arch) {
   'AMD64' { 'x86_64-pc-windows-msvc' }
 
   'ARM64' { 'aarch64-pc-windows-msvc' }
 
-  default { Write-Error "unsupported platform: $($env:PROCESSOR_ARCHITECTURE)"; return }
+  default { Write-Error "unsupported platform: $Arch"; return }
 
 }
 
@@ -100,6 +131,20 @@ $VDir = Join-Path $CacheRoot $Version
 
 New-Item -ItemType Directory -Force -Path $VDir | Out-Null
 
+# Exact-field checksum lookup: the name field must equal the
+# asset (after the optional `*` binary marker), never merely
+# contain it, so a suffix-colliding sibling asset cannot verify
+# ours. Returns the hash field, or $null when absent.
+function Get-SumHash {
+  param([string]$SumsPath, [string]$Name)
+  $line = (Get-Content $SumsPath) | Where-Object {
+    $parts = $_ -split '\s+', 2
+    $parts.Count -eq 2 -and $parts[1].TrimStart('*') -ceq $Name
+  } | Select-Object -First 1
+  if (-not $line) { return $null }
+  return ($line -split '\s+')[0]
+}
+
 function Test-CachedAsset {
   $sums = Join-Path $VDir 'SHA256SUMS'
 
@@ -109,16 +154,34 @@ function Test-CachedAsset {
 
   $stub = Join-Path $VDir 'install.ps1'
 
-  # The executing stub itself is part of the warm contract: a cache
-  # warmed by the other stub, or by a release predating bundled
+  # The executing stubs themselves are part of the warm contract: a
+  # cache warmed by the other stub, or by a release predating bundled
   # installers, repopulates instead of handing off to a file that is
-  # not there.
-  if (-not (Test-Path $path) -or -not (Test-Path $sums) -or -not (Test-Path $logic) -or -not (Test-Path $stub)) { return $false }
-  $expected = ((Get-Content $sums) | Where-Object { $_ -match "$Asset" } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+  # not there. Both stubs verify against the cached sums, so a cache
+  # refreshed by the other shell (whose sums may have moved) heals
+  # here instead of bricking at the handoff. The oxfile verifies
+  # too, unless an explicit OXDOCK_OXFILE_URL override supplied it.
+  $stubSh = Join-Path $VDir 'install.sh'
+  if (-not (Test-Path $path) -or -not (Test-Path $sums) -or -not (Test-Path $logic) -or -not (Test-Path $stub) -or -not (Test-Path $stubSh)) { return $false }
+  $expected = Get-SumHash $sums $Asset
   if (-not $expected) { return $false }
   $actual = (Get-FileHash $path -Algorithm SHA256).Hash
 
   if ($expected.ToLowerInvariant() -ne $actual.ToLowerInvariant()) { return $false }
+
+  foreach ($stubName in @('install.ps1', 'install.sh')) {
+    $stubWantEarly = Get-SumHash $sums $stubName
+    if (-not $stubWantEarly) { return $false }
+    $stubGotEarly = (Get-FileHash (Join-Path $VDir $stubName) -Algorithm SHA256).Hash
+    if ($stubWantEarly.ToLowerInvariant() -ne $stubGotEarly.ToLowerInvariant()) { return $false }
+  }
+
+  if (-not $env:OXDOCK_OXFILE_URL) {
+    $logicWant = Get-SumHash $sums 'install.oxfile'
+    if (-not $logicWant) { return $false }
+    $logicGot = (Get-FileHash $logic -Algorithm SHA256).Hash
+    if ($logicWant.ToLowerInvariant() -ne $logicGot.ToLowerInvariant()) { return $false }
+  }
 
   # Warm only when every needed asset verifies: warm runs never touch
   # network, so a missing or corrupt interpreter asset repopulates
@@ -126,7 +189,7 @@ function Test-CachedAsset {
   if ($NeedsEngine) {
     $enginePath = Join-Path $VDir $EngineAsset
     if (-not (Test-Path $enginePath)) { return $false }
-    $engineExpected = ((Get-Content $sums) | Where-Object { $_ -match "$EngineAsset" } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+    $engineExpected = Get-SumHash $sums $EngineAsset
     if (-not $engineExpected) { return $false }
     $engineActual = (Get-FileHash $enginePath -Algorithm SHA256).Hash
     if ($engineExpected.ToLowerInvariant() -ne $engineActual.ToLowerInvariant()) { return $false }
@@ -144,6 +207,7 @@ function Expand-TarballExe {
   param([string]$Asset, [string]$Dest, [string]$Stem, [string]$Label)
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
   tar.exe -xzf (Join-Path $VDir $Asset) -C $Dest
+  if ($LASTEXITCODE -ne 0) { throw "tar.exe failed unpacking $Asset with exit code $LASTEXITCODE" }
   $candidate = Join-Path $Dest "$Stem.exe"
   if (-not (Test-Path $candidate -PathType Leaf)) { throw "no $Label unpacked from $Asset" }
   return $candidate
@@ -154,7 +218,23 @@ function Expand-TarballExe {
 # to a fresh download, so a corrupt cache heals itself. Direct fd
 # writes: Write-Warning follows stdout when stdout is redirected, so
 # pipe captures would miss the announcement.
-if (Test-CachedAsset) {
+# Latest mode re-checks the published checksums before trusting
+# a warm cache. Pinned runs skip the network entirely and stay
+# offline-warm; pin VERSION to stay fully offline in latest
+# mode too.
+$LatestStale = $false
+$cachedSums = Join-Path $VDir 'SHA256SUMS'
+if ($Version -eq 'latest' -and -not $env:OXDOCK_STUB_ACTIVE -and (Test-Path $cachedSums)) {
+  $sumsTmp = Join-Path ([IO.Path]::GetTempPath()) "oxdock-sums-$([Guid]::NewGuid())"
+  try {
+    Invoke-WebRequest "$Base/SHA256SUMS" -Headers (Get-AuthHeaders "$Base/SHA256SUMS") -OutFile $sumsTmp
+    if ((Get-FileHash $sumsTmp -Algorithm SHA256).Hash -ne (Get-FileHash $cachedSums -Algorithm SHA256).Hash) { $LatestStale = $true }
+  } finally {
+    Remove-Item -Force $sumsTmp -ErrorAction SilentlyContinue
+  }
+}
+
+if ((Test-CachedAsset) -and -not $LatestStale) {
   [Console]::Error.WriteLine("using cached $PRODUCT $VERSION")
 } else {
   [Console]::Error.WriteLine("downloading $PRODUCT $VERSION")
@@ -163,21 +243,18 @@ if (Test-CachedAsset) {
 
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   try {
-    $base = if ($env:OXDOCK_RELEASE_BASE) { $env:OXDOCK_RELEASE_BASE.TrimEnd('/') } else { "https://github.com/$REPO/releases/download/$VERSION" }
-
-    Invoke-WebRequest "$base/$Asset" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'asset.tar.gz')
+    Invoke-WebRequest "$base/$Asset" -Headers (Get-AuthHeaders "$base/$Asset") -OutFile (Join-Path $tmp 'asset.tar.gz')
 
     # Ephemeral interpreter for non-interpreter products, cached
     # beside the product below. Never placed: only executed.
     if ($NeedsEngine) {
-      Invoke-WebRequest "$base/$EngineAsset" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'engine.tar.gz')
+      Invoke-WebRequest "$base/$EngineAsset" -Headers (Get-AuthHeaders "$base/$EngineAsset") -OutFile (Join-Path $tmp 'engine.tar.gz')
     }
 
-    Invoke-WebRequest "$base/SHA256SUMS" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'SHA256SUMS')
+    Invoke-WebRequest "$base/SHA256SUMS" -Headers (Get-AuthHeaders "$base/SHA256SUMS") -OutFile (Join-Path $tmp 'SHA256SUMS')
 
-    $line = (Get-Content (Join-Path $tmp 'SHA256SUMS')) | Where-Object { $_ -match "$Asset" } | Select-Object -First 1
-    if (-not $line) { throw "asset $Asset missing from SHA256SUMS" }
-    $expected = ($line -split '\s+')[0]
+    $expected = Get-SumHash (Join-Path $tmp 'SHA256SUMS') $Asset
+    if (-not $expected) { throw "asset $Asset missing from SHA256SUMS" }
 
     $actual = (Get-FileHash (Join-Path $tmp 'asset.tar.gz') -Algorithm SHA256).Hash
     if ($expected.ToLowerInvariant() -ne $actual.ToLowerInvariant()) { throw "checksum mismatch for $Asset" }
@@ -185,9 +262,8 @@ if (Test-CachedAsset) {
     # The engine tarball verifies against the same checksums file,
     # which is why this runs after its download above.
     if ($NeedsEngine) {
-      $engineLine = (Get-Content (Join-Path $tmp 'SHA256SUMS')) | Where-Object { $_ -match "$EngineAsset" } | Select-Object -First 1
-      if (-not $engineLine) { throw "asset $EngineAsset missing from SHA256SUMS" }
-      $engineExpected = ($engineLine -split '\s+')[0]
+      $engineExpected = Get-SumHash (Join-Path $tmp 'SHA256SUMS') $EngineAsset
+      if (-not $engineExpected) { throw "asset $EngineAsset missing from SHA256SUMS" }
 
       $engineActual = (Get-FileHash (Join-Path $tmp 'engine.tar.gz') -Algorithm SHA256).Hash
       if ($engineExpected.ToLowerInvariant() -ne $engineActual.ToLowerInvariant()) { throw "checksum mismatch for $EngineAsset" }
@@ -198,9 +274,9 @@ if (Test-CachedAsset) {
     # mirrors). Fetched here, inside population, so warm runs never
     # touch network.
     if ($env:OXDOCK_OXFILE_URL) {
-      Invoke-WebRequest $env:OXDOCK_OXFILE_URL -Headers $ApiHeaders -OutFile (Join-Path $tmp 'install.oxfile')
+      Invoke-WebRequest $env:OXDOCK_OXFILE_URL -Headers (Get-AuthHeaders $env:OXDOCK_OXFILE_URL) -OutFile (Join-Path $tmp 'install.oxfile')
     } else {
-      Invoke-WebRequest "$base/install.oxfile" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'install.oxfile')
+      Invoke-WebRequest "$base/install.oxfile" -Headers (Get-AuthHeaders "$base/install.oxfile") -OutFile (Join-Path $tmp 'install.oxfile')
 
     }
 
@@ -208,9 +284,9 @@ if (Test-CachedAsset) {
     # below hands off to logic matching the engine version, and so a
     # cache warmed by one stub serves the other: every supported release
     # lists both. A missing entry fails closed at verification.
-    Invoke-WebRequest "$base/install.ps1" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'install.ps1')
+    Invoke-WebRequest "$base/install.ps1" -Headers (Get-AuthHeaders "$base/install.ps1") -OutFile (Join-Path $tmp 'install.ps1')
 
-    Invoke-WebRequest "$base/install.sh" -Headers $ApiHeaders -OutFile (Join-Path $tmp 'install.sh')
+    Invoke-WebRequest "$base/install.sh" -Headers (Get-AuthHeaders "$base/install.sh") -OutFile (Join-Path $tmp 'install.sh')
 
     Move-Item (Join-Path $tmp 'asset.tar.gz') (Join-Path $VDir $Asset) -Force
 
@@ -237,7 +313,8 @@ if (Test-CachedAsset) {
 # prevents re-entry: the re-executed copy skips this block. Digest
 # verification fails closed when the entry is missing or mismatched.
 if (-not $env:OXDOCK_STUB_ACTIVE) {
-  $stubWant = (((Get-Content (Join-Path $VDir 'SHA256SUMS')) | Where-Object { $_ -match " install.ps1" } | Select-Object -First 1) -split '\s+')[0]
+  $stubWant = Get-SumHash (Join-Path $VDir 'SHA256SUMS') 'install.ps1'
+  if (-not $stubWant) { throw "installer stub missing from SHA256SUMS" }
 
   $stubGot = (Get-FileHash (Join-Path $VDir 'install.ps1') -Algorithm SHA256).Hash
   if ($stubWant.ToLowerInvariant() -ne $stubGot.ToLowerInvariant()) { throw "installer stub failed verification" }
@@ -308,7 +385,8 @@ $oxfileDigest = (Get-FileHash (Join-Path $VDir 'install.oxfile') -Algorithm SHA2
 
 [Console]::Error.WriteLine("installer oxfile: $oxfileSrc $oxfileDigest")
 
-$Expected = ((Get-Content (Join-Path $VDir 'SHA256SUMS')) | Where-Object { $_ -match "$Asset" } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+$Expected = Get-SumHash (Join-Path $VDir 'SHA256SUMS') $Asset
+if (-not $Expected) { throw "asset $Asset missing from SHA256SUMS" }
 
 # The installer runs from the cache, never the network.
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "oxdock-install-$([Guid]::NewGuid())"
@@ -320,6 +398,7 @@ try {
   New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'x') | Out-Null
 
   tar.exe -xzf (Join-Path $VDir $Asset) -C (Join-Path $tmp 'x')
+  if ($LASTEXITCODE -ne 0) { throw "tar.exe failed unpacking $Asset with exit code $LASTEXITCODE" }
 
   $env:OXDOCK_ASSET = (Join-Path $VDir $Asset)
 

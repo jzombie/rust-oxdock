@@ -14,12 +14,12 @@
 # =====================================================================
 # Install with the default product, or set OXDOCK_PRODUCT.
 #
-#   curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash
+#   curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh | bash
 #
-# Pin explicitly with VERSION (a tag: the API's "latest" skips
-# pre-releases, and every release here is `-alpha` until stable):
+# Pin explicitly with VERSION (a tag name). The script rides
+# the release bundle, so take it from the same tag:
 #
-#   (export VERSION=v0.54.0-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
+#   (export VERSION=v0.54.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.sh | bash)
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.
@@ -52,32 +52,53 @@
 
 set -euo pipefail
 
-REPO="jzombie/rust-oxdock"
+LATEST_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'
+TAG_BASE='https://github.com/jzombie/rust-oxdock/releases/download'
 
 VERSION="${VERSION:-}"
 
 CACHE_DIR="${OXDOCK_CACHE_DIR:-$HOME/.cache/oxdock}"
 
-# Shared runner IPs burn the anonymous API quota: authenticate reads
-# when a token is present (CI bridges GITHUB_TOKEN; users never need
-# one). A function, not a flags string: quoted flag strings word-split
-# into garbage on expansion.
+# Authenticate downloads only to the configured server origin
+# (CI bridges GITHUB_TOKEN; users never need one). The bases are
+# configuration and may point at any host or mirror, so the
+# token must never ride to an arbitrary origin: it attaches only
+# over https to github.com or to $GITHUB_SERVER_URL (default
+# https://github.com), and to nothing else, http included. A
+# function, not a flags string: quoted flag strings word-split
+# into garbage on expansion. The URL is always argument 1.
 gh_curl() {
+  local url="$1"
+  local server="${GITHUB_SERVER_URL:-https://github.com}"
+  server="${server%/}"
   if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+    case "$url" in
+      https://github.com/* | "$server"/*) curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
+
+      *) curl -fsSL "$@" ;;
+    esac
   else
     curl -fsSL "$@"
 
   fi
 }
 
+# Unset or "latest" installs from the latest base under the
+# literal "latest" cache key; anything else pins that exact tag
+# under the tag base. An explicit OXDOCK_RELEASE_BASE wins both.
+# The sums refresh before the warm check below keeps the latest
+# cache honest: its key never changes, so without it a warm run
+# would serve the first release it ever fetched, forever.
 if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+  VERSION="latest"
+fi
 
-  # No `grep -m1`: every stage consumes the body to EOF, else curl
-  # fails writing to the closed pipe under `pipefail` (exit 23).
-  # The releases endpoint yields exactly one `tag_name` per page entry.
-  VERSION=$(gh_curl "https://api.github.com/repos/$REPO/releases?per_page=1" | grep '"tag_name"' | cut -d'"' -f4)
-
+if [ -n "${OXDOCK_RELEASE_BASE:-}" ]; then
+  base="${OXDOCK_RELEASE_BASE%/}"
+elif [ "$VERSION" = "latest" ]; then
+  base="$LATEST_BASE"
+else
+  base="$TAG_BASE/$VERSION"
 fi
 
 # Install name and expected version ride through untouched: the
@@ -94,6 +115,16 @@ RAW_NAME="${OXDOCK_BINARY_NAME:-$PRODUCT}"
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
+
+  # Rosetta 2 translated shells report x86_64 on ARM64 Macs; the
+  # hw.optional.arm64 sysctl still answers for the hardware, so a
+  # translated shell takes the native ARM64 asset, never x86_64.
+  Darwin-x86_64)
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
+      TARGET="aarch64-apple-darwin"
+    else
+      TARGET="x86_64-apple-darwin"
+    fi ;;
 
   Linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
 
@@ -152,10 +183,13 @@ mkdir -p "$VDIR"
 
 verify_asset() {
   asset="$1"
+  # Exact-field lookup: the name field must equal the asset (or
+  # carry the `*` binary marker), never merely end with it, so a
+  # suffix-colliding sibling asset cannot verify ours.
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && grep "$asset\$" SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
   else
-    (cd "$VDIR" && grep "$asset\$" SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
 
   fi
 }
@@ -195,7 +229,44 @@ if [ "$NEEDS_ENGINE" = true ]; then
   fi
 fi
 
-if [ -f "$VDIR/$ASSET" ] && [ -f "$VDIR/SHA256SUMS" ] && [ -f "$VDIR/install.oxfile" ] && [ -f "$VDIR/install.sh" ] && verify_asset "$ASSET" && [ "$engine_cached" = true ]; then
+# Warm integrity covers the whole cached payload, not just the
+# product asset: both stubs must verify against the cached
+# checksums (so a cache refreshed by the other shell, whose
+# sums may have moved, repopulates instead of bricking at the
+# handoff), and the oxfile must verify too unless an explicit
+# OXDOCK_OXFILE_URL override supplied it. A mismatch anywhere
+# falls through to a fresh download below, so the cache heals.
+stubs_cached=false
+if [ -f "$VDIR/install.sh" ] && [ -f "$VDIR/install.ps1" ] && verify_asset "install.sh" && verify_asset "install.ps1"; then
+  stubs_cached=true
+fi
+
+oxfile_cached=false
+if [ -f "$VDIR/install.oxfile" ]; then
+  if [ -n "${OXDOCK_OXFILE_URL:-}" ]; then
+    oxfile_cached=true
+  elif verify_asset "install.oxfile"; then
+    oxfile_cached=true
+  fi
+fi
+
+# Latest mode re-checks the published checksums before trusting
+# a warm cache. Pinned runs skip the network entirely and stay
+# offline-warm; pin VERSION to stay fully offline in latest
+# mode too. The probe is skipped when no cached sums exist yet
+# (the populate block below downloads them anyway) and in the
+# re-executed stub, whose parent already probed this run.
+latest_stale=false
+if [ "$VERSION" = "latest" ] && [ -z "${OXDOCK_STUB_ACTIVE:-}" ] && [ -f "$VDIR/SHA256SUMS" ]; then
+  probe_sums=$(gh_curl "$base/SHA256SUMS")
+
+  cached_sums=$(cat "$VDIR/SHA256SUMS")
+  if [ "$probe_sums" != "$cached_sums" ]; then
+    latest_stale=true
+  fi
+fi
+
+if [ "$latest_stale" = false ] && [ "$stubs_cached" = true ] && [ "$oxfile_cached" = true ] && [ -f "$VDIR/$ASSET" ] && [ -f "$VDIR/SHA256SUMS" ] && verify_asset "$ASSET" && [ "$engine_cached" = true ]; then
   echo "using cached $PRODUCT $VERSION" >&2
 else
   echo "downloading $PRODUCT $VERSION" >&2
@@ -206,8 +277,6 @@ else
   tmp=$(mktemp -d)
 
   trap 'rm -rf "$tmp"' EXIT
-
-  base="${OXDOCK_RELEASE_BASE:-https://github.com/$REPO/releases/download/$VERSION}"
 
   base="${base%/}"
 
@@ -242,17 +311,17 @@ else
 
   gh_curl "$base/install.ps1" -o "$tmp/install.ps1"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmp" && grep "$ASSET\$" SHA256SUMS | sha256sum -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
   else
-    (cd "$tmp" && grep "$ASSET\$" SHA256SUMS | shasum -a 256 -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
   fi
 
   if [ "$NEEDS_ENGINE" = true ]; then
     if command -v sha256sum >/dev/null 2>&1; then
-      (cd "$tmp" && grep "$ENGINE_ASSET\$" SHA256SUMS | sha256sum -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
     else
-      (cd "$tmp" && grep "$ENGINE_ASSET\$" SHA256SUMS | shasum -a 256 -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
     fi
   fi
@@ -290,7 +359,9 @@ fi
 
 echo "installer oxfile: $oxfile_src $oxfile_digest" >&2
 
-EXPECTED=$(grep "$ASSET\$" "$VDIR/SHA256SUMS" | cut -d' ' -f1)
+EXPECTED=$(awk -v a="$ASSET" '$2 == a || $2 == "*" a { print $1; exit }' "$VDIR/SHA256SUMS")
+
+[ -n "$EXPECTED" ] || { echo "asset $ASSET missing from SHA256SUMS" >&2; exit 1; }
 
 # The installer runs from the cache, never the network: population
 # above stored the release's own logic beside its bytes.
@@ -419,9 +490,9 @@ fi
 # missing or mismatched.
 if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && grep " install.sh$" SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
   else
-    (cd "$VDIR" && grep " install.sh$" SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
 
   fi
 

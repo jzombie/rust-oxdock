@@ -1564,6 +1564,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxdock-installer"
+version = "0.54.0-alpha"
+dependencies = [
+ "anyhow",
+ "indoc",
+ "oxdock-core",
+ "oxdock-fs",
+ "oxdock-macros",
+ "oxdock-sys-test-utils",
+ "sha2",
+]
+
+[[package]]
 name = "oxdock-logic-tests"
 version = "0.54.0-alpha"
 dependencies = [

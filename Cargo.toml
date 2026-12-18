@@ -10,6 +10,7 @@ members = [
     "crates/oxdock-exec",
     "crates/oxdock-fixture",
     "crates/oxdock-func-macro",
+    "crates/oxdock-installer",
     "crates/oxdock-logic-tests",
     "crates/oxdock-logic-tests/fixtures/commands/ast_commands",
     "crates/oxdock-macros",
@@ -58,6 +59,16 @@ publish = true
 #   release_first_leg_assets: workspace-relative files staged on
 #     the first leg only, beside its artifacts (default none;
 #     requires non-empty release_bins)
+#   release_installer_variant: "generic" or "oxdock" generates
+#     install.sh/install.ps1 (plus install.oxfile for oxdock) on
+#     the first leg from the pipeline's oxdock-installer crate
+#     (default none; requires the tarball format and bins)
+#   release_installer_latest_base / release_installer_tag_base:
+#     download directory URLs on any host (defaults derived from
+#     the [workspace.package] repository URL as
+#     <repo>/releases/latest/download and <repo>/releases/download)
+#   release_installer_product: product override (default first
+#     release_bins entry)
 #   release_publish_crates_io: cargo publish in finalize
 #     (default false; opt-in so repos never publish by accident)
 #   release_github_release: tag and GitHub Release in finalize
@@ -75,7 +86,7 @@ release_targets = [
 ]
 release_artifacts = ["tarball"]
 release_build_args = ["--all-features"]
-release_first_leg_assets = ["install.sh", "install.ps1", "install.oxfile"]
+release_installer_variant = "oxdock"
 release_publish_crates_io = true
 release_github_release = true
 

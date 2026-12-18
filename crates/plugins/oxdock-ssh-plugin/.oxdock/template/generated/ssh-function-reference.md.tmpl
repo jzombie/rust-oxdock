@@ -228,9 +228,9 @@ the wait and returns whatever arrived with `timed_out`. `exit` is
 - `$username` (`STRING`): Inner credentials for the SSH session.
 - `$password` (`STRING`): Inner credentials for the SSH session.
 - `$argv` (`LIST<STRING>`): Program and arguments to run remotely; joined once, by the
-plugin, with POSIX shell quoting.
+  plugin, with POSIX shell quoting.
 - `$options` (`MAP<timeout?: DURATION|STRING, max_bytes?: INT>`): `timeout` DURATION|STRING (default 60s) and `max_bytes` INT
-(default 8 MiB per stream).
+  (default 8 MiB per stream).
   - `timeout` (`DURATION|STRING`, optional)
   - `max_bytes` (`INT`, optional)
 

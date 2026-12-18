@@ -1,46 +1,139 @@
+#@section engine
 #!/usr/bin/env bash
-{{ $files.stubs.installer-doc-header }}
+# Install the OxDock binary from GitHub releases. Thin fetcher only:
+# every install decision lives in install.oxfile, executed below with
+# the fetched binary.
+#
+# Piped stdin is saved to a scratch file and bridged to install.oxfile
+# as OXDOCK_PIPED_SCRIPT.
+#
+# Content-addressed local cache: the first run downloads and verifies,
+# later runs reuse the cached tarball after re-verifying its hash, so
+# reruns need no network once warm (pin VERSION to stay fully offline).
+# Override the cache root with OXDOCK_CACHE_DIR.
 
-{{ COMMENT::RULE("#") }}
+# =====================================================================
 # Install with the default product, or set OXDOCK_PRODUCT.
 #
-#   curl -fsSL {{ $global.stub_url_sh }} | bash
+#   curl -fsSL __OXDOCK_LATEST_BASE__/install.sh | bash
 #
-# Pin explicitly with VERSION (a tag: the API's "latest" skips
-# pre-releases, and every release here is `-alpha` until stable):
+# Pin explicitly with VERSION (a tag name). The script rides
+# the release bundle, so take it from the same tag:
 #
-#   (export VERSION=v{{ env:CRATE_VERSION }}; curl -fsSL {{ $global.stub_url_sh }} | bash)
-{{ COMMENT::RULE("#") }}
-{{ $files.stubs.installer-doc-env }}
+#   (export VERSION=v__OXDOCK_VERSION_EXAMPLE__; curl -fsSL __OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.sh | bash)
+# =====================================================================
+# Pass INSTALL_DIR to choose the destination; the installer defaults
+# it when absent.
+#
+# Pass OXDOCK_PRODUCT to choose the release product (default
+# `oxdock`; `oxdock-render` installs the renderer). The asset and
+# the installed stem both follow the product unless OXDOCK_BINARY_NAME
+# overrides the stem. Non-interpreter products fetch the `oxdock`
+# asset as an ephemeral engine; it runs the installer and is never
+# placed.
+#
+# Pass OXDOCK_BINS to choose which tarball members to place
+# (space-separated basenames, `.exe` optional on Windows; default
+# places the whole product). The primary takes the OXDOCK_BINARY_NAME
+# stem, companions keep their tarball names. Unknown names fail
+# listing the tarball members.
+#
+# Pass OXDOCK_BINARY_NAME to choose the installed stem (default
+# follows the product; the installer appends `.exe` on Windows). CI passes
+# `oxdock-engine` to free the bare name for a binary under test.
+#
+# Point OXDOCK_ENGINE at a branch-built binary to run the installer
+# with it instead of the downloaded release (CI smoke proves behavior
+# fixes before any release ships them). The asset still downloads and
+# verifies; only the execution engine swaps.
+#
+# Point OXDOCK_RELEASE_BASE at a mirror root (no trailing slash) to
+# fetch the asset and checksums from elsewhere; CI smoke serves a
+# staged branch build over loopback through it.
 
+#@end
+#@section plain
+#!/usr/bin/env bash
+# Install __OXDOCK_PRODUCT__ from the latest release. The
+# script itself rides the release bundle, so the latest
+# directory serves it directly:
+#
+#   curl -fsSL __OXDOCK_LATEST_BASE__/install.sh | bash
+#
+# Pin an exact release by taking the script and the assets from
+# the same tag (otherwise VERSION alone pins just the assets):
+#
+#   (export VERSION=v1.2.3; curl -fsSL __OXDOCK_TAG_BASE__/v1.2.3/install.sh | bash)
+#
+# Pass INSTALL_DIR to choose the destination (default
+# $HOME/.local/bin on Unix, %LOCALAPPDATA%\Microsoft\WindowsApps
+# under Git Bash). Point INSTALL_RELEASE_BASE at a mirror root
+# (no trailing slash) to fetch the asset and checksums from
+# elsewhere.
+
+#@end
+#@section always
 set -euo pipefail
 
-REPO="{{ $global.repo }}"
+#@end
+#@section plain
+PRODUCT='__OXDOCK_PRODUCT__'
+LATEST_BASE='__OXDOCK_LATEST_BASE__'
+TAG_BASE='__OXDOCK_TAG_BASE__'
 
+#@end
+#@section engine
+LATEST_BASE='__OXDOCK_LATEST_BASE__'
+TAG_BASE='__OXDOCK_TAG_BASE__'
+
+#@end
+#@section always
 VERSION="${VERSION:-}"
 
+#@end
+#@section engine
 CACHE_DIR="${OXDOCK_CACHE_DIR:-$HOME/.cache/oxdock}"
 
-# Shared runner IPs burn the anonymous API quota: authenticate reads
-# when a token is present (CI bridges GITHUB_TOKEN; users never need
-# one). A function, not a flags string: quoted flag strings word-split
-# into garbage on expansion.
+# Authenticate downloads only to the configured server origin
+# (CI bridges GITHUB_TOKEN; users never need one). The bases are
+# configuration and may point at any host or mirror, so the
+# token must never ride to an arbitrary origin: it attaches only
+# over https to github.com or to $GITHUB_SERVER_URL (default
+# https://github.com), and to nothing else, http included. A
+# function, not a flags string: quoted flag strings word-split
+# into garbage on expansion. The URL is always argument 1.
 gh_curl() {
+  local url="$1"
+  local server="${GITHUB_SERVER_URL:-https://github.com}"
+  server="${server%/}"
   if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+    case "$url" in
+      https://github.com/* | "$server"/*) curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
+
+      *) curl -fsSL "$@" ;;
+    esac
   else
     curl -fsSL "$@"
 
   fi
 }
 
+# Unset or "latest" installs from the latest base under the
+# literal "latest" cache key; anything else pins that exact tag
+# under the tag base. An explicit OXDOCK_RELEASE_BASE wins both.
+# The sums refresh before the warm check below keeps the latest
+# cache honest: its key never changes, so without it a warm run
+# would serve the first release it ever fetched, forever.
 if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+  VERSION="latest"
+fi
 
-  # No `grep -m1`: every stage consumes the body to EOF, else curl
-  # fails writing to the closed pipe under `pipefail` (exit 23).
-  # The releases endpoint yields exactly one `tag_name` per page entry.
-  VERSION=$(gh_curl "{{ $global.stub_url_releases_latest }}" | grep '"tag_name"' | cut -d'"' -f4)
-
+if [ -n "${OXDOCK_RELEASE_BASE:-}" ]; then
+  base="${OXDOCK_RELEASE_BASE%/}"
+elif [ "$VERSION" = "latest" ]; then
+  base="$LATEST_BASE"
+else
+  base="$TAG_BASE/$VERSION"
 fi
 
 # Install name and expected version ride through untouched: the
@@ -55,9 +148,25 @@ fi
 PRODUCT="${OXDOCK_PRODUCT:-oxdock}"
 RAW_NAME="${OXDOCK_BINARY_NAME:-$PRODUCT}"
 
+#@end
+#@section always
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
 
+#@end
+#@section always
+  # Rosetta 2 translated shells report x86_64 on ARM64 Macs; the
+  # hw.optional.arm64 sysctl still answers for the hardware, so a
+  # translated shell takes the native ARM64 asset, never x86_64.
+  Darwin-x86_64)
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
+      TARGET="aarch64-apple-darwin"
+    else
+      TARGET="x86_64-apple-darwin"
+    fi ;;
+
+#@end
+#@section always
   Linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
 
   Linux-aarch64) TARGET="aarch64-unknown-linux-musl" ;;
@@ -91,12 +200,32 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
+#@end
+#@section engine
 # Platform forensics: which detection inputs chose the asset below, so a
 # mistargeted download names its cause instead of surfacing as a bare 404.
+#@end
+#@section always
 echo "platform: $(uname -s)-$(uname -m) target: $TARGET" >&2
 
+#@end
+#@section always
 ASSET="$PRODUCT-$TARGET.tar.gz"
 
+#@end
+#@section plain
+# Latest by default; a set VERSION pins the exact tag under
+# the tag base. An explicit INSTALL_RELEASE_BASE wins both.
+if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+  BASE="${INSTALL_RELEASE_BASE:-$LATEST_BASE}"
+else
+  BASE="${INSTALL_RELEASE_BASE:-$TAG_BASE/$VERSION}"
+fi
+
+BASE="${BASE%/}"
+
+#@end
+#@section engine
 # Non-interpreter products cannot run the installer logic themselves:
 # the interpreter tarball rides along as an ephemeral engine. It is
 # unpacked to scratch and executed, never placed: only the product
@@ -115,10 +244,13 @@ mkdir -p "$VDIR"
 
 verify_asset() {
   asset="$1"
+  # Exact-field lookup: the name field must equal the asset (or
+  # carry the `*` binary marker), never merely end with it, so a
+  # suffix-colliding sibling asset cannot verify ours.
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && grep "$asset\$" {{ $global.stub_name_checksums }} 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
   else
-    (cd "$VDIR" && grep "$asset\$" {{ $global.stub_name_checksums }} 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
+    (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a' SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
 
   fi
 }
@@ -141,6 +273,8 @@ unpack_tarball_exe() {
   printf '%s' "$candidate"
 }
 
+#@end
+#@section engine
 # Same hash as last time means same bytes: reuse the cached tarball
 # after re-verifying it. Anything missing or mismatched falls through
 # to a fresh download, so a corrupt cache heals itself. The executing
@@ -158,10 +292,47 @@ if [ "$NEEDS_ENGINE" = true ]; then
   fi
 fi
 
-if [ -f "$VDIR/$ASSET" ] && [ -f "$VDIR/{{ $global.stub_name_checksums }}" ] && [ -f "$VDIR/{{ $global.stub_name_oxfile }}" ] && [ -f "$VDIR/install.sh" ] && verify_asset "$ASSET" && [ "$engine_cached" = true ]; then
-  echo "{{ $global.stub_msg_using_cached }}" >&2
+# Warm integrity covers the whole cached payload, not just the
+# product asset: both stubs must verify against the cached
+# checksums (so a cache refreshed by the other shell, whose
+# sums may have moved, repopulates instead of bricking at the
+# handoff), and the oxfile must verify too unless an explicit
+# OXDOCK_OXFILE_URL override supplied it. A mismatch anywhere
+# falls through to a fresh download below, so the cache heals.
+stubs_cached=false
+if [ -f "$VDIR/install.sh" ] && [ -f "$VDIR/install.ps1" ] && verify_asset "install.sh" && verify_asset "install.ps1"; then
+  stubs_cached=true
+fi
+
+oxfile_cached=false
+if [ -f "$VDIR/install.oxfile" ]; then
+  if [ -n "${OXDOCK_OXFILE_URL:-}" ]; then
+    oxfile_cached=true
+  elif verify_asset "install.oxfile"; then
+    oxfile_cached=true
+  fi
+fi
+
+# Latest mode re-checks the published checksums before trusting
+# a warm cache. Pinned runs skip the network entirely and stay
+# offline-warm; pin VERSION to stay fully offline in latest
+# mode too. The probe is skipped when no cached sums exist yet
+# (the populate block below downloads them anyway) and in the
+# re-executed stub, whose parent already probed this run.
+latest_stale=false
+if [ "$VERSION" = "latest" ] && [ -z "${OXDOCK_STUB_ACTIVE:-}" ] && [ -f "$VDIR/SHA256SUMS" ]; then
+  probe_sums=$(gh_curl "$base/SHA256SUMS")
+
+  cached_sums=$(cat "$VDIR/SHA256SUMS")
+  if [ "$probe_sums" != "$cached_sums" ]; then
+    latest_stale=true
+  fi
+fi
+
+if [ "$latest_stale" = false ] && [ "$stubs_cached" = true ] && [ "$oxfile_cached" = true ] && [ -f "$VDIR/$ASSET" ] && [ -f "$VDIR/SHA256SUMS" ] && verify_asset "$ASSET" && [ "$engine_cached" = true ]; then
+  echo "using cached $PRODUCT $VERSION" >&2
 else
-  echo "{{ $global.stub_msg_downloading }}" >&2
+  echo "downloading $PRODUCT $VERSION" >&2
   if [ "$NEEDS_ENGINE" = true ]; then
     echo "downloading ephemeral interpreter for $PRODUCT install" >&2
   fi
@@ -169,8 +340,6 @@ else
   tmp=$(mktemp -d)
 
   trap 'rm -rf "$tmp"' EXIT
-
-  base="${OXDOCK_RELEASE_BASE:-{{ $global.stub_url_release_base }}}"
 
   base="${base%/}"
 
@@ -184,16 +353,16 @@ else
     gh_curl "$base/$ENGINE_ASSET" -o "$tmp/$ENGINE_ASSET"
   fi
 
-  gh_curl "$base/{{ $global.stub_name_checksums }}" -o "$tmp/{{ $global.stub_name_checksums }}"
+  gh_curl "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
 
   # Installer logic rides with the release bundle. An explicit
   # OXDOCK_OXFILE_URL wins over the bundle (pre-merge testing,
   # mirrors). Fetched here, inside population, so warm runs never
   # touch network.
   if [ -n "${OXDOCK_OXFILE_URL:-}" ]; then
-    gh_curl "$OXDOCK_OXFILE_URL" -o "$tmp/{{ $global.stub_name_oxfile }}"
+    gh_curl "$OXDOCK_OXFILE_URL" -o "$tmp/install.oxfile"
   else
-    gh_curl "$base/{{ $global.stub_name_oxfile }}" -o "$tmp/{{ $global.stub_name_oxfile }}"
+    gh_curl "$base/install.oxfile" -o "$tmp/install.oxfile"
 
   fi
 
@@ -205,17 +374,17 @@ else
 
   gh_curl "$base/install.ps1" -o "$tmp/install.ps1"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmp" && grep "$ASSET\$" {{ $global.stub_name_checksums }} | sha256sum -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
   else
-    (cd "$tmp" && grep "$ASSET\$" {{ $global.stub_name_checksums }} | shasum -a 256 -c - >/dev/null)
+    (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
   fi
 
   if [ "$NEEDS_ENGINE" = true ]; then
     if command -v sha256sum >/dev/null 2>&1; then
-      (cd "$tmp" && grep "$ENGINE_ASSET\$" {{ $global.stub_name_checksums }} | sha256sum -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
     else
-      (cd "$tmp" && grep "$ENGINE_ASSET\$" {{ $global.stub_name_checksums }} | shasum -a 256 -c - >/dev/null)
+      (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
 
     fi
   fi
@@ -226,9 +395,9 @@ else
     mv "$tmp/$ENGINE_ASSET" "$VDIR/$ENGINE_ASSET"
   fi
 
-  mv "$tmp/{{ $global.stub_name_checksums }}" "$VDIR/{{ $global.stub_name_checksums }}"
+  mv "$tmp/SHA256SUMS" "$VDIR/SHA256SUMS"
 
-  mv "$tmp/{{ $global.stub_name_oxfile }}" "$VDIR/{{ $global.stub_name_oxfile }}"
+  mv "$tmp/install.oxfile" "$VDIR/install.oxfile"
 
   mv "$tmp/install.sh" "$VDIR/install.sh"
 
@@ -240,20 +409,89 @@ else
 
 fi
 
+#@end
+#@section plain
+tmp=$(mktemp -d)
+
+trap 'rm -rf "$tmp"' EXIT
+
+# Download under the release filename: `sha256sum -c` resolves names
+# from the checksums file, so a renamed download would never verify.
+curl -fsSL "$BASE/$ASSET" -o "$tmp/$ASSET"
+
+curl -fsSL "$BASE/SHA256SUMS" -o "$tmp/SHA256SUMS"
+
+# Exact-field checksum lookup: the name field must equal the
+# asset (or carry the `*` binary marker), never merely end with
+# it, so a suffix-colliding sibling asset cannot verify ours.
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null)
+else
+  (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null)
+fi
+
+mkdir -p "$tmp/x"
+
+tar -xzf "$tmp/$ASSET" -C "$tmp/x"
+
+# Destination default lives here in native shell; empty INSTALL_DIR
+# keeps the loud failure below instead of rooted garbage. Under Git
+# Bash the msys HOME shadows the real profile, so Windows takes the
+# WindowsApps default instead of $HOME/.local/bin.
+DEST="${INSTALL_DIR:-}"
+case "$(uname -s)" in
+  MINGW64*|MSYS*|CYGWIN*)
+    if [ -z "$DEST" ] && [ -n "${LOCALAPPDATA:-}" ]; then
+      DEST="$LOCALAPPDATA\Microsoft\WindowsApps"
+    fi
+    ;;
+
+  *)
+    if [ -z "$DEST" ] && [ -n "${HOME:-}" ]; then
+      DEST="$HOME/.local/bin"
+    fi
+    ;;
+esac
+
+[ -n "$DEST" ] || { echo "no install directory: set INSTALL_DIR" >&2; exit 1; }
+
+mkdir -p "$DEST"
+
+# Every regular-file member of the tarball lands in the destination:
+# sidecars ride along with the primary binary. Placement is atomic
+# (stage beside the destination, then rename over it): truncating a
+# running binary in place fails ETXTBSY on Linux upgrades.
+placed=0
+for f in "$tmp"/x/*; do
+  if [ -f "$f" ]; then
+    name=$(basename "$f")
+    install -m 755 "$f" "$DEST/.tmp.$$.$name"
+    mv -f "$DEST/.tmp.$$.$name" "$DEST/$name"
+    placed=1
+  fi
+done
+
+[ "$placed" = 1 ] || { echo "no binaries unpacked from $ASSET" >&2; exit 1; }
+
+echo "installed $PRODUCT to $DEST"
+#@end
+#@section engine
 # Provenance for smoke forensics: which oxfile payload executes below
 # and its digest. A version-skewed payload names its source here
 # instead of surfacing as a bare parse error downstream.
 oxfile_src="${OXDOCK_OXFILE_URL:-release $VERSION}"
 if command -v sha256sum >/dev/null 2>&1; then
-  oxfile_digest=$(sha256sum "$VDIR/{{ $global.stub_name_oxfile }}" | cut -d' ' -f1)
+  oxfile_digest=$(sha256sum "$VDIR/install.oxfile" | cut -d' ' -f1)
 else
-  oxfile_digest=$(shasum -a 256 "$VDIR/{{ $global.stub_name_oxfile }}" | cut -d' ' -f1)
+  oxfile_digest=$(shasum -a 256 "$VDIR/install.oxfile" | cut -d' ' -f1)
 
 fi
 
 echo "installer oxfile: $oxfile_src $oxfile_digest" >&2
 
-EXPECTED=$(grep "$ASSET\$" "$VDIR/{{ $global.stub_name_checksums }}" | cut -d' ' -f1)
+EXPECTED=$(awk -v a="$ASSET" '$2 == a || $2 == "*" a { print $1; exit }' "$VDIR/SHA256SUMS")
+
+[ -n "$EXPECTED" ] || { echo "asset $ASSET missing from SHA256SUMS" >&2; exit 1; }
 
 # The installer runs from the cache, never the network: population
 # above stored the release's own logic beside its bytes.
@@ -261,7 +499,7 @@ tmp=$(mktemp -d)
 
 trap 'rm -rf "$tmp"' EXIT
 
-cp "$VDIR/{{ $global.stub_name_oxfile }}" "$tmp/{{ $global.stub_name_oxfile }}"
+cp "$VDIR/install.oxfile" "$tmp/install.oxfile"
 
 # Exact primary, tolerating the Windows `.exe` the tarball carries
 # under Git Bash/MSYS (extensionless probes must not leak into
@@ -322,7 +560,7 @@ OXDOCK_DIR="${INSTALL_DIR:-}"
 case "$(uname -s)" in
   MINGW64*|MSYS*|CYGWIN*)
     if [ -z "$OXDOCK_DIR" ] && [ -n "${LOCALAPPDATA:-}" ]; then
-      OXDOCK_DIR="$LOCALAPPDATA\\{{ $global.windows_default_suffix }}"
+      OXDOCK_DIR="$LOCALAPPDATA\Microsoft\WindowsApps"
 
     fi
 
@@ -330,7 +568,7 @@ case "$(uname -s)" in
 
   *)
     if [ -z "$OXDOCK_DIR" ] && [ -n "${HOME:-}" ]; then
-      OXDOCK_DIR="$HOME/{{ $global.unix_default_suffix }}"
+      OXDOCK_DIR="$HOME/.local/bin"
 
     fi
 
@@ -382,9 +620,9 @@ fi
 # missing or mismatched.
 if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$VDIR" && grep " install.sh$" {{ $global.stub_name_checksums }} | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
   else
-    (cd "$VDIR" && grep " install.sh$" {{ $global.stub_name_checksums }} | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
 
   fi
 
@@ -427,10 +665,10 @@ fi
   OXDOCK_SKIP_DOWNLOAD=false \
   OXDOCK_PIPED_SCRIPT="$OXDOCK_PIPED_SCRIPT" \
   OXDOCK_INTERACTIVE="$OXDOCK_INTERACTIVE" \
-  "$ENGINE" "$tmp/{{ $global.stub_name_oxfile }}") || {
+  "$ENGINE" "$tmp/install.oxfile") || {
   code=$?
 
-  echo "{{ $global.stub_msg_install_failed }}" >&2
+  echo "installer failed with exit code $code" >&2
 
   exit "$code"
 
@@ -473,10 +711,10 @@ if [ -z "${OXDOCK_PIPED_SCRIPT:-}" ] && [ -n "${GITHUB_PATH:-}" ] && [ -f "$GITH
     OXDOCK_PRIMARY="$PRIMARY" \
     OXDOCK_EXPECTED_VERSION="$VERSION" \
     OXDOCK_SKIP_DOWNLOAD=true \
-    "$TAIL_BIN" "$tmp/{{ $global.stub_name_oxfile }}") || {
+    "$TAIL_BIN" "$tmp/install.oxfile") || {
     code=$?
 
-    echo "{{ $global.stub_msg_install_failed }} (fresh tail)" >&2
+    echo "installer failed with exit code $code (fresh tail)" >&2
 
     exit "$code"
 
@@ -485,3 +723,4 @@ fi
 }
 
 run_installer
+#@end

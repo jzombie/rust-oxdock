@@ -1168,8 +1168,9 @@ fn release_sweep_uses_find_not_glob() -> Result<()> {
     Ok(())
 }
 
-/// Installer stubs ride the normal sweep: OxDock's own release file
-/// stages them on one build leg, and the pipeline attaches whatever
+/// Generated installers ride the normal sweep: OxDock's own
+/// release file generates them on one build leg through the
+/// shared staging primitive, and the pipeline attaches whatever
 /// the sweep lists with zero per-name special cases. No step may
 /// name ALLOW_PRESET_INSTALLERS and no step may stage installers
 /// outside the legs.
@@ -1203,18 +1204,53 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "OxDock's own release must stage manifest assets through the shared primitive"
     );
     assert!(
+        own.contains("STAGE_INSTALLER_SCRIPTS"),
+        "OxDock's own release must generate installers through the shared primitive, dogfooding the downstream path"
+    );
+    assert!(
         !own.contains("install.sh")
             && !own.contains("install.ps1")
             && !own.contains("install.oxfile"),
-        "installer filenames must not be hardcoded in the release script: the manifest list owns them"
+        "installer filenames must not be hardcoded in the release script: generation owns them"
     );
-    let manifest = read_repo("Cargo.toml")?;
-    for stub in ["install.sh", "install.ps1", "install.oxfile"] {
+    let helpers = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
+    assert!(
+        helpers.contains("oxdock-installer"),
+        "the shared staging primitive must invoke the oxdock-installer crate from the pipeline checkout"
+    );
+    // The latest base serves releases/latest/download semantics
+    // (newest non-prerelease): finalize must never mark the
+    // releases it creates as prereleases, or the latest base
+    // 404s for every installer consumer.
+    let finalize_gates = read_repo(".github/scripts/internal/gha-finalize.oxfile")?;
+    assert!(
+        !finalize_gates.contains("--prerelease"),
+        "finalize must not mark releases prerelease: latest/download would stop serving them"
+    );
+    assert!(
+        prepare.contains("release_installer_variant"),
+        "prepare must document the installer manifest keys beside the asset destinations"
+    );
+    // The declared extras ride the plan into the preview: the
+    // workflow outputs and the plan summary name the first-leg
+    // assets and installer coordinates resolve declared.
+    for needle in [
+        "first_leg_assets: ${{ steps.contract.outputs.first_leg_assets }}",
+        "installer_variant: ${{ steps.contract.outputs.installer_variant }}",
+        "installer_latest_base: ${{ steps.contract.outputs.installer_latest_base }}",
+        "first-leg assets:",
+        "installer: $RELEASE_INSTALLER_VARIANT",
+    ] {
         assert!(
-            manifest.contains(stub),
-            "the manifest first-leg asset list must carry {stub}"
+            prepare.contains(needle),
+            "prepare preview must surface the declared extras: {needle}"
         );
     }
+    let manifest = read_repo("Cargo.toml")?;
+    assert!(
+        manifest.contains("release_installer_variant = \"oxdock\""),
+        "OxDock's own manifest must dogfood installer generation with its variant"
+    );
     Ok(())
 }
 

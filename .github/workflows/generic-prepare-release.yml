@@ -72,11 +72,27 @@
 # - SHA256SUMS: written by the pipeline over the swept set
 #   (beside the bundle, never inside the artifact dir),
 #   attached automatically when legs exist.
-# - install.sh, install.ps1, install.oxfile: ordinary swept files
-#   like any other. OxDock's own release.oxfile stages them on one
-#   build leg; they ship and hash with zero pipeline special
-#   cases. Custom scripts stage whatever files they need the same
-#   way.
+# - install.sh, install.ps1 (and install.oxfile for the oxdock
+#   variant): ordinary swept files like any other. When the
+#   caller manifest sets release_installer_variant (generic or
+#   oxdock in [workspace.metadata.release], with optional
+#   release_installer_product and release_installer_latest_base
+#   / release_installer_tag_base overrides), the first build leg
+#   generates them from the pinned pipeline checkout's
+#   oxdock-installer crate. The bases default to
+#   <repository URL>/releases/latest/download and
+#   <repository URL>/releases/download on whatever host the
+#   [workspace.package] repository names; declare the overrides
+#   for any other host or mirror layout. No domain is assumed
+#   anywhere in the pipeline or the scripts. They ship and hash
+#   with zero pipeline special cases. Custom scripts stage
+#   whatever files they need the same way, or call
+#   RUST::STAGE_INSTALLER_SCRIPTS directly. Users install with
+#   one line (the scripts ride the release bundle, so the
+#   latest base serves them directly; pin a tag under the tag
+#   base for an exact release):
+#     curl -fsSL <latest-base>/install.sh | bash
+#     (irm <latest-base>/install.ps1) | iex
 # - CHANGELOG section: body text only (--notes-file), never a
 #   download. Also printed to the step summary and uploaded as the
 #   release-notes run artifact.
@@ -241,6 +257,21 @@ on:
       github_release:
         description: "Whether finalize tags and creates the GitHub release"
         value: ${{ jobs.resolve.outputs.github_release }}
+      first_leg_assets:
+        description: "Comma-joined first-leg asset paths declared at resolve (empty when none)"
+        value: ${{ jobs.resolve.outputs.first_leg_assets }}
+      installer_variant:
+        description: "Installer variant declared at resolve (empty when off)"
+        value: ${{ jobs.resolve.outputs.installer_variant }}
+      installer_product:
+        description: "Installer product resolved at resolve (empty when installer off)"
+        value: ${{ jobs.resolve.outputs.installer_product }}
+      installer_latest_base:
+        description: "Installer latest base resolved at resolve (empty when installer off)"
+        value: ${{ jobs.resolve.outputs.installer_latest_base }}
+      installer_tag_base:
+        description: "Installer tag base resolved at resolve (empty when installer off)"
+        value: ${{ jobs.resolve.outputs.installer_tag_base }}
       pipeline_ref:
         description: "Pipeline ref for the engine bootstrap (tag name for release lookup)"
         value: ${{ jobs.resolve.outputs.pipeline_ref }}
@@ -267,6 +298,11 @@ jobs:
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
       github_release: ${{ steps.contract.outputs.github_release }}
+      first_leg_assets: ${{ steps.contract.outputs.first_leg_assets }}
+      installer_variant: ${{ steps.contract.outputs.installer_variant }}
+      installer_product: ${{ steps.contract.outputs.installer_product }}
+      installer_latest_base: ${{ steps.contract.outputs.installer_latest_base }}
+      installer_tag_base: ${{ steps.contract.outputs.installer_tag_base }}
       pipeline_ref: ${{ steps.pin.outputs.ref }}
       pipeline_sha: ${{ steps.pin-sha.outputs.sha }}
       commit_sha: ${{ github.sha }}
@@ -517,6 +553,11 @@ jobs:
           RELEASE_STAGING_BRANCH: ${{ steps.contract.outputs.staging_branch }}
           RELEASE_HAS_ARTIFACTS: ${{ steps.contract.outputs.has_artifacts }}
           RELEASE_GITHUB_RELEASE: ${{ steps.contract.outputs.github_release }}
+          RELEASE_FIRST_LEG_ASSETS: ${{ steps.contract.outputs.first_leg_assets }}
+          RELEASE_INSTALLER_VARIANT: ${{ steps.contract.outputs.installer_variant }}
+          RELEASE_INSTALLER_PRODUCT: ${{ steps.contract.outputs.installer_product }}
+          RELEASE_INSTALLER_LATEST_BASE: ${{ steps.contract.outputs.installer_latest_base }}
+          RELEASE_INSTALLER_TAG_BASE: ${{ steps.contract.outputs.installer_tag_base }}
         run: |
           set -euo pipefail
           echo "version: $RELEASE_VERSION"
@@ -524,7 +565,13 @@ jobs:
           echo "has artifacts: $RELEASE_HAS_ARTIFACTS"
           echo "github release: $RELEASE_GITHUB_RELEASE"
           echo "matrix: $RELEASE_MATRIX_JSON"
-          echo "assets: swept from the build legs (no pre-declared list)"
+          echo "first-leg assets: ${RELEASE_FIRST_LEG_ASSETS:-none}"
+          if [ -n "$RELEASE_INSTALLER_VARIANT" ]; then
+            echo "installer: $RELEASE_INSTALLER_VARIANT product=$RELEASE_INSTALLER_PRODUCT latest-base=$RELEASE_INSTALLER_LATEST_BASE tag-base=$RELEASE_INSTALLER_TAG_BASE"
+          else
+            echo "installer: none"
+          fi
+          echo "assets: swept from the build legs (declared extras ride the plan above)"
           {
             echo "## Release plan"
             echo ""
@@ -533,7 +580,13 @@ jobs:
             echo "- has artifacts: $RELEASE_HAS_ARTIFACTS"
             echo "- github release: $RELEASE_GITHUB_RELEASE"
             echo "- matrix: $RELEASE_MATRIX_JSON"
-            echo "- assets: swept from the build legs (no pre-declared list)"
+            echo "- first-leg assets: ${RELEASE_FIRST_LEG_ASSETS:-none}"
+            if [ -n "$RELEASE_INSTALLER_VARIANT" ]; then
+              echo "- installer: $RELEASE_INSTALLER_VARIANT product=$RELEASE_INSTALLER_PRODUCT latest-base=$RELEASE_INSTALLER_LATEST_BASE tag-base=$RELEASE_INSTALLER_TAG_BASE"
+            else
+              echo "- installer: none"
+            fi
+            echo "- assets: swept from the build legs (declared extras ride the plan above)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   validate:
@@ -699,16 +752,21 @@ jobs:
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
           LEG_JSON: ${{ toJson(matrix.leg) }}
           OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: |
           set -euo pipefail
           # Same MSYS2 conversion guard as the pick step above:
-          # SCRIPT_PATH, OUT_DIR, and GITHUB_WORKSPACE ride to
-          # native oxdock.exe, where backslash drive-letter paths
-          # would arrive escape-mangled on Windows runners.
+          # SCRIPT_PATH, OUT_DIR, GITHUB_WORKSPACE, and
+          # PIPELINE_DIR ride to native oxdock.exe, where
+          # backslash drive-letter paths would arrive
+          # escape-mangled on Windows runners. PIPELINE_DIR lets
+          # the first leg build the installer generator from the
+          # pinned checkout (RUST::STAGE_INSTALLER_SCRIPTS).
           SCRIPT_PATH="${SCRIPT_PATH//\\//}"
           OUT_DIR="${OUT_DIR//\\//}"
           GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
-          export SCRIPT_PATH OUT_DIR GITHUB_WORKSPACE
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          export SCRIPT_PATH OUT_DIR GITHUB_WORKSPACE PIPELINE_DIR
           oxdock --call DO_BUILD "$SCRIPT_PATH" -- "$LEG_JSON" "$OUT_DIR"
 
       - name: Upload the leg artifacts

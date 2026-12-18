@@ -22,6 +22,15 @@ LET $s: STRING = "bound"
 ASSERT_EQ $s "bound"
 ```
 
+
+## Design notes
+
+Bound-only executor for OxDock.
+
+This crate runs sealed binder programs minted by `oxdock-binder`
+and never names the parser crate, so only bound programs can
+reach dispatch.
+
 ## License
 
 `oxdock-exec` is distributed under the terms of the [Apache License (Version 2.0)](https://github.com/jzombie/rust-oxdock/blob/main/LICENSE).

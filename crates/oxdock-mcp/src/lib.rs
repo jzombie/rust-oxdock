@@ -1,11 +1,4 @@
-//! MCP tool hosting for exported OxDock script functions.
-//!
-//! The reactor keeps one [`oxdock_core::McpSession`] for the process lifetime: linear
-//! init once, then `tools/list` serves the precomputed table and each
-//! `tools/call` dispatches through the live state. Capture sinks drain
-//! into the response and truncate to zero after every call. With watching
-//! enabled the server polls the script file and hot-swaps the session on
-//! change; broken edits keep serving the old tools.
+#![doc = include_str!("../README.md")]
 
 pub mod diagnostics;
 pub mod schema;

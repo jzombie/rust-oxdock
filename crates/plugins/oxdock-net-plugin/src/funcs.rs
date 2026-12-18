@@ -676,7 +676,7 @@ fn net_port<P: ProcessManager>(
 
 /// Report the full bound socket address (`ip:port`) of a runner-mapped
 /// service without claiming it: the dial-string companion to
-/// [`net_port`]. Same qualifier and fallback rules; socketless targets
+/// `net_port`. Same qualifier and fallback rules; socketless targets
 /// bail, never an empty string.
 #[oxdock_func(returns = TypeTag::String, summary = "Report the bound socket address of a runner-mapped service.")]
 #[example(

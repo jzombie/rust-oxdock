@@ -1,11 +1,4 @@
-//! Compile-time binder for OxDock.
-//!
-//! This crate consumes parser steps and mints sealed bound programs.
-//! Constructors stay `pub(crate)` to this crate, so only the binder
-//! can create bound handles. Read-only views are public for the
-//! executor. It owns `CompileEnv` and bind inputs instead of
-//! `ExecState`. It never depends on `oxdock-process` or `oxdock-pty`:
-//! that direction is load bearing for the Cargo DAG lock in issue 373.
+#![doc = include_str!("../README.md")]
 
 extern crate self as oxdock_binder;
 

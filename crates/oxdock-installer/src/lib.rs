@@ -1,0 +1,677 @@
+#![doc = include_str!("../README.md")]
+
+use anyhow::{Context, Result, bail};
+use oxdock_fs::{GuardedPath, PathResolver};
+
+/// Template token replaced with the configured latest-release
+/// base URL.
+const TOKEN_LATEST_BASE: &str = "__OXDOCK_LATEST_BASE__";
+/// Template token replaced with the configured tag base URL.
+const TOKEN_TAG_BASE: &str = "__OXDOCK_TAG_BASE__";
+/// Template token replaced with the configured product slug.
+const TOKEN_PRODUCT: &str = "__OXDOCK_PRODUCT__";
+/// Template token replaced with the pinned version example.
+const TOKEN_VERSION_EXAMPLE: &str = "__OXDOCK_VERSION_EXAMPLE__";
+/// Every token shares this prefix: the leftover check is one scan
+/// over the prefix, never a per-token restatement.
+const TOKEN_PREFIX: &str = "__OXDOCK_";
+
+/// The one Unix template: sections marked `#@section
+/// always|engine|plain`, selected by the config's variant at
+/// render time (see `assemble`).
+const SH_TEMPLATE: &str = include_str!("../templates/install.sh.tmpl");
+/// The one PowerShell template, sectioned the same way.
+const PS1_TEMPLATE: &str = include_str!("../templates/install.ps1.tmpl");
+/// The OxDock installer logic file: one shape only, emitted
+/// by the engine-coupled variant.
+const OXDOCK_OXFILE: &str = include_str!("../templates/oxdock.oxfile.tmpl");
+
+/// Asset filenames, named once: renderers, writers, and callers
+/// never restate them.
+pub const INSTALL_SH: &str = "install.sh";
+pub const INSTALL_PS1: &str = "install.ps1";
+pub const INSTALL_OXFILE: &str = "install.oxfile";
+
+/// Which installer shape a config produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    /// Plain fetcher for downstream binary products, with no
+    /// OxDock engine dependency.
+    Generic,
+    /// OxDock's engine-coupled trio: thin stubs that fetch and
+    /// execute `install.oxfile` with the downloaded binary.
+    Oxdock,
+}
+
+impl Variant {
+    /// Parse the config spelling (`generic` or `oxdock`).
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "generic" => Ok(Self::Generic),
+            "oxdock" => Ok(Self::Oxdock),
+            other => bail!("invalid installer variant '{other}' (want generic or oxdock)"),
+        }
+    }
+
+    /// The config spelling, for CLI and pipeline output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Oxdock => "oxdock",
+        }
+    }
+}
+
+/// One installer generation request: what ships to users.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerConfig {
+    /// Latest-release base URL: a directory serving the newest
+    /// release's assets directly, on any host or mirror.
+    pub latest_base: String,
+    /// Tag base URL: per-tag asset directories live under it as
+    /// `<tag_base>/<tag>/`, on the same terms.
+    pub tag_base: String,
+    /// Release product: the `<product>-<target>.tar.gz` stem.
+    pub product: String,
+    /// Which template family renders.
+    pub variant: Variant,
+    /// Bare version for the header pin example (for example
+    /// `0.54.0-alpha`). Required by the `Oxdock` variant, whose
+    /// header shows a pinned one-liner; optional and unused by
+    /// `Generic`, whose header example stays version-free so a
+    /// committed copy never goes stale.
+    pub pinned_version: Option<String>,
+}
+
+fn is_owner_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .enumerate()
+            .all(|(idx, ch)| ch.is_ascii_alphanumeric() || (idx > 0 && (ch == '-' || ch == '_')))
+}
+
+fn is_product_slug(value: &str) -> bool {
+    is_owner_slug(value)
+}
+
+/// A base URL on any host or mirror, locked to one grammar:
+/// `http(s)://host[:port][/segment...]` where host characters
+/// are `[A-Za-z0-9.-]` and segment characters are
+/// `[A-Za-z0-9._~:@+%=-]`. Everything with shell meaning is
+/// excluded (`"`, `'`, `$`, backtick, `\`, `;`, `&`, `(`, `)`,
+/// `|`, `?`, `#`, whitespace, template markers), because the
+/// bases land inside quoted literals in generated scripts and
+/// inside URLs the scripts concatenate. The DSL twin
+/// (`ASSERT_INSTALLER_BASE`) enforces the identical grammar.
+fn is_base_url(value: &str) -> bool {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    if value.contains("{{") || value.contains("__OXDOCK_") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, Some(tail)),
+        None => (rest, None),
+    };
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
+    {
+        return false;
+    }
+    match path {
+        None => true,
+        Some(tail) => tail.split('/').all(|segment| {
+            segment.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '.' | '_' | '~' | ':' | '@' | '+' | '%' | '=' | '-')
+            })
+        }),
+    }
+}
+
+fn is_version_example(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().enumerate().all(|(idx, ch)| {
+            ch.is_ascii_alphanumeric()
+                || (idx > 0 && (ch == '-' || ch == '_' || ch == '.' || ch == '+'))
+        })
+}
+
+impl InstallerConfig {
+    /// Validate every field, naming the expected shape on failure.
+    /// Rendering calls this first, so a bad config can never
+    /// produce a partial asset set.
+    pub fn validate(&self) -> Result<()> {
+        if !is_base_url(&self.latest_base) {
+            bail!(
+                "invalid installer latest base '{}' (want an http(s) directory URL serving the newest release's assets, like 'https://example.com/demo/releases/latest/download')",
+                self.latest_base
+            );
+        }
+        if !is_base_url(&self.tag_base) {
+            bail!(
+                "invalid installer tag base '{}' (want an http(s) directory URL holding per-tag asset directories, like 'https://example.com/demo/releases/download')",
+                self.tag_base
+            );
+        }
+        if self.variant == Variant::Generic && self.pinned_version.is_some() {
+            bail!(
+                "the generic variant takes no pinned version (got {:?}): its header example stays version-free",
+                self.pinned_version
+            );
+        }
+        if !is_product_slug(&self.product) {
+            bail!(
+                "invalid installer product '{}' (want a leading letter or digit, then letters, digits, '_' or '-'; no dots)",
+                self.product
+            );
+        }
+        if self.variant == Variant::Oxdock && self.product != "oxdock" {
+            bail!(
+                "the oxdock installer variant only ships product 'oxdock' (got '{}'): use the generic variant for other products",
+                self.product
+            );
+        }
+        if let Some(version) = &self.pinned_version {
+            let leading_v = version.len() > 1
+                && version.starts_with('v')
+                && version[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit());
+            if !is_version_example(version) || leading_v {
+                bail!(
+                    "invalid pinned version '{version}' (want a bare version like '0.54.0-alpha', without a leading v)"
+                );
+            }
+        }
+        if self.variant == Variant::Oxdock && self.pinned_version.is_none() {
+            bail!(
+                "the oxdock installer variant needs a pinned version for its header example (pass --pinned-version)"
+            );
+        }
+        Ok(())
+    }
+
+    /// The Unix installer script for this config.
+    pub fn render_sh(&self) -> Result<String> {
+        self.validate()?;
+        let built = assemble(SH_TEMPLATE, self.variant)?;
+        substitute(&built, self)
+    }
+
+    /// The PowerShell installer script for this config.
+    pub fn render_ps1(&self) -> Result<String> {
+        self.validate()?;
+        let built = assemble(PS1_TEMPLATE, self.variant)?;
+        substitute(&built, self)
+    }
+
+    /// The OxDock installer logic file, or `None` for the generic
+    /// variant, which places binaries with no engine at all.
+    pub fn render_oxfile(&self) -> Result<Option<String>> {
+        self.validate()?;
+        match self.variant {
+            Variant::Generic => Ok(None),
+            Variant::Oxdock => Ok(Some(substitute(OXDOCK_OXFILE, self)?)),
+        }
+    }
+
+    /// Every asset this config produces, rendered before anything
+    /// writes: `(filename, contents, executable)` triples in
+    /// stable order. `install.sh` is the only executable asset.
+    pub fn assets(&self) -> Result<Vec<(&'static str, String, bool)>> {
+        let sh = self.render_sh()?;
+        let ps1 = self.render_ps1()?;
+        let mut assets = vec![(INSTALL_SH, sh, true), (INSTALL_PS1, ps1, false)];
+        if let Some(oxfile) = self.render_oxfile()? {
+            assets.push((INSTALL_OXFILE, oxfile, false));
+        }
+        Ok(assets)
+    }
+}
+
+/// Assemble one variant's script from a sectioned template:
+/// `#@section always|engine|plain` opens a section, `#@end`
+/// closes it. `always` lines and the variant's own lines
+/// survive; the other variant's lines and every marker line
+/// drop. Lines outside any section always survive. Malformed
+/// markers (nested, unterminated, stray end, unknown
+/// condition) fail closed: a template typo must never ship a
+/// half-assembled script.
+fn assemble(template: &str, variant: Variant) -> Result<String> {
+    let mut out = String::new();
+    let mut cond: Option<&'static str> = None;
+    for line in template.lines() {
+        if let Some(rest) = line.strip_prefix("#@section ") {
+            if cond.is_some() {
+                bail!("nested section marker '{line}': template sections do not nest");
+            }
+            cond = Some(match rest.trim() {
+                "always" => "always",
+                "engine" => "engine",
+                "plain" => "plain",
+                other => {
+                    bail!(
+                        "unknown section condition '{other}' in line '{line}' (want always, engine, or plain)"
+                    )
+                }
+            });
+            continue;
+        }
+        if line == "#@end" {
+            if cond.is_none() {
+                bail!("section end without a section: '{line}'");
+            }
+            cond = None;
+            continue;
+        }
+        let emit = cond.is_none()
+            || cond == Some("always")
+            || (cond == Some("engine") && variant == Variant::Oxdock)
+            || (cond == Some("plain") && variant == Variant::Generic);
+        if emit {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if cond.is_some() {
+        bail!("unterminated section at end of template: missing #@end");
+    }
+    Ok(out)
+}
+
+/// Substitute the baked tokens, normalize line endings, then
+/// fail closed on any leftover token: a template typo must
+/// never ship a literal `__OXDOCK_...` marker to users. Line
+/// endings normalize here, at the single rendering owner, so a
+/// checkout with `core.autocrlf=true` can never ship CRLF
+/// scripts (a CRLF shebang breaks Unix hosts).
+fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
+    let rendered = template
+        .replace(TOKEN_LATEST_BASE, cfg.latest_base.trim_end_matches('/'))
+        .replace(TOKEN_TAG_BASE, cfg.tag_base.trim_end_matches('/'))
+        .replace(TOKEN_PRODUCT, &cfg.product)
+        .replace(
+            TOKEN_VERSION_EXAMPLE,
+            cfg.pinned_version.as_deref().unwrap_or_default(),
+        )
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if let Some(rest) = rendered.split(TOKEN_PREFIX).nth(1) {
+        let token: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        bail!(
+            "installer template carries an unsubstituted token '{TOKEN_PREFIX}{token}': generation fails closed instead of shipping it"
+        );
+    }
+    Ok(rendered)
+}
+
+/// Write every asset for `cfg` into `out_dir`, creating it when
+/// absent. Existing files with the asset names are overwritten:
+/// regenerating committed entry copies is the dev flow. The
+/// release pipeline runs its own collision check before calling
+/// the CLI so a same-leg artifact is never clobbered there.
+/// Returns the written paths in asset order.
+pub fn write_assets(cfg: &InstallerConfig, out_dir: &GuardedPath) -> Result<Vec<GuardedPath>> {
+    let assets = cfg.assets()?;
+    let resolver = PathResolver::new_guarded(out_dir.clone(), out_dir.clone())
+        .context("installer output resolver")?;
+    resolver
+        .create_dir_all(out_dir)
+        .with_context(|| format!("create installer output dir {}", out_dir.display()))?;
+    let mut written = Vec::new();
+    for (name, contents, executable) in &assets {
+        let path = out_dir
+            .join(name)
+            .with_context(|| format!("resolve installer asset {name}"))?;
+        resolver
+            .write_file(&path, contents.as_bytes())
+            .with_context(|| format!("write installer asset {}", path.display()))?;
+        if *executable {
+            resolver
+                .set_permissions_mode_unix(&path, oxdock_fs::EXECUTABLE_MODE)
+                .with_context(|| format!("mark installer asset executable {}", path.display()))?;
+        }
+        written.push(path);
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generic() -> InstallerConfig {
+        InstallerConfig {
+            latest_base: "https://example.com/demo/releases/latest/download".to_string(),
+            tag_base: "https://example.com/demo/releases/download".to_string(),
+            product: "demo".to_string(),
+            variant: Variant::Generic,
+            pinned_version: None,
+        }
+    }
+
+    fn oxdock() -> InstallerConfig {
+        InstallerConfig {
+            latest_base: "https://github.com/jzombie/rust-oxdock/releases/latest/download"
+                .to_string(),
+            tag_base: "https://github.com/jzombie/rust-oxdock/releases/download".to_string(),
+            product: "oxdock".to_string(),
+            variant: Variant::Oxdock,
+            pinned_version: Some("9.9.9-test".to_string()),
+        }
+    }
+
+    #[test]
+    fn variant_spellings_round_trip_and_reject_others() {
+        assert_eq!(
+            Variant::parse("generic").expect("generic"),
+            Variant::Generic
+        );
+        assert_eq!(Variant::parse("oxdock").expect("oxdock"), Variant::Oxdock);
+        assert_eq!(Variant::Generic.as_str(), "generic");
+        assert_eq!(Variant::Oxdock.as_str(), "oxdock");
+        let err = Variant::parse("plain").expect_err("unknown variant");
+        assert!(format!("{err:#}").contains("invalid installer variant 'plain'"));
+    }
+
+    #[test]
+    fn invalid_base_shapes_fail_naming_the_fix() {
+        // Every shell-meaningful character is rejected: bases land
+        // in quoted literals and concatenated URLs in generated
+        // scripts, so breakout and expansion shapes (quote, dollar,
+        // backtick, backslash, separators, query, fragment) and
+        // template markers must never validate.
+        for base in [
+            "",
+            "example.com/releases",
+            "ftp://example.com/releases",
+            "https://",
+            "https://exa mple.com/releases",
+            "https://example.com/releases/{{ x }}",
+            "https://example.com/releases/__OXDOCK_LATEST_BASE__",
+            "https://example.com/re\"leases",
+            "https://example.com/re'leases",
+            "https://example.com/$(releases)",
+            "https://example.com/`releases`",
+            "https://example.com/re\\leases",
+            "https://example.com/re;leases",
+            "https://example.com/re&leases",
+            "https://example.com/re(leases)",
+            "https://example.com/re|leases",
+            "https://example.com/releases?x=1",
+            "https://example.com/releases#frag",
+            "https://example.com:abc/releases",
+            "https://exa_mple.com/releases",
+        ] {
+            let mut cfg = generic();
+            cfg.latest_base = base.to_string();
+            let err = cfg.validate().expect_err("bad latest base must fail");
+            assert!(
+                format!("{err:#}").contains("invalid installer latest base"),
+                "{base}: {err:#}"
+            );
+            let mut cfg = generic();
+            cfg.tag_base = base.to_string();
+            let err = cfg.validate().expect_err("bad tag base must fail");
+            assert!(
+                format!("{err:#}").contains("invalid installer tag base"),
+                "{base}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_base_shapes_pass() {
+        for base in [
+            "https://example.com/releases/latest/download",
+            "http://mirror.local:8080/releases/download/",
+            "https://example.com/a.b_c~d:e@f+g%20h=i/releases",
+            "https://example.com",
+        ] {
+            let mut cfg = generic();
+            cfg.latest_base = base.to_string();
+            cfg.validate()
+                .unwrap_or_else(|err| panic!("{base} must validate: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn assemble_keeps_always_and_variant_sections_only() {
+        let template = "#@section engine\nengine-line\n#@end\n\
+                        #@section always\nalways-line\n#@end\n\
+                        #@section plain\nplain-line\n#@end\noutside\n";
+        assert_eq!(
+            assemble(template, Variant::Oxdock).expect("oxdock assembles"),
+            "engine-line\nalways-line\noutside\n"
+        );
+        assert_eq!(
+            assemble(template, Variant::Generic).expect("generic assembles"),
+            "always-line\nplain-line\noutside\n"
+        );
+    }
+
+    #[test]
+    fn assemble_fails_closed_on_broken_markers() {
+        for (template, want) in [
+            (
+                "#@section engine\n#@section plain\n#@end\n",
+                "nested section marker",
+            ),
+            ("#@section engine\nline\n", "unterminated section"),
+            ("#@end\n", "section end without a section"),
+            (
+                "#@section sideways\nline\n#@end\n",
+                "unknown section condition 'sideways'",
+            ),
+        ] {
+            let err = assemble(template, Variant::Generic).expect_err("broken markers fail");
+            assert!(
+                format!("{err:#}").contains(want),
+                "{template:?}: {err:#} must name {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn substitute_normalizes_crlf_before_leftover_check() {
+        // A CRLF checkout (core.autocrlf on Windows) must never
+        // ship: substitution normalizes every line ending to LF.
+        let rendered =
+            substitute("head\r\n__OXDOCK_PRODUCT__\r\n", &generic()).expect("substitutes");
+        assert_eq!(rendered, "head\ndemo\n");
+        assert!(!rendered.contains('\r'));
+    }
+
+    #[test]
+    fn invalid_product_shapes_fail_naming_the_fix() {
+        for product in ["", "-demo", "demo.bin", "demo/label"] {
+            let mut cfg = generic();
+            cfg.product = product.to_string();
+            let err = cfg.validate().expect_err("bad product must fail");
+            assert!(
+                format!("{err:#}").contains("invalid installer product"),
+                "{product}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn oxdock_variant_requires_the_oxdock_product_and_a_pinned_version() {
+        let mut cfg = oxdock();
+        cfg.product = "demo".to_string();
+        let err = cfg.validate().expect_err("non-oxdock product");
+        assert!(format!("{err:#}").contains("only ships product 'oxdock'"));
+
+        let mut cfg = oxdock();
+        cfg.pinned_version = None;
+        let err = cfg.validate().expect_err("missing pinned version");
+        assert!(format!("{err:#}").contains("needs a pinned version"));
+    }
+
+    #[test]
+    fn pinned_version_shape_is_bare() {
+        // The header example already carries the v, so a
+        // v-prefixed config would render a doubled prefix.
+        let mut cfg = oxdock();
+        cfg.pinned_version = Some("v1.2.3".to_string());
+        let err = cfg.validate().expect_err("v-prefixed version");
+        assert!(format!("{err:#}").contains("invalid pinned version"));
+
+        let mut cfg = oxdock();
+        cfg.pinned_version = Some("1.2/3".to_string());
+        let err = cfg.validate().expect_err("slash version");
+        assert!(format!("{err:#}").contains("invalid pinned version"));
+
+        // The generic variant takes no pinned version at all.
+        let mut cfg = generic();
+        cfg.pinned_version = Some("1.2.3".to_string());
+        let err = cfg.validate().expect_err("generic pinned version");
+        assert!(format!("{err:#}").contains("generic variant takes no pinned version"));
+    }
+
+    #[test]
+    fn generic_render_bakes_bases_and_product_without_leftovers() {
+        let cfg = generic();
+        let sh = cfg.render_sh().expect("sh renders");
+        assert!(
+            sh.contains("LATEST_BASE='https://example.com/demo/releases/latest/download'"),
+            "{sh}"
+        );
+        assert!(
+            sh.contains("TAG_BASE='https://example.com/demo/releases/download'"),
+            "{sh}"
+        );
+        assert!(sh.contains("PRODUCT='demo'"), "{sh}");
+        assert!(sh.contains("$TAG_BASE/$VERSION"), "{sh}");
+        assert!(!sh.contains("github.com"), "no host may be assumed: {sh}");
+        assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
+
+        let ps1 = cfg.render_ps1().expect("ps1 renders");
+        assert!(
+            ps1.contains("$LatestBase = 'https://example.com/demo/releases/latest/download'"),
+            "{ps1}"
+        );
+        assert!(ps1.contains("$Product = 'demo'"), "{ps1}");
+        assert!(!ps1.contains("github.com"), "no host may be assumed: {ps1}");
+        assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
+
+        assert_eq!(cfg.render_oxfile().expect("oxfile"), None);
+        let names: Vec<&str> = cfg
+            .assets()
+            .expect("assets")
+            .iter()
+            .map(|(name, _, _)| *name)
+            .collect();
+        assert_eq!(names, [INSTALL_SH, INSTALL_PS1]);
+    }
+
+    #[test]
+    fn oxdock_render_bakes_bases_and_pinned_version() {
+        let cfg = oxdock();
+        let sh = cfg.render_sh().expect("sh renders");
+        assert!(
+            sh.contains(
+                "LATEST_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'"
+            ),
+            "{sh}"
+        );
+        assert!(sh.contains("VERSION=v9.9.9-test"), "{sh}");
+        assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
+
+        let ps1 = cfg.render_ps1().expect("ps1 renders");
+        assert!(ps1.contains("'v9.9.9-test'"), "{ps1}");
+        assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
+
+        let oxfile = cfg
+            .render_oxfile()
+            .expect("oxfile renders")
+            .expect("oxdock variant ships an oxfile");
+        assert!(oxfile.contains("PRODUCT_CHECKS_VERSION"));
+
+        let assets = cfg.assets().expect("assets");
+        let names: Vec<&str> = assets.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names, [INSTALL_SH, INSTALL_PS1, INSTALL_OXFILE]);
+        assert!(assets[0].2, "install.sh is the executable asset");
+        assert!(!assets[1].2 && !assets[2].2);
+    }
+
+    #[test]
+    fn committed_root_installers_match_the_oxdock_render() {
+        // The committed entry copies are this crate's output with
+        // the workspace identity baked in: any drift between the
+        // templates and the roots fails here instead of shipping
+        // a stale curl target.
+        let crate_dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let workspace = crate_dir
+            .strip_suffix("/crates/oxdock-installer")
+            .expect("crate lives under the workspace crates dir");
+        let root = GuardedPath::new_root_from_str(workspace).expect("workspace root resolves");
+        let resolver = PathResolver::new_guarded(root.clone(), root.clone()).expect("resolver");
+        let cfg = InstallerConfig {
+            latest_base: "https://github.com/jzombie/rust-oxdock/releases/latest/download"
+                .to_string(),
+            tag_base: "https://github.com/jzombie/rust-oxdock/releases/download".to_string(),
+            product: "oxdock".to_string(),
+            variant: Variant::Oxdock,
+            pinned_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        for (name, rendered, _) in cfg.assets().expect("assets") {
+            let committed = resolver
+                .read_to_string(&root.join(name).expect("root asset path"))
+                .unwrap_or_else(|err| panic!("read committed {name}: {err:#}"));
+            assert_eq!(
+                rendered,
+                committed,
+                "{name} drifted from the crate templates: regenerate with \
+                 `cargo run -p oxdock-installer -- --product oxdock --variant oxdock \
+                 --latest-base https://github.com/jzombie/rust-oxdock/releases/latest/download \
+                 --tag-base https://github.com/jzombie/rust-oxdock/releases/download \
+                 --pinned-version {} --out-dir <root>`",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "needs a host tempdir for the output dir")]
+    fn write_assets_creates_the_dir_and_every_asset() {
+        let temp = GuardedPath::tempdir().expect("tempdir");
+        let out = temp.as_guarded_path().join("out").expect("out path");
+        let written = write_assets(&generic(), &out).expect("writes");
+        let names: Vec<String> = written
+            .iter()
+            .map(|path| {
+                path.as_path()
+                    .file_name()
+                    .expect("file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, [INSTALL_SH, INSTALL_PS1]);
+        for path in &written {
+            assert!(path.exists(), "{} must exist", path.display());
+        }
+    }
+}

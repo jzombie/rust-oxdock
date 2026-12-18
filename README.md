@@ -50,24 +50,24 @@ command list with runnable examples, or view the standard library
 
 **Linux / macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh | bash
 ```
 Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 
 **Windows (PowerShell, not Command Prompt):**
 ```powershell
-(irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+(irm 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1') | iex
 ```
 Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
 
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.54.0-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
+(export VERSION=v0.54.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.sh | bash)
 ```
 
 ```powershell
-$env:VERSION = 'v0.54.0-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+$env:VERSION = 'v0.54.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.ps1') | iex
 ```
 
 </details>

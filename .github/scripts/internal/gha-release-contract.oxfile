@@ -112,9 +112,47 @@ IF HAS_KEY($plan, "github_release") {
   }
 }
 
+# Declared extras for the preview: first-leg assets and the
+# installer coordinates are optional plan keys (absent reads as
+# none/off, backwards compatible like github_release above).
+# Present values bind through their typed bindings, so a
+# mistyped declaration fails here instead of echoing garbage
+# into the preview. Semantics stay resolve-owned: the gate
+# echoes what DO_RESOLVE already validated, never re-derives it.
+LET $assets_out: STRING = ""
+IF HAS_KEY($plan, "first_leg_assets") {
+  LET $plan_assets: LIST<STRING> = $plan.first_leg_assets
+  $assets_out = TEXT_JOIN($plan_assets, ",")
+}
+LET $installer_variant_out: STRING = ""
+IF HAS_KEY($plan, "installer_variant") {
+  LET $iv: STRING = $plan.installer_variant
+  $installer_variant_out = $iv
+}
+LET $installer_product_out: STRING = ""
+IF HAS_KEY($plan, "installer_product") {
+  LET $ip: STRING = $plan.installer_product
+  $installer_product_out = $ip
+}
+LET $installer_latest_out: STRING = ""
+IF HAS_KEY($plan, "installer_latest_base") {
+  LET $il: STRING = $plan.installer_latest_base
+  $installer_latest_out = $il
+}
+LET $installer_tag_out: STRING = ""
+IF HAS_KEY($plan, "installer_tag_base") {
+  LET $it: STRING = $plan.installer_tag_base
+  $installer_tag_out = $it
+}
+
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"
 APPEND_LINE $gh_out "matrix_json={{ $flat_matrix }}"
 APPEND_LINE $gh_out "staging_branch={{ $branch }}"
 APPEND_LINE $gh_out "has_artifacts={{ $has }}"
 APPEND_LINE $gh_out "github_release={{ $gh_release }}"
+APPEND_LINE $gh_out "first_leg_assets={{ $assets_out }}"
+APPEND_LINE $gh_out "installer_variant={{ $installer_variant_out }}"
+APPEND_LINE $gh_out "installer_product={{ $installer_product_out }}"
+APPEND_LINE $gh_out "installer_latest_base={{ $installer_latest_out }}"
+APPEND_LINE $gh_out "installer_tag_base={{ $installer_tag_out }}"

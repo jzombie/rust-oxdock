@@ -9,16 +9,13 @@ Build script helpers for OxDock.
 - `emit_feature_and_cfg_envs()`: calls both
 
 Build-script helpers for forwarding Cargo feature/cfg information to [OxDock's proc-macro
-execution environment](../oxdock-macros).
+execution environment](https://github.com/jzombie/rust-oxdock/tree/main/crates/oxdock-macros).
 
 > **This crate is intended to be called from a `build.rs` build script. It is not
-meant to run at application runtime.**
+> meant to run at application runtime.**
 
 ```rust
-fn main() {
-    oxdock_build::emit_feature_and_cfg_envs()
-        .expect("failed to emit feature/cfg envs");
-}
+oxdock_build::emit_feature_and_cfg_envs().expect("failed to emit feature/cfg envs");
 ```
 
 ## Replacing `build.rs` logic

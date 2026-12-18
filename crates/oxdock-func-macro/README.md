@@ -12,6 +12,77 @@ Two attribute macros cover the two host extension points, and both derive from t
 
 See the [runnable example](https://github.com/jzombie/rust-oxdock/blob/main/crates/oxdock-core/src/exec/engine.rs) in `oxdock-core`.
 
+
+## Design notes
+
+Host export macros for DSL native and host functions (`#[oxdock_func]`)
+and host-defined types (`#[oxdock_type]`).
+
+Writing a registry entry by hand means a `FuncMeta` literal, an arity
+check, and `Vec<Value>` unpacking per function. The attribute macro
+derives all of that from the Rust signature plus doc comments; the
+runnable example lives in the `oxdock-core` `Engine` docs. It is not
+duplicated here: a proc-macro crate cannot depend on its own downstream
+consumers, and an uncompiled duplicate would rot.
+
+Storage modes for `#[oxdock_type]` (the annotated struct IS the payload):
+
+- Default (heap): the word holds a thin pointer to an owned `Box<T>`,
+  one allocation per word. Requires `Clone + PartialEq + Display +
+  Debug + Send + Sync + 'static`.
+- `inline`: the word holds `T`'s bytes directly in the 64-bit payload,
+  zero allocation. Requires `Copy` plus the heap bounds, and
+  `size_of::<T>() <= 8` (checked at mint time).
+
+The startup-registered types use the identical macro: integers, floats,
+booleans, and handles are `inline` payloads; text, lists, maps, paths,
+durations, and pipes are heap payloads.
+
+Contract for the annotated function:
+
+- `#[oxdock_func(pure)]`: no context parameter. The function runs on both
+  the AST and the compiled RPN math paths. Usable parameter types are
+  `Value`, `String`, `i64`, `f64`, and `bool`.
+- `#[oxdock_func]`: first parameter must be `cx: &mut StepCtx<P>` (any
+  generic name). The function runs on the AST path with full step context.
+  Add `rpn` to also run on the compiled math path (`GLOB`, `LOAD_TOML`,
+  and `LOAD_JSON` opt in; everything else stays AST-only).
+- Return type must be `DiagnosticResult<Value>` (spelled `::oxdock_core::DiagnosticResult<Value>`).
+- The DSL name defaults to the uppercased Rust name (`load_toml` becomes
+  `LOAD_TOML`); override with `name = "..."`. The declared return type
+  comes from `returns = TypeTag::...` (a `TypeTag` expression) and
+  defaults to none.
+- `template = path::to::twin` links a pure string projection for
+  `{{ \}}` placeholder calls: the twin takes the same parameters
+  minus `cx` and answers strings, bailing on words that need step
+  IO. Valid only on stateful functions; pure functions already run
+  in templates.
+- The first doc-comment line becomes `FuncMeta.summary`; the full doc
+  text becomes `FuncMeta.docs`. Override the summary with `summary = "..."`.
+- Repeatable `#[example(name = "...", code = "...")]` attributes become
+  `FuncMeta.examples`: executable `oxdock` snippets rendered into the
+  generated reference and executed by docs_conformance. Optional
+  `fence_meta = "..."` carries the fence info string
+  (`expect_error:"..."`, `roots:unified`, ...). Bodies are raw
+  strings, so `code = r#"..."#` keeps multi-line scripts legible;
+  raise the hash count (`r###"..."###`) when the script itself
+  contains a `"#` run (markdown headings like `"## Title"`).
+
+The macro keeps the original function untouched (still directly callable
+and unit testable) and emits one sibling next to it: a registration
+marker struct named after the function in `UpperCamelCase` (`make_tag`
+becomes `MakeTag`) implementing `::oxdock_core::OxDockFn`. Pass the
+marker into a `HostModule` for `Engine::register_module`. Generated code names `::oxdock_core::`
+paths, so using crates need it as a direct dependency.
+
+Types map to DSL parameters as follows: `String` accepts STRING only;
+`i64` accepts `Int` only (convert explicitly with `INT()`); `f64`
+accepts finite `Float` and `Int`; `bool` accepts `Bool` and
+`"true"`/`"false"` strings; `Value` accepts anything. Converters
+(`INT()`, `FLOAT()`) widen their own inputs through `#[union]`;
+consumers stay strict. Arity failures report
+`{NAME}() expects {n} argument(s), got {m}`.
+
 ## License
 
 `oxdock-func-macro` is distributed under the terms of the [Apache License (Version 2.0)](https://github.com/jzombie/rust-oxdock/blob/main/LICENSE).

@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! Thin wrapper around [`oxdock_logic_tests::ast_runner`].
 //!
 //! The case-spec loading, execution, and verification logic lives in the

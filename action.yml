@@ -76,7 +76,12 @@ runs:
         OXDOCK_BINARY_NAME: ${{ inputs.binary-name }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash
+        STUB_URL="https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh"
+        case "${VERSION:-}" in
+          ""|latest) ;;
+          *) STUB_URL="https://github.com/jzombie/rust-oxdock/releases/download/${VERSION}/install.sh" ;;
+        esac
+        curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "$STUB_URL" | bash
 
     # Windows release leg (pwsh).
     - name: Install OxDock (${{ inputs.product }})
@@ -89,7 +94,10 @@ runs:
         OXDOCK_BINARY_NAME: ${{ inputs.binary-name }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        $h = @{}; if ($env:GITHUB_TOKEN) { $h.Authorization = "Bearer $env:GITHUB_TOKEN" }; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1' -Headers $h) | iex
+        $h = @{}; if ($env:GITHUB_TOKEN) { $h.Authorization = "Bearer $env:GITHUB_TOKEN" }
+        $stubUrl = 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1'
+        if ($env:VERSION -and $env:VERSION -ne 'latest') { $stubUrl = "https://github.com/jzombie/rust-oxdock/releases/download/$env:VERSION/install.ps1" }
+        (irm $stubUrl -Headers $h) | iex
 
     # ---- Toolchain ------------------------------------------------------
     # `local` builds only: release installs never need cargo.
