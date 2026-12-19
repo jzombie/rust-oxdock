@@ -10,7 +10,7 @@ inside this crate, so only the binder can mint programs. The
 executor receives sealed handles plus read-only views, never raw
 steps.
 
-See [rustdoc](https://docs.rs/oxdock-binder/0.54.0-alpha/) for the item-level API.
+See [rustdoc](https://docs.rs/oxdock-binder/0.55.0-alpha/) for the item-level API.
 
 ```oxdock
 # Binder input stays parser shaped: plain steps bind cleanly.
