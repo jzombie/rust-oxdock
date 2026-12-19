@@ -357,6 +357,7 @@ jobs:
           LET $has_incomplete_push_run: BOOL = false
           FOR $line: STRING IN TEXT_LINES($runs_raw) {
             LET $fields: LIST<STRING> = TEXT_FIELDS($line)
+            # The --jq row above is [suite_id, status]: 2 TSV fields.
             IF LEN($fields) == 2 {
               LET $suite_id: INT = INT($fields.0)
               LIST_APPEND $push_suites $suite_id

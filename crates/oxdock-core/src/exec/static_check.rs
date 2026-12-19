@@ -7119,16 +7119,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         .unwrap_or_default()
     }
 
-    /// Frame walk shared by call resolution and the template gate
-    /// (#322): precedence lives in [`super::native::FuncFrameView::walk`], shared
-    /// with the runtime walk; this is the static store adapter.
-    /// Returns the defining info plus the memoization key; hosts and
-    /// canonical file views stay with their existing checks.
     /// Whether a bare `TYPE_OF` call at this site resolves to the
     /// builtin: no nested, home, or harvested script function
     /// named `TYPE_OF` may shadow it (the parser's reserved-name
     /// guard covers DSL text; lowered/host-built trees route
     /// through the same visibility walk as call resolution).
+    /// Read-only visibility question: this registers nothing, so
+    /// a script-defined `TYPE_OF` keeps its own meaning and
+    /// simply never narrows as a null test.
     fn bare_typeof_is_builtin(&self, env: &Env, scope: &Scope) -> bool {
         let unit = super::import::unit_key(env.module.as_ref().map(|m| m.key.as_str()));
         if self
@@ -7157,6 +7155,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         })
     }
 
+    /// Frame walk shared by call resolution and the template gate
+    /// (#322): precedence lives in [`super::native::FuncFrameView::walk`], shared
+    /// with the runtime walk; this is the static store adapter.
+    /// Returns the defining info plus the memoization key; hosts and
+    /// canonical file views stay with their existing checks.
     fn find_frame_hit(
         &self,
         unit: &str,

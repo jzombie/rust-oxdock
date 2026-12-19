@@ -19,11 +19,11 @@ Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suff
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v{{ env:CRATE_VERSION }}; curl -fsSL https://github.com/{{ $global.repo }}/releases/download/v{{ env:CRATE_VERSION }}/install.sh | bash)
+(export VERSION=v{{ env:CRATE_VERSION }}; curl -fsSL {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.sh | bash)
 ```
 
 ```powershell
-$env:VERSION = 'v{{ env:CRATE_VERSION }}'; (irm 'https://github.com/{{ $global.repo }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1') | iex
+$env:VERSION = 'v{{ env:CRATE_VERSION }}'; (irm '{{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1') | iex
 ```
 
 </details>

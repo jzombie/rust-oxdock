@@ -1568,6 +1568,7 @@ version = "0.55.0-alpha"
 dependencies = [
  "anyhow",
  "indoc",
+ "line-ending",
  "oxdock-core",
  "oxdock-fs",
  "oxdock-sys-test-utils",

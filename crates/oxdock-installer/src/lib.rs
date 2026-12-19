@@ -44,12 +44,22 @@ pub enum Variant {
 }
 
 impl Variant {
+    /// Every variant, in config-spelling order: the single list
+    /// `parse` and its error message both read.
+    pub const ALL: [Variant; 2] = [Variant::Generic, Variant::Oxdock];
+
     /// Parse the config spelling (`generic` or `oxdock`).
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "generic" => Ok(Self::Generic),
-            "oxdock" => Ok(Self::Oxdock),
-            other => bail!("invalid installer variant '{other}' (want generic or oxdock)"),
+        match Self::ALL.iter().copied().find(|v| v.as_str() == value) {
+            Some(variant) => Ok(variant),
+            None => bail!(
+                "invalid installer variant '{value}' (want {})",
+                Self::ALL
+                    .iter()
+                    .map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ),
         }
     }
 
@@ -241,6 +251,66 @@ impl InstallerConfig {
     }
 }
 
+/// Marker opening a template section: followed by one
+/// [`Section`] spelling.
+const SECTION_OPEN: &str = "#@section ";
+/// Marker closing the current template section.
+const SECTION_CLOSE: &str = "#@end";
+
+/// One `#@section` condition in the installer templates. The
+/// spelling is owned here: `parse` maps template text to the
+/// variant, `includes` decides emission, and the unknown-
+/// condition error reads the same list, so no spelling is ever
+/// restated at a call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// Emit for every variant.
+    Always,
+    /// Emit only for the engine-coupled variant.
+    Engine,
+    /// Emit only for the plain variant.
+    Plain,
+}
+
+impl Section {
+    /// Every condition, in template-spelling order.
+    const ALL: [Section; 3] = [Section::Always, Section::Engine, Section::Plain];
+
+    fn parse(spelling: &str, line: &str) -> Result<Self> {
+        match Self::ALL
+            .iter()
+            .copied()
+            .find(|section| section.spelling() == spelling)
+        {
+            Some(section) => Ok(section),
+            None => bail!(
+                "unknown section condition '{spelling}' in line '{line}' (want {})",
+                Self::ALL
+                    .iter()
+                    .map(|section| section.spelling())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Section::Always => "always",
+            Section::Engine => "engine",
+            Section::Plain => "plain",
+        }
+    }
+
+    fn includes(self, variant: Variant) -> bool {
+        match self {
+            Section::Always => true,
+            Section::Engine => variant == Variant::Oxdock,
+            Section::Plain => variant == Variant::Generic,
+        }
+    }
+}
+
 /// Assemble one variant's script from a sectioned template:
 /// `#@section always|engine|plain` opens a section, `#@end`
 /// closes it. `always` lines and the variant's own lines
@@ -251,42 +321,30 @@ impl InstallerConfig {
 /// half-assembled script.
 fn assemble(template: &str, variant: Variant) -> Result<String> {
     let mut out = String::new();
-    let mut cond: Option<&'static str> = None;
+    let mut cond: Option<Section> = None;
     for line in template.lines() {
-        if let Some(rest) = line.strip_prefix("#@section ") {
+        if let Some(rest) = line.strip_prefix(SECTION_OPEN) {
             if cond.is_some() {
                 bail!("nested section marker '{line}': template sections do not nest");
             }
-            cond = Some(match rest.trim() {
-                "always" => "always",
-                "engine" => "engine",
-                "plain" => "plain",
-                other => {
-                    bail!(
-                        "unknown section condition '{other}' in line '{line}' (want always, engine, or plain)"
-                    )
-                }
-            });
+            cond = Some(Section::parse(rest.trim(), line)?);
             continue;
         }
-        if line == "#@end" {
+        if line == SECTION_CLOSE {
             if cond.is_none() {
                 bail!("section end without a section: '{line}'");
             }
             cond = None;
             continue;
         }
-        let emit = cond.is_none()
-            || cond == Some("always")
-            || (cond == Some("engine") && variant == Variant::Oxdock)
-            || (cond == Some("plain") && variant == Variant::Generic);
+        let emit = cond.is_none_or(|section| section.includes(variant));
         if emit {
             out.push_str(line);
             out.push('\n');
         }
     }
     if cond.is_some() {
-        bail!("unterminated section at end of template: missing #@end");
+        bail!("unterminated section at end of template: missing {SECTION_CLOSE}");
     }
     Ok(out)
 }
@@ -298,16 +356,15 @@ fn assemble(template: &str, variant: Variant) -> Result<String> {
 /// checkout with `core.autocrlf=true` can never ship CRLF
 /// scripts (a CRLF shebang breaks Unix hosts).
 fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
-    let rendered = template
+    let substituted = template
         .replace(TOKEN_LATEST_BASE, cfg.latest_base.trim_end_matches('/'))
         .replace(TOKEN_TAG_BASE, cfg.tag_base.trim_end_matches('/'))
         .replace(TOKEN_PRODUCT, &cfg.product)
         .replace(
             TOKEN_VERSION_EXAMPLE,
             cfg.pinned_version.as_deref().unwrap_or("1.2.3"),
-        )
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+        );
+    let rendered = line_ending::LineEnding::normalize(&substituted);
     if let Some(rest) = rendered.split(TOKEN_PREFIX).nth(1) {
         let token: String = rest
             .chars()

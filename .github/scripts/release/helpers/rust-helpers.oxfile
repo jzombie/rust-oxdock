@@ -297,10 +297,8 @@ FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): STRING {
   IF $variant == "" {
     FAIL "release_installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
   }
-  IF $variant != "generic" {
-    IF $variant != "oxdock" {
-      FAIL "invalid release_installer_variant '{{ $variant }}' (want generic or oxdock)"
-    }
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid release_installer_variant '{{ $variant }}' (want generic or oxdock)"
   }
   RETURN $variant
 }
@@ -351,6 +349,7 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
   }
   IF TEXT_STARTS_WITH($raw, "git@") {
     LET $caps: LIST<STRING> = TEXT_EXTRACT($raw, "^git@([^:]+):(.+)$")
+    # TEXT_EXTRACT captures are [whole match, host, path]: 3 entries.
     IF LEN($caps) != 3 {
       FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
     }
@@ -368,6 +367,7 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
   $url = TEXT_TRIM_SUFFIX($url, "/")
   ASSERT_INSTALLER_BASE($url, "installer repository URL")
   LET $shape: LIST<STRING> = TEXT_EXTRACT($url, "^https?://[^/]+/(.+)$")
+  # TEXT_EXTRACT captures are [whole match, repo path]: 2 entries.
   IF LEN($shape) != 2 {
     FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
   }
@@ -434,10 +434,8 @@ FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $varian
     $product = $bins.0
   }
   ASSERT_PRODUCT_SLUG($product, "installer product")
-  IF $variant == "oxdock" {
-    IF $product != "oxdock" {
-      FAIL "release_installer_variant oxdock only ships product oxdock (got '{{ $product }}'): use release_installer_variant generic for other products"
-    }
+  IF $variant == "oxdock" && $product != "oxdock" {
+    FAIL "release_installer_variant oxdock only ships product oxdock (got '{{ $product }}'): use release_installer_variant generic for other products"
   }
   RETURN $product
 }
@@ -536,6 +534,7 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     LET $os: STRING = ""
     IF CONTAINS($token, "@") {
       LET $caps: LIST<STRING> = TEXT_EXTRACT($token, "^([^@]+)@([^@]+)$")
+      # TEXT_EXTRACT captures are [whole match, triple, runner]: 3 entries.
       IF LEN($caps) != 3 {
         FAIL "malformed release target {{ $token }} (want triple or triple@os with no extra @)"
       }
@@ -562,6 +561,7 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     LET $spec: STRING = "{{ $triple }}@{{ $os }}"
     FOR $have: STRING IN $out {
       LET $have_caps: LIST<STRING> = TEXT_EXTRACT($have, "^([^@]+)@")
+      # TEXT_EXTRACT captures are [whole match, triple]: 2 entries.
       IF LEN($have_caps) == 2 {
         IF $have_caps.1 == $triple {
           IF $have != $spec {
@@ -1051,10 +1051,8 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $varian
   IF $variant == "" {
     RETURN
   }
-  IF $variant != "generic" {
-    IF $variant != "oxdock" {
-      FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
-    }
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
   }
   IF $leg_name != $first_leg_name {
     RETURN
