@@ -53,10 +53,10 @@ fn toc(
     /// Document markdown text to scan for headings.
     md: String,
     /// TOC options: heading bounds (`min_level` default 2 skips `#`
-    /// titles, `max_level` default 3), output layout (`format` `tree`
-    /// or `inline`, default `tree`), and the inline `delimiter`
-    /// (default ` | `). A bare `{format: "inline"}` collects the
-    /// `min_level` layer only.
+    ///   titles, `max_level` default 3), output layout (`format` `tree`
+    ///   or `inline`, default `tree`), and the inline `delimiter`
+    ///   (default ` | `). A bare `{format: "inline"}` collects the
+    ///   `min_level` layer only.
     #[options(
         "min_level?: INT = 2",
         "max_level?: INT = 3",

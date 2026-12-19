@@ -1026,10 +1026,10 @@ fn ssh_exec<P: ProcessManager>(
     /// Inner credentials for the SSH session.
     password: String,
     /// Program and arguments to run remotely; joined once, by the
-    /// plugin, with POSIX shell quoting.
+    ///   plugin, with POSIX shell quoting.
     argv: Vec<String>,
     /// `timeout` DURATION|STRING (default 60s) and `max_bytes` INT
-    /// (default 8 MiB per stream).
+    ///   (default 8 MiB per stream).
     #[options("timeout?: DURATION|STRING", "max_bytes?: INT")]
     options: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {

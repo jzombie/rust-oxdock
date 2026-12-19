@@ -1,0 +1,19 @@
+{
+  "targets": [
+    {
+      "name": "oxdock-installer-readme",
+      "out": "crates/oxdock-installer/README.md",
+      "values": "crates/oxdock-installer/.oxdock/template/values.json",
+      "template": "crates/oxdock-installer/.oxdock/template/README.md.tmpl",
+      "fragments": {
+        "local": [
+          "crates/oxdock-installer/.oxdock/template/fragments/*"
+        ],
+        "shared": [
+          ".oxdock/template/shared/header.md.tmpl",
+          ".oxdock/template/shared/footer.md.tmpl"
+        ]
+      }
+    }
+  ]
+}

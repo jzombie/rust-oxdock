@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 use oxdock_core::exec::diagnostics::KEY_DSL_CALL_UNKNOWN_EXPORT;
 pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult, flatten_chain};
 use oxdock_fs::{

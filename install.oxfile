@@ -195,21 +195,31 @@ IF $has_piped {
             LET $checks_version: BOOL = PRODUCT_CHECKS_VERSION($product)
             IF $checks_version {
                 IF $is_ghfile {
-                    # Expected version, one rule: a `v`-tagged bridge wins
-                    # (real tags gate hard); anything else derives from the
-                    # placed binary itself. Legs ride fictitious versions,
-                    # so only real tags assert.
+                    # Expected version, one rule: a real tag bridge wins
+                    # (v-prefixed or bare semver; real tags gate hard
+                    # against the placed binary). "latest" derives from
+                    # the placed binary but must report a semver-shaped
+                    # version, never merely agreeing with itself. Other
+                    # fictitious bridges (local smoke legs) derive
+                    # silently as before.
                     LET $bridge: STRING = "{{ env:OXDOCK_EXPECTED_VERSION }}"
                     LET $use_bridge: BOOL = TEXT_STARTS_WITH($bridge, "v")
+                    LET $is_semver_bridge: BOOL = TEXT_MATCH($bridge, "^[0-9]+\\.[0-9]+\\.[0-9]+")
                     LET $expected: STRING = ""
 
                     IF $use_bridge {
                         $expected = TEXT_TRIM_PREFIX($bridge, "v")
+                    } ELSE IF $is_semver_bridge {
+                        $expected = $bridge
                     } ELSE {
                         LET $bv: PIPE
                         WITH_IO [stdout=$bv] RUN ["{{ $dest }}", "--version"]
                         WITH_IO [stdin=$bv] READ_LINE $rawver
                         $expected = TEXT_TRIM_PREFIX($rawver, "oxdock ")
+                        IF $bridge == "latest" {
+                            LET $semver_ok: BOOL = TEXT_MATCH($expected, "^[0-9]+\\.[0-9]+\\.[0-9]+")
+                            ASSERT_EQ $semver_ok true
+                        }
                     }
 
                     LET $has_expected: BOOL = $expected != ""

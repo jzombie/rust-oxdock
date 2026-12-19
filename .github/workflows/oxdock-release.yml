@@ -12,8 +12,9 @@
 # documented caller shape.
 #
 # One-time setup here (repo settings, not code): the `release`
-# environment with required reviewers, and read-and-write workflow
-# permissions for direct dispatches.
+# environment (no required reviewers: finalize runs straight
+# after prepare), and read-and-write workflow permissions for
+# direct dispatches.
 #
 # The finalize jobs split on `inputs.dry_run` only, never on
 # `github.ref`. Real publishes dispatch from the resolved staging

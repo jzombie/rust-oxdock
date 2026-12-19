@@ -1,4 +1,4 @@
-//! Workspace-level test harness crate (not published).
+#![doc = include_str!("../README.md")]
 
 pub mod ast_runner;
 pub mod mock_remote;

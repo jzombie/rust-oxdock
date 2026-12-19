@@ -51,6 +51,126 @@ fn macro_dynamic_rpn_matches_runtime() {
 }
 
 #[test]
+fn macro_wrapped_condition_matches_single_line() {
+    // Rule: a condition wrapped after `&&` (here with a `$`-led
+    // continuation, which the token rebuild would otherwise split)
+    // expands and runs exactly like its single-line spelling.
+    let via_macro = oxdock! {
+        LET $a: INT = 1
+        LET $b: INT = 2
+        IF $a == 1 &&
+            $b == 2 {
+            WRITE wrapped.txt yes
+        }
+        IF ($a == 1 &&
+            $b == 2) {
+            WRITE paren.txt yes
+        }
+        IF $a == 9 ||
+            $b == 2 {
+            WRITE or.txt yes
+        }
+        IF $a ==
+            1 {
+            WRITE eq.txt yes
+        }
+        LET $n: INT = $b * 5 -
+            $a
+        WRITE arith.txt "{{ $n }}"
+    };
+    let via_parse = oxdock_core::parse_script(indoc! {r#"
+        LET $a: INT = 1
+        LET $b: INT = 2
+        IF $a == 1 &&
+            $b == 2 {
+        WRITE wrapped.txt yes
+        }
+        IF ($a == 1 &&
+            $b == 2) {
+        WRITE paren.txt yes
+        }
+        IF $a == 9 ||
+            $b == 2 {
+        WRITE or.txt yes
+        }
+        IF $a ==
+            1 {
+        WRITE eq.txt yes
+        }
+        LET $n: INT = $b * 5 -
+            $a
+        WRITE arith.txt "{{ $n }}"
+    "#})
+    .unwrap();
+    assert_eq!(via_macro, via_parse);
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &via_macro);
+    assert_eq!(read_file(&root, "wrapped.txt"), "yes");
+    assert_eq!(read_file(&root, "paren.txt"), "yes");
+    assert_eq!(read_file(&root, "or.txt"), "yes");
+    assert_eq!(read_file(&root, "eq.txt"), "yes");
+    assert_eq!(read_file(&root, "arith.txt"), "9");
+}
+
+#[test]
+fn macro_commented_wrap_keeps_following_statements() {
+    // Rule: a `#` comment on a wrapped line bounds only that line in
+    // the macro frontend too: the statement after the wrapped
+    // expression (and after a block holding one) still runs.
+    let steps = oxdock! {
+        LET $a: INT = 1
+        LET $b: INT = 2
+        LET $ok: BOOL = $a == 1 && # comment on line 1
+            $b == 2
+        IF $ok {
+            WRITE wrapped.txt yes
+        }
+        IF true {
+            LET $y: INT = 1 + # comment inside block
+                2
+            WRITE inner.txt "{{ $y }}"
+        }
+        WRITE after.txt yes
+    };
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &steps);
+    assert_eq!(read_file(&root, "wrapped.txt"), "yes");
+    assert_eq!(read_file(&root, "inner.txt"), "3");
+    assert_eq!(read_file(&root, "after.txt"), "yes");
+}
+
+#[test]
+fn macro_paren_comment_before_close() {
+    // Rule: a `#` comment just before a synthesized `)`/`]` close
+    // must not swallow the delimiter: the close lands on its own
+    // rendered line instead of gluing onto the comment text.
+    let steps = oxdock! {
+        IMPORT [STD]
+        LET $a: INT = 1
+        LET $b: INT = 2
+        IF ($a == 1 &&
+            $b == 2 # comment before closing paren
+        ) {
+            WRITE paren_comment.txt yes
+        }
+        LET $xs: LIST<INT> = [1,
+            2 # comment before closing bracket
+        ]
+        WRITE bracket_comment.txt "{{ LEN($xs) }}"
+    };
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &steps);
+    assert_eq!(read_file(&root, "paren_comment.txt"), "yes");
+    assert_eq!(read_file(&root, "bracket_comment.txt"), "2");
+}
+
+#[test]
 fn macro_emitted_steps_equal_parsed_steps() {
     // Emit fidelity: macro expansion must equal runtime parsing, including
     // CompiledMath, Arithmetic fallback, calls, and Inspect ops.

@@ -8,7 +8,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.54.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.55.0-alpha/oxdock/)
 
 ## Dynamically embed assets at compile time
 
@@ -102,8 +102,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.54.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.54.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.55.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.55.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -115,7 +115,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.54.0-alpha"
+    "alpha OxDock 0.55.0-alpha"
 );
 ```
 
@@ -1436,7 +1436,10 @@ The condition is evaluated as a boolean expression.
 Prefix `!` negates (`IF !false`); `&&` binds tighter than
 `||`, and both short-circuit, so `IF true || $missing`
 never evaluates the right side. Only Bool values are
-accepted as conditions.
+accepted as conditions. A long condition may wrap
+across lines after a binary operator (`&&`, `||`, a
+comparison, arithmetic) or before a leading one: the
+continuation line belongs to the same `IF`.
 
 
 **Examples:**
@@ -1849,7 +1852,13 @@ parentheses), comparisons (`< <= > >=` binding tighter than
 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
 `{{ ... }}` template; interpolation happens in string values,
-not here.
+not here. An expression may wrap across lines after a
+binary operator or the binding `=`: the continuation
+belongs to the same statement. Captured commands
+(`LET $s: STRING = RUN ...`) are not expressions, so
+an operator at the end of a captured command line is
+shell text, never a continuation; the binding `=`
+may still wrap into the captured command.
 The one exception is pipes: `LET $p: PIPE` with no `=`
 and no initializer mints a fresh anonymous backend,
 lazily materialized at first binding, so two declarations

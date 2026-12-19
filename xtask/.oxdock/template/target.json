@@ -1,0 +1,19 @@
+{
+  "targets": [
+    {
+      "name": "xtask-readme",
+      "out": "xtask/README.md",
+      "values": "xtask/.oxdock/template/values.json",
+      "template": "xtask/.oxdock/template/README.md.tmpl",
+      "fragments": {
+        "local": [
+          "xtask/.oxdock/template/fragments/*"
+        ],
+        "shared": [
+          ".oxdock/template/shared/header.md.tmpl",
+          ".oxdock/template/shared/footer.md.tmpl"
+        ]
+      }
+    }
+  ]
+}

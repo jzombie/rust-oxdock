@@ -42,6 +42,11 @@ jobs:
   settings:
     name: settings
     runs-on: ubuntu-latest
+    # Inside `release` so the bridged CARGO_REGISTRY_TOKEN resolves
+    # from the environment-scoped secret. The environment's
+    # protected-branches policy still admits the main push, the
+    # weekly schedule, and dispatches from main/pre-release.
+    environment: release
     permissions:
       contents: read
     steps:

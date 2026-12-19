@@ -22,3 +22,15 @@ LET $table: STRING = MAP_TO_MD_TABLE($row)
 ASSERT_CONTAINS $table "| name | stars |"
 ASSERT_CONTAINS $table "| demo | 3     |"
 ```
+
+
+## Design notes
+
+Markdown rendering for OxDock scripts.
+
+This crate exposes a `MARKDOWN` host module through the `Engine`
+facade: `MAP_TO_MD_TABLE` renders record data as an aligned Markdown
+table, one row per MAP and one column per key (issue 170). It is callable as a DSL statement
+after `IMPORT [MARKDOWN]` and inside placeholders as
+`\{{ MARKDOWN::MAP_TO_MD_TABLE($var) }}`. Table logic lives in
+`markdown`, the single source the host wrapper calls into.

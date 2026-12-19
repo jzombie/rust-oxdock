@@ -38,6 +38,13 @@ re-exported from `oxdock-process`, keeping this crate a leaf
 (`anyhow` + `oxdock-fs` only) so `oxdock-parser` pipe values can own
 handles without a dependency cycle.
 
+
+## Design notes
+
+This crate sits below `oxdock-parser` (whose `PIPE` values hold
+`PipeHandle`s) and beside `oxdock-process` (whose stdio types the
+backends plug into).
+
 ## License
 
 `oxdock-pipe` is distributed under the terms of the [Apache License (Version 2.0)](https://github.com/jzombie/rust-oxdock/blob/main/LICENSE).

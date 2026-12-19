@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use oxdock_macros::oxdock;
 
 fn main() {

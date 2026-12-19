@@ -345,18 +345,31 @@ jobs:
           # dispatch run or a same-SHA branch, shares neither
           # suite nor certification with the staging push runs.
           # Name plus SHA alone would accept it; suite
-          # membership below is what refuses it.
-          LET $runs_filter: STRING = ".workflow_runs[] | select(.event == \"push\" and .head_branch == \"{{ $branch }}\") | .check_suite_id"
+          # membership below is what refuses it. Run status rides
+          # along: a `verdict` check run is only created once its
+          # upstream legs finish, so while a re-run is still in
+          # flight the newest visible check run is the stale one
+          # from the previous attempt. Any incomplete push run on
+          # this SHA refuses certification below.
+          LET $runs_filter: STRING = ".workflow_runs[] | select(.event == \"push\" and .head_branch == \"{{ $branch }}\") | [.check_suite_id, (.status // \"null\")] | @tsv"
           LET $runs_raw: STRING = RUN ["gh", "api", "--paginate", "repos/{{ env:GITHUB_REPOSITORY }}/actions/runs?head_sha={{ $staging_sha }}&event=push&branch={{ $branch }}&per_page=100", "--jq", $runs_filter]
           LET $push_suites: LIST<INT> = []
+          LET $has_incomplete_push_run: BOOL = false
           FOR $line: STRING IN TEXT_LINES($runs_raw) {
             LET $fields: LIST<STRING> = TEXT_FIELDS($line)
-            IF LEN($fields) == 1 {
+            # The --jq row above is [suite_id, status]: 2 TSV fields.
+            IF LEN($fields) == 2 {
               LET $suite_id: INT = INT($fields.0)
               LIST_APPEND $push_suites $suite_id
+              IF $fields.1 != "completed" {
+                $has_incomplete_push_run = true
+              }
             }
           }
 
+          IF $has_incomplete_push_run {
+            FAIL "a push workflow run on {{ $branch }} at {{ $staging_sha }} is not completed: refusing to certify while a re-run may still produce newer check runs"
+          }
           IF LEN($push_suites) == 0 {
             FAIL "no github-actions push runs on {{ $branch }} at {{ $staging_sha }}: refusing to certify"
           }

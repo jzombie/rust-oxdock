@@ -1,8 +1,4 @@
-//! Bound-only executor for OxDock.
-//!
-//! This crate runs sealed binder programs minted by `oxdock-binder`
-//! and never names the parser crate, so only bound programs can
-//! reach dispatch.
+#![doc = include_str!("../README.md")]
 
 extern crate self as oxdock_exec;
 

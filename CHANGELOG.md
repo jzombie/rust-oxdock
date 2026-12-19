@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.55.0-alpha] - 2026-12-19
+
+### Added
+
+- Pipeline-templated installers (#383): new `oxdock-installer` crate generates `install.sh`/`install.ps1` (plus `install.oxfile` for OxDock's variant) per product from manifest config (`release_installer_variant`; bases derived from `[workspace.package] repository` unless `release_installer_*_base` overrides declare them). Downstream repos maintain no installer copies.
+- One-call release wrapper (`.github/workflows/generic-release.yml`): downstream repos dispatch one reusable workflow covering prepare and both finalize shapes, with optional crates.io OIDC trusted publishing when the plan declares `publish_crates_io`.
+
+### Changed
+
+- [breaking] Installer stubs default to the configured latest base instead of resolving via the GitHub API; pinned runs unchanged.
+- [breaking] Pipeline types `LEG`/`PLAN` renamed `RELEASE_LEG`/`RELEASE_PLAN`; dead duplicate pipeline script copies deleted.
+- The `release` environment drops required reviewers for a protected-branches deployment policy; `CARGO_REGISTRY_TOKEN` is now an environment-scoped secret.
+- Crate docs are single-sourced from rendered READMEs (`#![doc = include_str!("../README.md")]` everywhere).
+
+### Fixed
+
+- Static null narrowing now agrees with runtime.
+- Promotion gate refuses incomplete staging tips.
+- PowerShell installer: TLS 1.2 + 60s timeouts on PS 5.1.
+- Unix installer: no abort when `HOME` is unset off-PATH.
+- Root installers auto-regenerate via render post-hook.
+
 ## [0.54.0-alpha] - 2026-12-17
 
 ### Added

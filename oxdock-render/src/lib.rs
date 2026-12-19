@@ -1,17 +1,4 @@
-//! oxdock-render: rendered artifacts, byte-identical.
-//!
-//! General-purpose lifecycle renderer: one context in, deterministic
-//! outputs out. The core is `RENDER_ENGINE` (see [`engine`]) plus
-//! the `DEFER` two-pass plugin (see [`defer`]); domain content
-//! arrives through host plugin modules (`OXDOCK`, `RUST`,
-//! `MARKDOWN`) and through lifecycle files (`src/lifecycle`),
-//! one file per pipeline participant exposing the same methods.
-//!
-//! Rust owns only the boundaries the DSL has no primitives for:
-//! [`config`] (filename default, plugin registry read),
-//! [`lifecycle`] (embedded pipeline serving, uniformity check), and
-//! [`dispatcher`] (engine wiring, pipe spawn). Sequencing and all
-//! writes live in the DSL as named `FUNC` stages.
+#![doc = include_str!("../README.md")]
 pub mod cli;
 pub mod config;
 pub mod defer;

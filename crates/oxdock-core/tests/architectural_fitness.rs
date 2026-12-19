@@ -650,8 +650,23 @@ fn literal_spans<'a>(tokens: &'a [CTok], name: &str) -> Vec<Vec<&'a CTok>> {
 // Audits.
 // ---------------------------------------------------------------------------
 
+/// The mandated crate-doc import as the file's first tokens:
+/// `#![doc = include_str!(...)]` on line 1. Data for rustdoc
+/// only, never code, so Audit 1 exempts exactly this shape and
+/// nothing else.
+fn is_crate_doc_include(tokens: &[CTok]) -> bool {
+    matches!(tokens.first(), Some((1, false, Tok::Sym('#'))))
+        && matches!(tokens.get(1).map(|t| &t.2), Some(Tok::Sym('!')))
+        && matches!(tokens.get(2).map(|t| &t.2), Some(Tok::Sym('[')))
+        && matches!(tokens.get(3).map(|t| &t.2), Some(Tok::Ident(s)) if s == "doc")
+        && matches!(tokens.get(4).map(|t| &t.2), Some(Tok::Sym('=')))
+        && matches!(tokens.get(5).map(|t| &t.2), Some(Tok::Ident(s)) if s == "include_str")
+        && matches!(tokens.get(6).map(|t| &t.2), Some(Tok::Sym('!')))
+        && matches!(tokens.get(7).map(|t| &t.2), Some(Tok::Sym('(')))
+}
+
 /// Audit 1 (zero legacy raw execution): banned identifiers in any
-/// span of every `exec/` file, with zero exemptions. Covers the
+/// span of every `exec/` file. Covers the
 /// deleted raw `&[Step]` drivers and out-of-directory inclusion
 /// macros that would smuggle code past the directory scan.
 fn audit_legacy_execution(tokens: &[CTok]) -> Vec<String> {
@@ -660,7 +675,8 @@ fn audit_legacy_execution(tokens: &[CTok]) -> Vec<String> {
     // `exec/` unscanned. `include_str!` and `include_bytes!` load
     // data, never code; they stay banned in production spans while
     // test spans may load fixture text (as `tests.rs` does to audit
-    // handler sources).
+    // handler sources). The one production exemption is the
+    // crate-doc import (`#![doc = include_str!(...)]` first tokens).
     let banned_both = [
         "execute_steps",
         "execute_single_step",
@@ -669,17 +685,23 @@ fn audit_legacy_execution(tokens: &[CTok]) -> Vec<String> {
         "execute_command",
         "include",
     ];
-    let banned_prod = ["include_str", "include_bytes"];
     let mut out = Vec::new();
     for name in banned_both {
         for line in any_ident_uses(tokens, name) {
             out.push(format!("Audit 1: banned `{name}` at line {line}"));
         }
     }
-    for name in banned_prod {
-        for line in prod_ident_uses(tokens, name) {
-            out.push(format!("Audit 1: banned `{name}` at line {line}"));
+    for line in prod_ident_uses(tokens, "include_bytes") {
+        out.push(format!("Audit 1: banned `include_bytes` at line {line}"));
+    }
+    for (idx, (line, test, tok)) in tokens.iter().enumerate() {
+        if *test || !matches!(tok, Tok::Ident(s) if s == "include_str") {
+            continue;
         }
+        if idx == 5 && is_crate_doc_include(tokens) {
+            continue;
+        }
+        out.push(format!("Audit 1: banned `include_str` at line {line}"));
     }
     out
 }

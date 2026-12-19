@@ -1,0 +1,36 @@
+# Post-render hook: regenerate committed root installer copies
+# from the root manifest. Opt-in via this repo's render.json only;
+# oxdock-render itself stays installer-agnostic.
+IMPORT [STD]
+INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION, HOME, USERPROFILE, PATH, CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR]
+WORKSPACE LOCAL
+WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
+
+LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+LET $rel: MAP<ANY> = $manifest.workspace.metadata.release
+LET $variant: STRING = $rel.release_installer_variant
+IF $variant != "" {
+  LET $raw_repo: STRING = $manifest.workspace.package.repository
+  LET $repo: STRING = TEXT_TRIM_SUFFIX($raw_repo, "/")
+  LET $latest: STRING = "{{ $repo }}/releases/latest/download"
+  IF HAS_KEY($rel, "release_installer_latest_base") {
+    LET $latest_override: STRING = $rel.release_installer_latest_base
+    $latest = $latest_override
+  }
+  LET $tag: STRING = "{{ $repo }}/releases/download"
+  IF HAS_KEY($rel, "release_installer_tag_base") {
+    LET $tag_override: STRING = $rel.release_installer_tag_base
+    $tag = $tag_override
+  }
+  LET $product: STRING = $rel.release_bins.0
+  IF HAS_KEY($rel, "release_installer_product") {
+    LET $product_override: STRING = $rel.release_installer_product
+    $product = $product_override
+  }
+  LET $version: STRING = "{{ env:CRATE_VERSION }}"
+  IF $version == "" {
+    LET $manifest_version: STRING = $manifest.workspace.package.version
+    $version = $manifest_version
+  }
+  RUN ["cargo", "run", "--quiet", "--locked", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest, "--tag-base", $tag, "--pinned-version", $version, "--out-dir", "."]
+}

@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 /// Shared test helpers used by multiple crates' tests.
 ///
 /// Keep functionality here minimal and test-only.

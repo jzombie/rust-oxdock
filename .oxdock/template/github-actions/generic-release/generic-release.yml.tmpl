@@ -1,0 +1,249 @@
+{{ COMMENT::BANNER(
+    "Release end to end: prepare, then finalize.",
+    """
+    The whole shared pipeline behind one reusable-workflow call:
+    prepare stages the verified bundle, then finalize jobs here
+    publish it. The live job carries the
+    caller's `release` environment gate and maps the publish
+    token onto its step alone; the dry-run job loads no
+    credential. Prepare and dry-run narrow to `contents: read`;
+    `release` has no permissions block: it inherits the caller
+    job's declared map exactly: declare explicit
+    `permissions:` (add `id-token: write` only for OIDC trusted
+    publishing). UI-visible inputs belong to the caller:
+    `workflow_call` inputs skip the dispatch modal, so callers
+    declaring `workflow_dispatch` prompts forward them via
+    `with:`. Non-Rust repos pass `release_oxfile` pointing at a
+    script copied from `generic-release-template.oxfile`;
+    its header is the three-function contract.
+    """,
+    "#",
+    $template_dir)
+}}
+#
+# Caller shape:
+#
+#   release:
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v{{ env:CRATE_VERSION }}  # or-custom-pin
+#     permissions:
+#       contents: write
+#       id-token: write   # only for OIDC trusted publishing
+#     secrets: inherit   # only when publishing to a registry
+#
+# Omitting `secrets:` is fine for GitHub-Release-only repos.
+# Finalize's action lives in this repository, and `uses:` refs
+# cannot carry expressions, so finalize jobs check the caller
+# commit out first (HEAD must equal the commit prepare built),
+# then check this pipeline out at the SHA prepare recorded
+# into `.oxdock-pipeline` and call the local action there.
+#
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      confirm_version:
+        description: "Version to release (must equal the resolved version; empty accepts the resolved version)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Dry run only (no publish, binaries, tag, or release)"
+        required: false
+        default: false
+        type: boolean
+      release_oxfile:
+        description: "Downstream three-phase release script (workspace-relative; empty selects OxDock's own release file)"
+        required: false
+        default: ""
+        type: string
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
+        required: false
+        default: ""
+        type: string
+      pipeline_ref:
+        description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
+        required: false
+        default: ""
+        type: string
+    secrets:
+      CARGO_REGISTRY_TOKEN:
+        description: "crates.io publish token, mapped onto the live finalize step only (omit when not publishing to crates.io)"
+        required: false
+    outputs:
+      version:
+        description: "Resolved version"
+        value: $\{{ jobs.prepare.outputs.version }}
+      staging_branch:
+        description: "Resolved staging branch"
+        value: $\{{ jobs.prepare.outputs.staging_branch }}
+      has_artifacts:
+        description: "Whether the bundle carries build artifacts"
+        value: $\{{ jobs.prepare.outputs.has_artifacts }}
+      github_release:
+        description: "Whether finalize tags and creates the GitHub release"
+        value: $\{{ jobs.prepare.outputs.github_release }}
+      publish_crates_io:
+        description: "Whether the resolve plan declared crates.io publishing (gates the crates.io OIDC exchange)"
+        value: $\{{ jobs.prepare.outputs.publish_crates_io }}
+      first_leg_assets:
+        description: "Comma-joined first-leg asset paths declared at resolve (empty when none)"
+        value: $\{{ jobs.prepare.outputs.first_leg_assets }}
+      installer_variant:
+        description: "Installer variant declared at resolve (empty when off)"
+        value: $\{{ jobs.prepare.outputs.installer_variant }}
+      installer_product:
+        description: "Installer product resolved at resolve (empty when installer off)"
+        value: $\{{ jobs.prepare.outputs.installer_product }}
+      installer_latest_base:
+        description: "Installer latest base resolved at resolve (empty when installer off)"
+        value: $\{{ jobs.prepare.outputs.installer_latest_base }}
+      installer_tag_base:
+        description: "Installer tag base resolved at resolve (empty when installer off)"
+        value: $\{{ jobs.prepare.outputs.installer_tag_base }}
+      pipeline_ref:
+        description: "Pipeline ref for the engine bootstrap (tag name for release lookup)"
+        value: $\{{ jobs.prepare.outputs.pipeline_ref }}
+      pipeline_sha:
+        description: "Pinned pipeline commit SHA for checkouts"
+        value: $\{{ jobs.prepare.outputs.pipeline_sha }}
+      commit_sha:
+        description: "Commit SHA validated and built by prepare"
+        value: $\{{ jobs.prepare.outputs.commit_sha }}
+
+# No job here uses the Actions cache, on live or dry runs.
+# Denied by the backend. CodeQL ignores this setting: [github/codeql#23006](https://github.com/github/codeql/issues/23006).
+cache-mode: none
+
+jobs:
+  prepare:
+    permissions: {contents: read}
+    uses: ./.github/workflows/generic-prepare-release.yml
+    with:
+      confirm_version: $\{{ inputs.confirm_version }}
+      allow_empty_confirm: true
+      dry_run: $\{{ inputs.dry_run }}
+      release_oxfile: $\{{ inputs.release_oxfile }}
+      staging_branch: $\{{ inputs.staging_branch }}
+      pipeline_ref: $\{{ inputs.pipeline_ref }}
+
+  # Real publishes only: a dry run never enters the release
+  # environment or loads the publish token. No permissions
+  # block here on purpose: this job inherits the caller job's
+  # exact permission map, so a {contents: write} caller passes
+  # validation and an OIDC caller additionally grants
+  # id-token: write through the same inheritance.
+  release:
+    if: $\{{ !inputs.dry_run }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: $\{{ needs.prepare.outputs.commit_sha }}
+
+      - name: Exclude pipeline checkout from git status
+        shell: bash
+        run: echo '.oxdock-pipeline/' >> .git/info/exclude
+
+      - name: Checkout pipeline source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jzombie/rust-oxdock
+          ref: $\{{ needs.prepare.outputs.pipeline_sha }}
+          path: .oxdock-pipeline
+          sparse-checkout: .github/actions/generic-finalize-release
+          persist-credentials: false
+
+      # Crates.io trusted publishing: only when the resolve
+      # plan declared crates.io publishing, and no token secret
+      # is present, exchange the job's OIDC token for a
+      # short-lived registry token. The result is mapped onto
+      # the finalize step only below; it never enters the job
+      # environment. Presence is probed here because the
+      # secrets context is not available in step `if:`
+      # conditions. Non-crates.io callers (including non-Rust
+      # scripts minting their own OIDC tokens in DO_PUBLISH)
+      # skip both steps and never contact crates.io.
+      - name: Check registry credentials
+        id: creds
+        if: $\{{ needs.prepare.outputs.publish_crates_io == 'true' }}
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: $\{{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "has_oidc_url=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_oidc_url=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Exchange OIDC token for a crates.io token when none is present
+        id: oidc
+        if: $\{{ needs.prepare.outputs.publish_crates_io == 'true' && steps.creds.outputs.has_token == 'false' && steps.creds.outputs.has_oidc_url == 'true' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+
+      - name: Finalize the release
+        uses: ./.oxdock-pipeline/.github/actions/generic-finalize-release
+        env:
+          CARGO_REGISTRY_TOKEN: $\{{ secrets.CARGO_REGISTRY_TOKEN || steps.oidc.outputs.token }}
+        with:
+          version: $\{{ needs.prepare.outputs.version }}
+          staging_branch: $\{{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: $\{{ needs.prepare.outputs.has_artifacts }}
+          github_release: $\{{ needs.prepare.outputs.github_release }}
+          dry_run: "false"
+          release_oxfile: $\{{ inputs.release_oxfile }}
+          pipeline_ref: $\{{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: $\{{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: $\{{ needs.prepare.outputs.commit_sha }}
+
+  # Dry runs exercise finalize end to end (bundle verification,
+  # publish probe) with no environment gate, no write
+  # permission, and no publish token loaded.
+  release-dry-run:
+    if: $\{{ inputs.dry_run }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {contents: read}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: $\{{ needs.prepare.outputs.commit_sha }}
+
+      - name: Exclude pipeline checkout from git status
+        shell: bash
+        run: echo '.oxdock-pipeline/' >> .git/info/exclude
+
+      - name: Checkout pipeline source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: jzombie/rust-oxdock
+          ref: $\{{ needs.prepare.outputs.pipeline_sha }}
+          path: .oxdock-pipeline
+          sparse-checkout: .github/actions/generic-finalize-release
+          persist-credentials: false
+
+      - name: Finalize the release
+        uses: ./.oxdock-pipeline/.github/actions/generic-finalize-release
+        with:
+          version: $\{{ needs.prepare.outputs.version }}
+          staging_branch: $\{{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: $\{{ needs.prepare.outputs.has_artifacts }}
+          github_release: $\{{ needs.prepare.outputs.github_release }}
+          dry_run: "true"
+          release_oxfile: $\{{ inputs.release_oxfile }}
+          pipeline_ref: $\{{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: $\{{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: $\{{ needs.prepare.outputs.commit_sha }}

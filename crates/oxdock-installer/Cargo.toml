@@ -1,0 +1,33 @@
+[package]
+name = "oxdock-installer"
+description = "Generates generic install.sh and install.ps1 scripts for any repository's releases from explicit download bases, plus OxDock's engine-coupled installer trio from the same bases."
+categories = ["command-line-utilities", "development-tools::build-utils"]
+keywords = ["oxdock", "installer", "release", "templates"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "oxdock_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxdock-installer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+line-ending.workspace = true
+oxdock-fs.workspace = true
+
+[dev-dependencies]
+indoc.workspace = true
+oxdock-core.workspace = true
+oxdock-sys-test-utils.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
