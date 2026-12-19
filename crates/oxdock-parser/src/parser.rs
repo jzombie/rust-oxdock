@@ -227,6 +227,114 @@ fn type_continuation_rides(body: &[Tok], next: Option<&Tok>) -> bool {
     open_generic_depth(body, next) > 0
 }
 
+/// Index of the first meaningful token at or after `from`: skips
+/// newlines, lexer comment markers, and `#`/`//`/`/* */` runs (the
+/// gap rule's comment territory). `None` when only gaps remain (an
+/// unclosed block comment leaves nothing meaningful either).
+fn next_meaningful(toks: &[Tok], mut j: usize) -> Option<usize> {
+    loop {
+        match toks.get(j).map(|t| &t.kind) {
+            None => return None,
+            Some(TokKind::Newline | TokKind::Comment(_)) => j += 1,
+            Some(TokKind::Punct('#')) => {
+                while j < toks.len() && !matches!(&toks[j].kind, TokKind::Newline) {
+                    j += 1;
+                }
+            }
+            Some(TokKind::Punct('/')) if is_comment_open(toks, j) => {
+                j = skip_inline_comment(toks, j)?;
+            }
+            Some(_) => return Some(j),
+        }
+    }
+}
+
+/// True when a newline continues an expression-headed statement
+/// (IF/WHILE/LET/CONST/FOR/RETURN/SWITCH/CASE, `$var` assignment):
+/// the body ends in a binary operator awaiting its operand, or the
+/// next token opens one. Only operator-adjacent breaks ride, so a
+/// complete expression still ends its statement at the newline.
+fn expr_continuation_rides(body: &[Tok], rest: &[Tok]) -> bool {
+    let head_word = match body.first().map(|t| &t.kind) {
+        Some(TokKind::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let expr_head = matches!(
+        head_word,
+        Some(
+            KEYWORD_IF
+                | KEYWORD_WHILE
+                | KEYWORD_LET
+                | KEYWORD_CONST
+                | KEYWORD_FOR
+                | KEYWORD_RETURN
+                | KEYWORD_SWITCH
+                | KEYWORD_CASE
+        )
+    ) || matches!(
+        body.first().map(|t| &t.kind),
+        Some(TokKind::Punct(VAR_SIGIL_CHAR))
+    );
+    if !expr_head {
+        return false;
+    }
+    // Capture bindings (`LET $s: STRING = RUN ...`) hold shell/arg
+    // payload, not an expression: a trailing operator there is text
+    // (`%VAR%`, globs), so the statement still ends at the newline.
+    // The RHS lead decides, mirroring `parse_let_rhs`: a statement
+    // keyword right after the binding `=` captures; anything else
+    // parses as an expression. Pure expression heads never capture.
+    let capture_head = matches!(head_word, Some(KEYWORD_LET | KEYWORD_CONST))
+        || matches!(
+            body.first().map(|t| &t.kind),
+            Some(TokKind::Punct(VAR_SIGIL_CHAR))
+        );
+    if capture_head
+        && let Some(eq) = find_assign_eq(body)
+        && let Some(lead_idx) = next_meaningful(body, eq + 1)
+        && matches!(&body[lead_idx].kind, TokKind::Word(w) if crate::ast::Command::is_statement_keyword(w))
+    {
+        return false;
+    }
+    // Last meaningful token in the body, found by walking
+    // `next_meaningful` forward: it skips newlines, lexer comment
+    // markers, and `#`/`//`/`/* */` runs wherever they sit
+    // (comment-only lines between operator and operand, an inline
+    // block comment before the trailing operator, trailing comment
+    // tails), so the token awaiting an operand is the body's last
+    // meaningful token regardless of line shape. A complete
+    // expression ends in its operand token, never an operator, so
+    // earlier ridden lines cannot swallow the next statement.
+    let mut last_meaningful: Option<&Tok> = None;
+    let mut pos = 0;
+    while let Some(idx) = next_meaningful(body, pos) {
+        last_meaningful = Some(&body[idx]);
+        pos = idx + 1;
+    }
+    let awaits_operand = last_meaningful.is_some_and(|t| {
+        matches!(
+            &t.kind,
+            TokKind::Punct('&' | '|' | '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | ',')
+        )
+    });
+    // A leading operator continues the expression only as a real
+    // binary operator: `&&`/`||`/`==`/`!=` ride as joint pairs (the
+    // `eat_op` rule), never as lone `&`/`|`/`=`/`!` starts.
+    let joint_pair = |idx: usize, second: char| {
+        rest.get(idx + 1)
+            .is_some_and(|t| t.joint && matches!(&t.kind, TokKind::Punct(c) if *c == second))
+    };
+    let opens_operator = next_meaningful(rest, 0).is_some_and(|j| match &rest[j].kind {
+        TokKind::Punct('&') => joint_pair(j, '&'),
+        TokKind::Punct('|') => joint_pair(j, '|'),
+        TokKind::Punct('=') => joint_pair(j, '='),
+        TokKind::Punct('!') => joint_pair(j, '='),
+        TokKind::Punct('<' | '>' | '+' | '-' | '*' | '/') => true,
+        _ => false,
+    });
+    awaits_operand || opens_operator
+}
+
 /// Unclosed `<...>` depth over a statement body: a joint `<` after
 /// an uppercase word opens (generic instantiation), `>` closes.
 fn open_generic_depth(body: &[Tok], next: Option<&Tok>) -> usize {
@@ -700,7 +808,9 @@ fn split_statements(toks: &[Tok], base: usize) -> Result<Vec<Stmt>, TokenError> 
                 // Multi-line generics: a newline inside an unclosed
                 // `<...>` rides into the body, so `MAP<...>` shapes may
                 // span lines. Anything else ends here as before.
-                if type_continuation_rides(&body, toks.get(i + 1)) {
+                if type_continuation_rides(&body, toks.get(i + 1))
+                    || expr_continuation_rides(&body, &toks[i + 1..])
+                {
                     line += 1;
                     body.push(tok.clone());
                     detached = false;
@@ -5077,12 +5187,12 @@ fn parse_for_at(
     idents.push(var1);
     p += 2;
     let mut cur = Cursor::expr(&toks[p..], stmt);
-    cur.skip_gap();
+    cur.skip_gap_nl();
     p += cur.pos;
     if matches!(toks.get(p).map(|t| &t.kind), Some(TokKind::Punct(':'))) {
         p += 1;
         let mut tcur = Cursor::expr(&toks[p..], stmt);
-        tcur.skip_gap();
+        tcur.skip_gap_nl();
         let tstart = p + tcur.pos;
         let Some(tend) = parse_type_shape(toks, tstart) else {
             return Ok(None);
@@ -5094,13 +5204,13 @@ fn parse_for_at(
     // Optional `, $var2[: TYPE2]`.
     {
         let mut ccur = Cursor::expr(&toks[p..], stmt);
-        ccur.skip_gap();
+        ccur.skip_gap_nl();
         if matches!(
             ccur.toks.get(ccur.pos).map(|t| &t.kind),
             Some(TokKind::Punct(','))
         ) {
             ccur.pos += 1;
-            ccur.skip_gap();
+            ccur.skip_gap_nl();
             let base = p + ccur.pos;
             let Some((var2, _)) = peek_dollar_var(toks, base) else {
                 return Ok(None);
@@ -5108,12 +5218,12 @@ fn parse_for_at(
             idents.push(var2);
             let mut q = base + 2;
             let mut qcur = Cursor::expr(&toks[q..], stmt);
-            qcur.skip_gap();
+            qcur.skip_gap_nl();
             q += qcur.pos;
             if matches!(toks.get(q).map(|t| &t.kind), Some(TokKind::Punct(':'))) {
                 q += 1;
                 let mut tcur = Cursor::expr(&toks[q..], stmt);
-                tcur.skip_gap();
+                tcur.skip_gap_nl();
                 let tstart = q + tcur.pos;
                 let Some(tend) = parse_type_shape(toks, tstart) else {
                     return Ok(None);
@@ -5127,7 +5237,7 @@ fn parse_for_at(
     // `IN expr block`.
     {
         let mut icur = Cursor::expr(&toks[p..], stmt);
-        icur.skip_gap();
+        icur.skip_gap_nl();
         if !matches!(
             icur.toks.get(icur.pos).map(|t| &t.kind),
             Some(TokKind::Word(w)) if w == KEYWORD_IN
@@ -5138,7 +5248,7 @@ fn parse_for_at(
         p += icur.pos;
     }
     let mut ecur = Cursor::expr(&toks[p..], stmt);
-    ecur.skip_gap();
+    ecur.skip_gap_nl();
     let in_expr = match parse_expr_checked(&mut ecur, ctx) {
         Ok(expr) => expr,
         Err(e) if e.msg.starts_with("unsupported in parse_tokens") => return Err(e),
@@ -6837,10 +6947,10 @@ fn parse_remote_single(
 
 /// Eat a one- or two-char operator: single puncts match directly;
 /// pairs (`==`, `!=`, `<=`, `>=`, `&&`, `||`, `::`) require a joint
-/// second punct. Newlines never skip here (expression mode).
+/// second punct. Gaps and ridden continuation newlines skip before
+/// every operator, so a condition may wrap before its operator.
 fn eat_op(cur: &mut Cursor, first: char, second: Option<char>) -> bool {
-    // Gaps (comments included) are skipped before every operator.
-    cur.skip_gap();
+    cur.skip_gap_nl();
     let (a, b) = match (cur.toks.get(cur.pos), cur.toks.get(cur.pos + 1)) {
         (Some(a), b) => (a, b),
         _ => return false,
@@ -6874,7 +6984,7 @@ fn lowering_ctx(stmt: usize) -> SpanContext<'static> {
 fn parse_expr_or(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> {
     let mut left = parse_expr_and(cur, ctx)?;
     while eat_op(cur, '|', Some('|')) {
-        cur.skip_gap();
+        cur.skip_gap_nl();
         let right = parse_expr_and(cur, ctx)?;
         // No folding, no boundary checks: unfused literal runs stay
         // literal here.
@@ -6890,7 +7000,7 @@ fn parse_expr_or(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> {
 fn parse_expr_and(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> {
     let mut left = parse_expr_cmp(cur, ctx)?;
     while eat_op(cur, '&', Some('&')) {
-        cur.skip_gap();
+        cur.skip_gap_nl();
         let right = parse_expr_cmp(cur, ctx)?;
         reject_boundary(&lowering_ctx(cur.stmt), &left).map_err(|e| cur.err(e.to_string()))?;
         reject_boundary(&lowering_ctx(cur.stmt), &right).map_err(|e| cur.err(e.to_string()))?;
@@ -6912,7 +7022,7 @@ fn parse_expr_cmp(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
     } else {
         return Ok(left);
     };
-    cur.skip_gap();
+    cur.skip_gap_nl();
     let right = parse_expr_ord(cur, ctx)?;
     let expr = make_compare(&lowering_ctx(cur.stmt), op, left, right)
         .map_err(|e| cur.err(e.to_string()))?;
@@ -6930,7 +7040,7 @@ fn parse_expr_cmp(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
 fn reject_chained_compare(cur: &mut Cursor, ordering_only: bool) -> Result<(), TokenError> {
     let mut probe = Cursor::expr(cur.toks, cur.stmt);
     probe.pos = cur.pos;
-    probe.skip_gap();
+    probe.skip_gap_nl();
     let chained = match probe.toks.get(probe.pos).map(|t| &t.kind) {
         Some(TokKind::Punct('<' | '>')) => true,
         Some(TokKind::Punct('=' | '!')) => !ordering_only,
@@ -6956,7 +7066,7 @@ fn parse_expr_ord(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
     } else {
         return Ok(left);
     };
-    cur.skip_gap();
+    cur.skip_gap_nl();
     let right = parse_expr_add(cur, ctx)?;
     let expr = make_compare(&lowering_ctx(cur.stmt), op, left, right)
         .map_err(|e| cur.err(e.to_string()))?;
@@ -6974,7 +7084,7 @@ fn parse_expr_add(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
         } else {
             break;
         };
-        cur.skip_gap();
+        cur.skip_gap_nl();
         let right = parse_expr_mul(cur, ctx)?;
         left = make_arith(&lowering_ctx(cur.stmt), op, left, right)
             .map_err(|e| cur.err(e.to_string()))?;
@@ -6992,7 +7102,7 @@ fn parse_expr_mul(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
         } else {
             break;
         };
-        cur.skip_gap();
+        cur.skip_gap_nl();
         let right = parse_expr_unary(cur, ctx)?;
         left = make_arith(&lowering_ctx(cur.stmt), op, left, right)
             .map_err(|e| cur.err(e.to_string()))?;
@@ -7024,12 +7134,12 @@ fn parse_expr_unary(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError
             Some(TokKind::Punct('!')) => {
                 cur.pos += 1;
                 // Each prefix is gap-separated.
-                cur.skip_gap();
+                cur.skip_gap_nl();
                 prefixes.push(false);
             }
             Some(TokKind::Punct('-')) if !dash_is_bare(cur) => {
                 cur.pos += 1;
-                cur.skip_gap();
+                cur.skip_gap_nl();
                 prefixes.push(true);
             }
             _ => break,
@@ -7922,10 +8032,11 @@ fn parse_let_rhs(
     ctx: &ParseCtx,
     is_const: bool,
 ) -> Result<(StepKind, usize), TokenError> {
-    // Leading gap comments vanish like the `=` gap (but a `//`/`#`
-    // to end of input leaves no expression, failing).
+    // Leading gap comments (and a ridden continuation newline after
+    // the binding `=`) vanish like the `=` gap (but a `//`/`#` to end
+    // of input leaves no expression, failing).
     let mut lead = Cursor::expr(rhs, stmt);
-    lead.skip_gap();
+    lead.skip_gap_nl();
     let (rhs, skipped) = (&rhs[lead.pos..], lead.pos);
     let head_word = match rhs.first().map(|t| &t.kind) {
         Some(TokKind::Word(w)) => Some(w.clone()),
@@ -8437,7 +8548,7 @@ fn parse_set_body(
             }
         };
         cur.pos = eq + 1;
-        cur.skip_gap();
+        cur.skip_gap_nl();
         let expr = parse_expr_checked(&mut cur, ctx)?;
         return Ok((StepKind::Set { var, expr }, cur.pos));
     }
@@ -10416,6 +10527,340 @@ mod tests {
             assert_eq!(
                 got, want,
                 "multi-line must canonicalize like one line: {multi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_line_expr_conditions_match_single_line_shape() {
+        // Rule: a newline after a binary operator (or before a
+        // leading one) continues an expression-headed statement, so
+        // wrapped conditions canonicalize like their single-line
+        // spelling on every lexer frontend.
+        for (single, multi) in [
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n    $b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 && # note\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1\n&& $b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 || $b == 2 { ECHO hi }",
+                "IF $a == 1 ||\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF ($a == 1 &&\n$b == 2) { ECHO hi }",
+            ),
+            (
+                "IF false { ECHO a } ELSE IF $a == 1 && $b == 2 { ECHO b }",
+                "IF false { ECHO a } ELSE IF $a == 1 &&\n$b == 2 { ECHO b }",
+            ),
+            (
+                "WHILE $a < 3 && $a >= 0 { ECHO hi }",
+                "WHILE $a < 3 &&\n$a >= 0 { ECHO hi }",
+            ),
+            (
+                "LET $ok: BOOL = $a == 1 && $b == 2",
+                "LET $ok: BOOL = $a == 1 &&\n$b == 2",
+            ),
+            ("LET $n: INT = $a + $b * 2", "LET $n: INT = $a +\n$b * 2"),
+            ("LET $n: INT = $a + $b * 2", "LET $n: INT = $a + $b *\n2"),
+            (
+                "FUNC F(): BOOL { RETURN $a == 1 && $b == 2 }",
+                "FUNC F(): BOOL { RETURN $a == 1 &&\n$b == 2 }",
+            ),
+            ("$ok = $a == 1 && $b == 2", "$ok = $a == 1 &&\n$b == 2"),
+            ("LET $n: INT = $a + $b", "LET $n: INT =\n$a + $b"),
+            ("$ok = $a == 1", "$ok =\n$a == 1"),
+            (
+                "[family:unix] IF $a == 1 && $b == 2 { ECHO hi }",
+                "[family:unix] IF $a == 1 &&\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "[family:unix] LET $n: INT = $a + $b",
+                "[family:unix] LET $n: INT = $a +\n$b",
+            ),
+            (
+                "[family:unix] $ok = $a == 1 && $b == 2",
+                "[family:unix] $ok = $a == 1 &&\n$b == 2",
+            ),
+            (
+                "SWITCH $x { CASE 1, 2 { ECHO hi } }",
+                "SWITCH $x { CASE 1,\n2 { ECHO hi } }",
+            ),
+            (
+                "FOR $k: STRING, $v: INT IN $m { ECHO hi }",
+                "FOR $k: STRING,\n$v: INT IN $m { ECHO hi }",
+            ),
+            (
+                "IF $x == 0 { ECHO zero } ELSE IF $a == 1 && $b == 2 { ECHO both }",
+                "IF $x == 0 {\n# comment inside first arm\nECHO zero\n} ELSE IF $a == 1 &&\n$b == 2 { ECHO both }",
+            ),
+        ] {
+            assert_parity(multi);
+            let want = crate::parse_script(single, lower)
+                .unwrap_or_else(|e| panic!("single-line shape must parse {single:?}: {e}"));
+            let got = crate::parse_script(multi, lower)
+                .unwrap_or_else(|e| panic!("multi-line shape must parse {multi:?}: {e}"));
+            assert_eq!(
+                got, want,
+                "wrapped expression must canonicalize like one line: {multi:?}"
+            );
+        }
+        // Boundary both ways: a trailing operator with no operand
+        // still fails loudly, and non-expression heads stay split
+        // (shell `&&` is payload, never a DSL continuation).
+        let err = crate::parse_script("IF $a == 1 &&\n", lower)
+            .expect_err("trailing && at EOF must fail");
+        assert!(
+            err.to_string().contains("missing expression operand"),
+            "names the missing operand: {err}"
+        );
+        let steps = crate::parse_script("RUN echo a &&\nECHO hi", lower)
+            .expect("RUN line stays its own statement");
+        assert_eq!(
+            steps.len(),
+            2,
+            "RUN does not ride the continuation: {steps:?}"
+        );
+        // Capture bindings hold payload, not an expression: a
+        // trailing `%`/`*`/`&&` there is shell text (Windows `%VAR%`
+        // spelling, globs), so the next line stays its own statement.
+        for text in [
+            "LET $o: STRING = RUN echo serving on %PROXY_PORT%\nECHO hi",
+            "LET $s: STRING = RUN ls *\nECHO hi",
+            "LET $s: STRING = RUN echo a &&\nECHO hi",
+        ] {
+            let steps = crate::parse_script(text, lower)
+                .unwrap_or_else(|e| panic!("capture line must parse {text:?}: {e}"));
+            assert_eq!(
+                steps.len(),
+                2,
+                "capture statement ends at the newline: {text:?} gave {steps:?}"
+            );
+        }
+        // `%` is not a DSL operator (no modulo): a wrapped `%` still
+        // fails loudly instead of riding.
+        crate::parse_script("LET $n: INT = $a %\n$b", lower)
+            .expect_err("modulo wrap must fail: % is not an operator");
+        // A `#` comment on a ridden line bounds only that line: the
+        // statement ends at its complete expression, and the next
+        // statement survives (the scan never reaches back across the
+        // ridden newline to the earlier `&&`).
+        for (wrapped, single) in [
+            (
+                "LET $ok: BOOL = $a == 1 && # comment on line 1\n$b == 2\nECHO hi",
+                "LET $ok: BOOL = $a == 1 && $b == 2\nECHO hi",
+            ),
+            (
+                "IF true {\nLET $y: INT = 1 + # comment inside block\n2\n}\nECHO after",
+                "IF true {\nLET $y: INT = 1 + 2\n}\nECHO after",
+            ),
+        ] {
+            assert_parity_string_only(wrapped);
+            let want = crate::parse_script(single, lower)
+                .unwrap_or_else(|e| panic!("single-line shape must parse {single:?}: {e}"));
+            let got = crate::parse_script(wrapped, lower)
+                .unwrap_or_else(|e| panic!("commented wrap must parse {wrapped:?}: {e}"));
+            assert_eq!(
+                got, want,
+                "commented wrap ends at its expression: {wrapped:?}"
+            );
+        }
+        // A `#` note between the binding `=` and a capture RHS does
+        // not hide the capture: the statement still ends at the
+        // newline after the shell text instead of swallowing the
+        // next line. The binding `=` itself may wrap into the
+        // capture (the macro rebuild fuses there too).
+        for wrapped in [
+            "LET $s: STRING = # note\nRUN echo a &&\nECHO hi",
+            "LET $s: STRING =\nRUN echo hi\nECHO after",
+        ] {
+            let steps = crate::parse_script(wrapped, lower)
+                .unwrap_or_else(|e| panic!("capture wrap must parse {wrapped:?}: {e}"));
+            assert_eq!(
+                steps.len(),
+                2,
+                "capture ends at its line end: {wrapped:?} gave {steps:?}"
+            );
+        }
+        // Lone `&`/`=` cannot open a continuation (only the joint
+        // pairs `&&`/`==` are binary operators).
+        for text in [
+            "IF $a == 1\n& $a { ECHO hi }",
+            "IF $a == 1\n= $a { ECHO hi }",
+        ] {
+            crate::parse_script(text, lower)
+                .expect_err("lone leading punctuation must fail loudly");
+        }
+        // No operator, no continuation: `{` on the next line is not
+        // part of the `IF` (the condition is complete without it).
+        crate::parse_script("IF $a == 1 && $b == 2\n{ ECHO hi }", lower)
+            .expect_err("brace on next line stays detached");
+    }
+
+    #[test]
+    fn multi_line_expr_every_operator_wraps() {
+        // Rule: every binary operator in the grammar (logical,
+        // comparison, arithmetic) plus the unary prefixes may sit at
+        // line end, and joint binary operators may lead the
+        // continuation line; each wrapped spelling canonicalizes
+        // like its single-line form in every expression head.
+        fn assert_canonical(single: &str, multi: &str) {
+            assert_parity(multi);
+            let want = crate::parse_script(single, lower)
+                .unwrap_or_else(|e| panic!("single-line shape must parse {single:?}: {e}"));
+            let got = crate::parse_script(multi, lower)
+                .unwrap_or_else(|e| panic!("wrapped shape must parse {multi:?}: {e}"));
+            assert_eq!(got, want, "wrapped must canonicalize: {multi:?}");
+        }
+        for op in ["&&", "||", "==", "!=", "<", "<=", ">", ">="] {
+            assert_canonical(
+                &format!("IF $a {op} $b {{ ECHO hi }}"),
+                &format!("IF $a {op}\n$b {{ ECHO hi }}"),
+            );
+        }
+        for op in ["&&", "||", "==", "!=", "<=", ">="] {
+            assert_canonical(
+                &format!("IF $a {op} $b {{ ECHO hi }}"),
+                &format!("IF $a\n{op} $b {{ ECHO hi }}"),
+            );
+        }
+        for op in ["+", "-", "*", "/"] {
+            assert_canonical(
+                &format!("LET $n: INT = $a {op} $b"),
+                &format!("LET $n: INT = $a {op}\n$b"),
+            );
+        }
+        for (single, multi) in [
+            (
+                "WHILE $a < 3 || $a == 3 { ECHO hi }",
+                "WHILE $a < 3 ||\n$a == 3 { ECHO hi }",
+            ),
+            (
+                "LET $ok: BOOL = $a == 1 || $b == 2",
+                "LET $ok: BOOL = $a == 1 ||\n$b == 2",
+            ),
+            (
+                "FUNC F(): BOOL { RETURN $a == 1 || $b == 2 }",
+                "FUNC F(): BOOL { RETURN $a == 1 ||\n$b == 2 }",
+            ),
+            ("$ok = $a == 1 || $b == 2", "$ok = $a == 1 ||\n$b == 2"),
+            ("LET $ok: BOOL = $a == 1", "LET $ok: BOOL = $a ==\n1"),
+            ("IF !$ok { ECHO hi }", "IF !\n$ok { ECHO hi }"),
+            ("IF $a && !$b { ECHO hi }", "IF $a &&\n!$b { ECHO hi }"),
+            ("LET $n: INT = $a + -5", "LET $n: INT = $a +\n-5"),
+            (
+                "IF $a == 1 && INSPECT($p) == INSPECT($p) { ECHO hi }",
+                "IF $a == 1 &&\nINSPECT($p) == INSPECT($p) { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && ($b == 2) { ECHO hi }",
+                "IF $a == 1 &&\n($b == 2) { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 && $c == 3 { ECHO hi }",
+                "IF $a == 1 &&\n$b == 2 &&\n$c == 3 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n\n$b == 2 { ECHO hi }",
+            ),
+            // A comment-only line between the operator and its
+            // operand rides too: on the token frontend the `#` run
+            // is punct/word tokens inside the body, never a
+            // `Comment` marker, so the last meaningful token is
+            // still the trailing operator before it.
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n# explain second clause\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "LET $ok: BOOL = $a == 1 && $b == 2",
+                "LET $ok: BOOL = $a == 1 &&\n# explain second clause\n$b == 2",
+            ),
+            (
+                "IF $a == 1 || $b == 2 { ECHO hi }",
+                "IF $a == 1 ||\n# explain second clause\n$b == 2 { ECHO hi }",
+            ),
+            ("LET $n: INT = -$a * 2", "LET $n: INT = -\n$a * 2"),
+        ] {
+            assert_canonical(single, multi);
+        }
+        // Comment tails of every shape ride the same way (the token
+        // frontend strips `//`/`/* */` before lexing, so these agree
+        // on the string frontend only).
+        for (single, multi) in [
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 && // note\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 && /* note */\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 || $b == 2 { ECHO hi }",
+                "IF $a == 1 || # note\n$b == 2 { ECHO hi }",
+            ),
+            // Comment-only lines of the `/`-run shapes ride the same
+            // way on the string frontend.
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n// explain second clause\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 &&\n/* explain second clause */\n$b == 2 { ECHO hi }",
+            ),
+            // An inline block comment before the trailing operator
+            // must not truncate it: `/* ... */` is skipped whole, so
+            // the operator after it still awaits its operand.
+            (
+                "IF $a == 1 && $b == 2 { ECHO hi }",
+                "IF $a == 1 /* note */ &&\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "IF $a == 1 || $b == 2 { ECHO hi }",
+                "IF $a == 1 /* note */ ||\n$b == 2 { ECHO hi }",
+            ),
+            (
+                "LET $ok: BOOL = $a == 1 && $b == 2",
+                "LET $ok: BOOL = $a == 1 /* note */ &&\n$b == 2",
+            ),
+        ] {
+            assert_parity_string_only(multi);
+            let want = crate::parse_script(single, lower).expect("single-line shape parses");
+            let got = crate::parse_script(multi, lower)
+                .unwrap_or_else(|e| panic!("comment-tailed wrap must parse {multi:?}: {e}"));
+            assert_eq!(got, want, "comment-tailed wrap canonicalizes: {multi:?}");
+        }
+        // Every operator class still fails loudly with no operand.
+        // A lone prefix `!` misses the speculative `IF` parse into
+        // generic lowering, whose raw-arg render names the break.
+        for (text, needle) in [
+            ("IF $a ||\n", "missing expression operand"),
+            ("IF $a ==\n", "missing expression operand"),
+            ("LET $n: INT = $a +\n", "missing expression operand"),
+            ("LET $n: INT = $a *\n", "missing expression operand"),
+            ("IF !\n", "unexpected line break in argument"),
+        ] {
+            let err =
+                crate::parse_script(text, lower).expect_err("trailing operator at EOF must fail");
+            assert!(
+                err.to_string().contains(needle),
+                "names the failure for {text:?}: {err}"
             );
         }
     }

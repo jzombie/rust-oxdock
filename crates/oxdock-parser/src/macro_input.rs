@@ -327,6 +327,47 @@ fn line_is_run_context(line: &str) -> bool {
     matches!(current_line_command(line), Some(Command::Run))
 }
 
+/// True when the rebuilt line carries a same-line `#` comment still
+/// open at its end: a `#` outside any quoted fragment. Everything
+/// after it on the rendered line is comment text in the DSL, so a
+/// token opening on a later source line must start a fresh rendered
+/// line instead of gluing onto the comment.
+fn line_has_open_hash_comment(line: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Finalize the current line when it carries an open `#` comment:
+/// everything after the `#` on the rendered line is comment text
+/// in the DSL, so nothing synthesized (a following token, a
+/// closing delimiter) may glue onto it.
+fn finalize_open_hash_comment(
+    line: &mut String,
+    lines: &mut Vec<String>,
+    capture_has_inner: &mut bool,
+) {
+    if !line.trim().is_empty() && line_has_open_hash_comment(line) {
+        finalize_line(lines, line, capture_has_inner);
+    }
+}
+
 /// Token-to-text rebuild: threading eight independent states (input,
 /// line buffers, command tracking, interpolation/guard modes, capture
 /// flags, span tracking) is clearer than bundling them into a context
@@ -399,6 +440,16 @@ fn walk(
             && line_is_run_context(line.trim())
         {
             finalize_line(lines, line, capture_has_inner);
+        }
+        // A same-line `#` comment owns the rest of its rendered
+        // line: a token opening on a later source line starts a new
+        // rendered line instead of gluing onto the comment text
+        // (literal continuations have no arm of their own to split).
+        if !in_guard
+            && !in_interpolation
+            && last_span_end.is_some_and(|prev| span.start().line > prev.line)
+        {
+            finalize_open_hash_comment(line, lines, capture_has_inner);
         }
         match tt {
             TokenTree::Group(g) => {
@@ -523,6 +574,13 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                 );
+                                // A synthesized `]` never glues onto
+                                // a same-line `#` comment: the close
+                                // is comment text there, so the
+                                // comment line finalizes first.
+                                if !in_guard && !in_interpolation {
+                                    finalize_open_hash_comment(line, lines, capture_has_inner);
+                                }
                                 push_fragment(line, &close.to_string(), false);
                                 // Reset so the next bracket group (if any) is recognized as a guard.
                                 *last_was_command = false;
@@ -595,6 +653,14 @@ fn walk(
                                 capture_has_inner,
                                 &mut inner_span_end,
                             );
+                            // A synthesized `)` never glues onto a
+                            // same-line `#` comment: the close is
+                            // comment text there, so the comment
+                            // line finalizes first. Guards and
+                            // interpolations stay on one line.
+                            if !in_guard && !in_interpolation {
+                                finalize_open_hash_comment(line, lines, capture_has_inner);
+                            }
                             if in_guard && close == ')' {
                                 line.push(close);
                             } else {
@@ -1068,6 +1134,47 @@ mod tests {
             braced[1].guard.is_some(),
             "guard dropped in rebuild: {script:?}"
         );
+    }
+
+    #[test]
+    fn braced_close_after_hash_comment_starts_new_line() {
+        // Rule: a synthesized `)`/`]` close never glues onto a
+        // same-line `#` comment (close text inside a comment is
+        // comment text to the DSL grammar): the comment line
+        // finalizes first and the close opens the next rendered
+        // line, exactly like a token opening on a later source
+        // line. The string lexer's group balancing happens to
+        // count a glued closer inside the comment today; the
+        // rebuild must not rely on that accident.
+        for (text, close_line) in [
+            (
+                "IF ($a == 1 &&\n$b == 2 # comment before closing paren\n) {\nECHO hi\n}",
+                ") {",
+            ),
+            (
+                "LET $xs: LIST<INT> = [1,\n2 # comment before closing bracket\n]",
+                "]",
+            ),
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert!(
+                script.lines().any(|line| line.trim() == close_line),
+                "close must start its own rendered line: {script:?}"
+            );
+            assert!(
+                !script
+                    .lines()
+                    .any(|line| line.contains('#')
+                        && line.contains(close_line.trim_end_matches(" {"))),
+                "close must not ride the comment line: {script:?}"
+            );
+            let braced = parse_braced_tokens(&ts, mock_lower)
+                .unwrap_or_else(|e| panic!("braced parse for {text:?}: {e} (rebuilt: {script:?})"));
+            let string = crate::parse_script(text, mock_lower)
+                .unwrap_or_else(|e| panic!("string parse for {text:?}: {e}"));
+            assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
+        }
     }
 
     #[test]

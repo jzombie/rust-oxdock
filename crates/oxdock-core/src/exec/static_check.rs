@@ -3714,7 +3714,7 @@ enum NullTarget {
 /// Extract the narrowable side of `$x == null`, `null != $r.val`,
 /// and their `TYPE_OF($x) == "NULL"` spellings. The bool reports
 /// whether the comparison asserts equality with null.
-fn null_compare_target(cond: &Expr, bare_typeof_builtin: bool) -> Option<(NullTarget, bool)> {
+fn null_compare_target(cond: &Expr, bare_typeof_is_builtin: bool) -> Option<(NullTarget, bool)> {
     fn target_of(expr: &Expr) -> Option<NullTarget> {
         match expr {
             Expr::Var { name } => Some(NullTarget::Var(clean_var(name))),
@@ -3732,7 +3732,7 @@ fn null_compare_target(cond: &Expr, bare_typeof_builtin: bool) -> Option<(NullTa
         let Expr::Call { name, args } = expr else {
             return None;
         };
-        if is_builtin_typeof(name, bare_typeof_builtin) && args.len() == 1 {
+        if is_builtin_typeof(name, bare_typeof_is_builtin) && args.len() == 1 {
             target_of(&args[0])
         } else {
             None
@@ -3780,7 +3780,7 @@ fn null_compare_target(cond: &Expr, bare_typeof_builtin: bool) -> Option<(NullTa
             let is_null_const = |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.is_null());
             let is_null_word_const =
                 |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.as_str() == Some("NULL"));
-            let is_typeof_call = |op: &MathOp| matches!(op, MathOp::Call { name, .. } if is_builtin_typeof(name, bare_typeof_builtin));
+            let is_typeof_call = |op: &MathOp| matches!(op, MathOp::Call { name, .. } if is_builtin_typeof(name, bare_typeof_is_builtin));
             if ops.len() == 3 {
                 if is_null_const(&ops[1]) {
                     operand_target(&ops[0]).map(|target| (target, is_eq))
@@ -3805,21 +3805,51 @@ fn null_compare_target(cond: &Expr, bare_typeof_builtin: bool) -> Option<(NullTa
     }
 }
 
-/// Apply `== null` / `!= null` narrowing to `env` for the path
-/// where `cond` evaluates to `cond_true`.
-fn apply_null_narrowing(
-    env: &mut Env,
-    cond: &Expr,
-    cond_true: bool,
-    site: Option<&GuardExpr>,
+/// Bundled inputs for [`apply_null_narrowing`]: one struct so the
+/// condition, its polarity on this path, and the placement rules
+/// cannot transpose at a call site.
+struct NullNarrowingInput<'a> {
+    /// Environment to shadow the narrowed binding into: a branch
+    /// fork under `Scoped`, the live env under `Live`.
+    env: &'a mut Env,
+    /// The `IF` / `ELSE IF` condition proved on this path: a
+    /// `$x == null` / `$x != null` comparison or a `TYPE_OF($x)`
+    /// spelling of one.
+    condition: &'a Expr,
+    /// Whether `condition` holds on this path: `true` for the arm
+    /// the condition selects, `false` for arms reached because it
+    /// failed. With the comparison's equality it decides known-null
+    /// versus known-non-null.
+    condition_is_true: bool,
+    /// Current step's platform guard (`scope.site`): only bindings
+    /// live at this guard are shadowed or replaced.
+    site: Option<&'a GuardExpr>,
+    /// Placement (see [`NarrowMode`]): `Scoped` replaces the entries
+    /// live at `site` in a discarded fork; `Live` appends a shadow
+    /// and keeps every sibling in the env past the `IF`.
     mode: NarrowMode,
-    bare_typeof_builtin: bool,
-) {
-    let Some((target, is_eq)) = null_compare_target(cond, bare_typeof_builtin) else {
+    /// Bare `TYPE_OF` resolves to the builtin at this site (no
+    /// script function shadows it): gates the bare `TYPE_OF($x)`
+    /// spelling. Qualified `STD::TYPE_OF` always counts.
+    bare_typeof_is_builtin: bool,
+}
+
+/// Apply `== null` / `!= null` narrowing to the input env for the
+/// path where its condition evaluates as `condition_is_true`.
+fn apply_null_narrowing(input: NullNarrowingInput<'_>) {
+    let NullNarrowingInput {
+        env,
+        condition,
+        condition_is_true,
+        site,
+        mode,
+        bare_typeof_is_builtin,
+    } = input;
+    let Some((target, is_eq)) = null_compare_target(condition, bare_typeof_is_builtin) else {
         return;
     };
 
-    let known_null = is_eq == cond_true;
+    let known_null = is_eq == condition_is_true;
     match target {
         NullTarget::Var(key) => env.narrow_null_var(&key, known_null, site, mode),
         NullTarget::KeyPath { base, field } => {
@@ -6069,7 +6099,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 self.infer_expr(cond, env, scope, idx, depth + 1)?;
                 let mut arms_terminal = true;
                 let mut out = live;
-                let bare_typeof_builtin = self.bare_typeof_is_builtin(env, scope);
+                let bare_typeof_is_builtin = self.bare_typeof_is_builtin(env, scope);
                 let mut arms = vec![then_body];
                 let mut conds: Vec<&Expr> = vec![cond];
                 for (else_cond, arm) in else_ifs {
@@ -6079,14 +6109,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     // null first branch.
                     let mut cond_env = env.fork();
                     for prev in &conds {
-                        apply_null_narrowing(
-                            &mut cond_env,
-                            prev,
-                            false,
-                            scope.site.as_ref(),
-                            NarrowMode::Scoped,
-                            bare_typeof_builtin,
-                        );
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut cond_env,
+                            condition: prev,
+                            condition_is_true: false,
+                            site: scope.site.as_ref(),
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
                     }
                     self.infer_expr(else_cond, &mut cond_env, scope, idx, depth + 1)?;
                     conds.push(else_cond);
@@ -6100,24 +6130,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for (arm_idx, arm) in arms.into_iter().enumerate() {
                     let mut fork = env.fork();
                     for prev in &conds[..arm_idx] {
-                        apply_null_narrowing(
-                            &mut fork,
-                            prev,
-                            false,
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut fork,
+                            condition: prev,
+                            condition_is_true: false,
                             site,
-                            NarrowMode::Scoped,
-                            bare_typeof_builtin,
-                        );
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
                     }
                     if let Some(own) = conds.get(arm_idx) {
-                        apply_null_narrowing(
-                            &mut fork,
-                            own,
-                            true,
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut fork,
+                            condition: own,
+                            condition_is_true: true,
                             site,
-                            NarrowMode::Scoped,
-                            bare_typeof_builtin,
-                        );
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
                     }
                     let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                     arm_falls_through.push(arm_out.falls_through);
@@ -6130,14 +6160,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     Some(arm) => {
                         let mut fork = env.fork();
                         for prev in &conds {
-                            apply_null_narrowing(
-                                &mut fork,
-                                prev,
-                                false,
+                            apply_null_narrowing(NullNarrowingInput {
+                                env: &mut fork,
+                                condition: prev,
+                                condition_is_true: false,
                                 site,
-                                NarrowMode::Scoped,
-                                bare_typeof_builtin,
-                            );
+                                mode: NarrowMode::Scoped,
+                                bare_typeof_is_builtin,
+                            });
                         }
                         let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                         arm_falls_through.push(arm_out.falls_through);
@@ -6153,14 +6183,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         // env for the steps that follow.
                         if arm_falls_through.iter().all(|falls| !falls) {
                             for prev in &conds {
-                                apply_null_narrowing(
+                                apply_null_narrowing(NullNarrowingInput {
                                     env,
-                                    prev,
-                                    false,
+                                    condition: prev,
+                                    condition_is_true: false,
                                     site,
-                                    NarrowMode::Live,
-                                    bare_typeof_builtin,
-                                );
+                                    mode: NarrowMode::Live,
+                                    bare_typeof_is_builtin,
+                                });
                             }
                         }
                     }
