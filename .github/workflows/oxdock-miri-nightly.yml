@@ -79,7 +79,7 @@ jobs:
       # steps reinstall it fresh, and a restored bin dir would shadow
       # them.
       - name: Cache Cargo registry and native target for listing
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -140,7 +140,7 @@ jobs:
       # reuses, different source rebuilds. `~/.cargo/bin/` stays out:
       # the toolchain step above installs it fresh every run.
       - name: Cache Cargo dependencies for Miri
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -195,7 +195,7 @@ jobs:
       # Same commit-scoped key as enumerate: same run hits, different
       # source rebuilds.
       - name: Cache Cargo registry and native target for listing
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
