@@ -143,6 +143,34 @@ fn read_repo(path: &str) -> Result<String> {
     ))
 }
 
+/// The render post-hook regenerates the committed root
+/// installers: `render.json` declares it, and both scripts
+/// parse. The regeneration itself lives outside
+/// `oxdock-render` (hook script plus `--call` wrapper over
+/// the shared pipeline resolvers), so generic render runs in
+/// repos without the hook never touch installer files.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads render.json and hook scripts from the repository checkout layout"
+)]
+fn render_hook_regenerates_root_installers() -> Result<()> {
+    let config = read_repo("render.json")?;
+    assert!(
+        config.contains(".github/scripts/internal/render-root-installers.oxfile"),
+        "render.json post hook regenerates root installers"
+    );
+    for script in [
+        ".github/scripts/internal/render-root-installers.oxfile",
+        ".github/scripts/internal/regenerate-root-installers.oxfile",
+    ] {
+        let text = read_repo(script)?;
+        oxdock_core::parse_script(&text)
+            .with_context(|| format!("{script} failed to parse"))?;
+    }
+    Ok(())
+}
+
 /// The prepare workflow declares staging_branch and release_oxfile
 /// under both triggers, and nothing else: bins, artifacts, targets,
 /// and binaries left with the deleted preset. A caller-side input

@@ -1,0 +1,11 @@
+# Post-render hook: regenerate committed root installer copies
+# from the root manifest via regenerate-root-installers.oxfile
+# in --call mode (the hook frame cannot import pipeline helpers:
+# the render engine pre-registers RUST and helper INHERIT_ENV
+# processing is lazy). Opt-in via this repo's render.json only;
+# oxdock-render itself stays installer-agnostic.
+IMPORT [STD]
+INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION, HOME, USERPROFILE, PATH, CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR]
+WORKSPACE LOCAL
+WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
+RUN ["cargo", "run", "--quiet", "--locked", "-p", "oxdock", "--", "--call", "REGENERATE_ROOT_INSTALLERS", ".github/scripts/internal/regenerate-root-installers.oxfile"]

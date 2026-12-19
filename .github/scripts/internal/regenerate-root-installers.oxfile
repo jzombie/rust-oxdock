@@ -1,0 +1,35 @@
+# Regenerate committed root installer copies from the root
+# manifest. Invoked by the render post-hook in --call mode:
+# derivation reuses the shared pipeline resolvers, so the
+# roots cannot drift from the release pipeline. The pinned
+# version honors CRATE_VERSION when set (the render version
+# override), else the manifest version.
+INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION]
+IMPORT [STD, "../release/helpers/rust-helpers.oxfile" AS RUST]
+EXPORT [FUNC REGENERATE_ROOT_INSTALLERS]
+
+WORKSPACE SYSTEM
+WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
+
+FUNC REGENERATE_ROOT_INSTALLERS(): VOID {
+  LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  LET $variant: STRING = RUST::RESOLVE_INSTALLER_VARIANT($manifest)
+  IF $variant != "" {
+    LET $want_bins: BOOL = RUST::RESOLVE_WANT_BINS($manifest)
+    LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", $want_bins)
+    LET $latest: STRING = RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest)
+    LET $tag: STRING = RUST::RESOLVE_INSTALLER_TAG_BASE($manifest)
+    LET $product: STRING = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $variant)
+    LET $version: STRING = ""
+    IF HAS_KEY($manifest, "workspace") {
+      $version = $manifest.workspace.package.version
+    } ELSE {
+      $version = $manifest.package.version
+    }
+    LET $override: STRING = "{{ env:CRATE_VERSION }}"
+    IF $override != "" {
+      $version = $override
+    }
+    RUN ["cargo", "run", "--quiet", "--locked", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest, "--tag-base", $tag, "--pinned-version", $version, "--out-dir", "."]
+  }
+}

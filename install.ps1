@@ -18,7 +18,7 @@
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   $env:VERSION = 'v0.54.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.ps1') | iex
+#   $env:VERSION = 'v0.55.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.ps1') | iex
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.

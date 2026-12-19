@@ -19,7 +19,7 @@
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   (export VERSION=v0.54.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.54.0-alpha/install.sh | bash)
+#   (export VERSION=v0.55.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.sh | bash)
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.

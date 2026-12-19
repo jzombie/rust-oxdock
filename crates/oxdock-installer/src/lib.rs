@@ -641,6 +641,8 @@ mod tests {
                 rendered,
                 committed,
                 "{name} drifted from the crate templates: regenerate with \
+                 `cargo run -p oxdock-render` (rewrites the roots from the \
+                 workspace manifest), or by hand with \
                  `cargo run -p oxdock-installer -- --product oxdock --variant oxdock \
                  --latest-base https://github.com/jzombie/rust-oxdock/releases/latest/download \
                  --tag-base https://github.com/jzombie/rust-oxdock/releases/download \
