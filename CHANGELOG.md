@@ -5,16 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
-## [0.55.0-alpha] - 2026-12-18
+## [0.55.0-alpha] - 2026-12-19
 
 ### Added
 
-- Pipeline-templated installer scripts (#383): the new `oxdock-installer` workspace crate generates `install.sh`/`install.ps1` (plus `install.oxfile` for OxDock's own variant) from one config, with latest and tag download bases baked in and no host assumed. The shared release pipeline generates them on the first build leg when the manifest sets `release_installer_variant` (`generic` or `oxdock` in `[workspace.metadata.release]`), deriving the bases from the `[workspace.package] repository` URL by default with `release_installer_latest_base` / `release_installer_tag_base` overrides for any host or mirror, and the product from the first `release_bins` entry (`release_installer_product` overrides). Downstream repos maintain no installer copies; users install with `curl -fsSL <latest-base>/install.sh | bash` or `(irm <latest-base>/install.ps1) | iex`. OxDock's own release dogfoods the same path, and the committed root installers are this crate's output. The declared extras ride the release plan into the preview (first-leg assets and resolved installer coordinates), base URLs are locked to a quoted-literal-safe grammar on any host with the token scoped to the configured server origin, and resolve rejects unsupported generic targets and installer-name collisions before any leg runs.
+- Pipeline-templated installers (#383): new `oxdock-installer` crate generates `install.sh`/`install.ps1` (plus `install.oxfile` for OxDock's variant) per product from manifest config (`release_installer_variant`; bases derived from `[workspace.package] repository` unless `release_installer_*_base` overrides declare them). Downstream repos maintain no installer copies.
+- One-call release wrapper (`.github/workflows/generic-release.yml`): downstream repos dispatch one reusable workflow covering prepare and both finalize shapes, with optional crates.io OIDC trusted publishing when the plan declares `publish_crates_io`.
 
 ### Changed
 
-- [breaking] The generated installer stubs no longer resolve the newest release through the GitHub API: with `VERSION` unset they install from the configured latest base under the literal `latest` cache key, re-checking the published checksums before trusting a warm cache. Pinned runs are unchanged and stay offline-warm. OxDock's own manifest drops `install.sh`/`install.ps1`/`install.oxfile` from `release_first_leg_assets` in favor of `release_installer_variant = "oxdock"`; downstream repos using the manifest for other files are unaffected.
-- [breaking] The Rust release pipeline types `LEG` and `PLAN` are renamed `RELEASE_LEG` and `RELEASE_PLAN`, matching the names the generic release template always declared. Downstream release scripts importing the old type names from `rust-helpers.oxfile` must update their imports. Dead duplicate pipeline script copies under `.github/scripts/` (the pre-reorganization mirrors of `internal/` and `release-custom-template.oxfile`) are deleted; `internal/` is the single owner.
+- [breaking] Installer stubs default to the configured latest base instead of resolving via the GitHub API; pinned runs unchanged.
+- [breaking] Pipeline types `LEG`/`PLAN` renamed `RELEASE_LEG`/`RELEASE_PLAN`; dead duplicate pipeline script copies deleted.
+- The `release` environment drops required reviewers for a protected-branches deployment policy; `CARGO_REGISTRY_TOKEN` is now an environment-scoped secret.
+- Crate docs are single-sourced from rendered READMEs (`#![doc = include_str!("../README.md")]` everywhere).
+
+### Fixed
+
+- Static null narrowing now agrees with runtime.
+- Promotion gate refuses incomplete staging tips.
+- PowerShell installer: TLS 1.2 + 60s timeouts on PS 5.1.
+- Unix installer: no abort when `HOME` is unset off-PATH.
+- Root installers auto-regenerate via render post-hook.
 
 ## [0.54.0-alpha] - 2026-12-17
 
