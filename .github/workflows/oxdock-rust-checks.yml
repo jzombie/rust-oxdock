@@ -80,7 +80,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry caches are safe to share: content is pinned by
           # Cargo.lock. `target/` and `~/.cargo/bin/` are NOT cached: a
@@ -225,7 +225,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
@@ -325,7 +325,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
@@ -419,7 +419,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
