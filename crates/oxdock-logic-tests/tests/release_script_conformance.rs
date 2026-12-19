@@ -136,7 +136,11 @@ fn read_repo(path: &str) -> Result<String> {
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
     let workflow_path = resolver.root().join(path)?;
-    Ok(resolver.read_to_string(&workflow_path)?)
+    // Windows checkouts deliver CRLF; conformance asserts on LF
+    // shape, so normalize at this single read owner.
+    Ok(line_ending::LineEnding::normalize(
+        &resolver.read_to_string(&workflow_path)?,
+    ))
 }
 
 /// The prepare workflow declares staging_branch and release_oxfile

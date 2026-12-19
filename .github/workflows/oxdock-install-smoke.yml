@@ -301,8 +301,8 @@ jobs:
           # Previous-release artifact as test data (the engine running
           # this script stays local): the tarball below must be a real
           # published tag, never a local build.
-          RUN ["curl", "-fsSL", "-H", "Authorization: Bearer {{ env:GITHUB_TOKEN }}", "-o", "prev.tar.gz", "https://github.com/jzombie/rust-oxdock/releases/download/{{ env:OXDOCK_PINNED_ENGINE }}/oxdock-{{ $target }}.tar.gz"]
-          RUN ["curl", "-fsSL", "-H", "Authorization: Bearer {{ env:GITHUB_TOKEN }}", "-o", "SHA256SUMS", "https://github.com/jzombie/rust-oxdock/releases/download/{{ env:OXDOCK_PINNED_ENGINE }}/SHA256SUMS"]
+          RUN ["curl", "-fsSL", "--connect-timeout", "30", "--max-time", "120", "--retry", "3", "--retry-delay", "5", "--retry-max-time", "300", "--retry-all-errors", "-H", "Authorization: Bearer {{ env:GITHUB_TOKEN }}", "-o", "prev.tar.gz", "https://github.com/jzombie/rust-oxdock/releases/download/{{ env:OXDOCK_PINNED_ENGINE }}/oxdock-{{ $target }}.tar.gz"]
+          RUN ["curl", "-fsSL", "--connect-timeout", "30", "--max-time", "30", "--retry", "3", "--retry-delay", "5", "--retry-max-time", "120", "--retry-all-errors", "-H", "Authorization: Bearer {{ env:GITHUB_TOKEN }}", "-o", "SHA256SUMS", "https://github.com/jzombie/rust-oxdock/releases/download/{{ env:OXDOCK_PINNED_ENGINE }}/SHA256SUMS"]
 
           # Integrity before unpack: the computed digest must name a
           # line of the release checksum file. Junk, truncation, or a
