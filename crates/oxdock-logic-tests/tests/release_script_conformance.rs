@@ -183,7 +183,10 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
         .as_bytes(),
     )?;
     let mut io = oxdock_core::ExecIo::new();
-    io.insert_inherit_env("OXDOCK_WORKSPACE_ROOT", root.as_path().display().to_string());
+    io.insert_inherit_env(
+        "OXDOCK_WORKSPACE_ROOT",
+        root.as_path().display().to_string(),
+    );
     io.insert_inherit_env("CRATE_VERSION", "");
     let engine: oxdock_core::Engine<oxdock_logic_tests::recording::RecordingManager> =
         oxdock_core::Engine::new_custom().with_io(io);
