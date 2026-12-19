@@ -160,14 +160,70 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
         config.contains(".github/scripts/internal/render-root-installers.oxfile"),
         "render.json post hook regenerates root installers"
     );
-    for script in [
-        ".github/scripts/internal/render-root-installers.oxfile",
-        ".github/scripts/internal/regenerate-root-installers.oxfile",
-    ] {
-        let text = read_repo(script)?;
-        oxdock_core::parse_script(&text)
-            .with_context(|| format!("{script} failed to parse"))?;
-    }
+    let hook = read_repo(".github/scripts/internal/render-root-installers.oxfile")?;
+    oxdock_core::parse_script(&hook).context("render hook failed to parse")?;
+
+    // Traced run against a fixture manifest: the hook derives
+    // bases, product, and pinned version from the manifest and
+    // invokes the installer crate with a literal argv list.
+    let temp = GuardedPath::tempdir()?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(
+        &root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.2.3"
+            repository = "https://example.com/acme/widget"
+            [workspace.metadata.release]
+            release_bins = ["widget"]
+            release_installer_variant = "generic"
+        "#}
+        .as_bytes(),
+    )?;
+    let mut io = oxdock_core::ExecIo::new();
+    io.insert_inherit_env("OXDOCK_WORKSPACE_ROOT", root.as_path().display().to_string());
+    io.insert_inherit_env("CRATE_VERSION", "");
+    let engine: oxdock_core::Engine<oxdock_logic_tests::recording::RecordingManager> =
+        oxdock_core::Engine::new_custom().with_io(io);
+    let parsed = oxdock_core::parse_script_with_modules(&hook, engine.module_table())
+        .context("render hook failed to parse with modules")?;
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    engine
+        .run_steps_on(fs, &parsed, manager.clone())
+        .context("render hook run failed")?;
+    let calls = oxdock_logic_tests::recording::argv_calls(&manager.calls());
+    let expected: Vec<String> = [
+        "cargo",
+        "run",
+        "--quiet",
+        "--locked",
+        "-p",
+        "oxdock-installer",
+        "--",
+        "--product",
+        "widget",
+        "--variant",
+        "generic",
+        "--latest-base",
+        "https://example.com/acme/widget/releases/latest/download",
+        "--tag-base",
+        "https://example.com/acme/widget/releases/download",
+        "--pinned-version",
+        "1.2.3",
+        "--out-dir",
+        ".",
+    ]
+    .iter()
+    .map(|part| (*part).to_string())
+    .collect();
+    assert!(
+        calls.iter().any(|argv| argv == &expected),
+        "hook must invoke the installer crate with the manifest-derived argv, got {calls:?}"
+    );
     Ok(())
 }
 
