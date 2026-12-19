@@ -15,3 +15,12 @@ ASSERT_EQ $n 42
 LET $s: STRING = "bound"
 ASSERT_EQ $s "bound"
 ```
+
+
+## Design notes
+
+Bound-only executor for OxDock.
+
+This crate runs sealed binder programs minted by `oxdock-binder`
+and never names the parser crate, so only bound programs can
+reach dispatch.

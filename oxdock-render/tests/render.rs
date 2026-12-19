@@ -1471,7 +1471,8 @@ fn setup_render_action_pins_release_and_local_contract() {
         "Invalid source '$OXDOCK_SOURCE'",
         "CARGO_TARGET_DIR",
         "GITHUB_PATH",
-        "raw.githubusercontent.com",
+        "releases/latest/download/install.sh",
+        "releases/latest/download/install.ps1",
         "Authorization",
     ] {
         assert!(action.contains(needle), "action names {needle}");

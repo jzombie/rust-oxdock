@@ -52,6 +52,117 @@ fn logical_operators_short_circuit() {
 }
 
 #[test]
+fn wrapped_conditions_evaluate() {
+    // Rule: a condition may wrap after a binary operator (or before a
+    // leading one); the wrapped form executes exactly like its
+    // single-line spelling, short-circuit included.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        LET $a: INT = 1
+        LET $b: INT = 2
+        IF $a == 1 &&
+            $b == 2 {
+            WRITE both.txt yes
+        }
+        IF $a == 1 &&
+            $b == 3 {
+            WRITE unexpected.txt no
+        } ELSE {
+            WRITE fallback.txt yes
+        }
+        IF false &&
+            $missing {
+            WRITE bad.txt no
+        } ELSE {
+            WRITE sc.txt yes
+        }
+        LET $n: INT = 0
+        WHILE $n < 3 &&
+            $n >= 0 {
+            $n = $n + 1
+        }
+        ASSERT_EQ $n 3
+        LET $both: STRING = READ both.txt
+        LET $fb: STRING = READ fallback.txt
+        LET $sc: STRING = READ sc.txt
+        ASSERT_EQ $both "yes"
+        ASSERT_EQ $fb "yes"
+        ASSERT_EQ $sc "yes"
+        LET $t: STRING = PATH_TYPE("unexpected.txt")
+        ASSERT_EQ $t "absent"
+        // A trailing comment on the wrapped line ends that line's
+        // continuation hunt: the following statement still runs.
+        LET $ok: BOOL = $a == 1 && # comment on the wrapped line
+            $b == 2
+        IF $ok {
+            WRITE after-comment.txt yes
+        }
+        IF true {
+            LET $y: INT = 1 + # comment inside the block
+                2
+            WRITE inner-y.txt "{{ $y }}"
+        }
+        WRITE after-block.txt yes
+        LET $ac: STRING = READ after-comment.txt
+        ASSERT_EQ $ac "yes"
+        LET $iy: STRING = READ inner-y.txt
+        ASSERT_EQ $iy "3"
+        LET $ab: STRING = READ after-block.txt
+        ASSERT_EQ $ab "yes"
+        // Every operator class wraps at execution: `||`, comparisons,
+        // and each arithmetic operator, in LET, IF, and RETURN.
+        LET $or_ok: BOOL = $a == 9 ||
+            $b == 2
+        IF $or_ok {
+            WRITE or.txt yes
+        }
+        IF $a !=
+            9 {
+            WRITE ne.txt yes
+        }
+        LET $sum: INT = $b * 5 -
+            $a
+        ASSERT_EQ $sum 9
+        LET $prod: INT = $b *
+            4
+        ASSERT_EQ $prod 8
+        LET $quot: INT = $b * 10 /
+            $a
+        ASSERT_EQ $quot 20
+        FUNC PICK($x: INT, $y: INT): BOOL {
+            RETURN $x == 9 ||
+                $y == 2
+        }
+        IF PICK($a, $b) {
+            WRITE pick.txt yes
+        }
+        LET $or_body: STRING = READ or.txt
+        LET $ne_body: STRING = READ ne.txt
+        LET $pick_body: STRING = READ pick.txt
+        ASSERT_EQ $or_body "yes"
+        ASSERT_EQ $ne_body "yes"
+        ASSERT_EQ $pick_body "yes"
+        // Comment-only lines and inline block comments ride wraps:
+        // the operand after them still belongs to the expression.
+        IF $a == 1 &&
+            # explain second clause
+            $b == 2 {
+            WRITE comment-line.txt yes
+        }
+        IF $a == 1 /* note */ &&
+            $b == 2 {
+            WRITE inline-block.txt yes
+        }
+        LET $cl_body: STRING = READ comment-line.txt
+        LET $ib_body: STRING = READ inline-block.txt
+        ASSERT_EQ $cl_body "yes"
+        ASSERT_EQ $ib_body "yes"
+    "#};
+    run_script(&root, script).expect("wrapped conditions");
+}
+
+#[test]
 fn float_equality_is_exact_without_epsilon() {
     // Same gotcha as the LET reference documents: exact binary fractions
     // compare true, decimal fractions may compare false. Dynamic operands

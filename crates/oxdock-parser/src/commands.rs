@@ -3755,7 +3755,10 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 Prefix `!` negates (`IF !false`); `&&` binds tighter than
                 `||`, and both short-circuit, so `IF true || $missing`
                 never evaluates the right side. Only Bool values are
-                accepted as conditions.
+                accepted as conditions. A long condition may wrap
+                across lines after a binary operator (`&&`, `||`, a
+                comparison, arithmetic) or before a leading one: the
+                continuation line belongs to the same `IF`.
             "#},
             args: &[],
             flags: &[],
@@ -4184,7 +4187,13 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
                 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
                 `{{ ... }}` template; interpolation happens in string values,
-                not here.
+                not here. An expression may wrap across lines after a
+                binary operator or the binding `=`: the continuation
+                belongs to the same statement. Captured commands
+                (`LET $s: STRING = RUN ...`) are not expressions, so
+                an operator at the end of a captured command line is
+                shell text, never a continuation; the binding `=`
+                may still wrap into the captured command.
                 The one exception is pipes: `LET $p: PIPE` with no `=`
                 and no initializer mints a fresh anonymous backend,
                 lazily materialized at first binding, so two declarations

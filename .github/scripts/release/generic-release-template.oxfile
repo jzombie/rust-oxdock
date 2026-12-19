@@ -1,28 +1,57 @@
-# Custom release script template: minimal three-entry contract
-# for any ecosystem with no Cargo.toml. Copy this file plus
-# helpers/release-helpers.oxfile into the caller repo, point
-# release_oxfile at it, fill in the three customize spots.
-# Pipeline shapes stay local so legs need no vendored types.
-# The pipeline owns engine bootstrap, branch guard, tag identity,
-# matrix fan-out, sweep, SHA256SUMS, tagging, gh release create.
-# This file owns WHAT/HOW/WHERE plus the notes text.
-# DO_RESOLVE answers version, legs, staging branch, the optional
-# github_release toggle (false skips tagging and GitHub Release
-# creation in finalize), and writes the notes file. DO_BUILD
-# stages one leg. DO_PUBLISH publishes.
-# Invoked once per step via oxdock --call. GITHUB_OUTPUT stays
-# pipeline-owned via the contract gate, so no output plumbing here.
-# Links:
-# - Inputs: prepare-release.yml workflow inputs.
-# - Contract: internal/gha-release-contract.oxfile leg schema and branch.
-# - Sweep: internal/gha-release-sweep.oxfile filenames and collisions.
-INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
+# Custom release script for repos without Cargo.toml.
+#
+# Copy this file and helpers/release-helpers.oxfile into your
+# repo, fill in the three CUSTOMIZE spots, and point your
+# caller workflow at it:
+#
+#   release:
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@<tag-or-sha>
+#     permissions: {contents: write}
+#     secrets: inherit
+#     with:
+#       release_oxfile: ".github/scripts/release/my-release.oxfile"
+#
+# The pipeline owns checkout, the build matrix, sweep,
+# SHA256SUMS, tagging, and the GitHub Release. This file owns
+# what ships and how it is published:
+#
+# - DO_RESOLVE: version from your manifest (package.json,
+#   pyproject.toml, ...), staging branch, build legs (empty
+#   allowed), and the release notes file.
+# - DO_BUILD: build one leg into $out_dir.
+# - DO_PUBLISH: publish $artifact_dir, unless $dry_run.
+#
+# Tokens: the wrapper's live finalize step receives
+# CARGO_REGISTRY_TOKEN from the secret when set, else (only
+# when the resolve plan declares publish_crates_io) from a
+# crates.io OIDC exchange step (caller grants `id-token:
+# write`; the exchange itself inherits it). Omit the plan
+# key, as this template does, and the exchange never fires:
+# the contract defaults it false. Crates.io repos pick one:
+# token secret passed via `secrets: inherit`, or trusted
+# publishing configured registry-side. No registry, no
+# secret; dry runs load neither. Other registries: this
+# template whitelists the OIDC request variables below, so
+# DO_PUBLISH can mint its own token when the caller grants
+# `id-token: write`. For a custom secret name instead, keep
+# a caller-owned finalize job (the two-job shape) and map
+# the secret onto that step there.
+#
+# Generated installers are Rust-default only: omit those plan
+# fields here to ship none. Invoked via `oxdock --call`, once
+# per step; GITHUB_OUTPUT is pipeline-owned, do not write it.
+#
+# Contract details:
+# - Inputs: generic-prepare-release.yml workflow inputs.
+# - Leg schema and branch: internal/gha-release-contract.oxfile.
+# - Filenames and collisions: internal/gha-release-sweep.oxfile.
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE, ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN]
 IMPORT [STD, "helpers/release-helpers.oxfile" AS REL]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
 # Pipeline shapes, declared locally so this file stands alone.
 TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, publish_crates_io?: BOOL>
 
 WORKSPACE SYSTEM
 

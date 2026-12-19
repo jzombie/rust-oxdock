@@ -10,7 +10,7 @@ binder programs with no parser in scope. Its manifest lists no
 constructors stay private to the binder, so fabricated programs
 fail on privacy.
 
-See [rustdoc](https://docs.rs/oxdock-exec/0.54.0-alpha/) for the item-level API.
+See [rustdoc](https://docs.rs/oxdock-exec/0.55.0-alpha/) for the item-level API.
 
 ```oxdock
 # Executor input is always bound: plain values run unchanged.
@@ -21,6 +21,15 @@ ASSERT_EQ $n 42
 LET $s: STRING = "bound"
 ASSERT_EQ $s "bound"
 ```
+
+
+## Design notes
+
+Bound-only executor for OxDock.
+
+This crate runs sealed binder programs minted by `oxdock-binder`
+and never names the parser crate, so only bound programs can
+reach dispatch.
 
 ## License
 

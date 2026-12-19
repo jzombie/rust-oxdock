@@ -20,12 +20,12 @@ Fixtures define expectations in `case.toml`. This keeps error handling and outpu
 assertions consistent across all harnesses. When present, the harness runs one
 test per case file. Without it, the harness runs the fixture default and
 expects success (Tier 3 trials default to `cargo run --quiet`; Tier 1/2
-trials execute in-process or via a pre-compiled binary — see
+trials execute in-process or via a pre-compiled binary: see
 `test-execution-tiers.md`).
 
 `case.toml` format:
 
-```
+```toml
 name = "failure"
 args = ["run"]
 
@@ -58,27 +58,30 @@ Workspace-level fixtures and a [libtest-mimic](https://crates.io/crates/libtest-
 
 To add a fixture, create a new `fixtures/<name>/` (or nested) folder with a `Cargo.toml` and source files.
 
+
+Workspace-level test harness crate (not published).
+
 ## Test execution tiers
 
 Trials run at one of three tiers (fastest first). The harness picks the
 fastest tier that preserves the fixture's semantics; no per-trial `cargo`
 invocation happens outside Tier 3.
 
-- **Tier 1 — in-process (parallel, allowlisted only).** `ast_commands` cases execute
+- **Tier 1: in-process (parallel, allowlisted only).** `ast_commands` cases execute
   via the shared `ast_runner` (`parse_script` +
   `run_steps_with_fs_with_io` against isolated
-  `GuardedPath::tempdir` roots, `PathResolver` filesystem fidelity — no
+  `GuardedPath::tempdir` roots, `PathResolver` filesystem fidelity, no
   mocks). Script fixtures listed in `IN_PROCESS_SCRIPT_FIXTURES`
   (`src/lib.rs`) run their `script.oxfile` the same way, through
   `run_steps_with_context_result_with_io`. Engine errors are
   formatted with `format_fixture_stderr` so assertions match the text the
   fixture binaries print on stderr.
-- **Tier 2 — pre-compiled binary (parallel).** Fixtures listed in
+- **Tier 2: pre-compiled binary (parallel).** Fixtures listed in
   `PRECOMPILED_FIXTURES` (`tests/integration_harness.rs`) are instantiated
   and `cargo build`ed **once** before the thread pool starts; each trial
   spawns the binary directly. Only for fixtures whose trials run the built
   binary as-is.
-- **Tier 3 — per-trial `cargo` (same-fixture serialized).** Fixtures that
+- **Tier 3: per-trial `cargo` (same-fixture serialized).** Fixtures that
   test Cargo itself (proc-macros, build scripts, `cargo check`/`cargo
   test`, per-case features/env) keep one cargo invocation per trial against
   a **shared** target dir. Same-fixture trials serialize on a per-fixture
@@ -91,7 +94,7 @@ invocation happens outside Tier 3.
 Harness `main`s do process-global setup (e.g. `prefer_tmpfs_for_tempdirs`,
 which points `TMPDIR` at `/dev/shm` on Linux) strictly before
 `libtest_mimic::run` spawns worker threads. Trials never mutate process
-environment — per-trial env travels in `ExecIo` (Tier 1) or per-child
+environment. Per-trial env travels in `ExecIo` (Tier 1) or per-child
 `CommandBuilder` env (Tiers 2/3).
 
 ## Persistent fixture target dir
@@ -99,7 +102,7 @@ environment — per-trial env travels in `ExecIo` (Tier 1) or per-child
 The shared target dir is **persistent, not per-run**: resolved as
 `$OXDOCK_FIXTURE_TARGET_DIR`, then `$CARGO_TARGET_DIR/oxdock-fixtures`,
 then `<workspace>/target/oxdock-fixtures`. Fixture dependency artifacts
-therefore survive across harness runs — the first run pays the dependency
+therefore survive across harness runs. The first run pays the dependency
 compilation once, later runs rebuild only changed fixture crates. `cargo
 clean` wipes it with the rest of `target/`; concurrent harness runs share
 it safely via Cargo's own target-dir locking.

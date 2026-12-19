@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 pub mod assets;
 pub mod diagnostics;
 mod manifest_paths;

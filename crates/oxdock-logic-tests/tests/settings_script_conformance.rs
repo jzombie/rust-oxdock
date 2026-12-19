@@ -70,6 +70,10 @@ fn settings_script_parses_and_covers_all_surfaces() -> Result<()> {
         workflow.contains("GH_TOKEN: ${{ secrets.SETTINGS_PAT }}"),
         "settings workflow must bridge SETTINGS_PAT as GH_TOKEN for the applier"
     );
+    assert!(
+        workflow.contains("environment: release"),
+        "settings job runs inside release so the bridged token resolves from the environment-scoped secret"
+    );
     // Child env is scrubbed to INHERIT_ENV names, so GH_TOKEN
     // must be declared here or every `gh` child starts
     // unauthenticated (the live settings run failed with
@@ -80,6 +84,60 @@ fn settings_script_parses_and_covers_all_surfaces() -> Result<()> {
     assert!(
         text.contains("INHERIT_ENV [CARGO_REGISTRY_TOKEN, GH_TOKEN]"),
         "settings script must inherit GH_TOKEN so scrubbed gh children stay authenticated"
+    );
+    assert!(
+        text.contains("deployment_branch_policy"),
+        "settings script converges each environment's deployment branch policy"
+    );
+    assert!(
+        text.contains("\"--env\""),
+        "secrets converge into their declaring environment, never repository scope"
+    );
+    Ok(())
+}
+
+/// The `release` environment runs finalize with no approval pause
+/// (empty reviewers), so its only platform gate is the deployment
+/// branch policy: protected branches only (`main`, `pre-release`),
+/// never any branch a workflow happens to be defined on.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/settings.json from the repository checkout layout"
+)]
+fn settings_json_gates_release_environment_by_branch_policy() -> Result<()> {
+    let settings: serde_json::Value =
+        serde_json::from_str(&load_repo_file(".github/settings.json")?)?;
+    let repo = &settings["repos"][0];
+    let env = repo["environments"]
+        .as_array()
+        .context("settings.json repos[0].environments must be a list")?
+        .iter()
+        .find(|entry| entry["name"] == "release")
+        .context("settings.json must declare the release environment")?;
+    assert_eq!(
+        env["reviewers"],
+        serde_json::json!([]),
+        "release environment carries no required reviewers (no approval pause)"
+    );
+    assert_eq!(
+        env["deployment_branch_policy"]["protected_branches"],
+        serde_json::json!(true),
+        "release environment deploys from protected branches only"
+    );
+    assert_eq!(
+        env["deployment_branch_policy"]["custom_branch_policies"],
+        serde_json::json!(false),
+        "release environment deploys from protected branches only"
+    );
+    assert_eq!(
+        env["secrets"],
+        serde_json::json!(["CARGO_REGISTRY_TOKEN"]),
+        "the publish token is declared under the release environment"
+    );
+    assert!(
+        repo.get("secrets").is_none(),
+        "the publish token must not be declared at repository scope"
     );
     Ok(())
 }

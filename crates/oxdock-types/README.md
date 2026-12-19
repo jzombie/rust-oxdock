@@ -11,7 +11,7 @@ Dependency-light by design, so the Cargo DAG lock from issue 373
 holds: the executor cannot name the parser because it only ever sees
 these leaf types.
 
-See [rustdoc](https://docs.rs/oxdock-types/0.54.0-alpha/) for the item-level API.
+See [rustdoc](https://docs.rs/oxdock-types/0.55.0-alpha/) for the item-level API.
 
 ```oxdock
 # Grouped integers read like their plain spelling.
@@ -23,6 +23,18 @@ LET $a: DURATION = 90s
 LET $b: DURATION = 90000ms
 ASSERT_EQ $a $b
 ```
+
+
+## Design notes
+
+Leaf DSL value and type vocabulary for OxDock.
+
+This crate owns the dependency-free vocabulary that both the parser
+and the executor share: naming constants, values, tags, guards,
+and module tables. It depends only on `oxdock-diagnostics`,
+`oxdock-func-macro`, and `oxdock-pipe`: never on `oxdock-parser`,
+`oxdock-binder`, or `oxdock-exec`. That direction is load bearing
+for the Cargo DAG lock in issue 373.
 
 ## License
 

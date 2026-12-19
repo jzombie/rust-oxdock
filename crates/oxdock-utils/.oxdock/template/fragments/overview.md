@@ -14,3 +14,21 @@ anything can depend on it without a cycle.
   drift between one-shot hashes, streaming hashers, and tests.
 
 See rustdoc for the item-level API.
+
+
+## Design notes
+
+Handles, never bytes: the tar helpers take caller-held readers and
+stage archives in spill files, so memory stays flat at chunk size
+whether moving 1 MiB or 100 GiB. This crate never touches the
+filesystem, so every consumer applies entries through its own
+containment (core through `GuardedPath`, the remote ends through
+their own roots).
+
+Split out of `oxdock-remote-proto` so local jobs share one
+implementation without depending on the remote wire contract: the
+proto crate keeps only the muxio methods, handshake types, and
+protocol digest.
+
+The only workspace dependency is the dependency-free diagnostics
+transport (`oxdock-diagnostics`), which cannot introduce a cycle.

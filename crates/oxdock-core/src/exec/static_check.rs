@@ -216,6 +216,7 @@ fn seed_map(bindings: &[GuardedLet]) -> HashMap<String, Vec<Binding>> {
     let mut map: HashMap<String, Vec<Binding>> = HashMap::new();
     for entry in bindings {
         map.entry(entry.name.clone()).or_default().push(Binding {
+            declared_tag: entry.tag.clone(),
             tag: entry.tag.clone(),
             guard: entry.guard.clone(),
             is_const: entry.is_const,
@@ -232,13 +233,16 @@ fn seed_map(bindings: &[GuardedLet]) -> HashMap<String, Vec<Binding>> {
 /// shadowing an outer frame is legal exactly where the runtime
 /// pushes a scope. `$var = <expr>` reassignment and reads walk outward; types
 /// never change on mutation (runtime coerces).
-/// One live declaration: its tag, the guard it was declared under,
-/// and whether it is a `CONST`. Same-scope duplicates with disjoint
+/// One live declaration: its readable tag (possibly null-narrowed
+/// on this path), its declared tag (the `LET` type governing
+/// writes, never narrowed), the guard it was declared under, and
+/// whether it is a `CONST`. Same-scope duplicates with disjoint
 /// guards coexist (only one path ever binds); reads unify across
 /// entries since the path is unknowable statically.
 #[derive(Clone, Debug)]
 struct Binding {
     tag: TypeTag,
+    declared_tag: TypeTag,
     guard: Option<GuardExpr>,
     is_const: bool,
 }
@@ -2984,6 +2988,97 @@ fn extend_funcs_checked(
     Ok(())
 }
 
+/// Whether two guards admit exactly the same paths (mutual
+/// implication), for deduping shadowing entries by guard.
+fn guard_equivalent(left: &GuardExpr, right: &GuardExpr) -> bool {
+    guard_implied_by(Some(left), right) && guard_implied_by(Some(right), left)
+}
+
+/// Whether `site` implies `guard` (every path satisfying the
+/// site satisfies the guard), by satisfiability of their split.
+fn guard_implied_by(site: Option<&GuardExpr>, guard: &GuardExpr) -> bool {
+    let mut atoms = vec![GuardExpr::Not(Box::new(guard.clone()))];
+    if let Some(site_expr) = site {
+        atoms.push(site_expr.clone());
+    }
+    !oxdock_parser::guard_satisfiable(&GuardExpr::All(atoms))
+}
+
+/// Select the entries a read at `site` unifies over: entries whose
+/// guard the site implies (narrowing shadows) win; otherwise the
+/// last bare entry wins (live-env narrowing shadows); otherwise
+/// every live entry unifies (platform siblings at an unguarded
+/// site).
+fn live_pool<'b>(live: &[&'b Binding], site: Option<&GuardExpr>) -> Vec<&'b Binding> {
+    let specific: Vec<&Binding> = live
+        .iter()
+        .filter(|entry| {
+            entry
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard_implied_by(site, guard))
+        })
+        .copied()
+        .collect();
+    if !specific.is_empty() {
+        // Every specific entry applies unconditionally at `site`,
+        // and shadows append after their declarations: a later
+        // entry whose guard implies an earlier entry's guard
+        // shadows it (sub-guard narrowing included, where the
+        // shadow's stricter guard implies the declaration's
+        // broader one). Unifying a shadow with its own
+        // unnarrowed declaration would widen the narrowing away.
+        let mut pool: Vec<&Binding> = Vec::new();
+        for entry in specific.iter().rev() {
+            let shadowed = pool.iter().any(|kept| {
+                matches!(
+                    (&kept.guard, &entry.guard),
+                    (Some(kept_guard), Some(guard))
+                        if guard_implied_by(Some(kept_guard), guard)
+                )
+            });
+            if !shadowed {
+                pool.push(entry);
+            }
+        }
+        pool.reverse();
+        return pool;
+    }
+    if let Some(last_bare) = live.iter().rposition(|entry| entry.guard.is_none()) {
+        return vec![live[last_bare]];
+    }
+    // Unguarded fallback: latest entry per distinct guard, so a
+    // platform sibling contributes only its latest shadow, never
+    // both the declaration and its own narrowed shadow.
+    let mut seen: Vec<&GuardExpr> = Vec::new();
+    let mut pool: Vec<&Binding> = Vec::new();
+    for entry in live.iter().rev() {
+        if let Some(guard) = &entry.guard {
+            if seen
+                .iter()
+                .any(|seen_guard| guard_equivalent(seen_guard, guard))
+            {
+                continue;
+            }
+            seen.push(guard);
+        }
+        pool.push(entry);
+    }
+    pool.reverse();
+    pool
+}
+
+/// How a null narrowing lands in an environment: `Scoped`
+/// replaces the entries live at the site (branch forks, discarded
+/// after the arm); `Live` appends a shadow entry and keeps every
+/// sibling (the live env after an early-exit guard, where other
+/// platforms still read the unnarrowed binding).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NarrowMode {
+    Scoped,
+    Live,
+}
+
 impl Env {
     fn one_frame(bindings: Vec<(String, TypeTag, bool)>) -> Self {
         let mut top = HashMap::new();
@@ -2991,6 +3086,7 @@ impl Env {
             top.insert(
                 name,
                 vec![Binding {
+                    declared_tag: tag.clone(),
                     tag,
                     guard: None,
                     is_const: false,
@@ -3182,15 +3278,35 @@ impl Env {
         key: &str,
         site: Option<&GuardExpr>,
     ) -> DiagnosticResult<(TypeTag, Option<GuardExpr>)> {
+        let (tag, _declared, guard) = self.read_entry_core(key, site)?;
+        Ok((tag, guard))
+    }
+
+    /// The declared (never narrowed) tag for assignment checks:
+    /// narrowing steers reads, writes keep the `LET` type.
+    fn read_declared_guarded(
+        &self,
+        key: &str,
+        site: Option<&GuardExpr>,
+    ) -> DiagnosticResult<TypeTag> {
+        Ok(self.read_entry_core(key, site)?.1)
+    }
+
+    fn read_entry_core(
+        &self,
+        key: &str,
+        site: Option<&GuardExpr>,
+    ) -> DiagnosticResult<(TypeTag, TypeTag, Option<GuardExpr>)> {
         for frame in self.frames.iter().rev() {
             if let Some(entries) = frame.get(key) {
-                let live: Vec<&Binding> = entries
+                let live_all: Vec<&Binding> = entries
                     .iter()
                     .filter(|entry| oxdock_parser::guards_overlap(entry.guard.as_ref(), site))
                     .collect();
-                if live.is_empty() {
+                if live_all.is_empty() {
                     return Err(check_diag::check_undefined_var("", key));
                 }
+                let live = live_pool(&live_all, site);
                 // Coverage: an unguarded live entry fires everywhere,
                 // otherwise the site must imply the disjunction of
                 // live binding guards. That is, site AND NOT(each
@@ -3212,13 +3328,22 @@ impl Env {
                     }
                 }
                 let mut unified: Option<TypeTag> = None;
+                let mut declared: Option<TypeTag> = None;
                 let mut union: Option<GuardExpr> = None;
-                for entry in live {
+                for entry in &live {
                     unified = Some(match unified {
                         None => entry.tag.clone(),
                         Some(acc) => unify(
                             acc,
                             entry.tag.clone(),
+                            &format!("{} across platform guards", sigil_var(key)),
+                        )?,
+                    });
+                    declared = Some(match declared {
+                        None => entry.declared_tag.clone(),
+                        Some(acc) => unify(
+                            acc,
+                            entry.declared_tag.clone(),
                             &format!("{} across platform guards", sigil_var(key)),
                         )?,
                     });
@@ -3233,7 +3358,11 @@ impl Env {
                     (Some(site), None) => Some(site),
                     (Some(site), Some(union)) => Some(GuardExpr::All(vec![site, union])),
                 };
-                return Ok((unified.expect("live never empty"), guard));
+                return Ok((
+                    unified.expect("live never empty"),
+                    declared.expect("live never empty"),
+                    guard,
+                ));
             }
         }
         // Module-shared bindings sit beneath every lexical frame (#115):
@@ -3243,11 +3372,12 @@ impl Env {
         if let Some(scope) = &self.module
             && let Some(entries) = scope.lets.get(key)
         {
-            let live: Vec<&Binding> = entries
+            let live_all: Vec<&Binding> = entries
                 .iter()
                 .filter(|entry| oxdock_parser::guards_overlap(entry.guard.as_ref(), site))
                 .collect();
-            if !live.is_empty() {
+            if !live_all.is_empty() {
+                let live = live_pool(&live_all, site);
                 let any_bare = live.iter().any(|entry| entry.guard.is_none());
                 if !any_bare {
                     let mut atoms: Vec<GuardExpr> = Vec::new();
@@ -3264,7 +3394,8 @@ impl Env {
                     }
                 }
                 let mut unified: Option<TypeTag> = None;
-                for entry in live {
+                let mut declared: Option<TypeTag> = None;
+                for entry in &live {
                     unified = Some(match unified {
                         None => entry.tag.clone(),
                         Some(acc) => unify(
@@ -3273,9 +3404,21 @@ impl Env {
                             &format!("{} across platform guards", sigil_var(key)),
                         )?,
                     });
+                    declared = Some(match declared {
+                        None => entry.declared_tag.clone(),
+                        Some(acc) => unify(
+                            acc,
+                            entry.declared_tag.clone(),
+                            &format!("{} across platform guards", sigil_var(key)),
+                        )?,
+                    });
                 }
                 scope.touched.set(true);
-                return Ok((unified.expect("live never empty"), None));
+                return Ok((
+                    unified.expect("live never empty"),
+                    declared.expect("live never empty"),
+                    None,
+                ));
             }
         }
         Err(check_diag::check_undefined_var("", key))
@@ -3370,6 +3513,7 @@ impl Env {
         }
         if let Some(frame) = self.frames.last_mut() {
             frame.entry(key).or_default().push(Binding {
+                declared_tag: tag.clone(),
                 tag,
                 guard: guard.cloned(),
                 is_const,
@@ -3383,6 +3527,7 @@ impl Env {
             frame.insert(
                 key,
                 vec![Binding {
+                    declared_tag: tag.clone(),
                     tag,
                     guard: guard.cloned(),
                     is_const: false,
@@ -3394,8 +3539,14 @@ impl Env {
     /// Shadow `key` in the top frame with its null-narrowed tag
     /// after a `$key == null` / `$key != null` branch or guard.
     /// No-op when the current tag carries no null shape to narrow.
-    fn narrow_null_var(&mut self, key: &str, known_null: bool, site: Option<&GuardExpr>) {
-        let Ok((tag, guard)) = self.read_entry_guarded(key, site) else {
+    fn narrow_null_var(
+        &mut self,
+        key: &str,
+        known_null: bool,
+        site: Option<&GuardExpr>,
+        mode: NarrowMode,
+    ) {
+        let Ok((tag, declared_tag, guard)) = self.read_entry_core(key, site) else {
             return;
         };
         let Some(narrowed) = narrow_tag_for_null(&tag, known_null) else {
@@ -3406,14 +3557,16 @@ impl Env {
         }
         let is_const = self.is_const(key, site);
         if let Some(frame) = self.frames.last_mut() {
-            frame.insert(
-                key.to_string(),
-                vec![Binding {
-                    tag: narrowed,
-                    guard,
-                    is_const,
-                }],
-            );
+            let entries = frame.entry(key.to_string()).or_default();
+            if mode == NarrowMode::Scoped {
+                entries.retain(|entry| !oxdock_parser::guards_overlap(entry.guard.as_ref(), site));
+            }
+            entries.push(Binding {
+                declared_tag,
+                tag: narrowed,
+                guard,
+                is_const,
+            });
         }
     }
 
@@ -3428,8 +3581,9 @@ impl Env {
         field: &str,
         known_null: bool,
         site: Option<&GuardExpr>,
+        mode: NarrowMode,
     ) {
-        let Ok((tag, guard)) = self.read_entry_guarded(base, site) else {
+        let Ok((tag, declared_tag, guard)) = self.read_entry_core(base, site) else {
             return;
         };
         let narrowed_base = match &tag {
@@ -3460,14 +3614,42 @@ impl Env {
         };
         let is_const = self.is_const(base, site);
         if let Some(frame) = self.frames.last_mut() {
-            frame.insert(
-                base.to_string(),
-                vec![Binding {
-                    tag: narrowed_base,
-                    guard,
-                    is_const,
-                }],
-            );
+            let entries = frame.entry(base.to_string()).or_default();
+            if mode == NarrowMode::Scoped {
+                entries.retain(|entry| !oxdock_parser::guards_overlap(entry.guard.as_ref(), site));
+            }
+            entries.push(Binding {
+                declared_tag,
+                tag: narrowed_base,
+                guard,
+                is_const,
+            });
+        }
+    }
+
+    /// Undo null narrowing for `key` after a reassignment: every
+    /// entry live at the site in the innermost frame holding the
+    /// name (or the module scope beneath it) reads at its declared
+    /// tag again.
+    fn invalidate_narrowing(&mut self, key: &str, site: Option<&GuardExpr>) {
+        for frame in self.frames.iter_mut().rev() {
+            if let Some(entries) = frame.get_mut(key) {
+                for entry in entries.iter_mut() {
+                    if oxdock_parser::guards_overlap(entry.guard.as_ref(), site) {
+                        entry.tag = entry.declared_tag.clone();
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(scope) = &mut self.module
+            && let Some(entries) = scope.lets.get_mut(key)
+        {
+            for entry in entries.iter_mut() {
+                if oxdock_parser::guards_overlap(entry.guard.as_ref(), site) {
+                    entry.tag = entry.declared_tag.clone();
+                }
+            }
         }
     }
 }
@@ -3507,6 +3689,21 @@ fn narrow_tag_for_null(tag: &TypeTag, known_null: bool) -> Option<TypeTag> {
     }
 }
 
+/// Whether a call head names builtin `TYPE_OF`: qualified
+/// `STD::TYPE_OF` always does; the bare spelling does only when
+/// no script function shadows it at the site (`bare_ok`, resolved
+/// through the checker's function tables). Foreign qualified
+/// heads (host-registered contexts, forwarded module exports)
+/// never narrow.
+fn is_builtin_typeof(name: &str, bare_ok: bool) -> bool {
+    match split_qualified(name) {
+        None => bare_ok && name == super::native::TYPE_OF_NAME,
+        Some((module, base)) => {
+            module == oxdock_parser::STD_MODULE_NAME && base == super::native::TYPE_OF_NAME
+        }
+    }
+}
+
 /// What a null comparison can narrow: a plain variable, or one
 /// record field (`$r.val`).
 enum NullTarget {
@@ -3517,7 +3714,7 @@ enum NullTarget {
 /// Extract the narrowable side of `$x == null`, `null != $r.val`,
 /// and their `TYPE_OF($x) == "NULL"` spellings. The bool reports
 /// whether the comparison asserts equality with null.
-fn null_compare_target(cond: &Expr) -> Option<(NullTarget, bool)> {
+fn null_compare_target(cond: &Expr, bare_typeof_is_builtin: bool) -> Option<(NullTarget, bool)> {
     fn target_of(expr: &Expr) -> Option<NullTarget> {
         match expr {
             Expr::Var { name } => Some(NullTarget::Var(clean_var(name))),
@@ -3531,16 +3728,16 @@ fn null_compare_target(cond: &Expr) -> Option<(NullTarget, bool)> {
     fn is_null_literal(expr: &Expr) -> bool {
         matches!(expr, Expr::Literal(v) if v.is_null())
     }
-    fn is_null_typeof(expr: &Expr) -> Option<NullTarget> {
+    let is_null_typeof = |expr: &Expr| -> Option<NullTarget> {
         let Expr::Call { name, args } = expr else {
             return None;
         };
-        if base_name(name) == super::native::TYPE_OF_NAME && args.len() == 1 {
+        if is_builtin_typeof(name, bare_typeof_is_builtin) && args.len() == 1 {
             target_of(&args[0])
         } else {
             None
         }
-    }
+    };
     match cond {
         Expr::Compare { op, left, right } => {
             let is_eq = match op {
@@ -3583,7 +3780,7 @@ fn null_compare_target(cond: &Expr) -> Option<(NullTarget, bool)> {
             let is_null_const = |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.is_null());
             let is_null_word_const =
                 |op: &MathOp| matches!(op, MathOp::PushConst(v) if v.as_str() == Some("NULL"));
-            let is_typeof_call = |op: &MathOp| matches!(op, MathOp::Call { name, .. } if base_name(name) == super::native::TYPE_OF_NAME);
+            let is_typeof_call = |op: &MathOp| matches!(op, MathOp::Call { name, .. } if is_builtin_typeof(name, bare_typeof_is_builtin));
             if ops.len() == 3 {
                 if is_null_const(&ops[1]) {
                     operand_target(&ops[0]).map(|target| (target, is_eq))
@@ -3608,20 +3805,82 @@ fn null_compare_target(cond: &Expr) -> Option<(NullTarget, bool)> {
     }
 }
 
-/// Apply `== null` / `!= null` narrowing to `env` for the path
-/// where `cond` evaluates to `cond_true`.
-fn apply_null_narrowing(env: &mut Env, cond: &Expr, cond_true: bool, site: Option<&GuardExpr>) {
-    let Some((target, is_eq)) = null_compare_target(cond) else {
+/// Bundled inputs for [`apply_null_narrowing`]: one struct so the
+/// condition, its polarity on this path, and the placement rules
+/// cannot transpose at a call site.
+struct NullNarrowingInput<'a> {
+    /// Environment to shadow the narrowed binding into: a branch
+    /// fork under `Scoped`, the live env under `Live`.
+    env: &'a mut Env,
+    /// The `IF` / `ELSE IF` condition proved on this path: a
+    /// `$x == null` / `$x != null` comparison or a `TYPE_OF($x)`
+    /// spelling of one.
+    condition: &'a Expr,
+    /// Whether `condition` holds on this path: `true` for the arm
+    /// the condition selects, `false` for arms reached because it
+    /// failed. With the comparison's equality it decides known-null
+    /// versus known-non-null.
+    condition_is_true: bool,
+    /// Current step's platform guard (`scope.site`): only bindings
+    /// live at this guard are shadowed or replaced.
+    site: Option<&'a GuardExpr>,
+    /// Placement (see [`NarrowMode`]): `Scoped` replaces the entries
+    /// live at `site` in a discarded fork; `Live` appends a shadow
+    /// and keeps every sibling in the env past the `IF`.
+    mode: NarrowMode,
+    /// Bare `TYPE_OF` resolves to the builtin at this site (no
+    /// script function shadows it): gates the bare `TYPE_OF($x)`
+    /// spelling. Qualified `STD::TYPE_OF` always counts.
+    bare_typeof_is_builtin: bool,
+}
+
+/// Apply `== null` / `!= null` narrowing to the input env for the
+/// path where its condition evaluates as `condition_is_true`.
+fn apply_null_narrowing(input: NullNarrowingInput<'_>) {
+    let NullNarrowingInput {
+        env,
+        condition,
+        condition_is_true,
+        site,
+        mode,
+        bare_typeof_is_builtin,
+    } = input;
+    let Some((target, is_eq)) = null_compare_target(condition, bare_typeof_is_builtin) else {
         return;
     };
 
-    let known_null = is_eq == cond_true;
+    let known_null = is_eq == condition_is_true;
     match target {
-        NullTarget::Var(key) => env.narrow_null_var(&key, known_null, site),
+        NullTarget::Var(key) => env.narrow_null_var(&key, known_null, site, mode),
         NullTarget::KeyPath { base, field } => {
-            env.narrow_null_keypath(&base, &field, known_null, site)
+            env.narrow_null_keypath(&base, &field, known_null, site, mode)
         }
     }
+}
+
+/// Every variable assigned anywhere under `steps`, descending
+/// through nested bodies but not into nested `FUNC` definitions
+/// (their bodies check under their own env) or isolated/remote
+/// bodies (their writes never reach this env). Single owner for
+/// branch/loop invalidation scans.
+fn collect_assigned_keys(steps: &[Step]) -> HashSet<String> {
+    fn visit(kind: &StepKind, out: &mut HashSet<String>) {
+        match kind {
+            StepKind::Set { var, .. } => {
+                out.insert(clean_var(var));
+            }
+            StepKind::FuncDef { .. } | StepKind::Isolated { .. } | StepKind::RemoteBlock { .. } => {
+                return;
+            }
+            _ => {}
+        }
+        kind.walk_child_kinds(&mut |child| visit(child, out));
+    }
+    let mut out = HashSet::new();
+    for step in steps {
+        visit(&step.kind, &mut out);
+    }
+    out
 }
 
 /// Per-file precomputed harvest-gate inputs: guard-blind defined
@@ -4869,6 +5128,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 let mut lets: HashMap<String, Vec<Binding>> = HashMap::new();
                 for entry in self.module_lets.get(module).cloned().unwrap_or_default() {
                     lets.entry(entry.name).or_default().push(Binding {
+                        declared_tag: entry.tag.clone(),
                         tag: entry.tag,
                         guard: entry.guard,
                         is_const: entry.is_const,
@@ -5839,22 +6099,55 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 self.infer_expr(cond, env, scope, idx, depth + 1)?;
                 let mut arms_terminal = true;
                 let mut out = live;
+                let bare_typeof_is_builtin = self.bare_typeof_is_builtin(env, scope);
                 let mut arms = vec![then_body];
                 let mut conds: Vec<&Expr> = vec![cond];
                 for (else_cond, arm) in else_ifs {
-                    self.infer_expr(else_cond, env, scope, idx, depth + 1)?;
+                    // Each else-if condition reads under prior
+                    // conditions negated, exactly like its arm body:
+                    // `$x` is known non-null in `ELSE IF` after a
+                    // null first branch.
+                    let mut cond_env = env.fork();
+                    for prev in &conds {
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut cond_env,
+                            condition: prev,
+                            condition_is_true: false,
+                            site: scope.site.as_ref(),
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
+                    }
+                    self.infer_expr(else_cond, &mut cond_env, scope, idx, depth + 1)?;
                     conds.push(else_cond);
                     arms.push(arm);
                 }
+                let arm_assigned: Vec<HashSet<String>> =
+                    arms.iter().map(|arm| collect_assigned_keys(arm)).collect();
+                let else_assigned = else_body.as_ref().map(|arm| collect_assigned_keys(arm));
                 let site = scope.site.as_ref();
                 let mut arm_falls_through: Vec<bool> = Vec::new();
                 for (arm_idx, arm) in arms.into_iter().enumerate() {
                     let mut fork = env.fork();
                     for prev in &conds[..arm_idx] {
-                        apply_null_narrowing(&mut fork, prev, false, site);
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut fork,
+                            condition: prev,
+                            condition_is_true: false,
+                            site,
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
                     }
                     if let Some(own) = conds.get(arm_idx) {
-                        apply_null_narrowing(&mut fork, own, true, site);
+                        apply_null_narrowing(NullNarrowingInput {
+                            env: &mut fork,
+                            condition: own,
+                            condition_is_true: true,
+                            site,
+                            mode: NarrowMode::Scoped,
+                            bare_typeof_is_builtin,
+                        });
                     }
                     let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                     arm_falls_through.push(arm_out.falls_through);
@@ -5867,7 +6160,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     Some(arm) => {
                         let mut fork = env.fork();
                         for prev in &conds {
-                            apply_null_narrowing(&mut fork, prev, false, site);
+                            apply_null_narrowing(NullNarrowingInput {
+                                env: &mut fork,
+                                condition: prev,
+                                condition_is_true: false,
+                                site,
+                                mode: NarrowMode::Scoped,
+                                bare_typeof_is_builtin,
+                            });
                         }
                         let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                         arm_falls_through.push(arm_out.falls_through);
@@ -5883,9 +6183,34 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         // env for the steps that follow.
                         if arm_falls_through.iter().all(|falls| !falls) {
                             for prev in &conds {
-                                apply_null_narrowing(env, prev, false, site);
+                                apply_null_narrowing(NullNarrowingInput {
+                                    env,
+                                    condition: prev,
+                                    condition_is_true: false,
+                                    site,
+                                    mode: NarrowMode::Live,
+                                    bare_typeof_is_builtin,
+                                });
                             }
                         }
+                    }
+                }
+                // Assignments inside a fallthrough arm reach the
+                // steps after the IF: their narrowing (including
+                // live shadows) is void from here on.
+                for (arm_idx, falls) in arm_falls_through.iter().enumerate() {
+                    if !*falls {
+                        continue;
+                    }
+                    let assigned = if arm_idx < arm_assigned.len() {
+                        &arm_assigned[arm_idx]
+                    } else if let Some(assigned) = &else_assigned {
+                        assigned
+                    } else {
+                        continue;
+                    };
+                    for key in assigned {
+                        env.invalidate_narrowing(key, site);
                     }
                 }
                 out.falls_through = !arms_terminal;
@@ -5901,6 +6226,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 let mut arms_terminal = true;
                 let mut out = live;
+                let case_assigned: Vec<HashSet<String>> = cases
+                    .iter()
+                    .map(|(_, arm)| collect_assigned_keys(arm))
+                    .collect();
+                let default_assigned = default_body.as_ref().map(|arm| collect_assigned_keys(arm));
+                let mut case_falls: Vec<bool> = Vec::new();
+                let mut default_falls = false;
                 for (values, arm) in cases {
                     for value in values {
                         self.infer_expr(value, env, scope, idx, depth + 1)?;
@@ -5912,6 +6244,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     out.has_return |= arm_out.has_return;
                     out.bare_return |= arm_out.bare_return;
                     out.types.extend(arm_out.types);
+                    case_falls.push(arm_out.falls_through);
                     arms_terminal &= !arm_out.falls_through;
                 }
                 match default_body {
@@ -5924,9 +6257,25 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         out.has_return |= arm_out.has_return;
                         out.bare_return |= arm_out.bare_return;
                         out.types.extend(arm_out.types);
+                        default_falls = arm_out.falls_through;
                         arms_terminal &= !arm_out.falls_through;
                     }
                     None => arms_terminal = false,
+                }
+                // Same fallthrough propagation as `If`: assignments
+                // in arms that can reach past the switch void any
+                // outer narrowing of their targets.
+                for (falls, assigned) in case_falls.iter().zip(&case_assigned) {
+                    if *falls {
+                        for key in assigned {
+                            env.invalidate_narrowing(key, scope.site.as_ref());
+                        }
+                    }
+                }
+                if default_falls && let Some(assigned) = &default_assigned {
+                    for key in assigned {
+                        env.invalidate_narrowing(key, scope.site.as_ref());
+                    }
                 }
                 out.falls_through = !arms_terminal;
                 Ok(out)
@@ -5954,9 +6303,20 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     };
                     fork.insert_top(clean_var(key), key_tag, step.guard.as_ref());
                 }
+                // Iteration two reads what iteration one assigned:
+                // body-assigned variables read at their declared
+                // type from the first iteration on, and again
+                // after the loop.
+                let assigned = collect_assigned_keys(body);
+                for key in &assigned {
+                    fork.invalidate_narrowing(key, scope.site.as_ref());
+                }
                 let mut inner_scope = scope.clone();
                 inner_scope.loops += 1;
                 let body_out = self.walk_body_steps(body, &mut fork, &inner_scope, depth + 1)?;
+                for key in &assigned {
+                    env.invalidate_narrowing(key, scope.site.as_ref());
+                }
                 let mut out = live;
                 out.has_return = body_out.has_return;
                 out.bare_return = body_out.bare_return;
@@ -5964,6 +6324,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 Ok(out)
             }
             StepKind::While { cond, body } => {
+                // The condition re-reads variables every iteration:
+                // anything the body assigns reads at its declared
+                // type from the first check on (and after the loop).
+                let assigned = collect_assigned_keys(body);
+                for key in &assigned {
+                    env.invalidate_narrowing(key, scope.site.as_ref());
+                }
                 self.infer_expr(cond, env, scope, idx, depth + 1)?;
                 let mut fork = env.fork();
                 let mut inner_scope = scope.clone();
@@ -6094,13 +6461,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // step's path, not merely somewhere in scope. A bare
                 // existence check would accept a mutation on a path
                 // where the variable never binds.
-                let declared = env.read_guarded(&key, scope.site.as_ref())?;
+                let declared = env.read_declared_guarded(&key, scope.site.as_ref())?;
                 let rhs = self.infer_expr(expr, env, scope, idx, depth + 1)?;
                 // Reassignment keeps the declared type: the runtime
                 // coerces through `mutate_var`, so the static gate
                 // shares `check_value_against` with `LET` exactly
-                // instead of inferring without checking.
+                // instead of inferring without checking. Narrowing
+                // steers reads only, so a write also invalidates it.
                 self.check_value_against(&declared, rhs, &step_ctx(scope.idx))?;
+                env.invalidate_narrowing(&key, scope.site.as_ref());
                 Ok(live)
             }
             StepKind::AsyncBlock { body } => {
@@ -6748,6 +7117,42 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             name,
         )
         .unwrap_or_default()
+    }
+
+    /// Whether a bare `TYPE_OF` call at this site resolves to the
+    /// builtin: no nested, home, or harvested script function
+    /// named `TYPE_OF` may shadow it (the parser's reserved-name
+    /// guard covers DSL text; lowered/host-built trees route
+    /// through the same visibility walk as call resolution).
+    /// Read-only visibility question: this registers nothing, so
+    /// a script-defined `TYPE_OF` keeps its own meaning and
+    /// simply never narrows as a null test.
+    fn bare_typeof_is_builtin(&self, env: &Env, scope: &Scope) -> bool {
+        let unit = super::import::unit_key(env.module.as_ref().map(|m| m.key.as_str()));
+        if self
+            .find_frame_hit(
+                unit,
+                super::native::TYPE_OF_NAME,
+                &env.func_frames,
+                scope.site.as_ref(),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let targets = self.effective_alias_targets(env);
+        if !targets.contains_key(oxdock_parser::STD_MODULE_NAME) {
+            return false;
+        }
+        // Another imported alias owning TYPE_OF makes the bare
+        // spelling foreign-owned: fail closed.
+        !targets.keys().any(|alias| {
+            alias != oxdock_parser::STD_MODULE_NAME && {
+                let qualified =
+                    format!("{alias}{}{}", MODULE_SEPARATOR, super::native::TYPE_OF_NAME);
+                self.hosts.contains_key(&qualified) || self.funcs.contains_key(&qualified)
+            }
+        })
     }
 
     /// Frame walk shared by call resolution and the template gate
@@ -8860,7 +9265,7 @@ mod tests {
                 right: Box::new(Expr::Literal(Value::null())),
             };
             assert!(
-                null_compare_target(&cond).is_none(),
+                null_compare_target(&cond, true).is_none(),
                 "{op:?} must not narrow"
             );
         }
@@ -8870,7 +9275,7 @@ mod tests {
             right: Box::new(Expr::Literal(Value::null())),
         };
         assert!(matches!(
-            null_compare_target(&cond),
+            null_compare_target(&cond, true),
             Some((NullTarget::Var(_), true))
         ));
         // `TYPE_OF($x)` comparisons compile to four-op RPN with a
@@ -8889,9 +9294,56 @@ mod tests {
             ])
         };
         assert!(matches!(
-            null_compare_target(&typeof_rpn(MathOp::Ne)),
+            null_compare_target(&typeof_rpn(MathOp::Ne), true),
             Some((NullTarget::Var(_), false))
         ));
-        assert!(null_compare_target(&typeof_rpn(MathOp::Lt)).is_none());
+        assert!(null_compare_target(&typeof_rpn(MathOp::Lt), true).is_none());
+        // Foreign qualified TYPE_OF heads never narrow: only the
+        // bare builtin and `STD::TYPE_OF` do.
+        let foreign_rpn = Expr::CompiledMath(vec![
+            MathOp::Load {
+                name: "$x".to_string(),
+            },
+            MathOp::Call {
+                name: "MOD::TYPE_OF".to_string(),
+                arity: 1,
+            },
+            MathOp::PushConst(Value::string("NULL".to_string())),
+            MathOp::Ne,
+        ]);
+        assert!(
+            null_compare_target(&foreign_rpn, true).is_none(),
+            "MOD::TYPE_OF must not narrow"
+        );
+        let foreign_call = Expr::Compare {
+            op: CompareOp::Ne,
+            left: Box::new(Expr::Call {
+                name: "OTHER::TYPE_OF".to_string(),
+                args: vec![var_x()],
+            }),
+            right: Box::new(Expr::Literal(Value::string("NULL".to_string()))),
+        };
+        assert!(
+            null_compare_target(&foreign_call, true).is_none(),
+            "OTHER::TYPE_OF must not narrow"
+        );
+        let bare_call = Expr::Compare {
+            op: CompareOp::Ne,
+            left: Box::new(Expr::Call {
+                name: "TYPE_OF".to_string(),
+                args: vec![var_x()],
+            }),
+            right: Box::new(Expr::Literal(Value::string("NULL".to_string()))),
+        };
+        assert!(matches!(
+            null_compare_target(&bare_call, true),
+            Some((NullTarget::Var(_), false))
+        ));
+        // A bare TYPE_OF shadowed by a script function (resolution
+        // through the checker tables) must not narrow.
+        assert!(
+            null_compare_target(&bare_call, false).is_none(),
+            "shadowed bare TYPE_OF must not narrow"
+        );
     }
 }

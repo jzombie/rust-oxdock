@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 use anyhow::{Context, Result, ensure};
 #[allow(clippy::disallowed_types)]
 use oxdock_fs::UnguardedPath;

@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 
 use crate::diagnostics as fs_diag;

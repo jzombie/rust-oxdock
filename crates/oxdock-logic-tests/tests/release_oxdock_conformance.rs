@@ -334,6 +334,10 @@ fn oxdock_harness(manifest: &str) -> Result<OxdockRun> {
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let runner_tmp = root.join("runner-tmp")?.as_path().display().to_string();
     io.insert_inherit_env("RUNNER_TEMP", runner_tmp);
+    // The pinned pipeline checkout beside the fixture workspace:
+    // installer generation builds its crate from here.
+    let pipeline_dir = root.join("pipeline")?.as_path().display().to_string();
+    io.insert_inherit_env("PIPELINE_DIR", pipeline_dir);
     let run = OxdockRun {
         _temp: temp,
         root,
@@ -459,6 +463,12 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": true,
             "legs": expected_legs,
+            "publish_crates_io": false,
+            "first_leg_assets": [],
+            "installer_variant": "",
+            "installer_product": "",
+            "installer_latest_base": "",
+            "installer_tag_base": "",
         }),
     );
     assert!(
@@ -476,7 +486,9 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
 /// OxDock's resolve reads the whole manifest surface: raw-only
 /// formats pass the single-binary raw check at resolve, and
 /// release_github_release=false rides the plan to the contract
-/// gate (finalize then skips tag and release creation).
+/// gate (finalize then skips tag and release creation) while
+/// release_publish_crates_io=true rides it too (the wrapper
+/// then permits its crates.io OIDC exchange in finalize).
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
@@ -496,6 +508,12 @@ fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": false,
             "legs": expected_legs,
+            "publish_crates_io": true,
+            "first_leg_assets": [],
+            "installer_variant": "",
+            "installer_product": "",
+            "installer_latest_base": "",
+            "installer_tag_base": "",
         }),
     );
     Ok(())
@@ -524,6 +542,12 @@ fn oxdock_resolve_library_only_has_no_legs() -> Result<()> {
             "staging_branch": "pre-release",
             "github_release": true,
             "legs": [],
+            "publish_crates_io": true,
+            "first_leg_assets": [],
+            "installer_variant": "",
+            "installer_product": "",
+            "installer_latest_base": "",
+            "installer_tag_base": "",
         }),
     );
     Ok(())
@@ -1368,24 +1392,23 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
     Ok(())
 }
 
-/// The installer stubs ride the first matrix leg: DO_BUILD on the
-/// bins-and-targets-derived installer leg copies install.sh,
-/// install.ps1, and install.oxfile beside the tarball, while any
-/// other leg stages only its tarball. The leg name comes from the
-/// same two lists that build the matrix, so reordering products or
-/// targets renames the gate automatically.
+/// Generated installers ride the first matrix leg: DO_BUILD on
+/// the bins-and-targets-derived first leg runs the pipeline
+/// checkout's oxdock-installer crate with the manifest-derived
+/// repo, product, variant, and version, while any other leg
+/// generates nothing. No installer files exist in the fixture
+/// checkout: generation never copies committed stubs. The leg
+/// name comes from the same two lists that build the matrix, so
+/// reordering products or targets renames the gate automatically.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
-fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
+fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_first_leg_assets = [\"install.sh\", \"install.ps1\", \"install.oxfile\"]\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://github.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_installer_variant = \"oxdock\"\n",
     )?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(&root.join("install.sh")?, b"sh")?;
-    setup.write_file(&root.join("install.ps1")?, b"ps1")?;
-    setup.write_file(&root.join("install.oxfile")?, b"oxfile")?;
     let target = "x86_64-unknown-linux-musl";
     for bin in ["oxdock", "oxdock-render"] {
         let bin_path = root.join(&format!("target/{target}/release/{bin}"))?;
@@ -1396,20 +1419,11 @@ fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
         "cargo metadata",
         "{\"packages\": [{\"name\": \"oxdock\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"oxdock\", \"kind\": [\"bin\"]}]}, {\"name\": \"oxdock-render\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"oxdock-render\", \"kind\": [\"bin\"]}]}]}",
     );
-    for (leg, stubs) in [
-        (
-            "{\"name\":\"oxdock-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
-            true,
-        ),
-        (
-            "{\"name\":\"oxdock-render-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock-render\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
-            false,
-        ),
-    ] {
-        let out = root.join(&format!(
-            "target/artifacts-{}",
-            if stubs { "installer" } else { "plain" }
-        ))?;
+    let first_leg = "{\"name\":\"oxdock-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}";
+    let other_leg = "{\"name\":\"oxdock-render-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock-render\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}";
+    let first_out = root.join("target/artifacts-installer")?;
+    let other_out = root.join("target/artifacts-plain")?;
+    for (leg, out) in [(first_leg, &first_out), (other_leg, &other_out)] {
         run.execute_call(
             "DO_BUILD",
             vec![
@@ -1417,21 +1431,276 @@ fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
                 oxdock_core::Value::string(out.as_path().display().to_string()),
             ],
         )?;
-        let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
-        for stub in ["install.sh", "install.ps1", "install.oxfile"] {
-            let path = out.join(stub)?;
-            assert_eq!(
-                reader.exists(&path),
-                stubs,
-                "leg {leg:?} {} {stub}",
-                if stubs {
-                    "must stage"
-                } else {
-                    "must not stage"
-                }
-            );
-        }
     }
+    // Exactly one generation runs, on the first leg, with the
+    // manifest-derived coordinates verbatim: bases derived from
+    // the https repository URL, product the first bin, version
+    // the manifest version, output the first leg's out dir.
+    let pipeline = root.join("pipeline")?.as_path().display().to_string();
+    let runner_tmp = root.join("runner-tmp")?.as_path().display().to_string();
+    let expected = vec![
+        "cargo".to_string(),
+        "run".to_string(),
+        "--quiet".to_string(),
+        "--locked".to_string(),
+        "--target-dir".to_string(),
+        format!("{runner_tmp}/oxdock-installer-target"),
+        "--manifest-path".to_string(),
+        format!("{pipeline}/Cargo.toml"),
+        "-p".to_string(),
+        "oxdock-installer".to_string(),
+        "--".to_string(),
+        "--product".to_string(),
+        "oxdock".to_string(),
+        "--variant".to_string(),
+        "oxdock".to_string(),
+        "--latest-base".to_string(),
+        "https://github.com/acme/demo/releases/latest/download".to_string(),
+        "--tag-base".to_string(),
+        "https://github.com/acme/demo/releases/download".to_string(),
+        "--pinned-version".to_string(),
+        "9.9.9-t".to_string(),
+        "--out-dir".to_string(),
+        first_out.as_path().display().to_string(),
+    ];
+    // A literal argv records each element separately: assert the
+    // structured argv so element boundaries are part of the proof.
+    let generations: Vec<Vec<String>> = run
+        .manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        generations,
+        [expected],
+        "only the first leg generates, with the exact cargo invocation"
+    );
+    // Caller cargo/rust overrides stay unset for the generation
+    // build: an ENV KEY= scrub would pass empty values real
+    // cargo and rustup reject, so absence is the scrub.
+    for key in [
+        "CARGO_BUILD_TARGET",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        assert!(
+            run.manager
+                .call_envs()
+                .iter()
+                .all(|env| !env.contains_key(key)),
+            "generation must leave {key} unset, never empty"
+        );
+    }
+    Ok(())
+}
+
+/// The generic variant generates through the same first-leg
+/// path with bases derived from a non-GitHub ssh repository:
+/// no host is assumed, no repo slug or pinned version rides the
+/// invocation, and resolve accepts the derivation whole.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"git@git.example.com:/acme/demo.git\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\n",
+    )?;
+    let plan = run.execute()?;
+    assert_eq!(
+        plan.get("version"),
+        Some(&serde_json::json!("9.9.9-t")),
+        "generic resolve accepts the ssh repository derivation"
+    );
+    let root = run.root.clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let bin_path = root.join("target/x86_64-unknown-linux-musl/release/demo")?;
+    setup.create_dir_all(&bin_path.parent().context("parent")?)?;
+    setup.write_file(&bin_path, b"bin-a")?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let out = root.join("target/artifacts generic")?;
+    run.execute_call(
+        "DO_BUILD",
+        vec![
+            oxdock_core::Value::string(
+                "{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}"
+                    .to_string(),
+            ),
+            oxdock_core::Value::string(out.as_path().display().to_string()),
+        ],
+    )?;
+    // A literal argv records each element separately: assert
+    // structured flag/value pairs, including the spaced out-dir
+    // as a single element.
+    let generations: Vec<Vec<String>> = run
+        .manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(generations.len(), 1, "one generation: {generations:?}");
+    let argv = &generations[0];
+    let out_display = out.as_path().display().to_string();
+    let has_pair = |flag: &str, value: &str| {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    for (flag, value) in [
+        (
+            "--latest-base",
+            "https://git.example.com/acme/demo/releases/latest/download",
+        ),
+        (
+            "--tag-base",
+            "https://git.example.com/acme/demo/releases/download",
+        ),
+        ("--product", "demo"),
+        ("--variant", "generic"),
+        ("--pinned-version", "9.9.9-t"),
+        ("--out-dir", out_display.as_str()),
+    ] {
+        assert!(
+            has_pair(flag, value),
+            "argv must carry {flag} {value} as a pair: {argv:?}"
+        );
+    }
+    assert!(
+        !argv.iter().any(|arg| arg == "--repo"),
+        "generic argv must not carry --repo: {argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg.contains("github.com")),
+        "generic argv must not carry a github.com host: {argv:?}"
+    );
+    Ok(())
+}
+
+/// Installer configuration validates whole at resolve: an
+/// unknown variant, generation without bins or without the
+/// tarball format the scripts download, and a repository the
+/// bases cannot derive from each fail naming the fix, before
+/// any leg spins up.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
+    let cases: &[(&str, &str)] = &[
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"plain\"\n",
+            "invalid release_installer_variant 'plain'",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_installer_variant = \"generic\"\n",
+            "release_installer_variant requires non-empty release_bins",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_artifacts = [\"raw\"]\nrelease_installer_variant = \"generic\"\n",
+            "release_installer_variant requires the tarball format",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\n",
+            "cannot derive installer bases from repository ''",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\n",
+            "cannot derive installer bases from repository 'https://example.com'",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_targets = [\"x86_64-unknown-linux-gnu@ubuntu-latest\"]\nrelease_installer_variant = \"generic\"\n",
+            "release target 'x86_64-unknown-linux-gnu' has no generic installer mapping",
+        ),
+        (
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\nrelease_installer_latest_base = \"https://example.com/$(evil)/latest\"\n",
+            "invalid installer latest base",
+        ),
+    ];
+    for (manifest, needle) in cases {
+        let run = oxdock_harness(manifest)?;
+        let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+        let rendered = format!("{chain}\n{stderr}");
+        assert!(
+            rendered.contains(needle),
+            "manifest {manifest:?} must fail naming {needle:?}: {rendered}"
+        );
+    }
+    Ok(())
+}
+
+/// A declared first-leg asset colliding with a generated
+/// installer name fails at resolve, before any leg compiles,
+/// naming the generation ownership instead of dying mid-build.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_rejects_installer_name_collisions() -> Result<()> {
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_first_leg_assets = [\"install.sh\"]\nrelease_installer_variant = \"generic\"\n",
+    )?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(&run.root.join("install.sh")?, b"sh")?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}\n{stderr}");
+    assert!(
+        rendered.contains("collides with generated installer 'install.sh'"),
+        "collision must fail at resolve naming generation ownership: {rendered}"
+    );
+    Ok(())
+}
+
+/// Resolve encodes the declared extras into the plan: the
+/// first-leg asset list as written and the fully resolved
+/// installer coordinates (derived bases, defaulted product), so
+/// the contract preview shows what the build leg will stage and
+/// generate before any leg runs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_first_leg_assets = [\"NOTICE.txt\", \"extras/demo.bash\"]\nrelease_installer_variant = \"generic\"\n",
+    )?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(&run.root.join("NOTICE.txt")?, b"notice")?;
+    setup.create_dir_all(&run.root.join("extras")?)?;
+    setup.write_file(&run.root.join("extras/demo.bash")?, b"bash")?;
+    let plan = run.execute()?;
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "version": "9.9.9-t",
+            "staging_branch": "pre-release",
+            "github_release": true,
+            "legs": serde_json::from_str::<serde_json::Value>(&default_matrix(&["demo"]))?,
+            "publish_crates_io": false,
+            "first_leg_assets": ["NOTICE.txt", "extras/demo.bash"],
+            "installer_variant": "generic",
+            "installer_product": "demo",
+            "installer_latest_base": "https://example.com/acme/demo/releases/latest/download",
+            "installer_tag_base": "https://example.com/acme/demo/releases/download",
+        }),
+    );
     Ok(())
 }
 
@@ -2059,7 +2328,7 @@ fn contract_accepts_well_formed_resolve() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\ngithub_release=true\n",
+        "version=9.9.9-t\nmatrix_json=[{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\"}]\nstaging_branch=hotfix\nhas_artifacts=true\ngithub_release=true\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     Ok(())
 }
@@ -2075,7 +2344,7 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=true\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=true\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     Ok(())
 }
@@ -2094,7 +2363,7 @@ fn contract_github_release_toggle() -> Result<()> {
     off.execute()?;
     assert_eq!(
         off.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=false\n",
+        "version=9.9.9-t\nmatrix_json=[]\nstaging_branch=pre-release\nhas_artifacts=false\ngithub_release=false\npublish_crates_io=false\nfirst_leg_assets=\ninstaller_variant=\ninstaller_product=\ninstaller_latest_base=\ninstaller_tag_base=\n",
     );
     let spelled = contract_harness(ContractInput {
         plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"github_release\":\"false\",\"legs\":[]}",
@@ -2111,6 +2380,129 @@ fn contract_github_release_toggle() -> Result<()> {
     })?;
     bad.execute()
         .expect_err("unconvertible github_release must fail closed");
+    Ok(())
+}
+
+/// The plan publish_crates_io key defaults false when absent (so
+/// non-Rust plans never trigger the wrapper's crates.io OIDC
+/// exchange) and rides through when true. The inverse default
+/// to github_release: absence is the safe shape here. String
+/// spellings convert through the engine BOOL binding like every
+/// typed BOOL parameter; unconvertible values fail closed there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_publish_crates_io_toggle() -> Result<()> {
+    let absent = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    absent.execute()?;
+    assert!(
+        absent.outputs()?.contains("publish_crates_io=false\n"),
+        "absent publish_crates_io must default false"
+    );
+    let on = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":true,\"legs\":[]}",
+        ..Default::default()
+    })?;
+    on.execute()?;
+    assert!(
+        on.outputs()?.contains("publish_crates_io=true\n"),
+        "declared publish_crates_io must ride through true"
+    );
+    let spelled = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":\"true\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    spelled.execute()?;
+    assert!(
+        spelled.outputs()?.contains("publish_crates_io=true\n"),
+        "string spelling converts through the BOOL binding"
+    );
+    let bad = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"publish_crates_io\":\"maybe\",\"legs\":[]}",
+        ..Default::default()
+    })?;
+    bad.execute()
+        .expect_err("unconvertible publish_crates_io must fail closed");
+    Ok(())
+}
+
+/// Declared extras ride the plan into contract outputs verbatim:
+/// first-leg assets comma-join into one line and the installer
+/// coordinates echo as their own outputs, so the workflow preview
+/// shows exactly what resolve declared. Absent keys read as
+/// empty (covered by the exact-output tests above), and a
+/// mistyped declaration fails closed at the typed binding.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_declared_extras_ride_to_outputs() -> Result<()> {
+    let run = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[],\"first_leg_assets\":[\"NOTICE.txt\",\"extras/demo.bash\"],\"installer_variant\":\"generic\",\"installer_product\":\"demo\",\"installer_latest_base\":\"https://example.com/demo/releases/latest/download\",\"installer_tag_base\":\"https://example.com/demo/releases/download\"}",
+        ..Default::default()
+    })?;
+    run.execute()?;
+    let outputs = run.outputs()?;
+    for needle in [
+        "first_leg_assets=NOTICE.txt,extras/demo.bash\n",
+        "installer_variant=generic\n",
+        "installer_product=demo\n",
+        "installer_latest_base=https://example.com/demo/releases/latest/download\n",
+        "installer_tag_base=https://example.com/demo/releases/download\n",
+    ] {
+        assert!(
+            outputs.contains(needle),
+            "outputs must carry {needle:?}: {outputs}"
+        );
+    }
+    let bad = contract_harness(ContractInput {
+        plan: "{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[],\"first_leg_assets\":\"NOTICE.txt\"}",
+        ..Default::default()
+    })?;
+    bad.execute()
+        .expect_err("a string first_leg_assets must fail closed at the binding");
+    Ok(())
+}
+
+/// A newline in any declared extra would split its GITHUB_OUTPUT
+/// line into forged outputs, so each of the five new outputs
+/// fails closed at the contract boundary. Legal single-line
+/// values still ride through (the test above).
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_rejects_newline_in_declared_extras() -> Result<()> {
+    for key in [
+        "first_leg_assets",
+        "installer_variant",
+        "installer_product",
+        "installer_latest_base",
+        "installer_tag_base",
+    ] {
+        let value = if key == "first_leg_assets" {
+            "[\"x\\ny\"]".to_string()
+        } else {
+            "\"x\\ny\"".to_string()
+        };
+        let plan = format!(
+            "{{\"version\":\"9.9.9-t\",\"staging_branch\":\"pre-release\",\"legs\":[],\"{key}\":{value}}}"
+        );
+        let run = contract_harness(ContractInput {
+            plan: &plan,
+            ..Default::default()
+        })?;
+        let err = run
+            .execute()
+            .expect_err(&format!("newline in {key} must fail closed"));
+        assert!(
+            format!("{err:#}").contains("EXIT requested with code 1"),
+            "{key}: newlines must fail the single-line guard: {err:#}"
+        );
+        let outputs = run.outputs().unwrap_or_default();
+        assert!(
+            !outputs.lines().any(|line| line == "y"),
+            "{key}: no forged GITHUB_OUTPUT line may be written: {outputs}"
+        );
+    }
     Ok(())
 }
 
@@ -2346,7 +2738,7 @@ fn contract_flattens_multiline_matrix_json() -> Result<()> {
     run.execute()?;
     let out = run.outputs()?;
     assert!(
-        out.lines().count() == 5,
+        out.lines().count() == 11,
         "contract outputs stay single-line: {out:?}"
     );
     assert!(
@@ -3604,13 +3996,9 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
         format!("# Changelog\n\n## [{manifest_version}] - 2026-12-15\n\n### Added\n\n- Thing.\n")
             .as_bytes(),
     )?;
-    // DO_RESOLVE verifies the real manifest's declared first-leg
-    // assets exist as regular files: stage the checked-in
-    // installers beside the fixture manifest.
-    for name in ["install.sh", "install.ps1", "install.oxfile"] {
-        let bytes = repo_resolver.read_to_string(&guard.join(name)?)?;
-        setup.write_file(&run.root.join(name)?, bytes.as_bytes())?;
-    }
+    // No installer stubs are staged beside the fixture manifest:
+    // the real manifest generates them in DO_BUILD, and resolve
+    // only validates the derivation.
     let plan = run.execute()?;
     let version = plan
         .get("version")

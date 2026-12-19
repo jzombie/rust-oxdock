@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 mod builder;
 pub mod builtin_env;
 mod child;

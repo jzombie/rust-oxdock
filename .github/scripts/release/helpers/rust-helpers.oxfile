@@ -23,7 +23,7 @@
 # Type alias names are UPPER_SNAKE by grammar (single owner in
 # parser.rs `is_upper_ident`); mixed case misses to unknown
 # command.
-INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN]
+INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN, PIPELINE_DIR]
 IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxfile" AS REL]
 
 # The cargo bin dir rides top-level PATH: a fresh `rustup` install
@@ -49,13 +49,18 @@ IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxf
 # label, and the Rust coordinates that leg builds. The pipeline
 # only reads name and os; bin/target/exe ride through for the
 # build phase.
-TYPE LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
+TYPE RELEASE_LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
 
 # Resolve answer: version, staging branch, GitHub-release toggle,
-# and legs. A typo like
-# staging_brach or a leg missing a field fails at bind time,
+# legs, the crates.io publish toggle echo (absent reads false at
+# the contract gate; it only gates the wrapper's crates.io OIDC
+# exchange), and the declared extras the preview narrates
+# (first-leg assets and the installer generation coordinates).
+# The extras are optional so existing scripts that omit them keep
+# binding; absent reads as none/off at the contract gate. A typo
+# like staging_brach or a leg missing a field fails at bind time,
 # before the contract gate runs.
-TYPE PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<LEG>>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, publish_crates_io?: BOOL, first_leg_assets?: LIST<STRING>, installer_variant?: STRING, installer_product?: STRING, installer_latest_base?: STRING, installer_tag_base?: STRING>
 
 # Known runner OS per well-known triple, the single owner behind
 # the default matrix. One row per triple; custom triples skip this
@@ -69,6 +74,21 @@ CONST $KNOWN_TARGET_OS: LIST<TRIPLE_OS> = [
   {triple: "aarch64-apple-darwin", os: "macos-latest"},
   {triple: "x86_64-pc-windows-msvc", os: "windows-latest"},
   {triple: "aarch64-pc-windows-msvc", os: "windows-11-arm"}
+]
+
+# Triples the generic installer scripts can select: the five
+# default-matrix triples plus x86_64-apple-darwin (the scripts
+# detect Intel Macs natively and prefer ARM64 under Rosetta).
+# The single owner behind the resolve-time generic target gate:
+# a release target outside this list would ship an installer
+# that cannot select its own asset, so resolve fails instead.
+CONST $GENERIC_INSTALLER_TARGETS: LIST<STRING> = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc"
 ]
 
 # Triple half of a canonical triple@os spec, the single owner
@@ -120,7 +140,7 @@ FUNC LEG_EXE($target: STRING): STRING {
 
 # One matrix entry: {name, os, bin, target, exe}. Single
 # construction site for the resolve loop in BUILD_LEGS.
-FUNC LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): LEG {
+FUNC LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): RELEASE_LEG {
   LET $exe: STRING = LEG_EXE($triple)
   RETURN {name: "{{ $bin }}-{{ $triple }}", os: $os, bin: $bin, target: $triple, exe: $exe}
 }
@@ -131,7 +151,7 @@ FUNC LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): LEG {
 # Callers guarantee both lists are non-empty (a leg exists only
 # when they are); indexing fails closed otherwise.
 FUNC FIRST_LEG_NAME($bins: LIST<STRING>, $target_specs: LIST<STRING>): STRING {
-  LET $leg: LEG = LEG_ENTRY($bins.0, SPEC_TRIPLE($target_specs.0), SPEC_OS($target_specs.0))
+  LET $leg: RELEASE_LEG = LEG_ENTRY($bins.0, SPEC_TRIPLE($target_specs.0), SPEC_OS($target_specs.0))
   RETURN $leg.name
 }
 
@@ -240,6 +260,207 @@ FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
   RETURN true
 }
 
+# Installer base URL: the single owner behind every installer
+# base check (resolve derivation, staging re-check). A base is
+# locked to one grammar, identical to the generator crate's:
+# scheme, host of [A-Za-z0-9.-] with optional numeric port, then
+# path segments of [A-Za-z0-9._~:@+%=-]. Everything with shell
+# meaning is excluded (quotes, dollar, backtick, backslash,
+# separators, query, fragment, whitespace), because bases land
+# in quoted literals and concatenated URLs in generated
+# scripts. Template markers fail too. No forge or domain is
+# assumed anywhere.
+FUNC ASSERT_INSTALLER_BASE($value: STRING, $what: STRING): VOID {
+  IF !TEXT_MATCH($value, "^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~:@+%=-]*)*$") {
+    FAIL "invalid {{ $what }} '{{ $value }}' (want an http(s) directory URL like https://example.com/demo/releases/latest/download)"
+  }
+  IF CONTAINS($value, "{{") {
+    FAIL "invalid {{ $what }} '{{ $value }}' (want an http(s) directory URL like https://example.com/demo/releases/latest/download)"
+  }
+  IF CONTAINS($value, "__OXDOCK_") {
+    FAIL "invalid {{ $what }} '{{ $value }}' (want an http(s) directory URL like https://example.com/demo/releases/latest/download)"
+  }
+}
+
+# Installer variant: explicit release_installer_variant in the
+# manifest metadata, else off (""). generic ships the plain
+# downstream fetcher pair; oxdock ships OxDock's engine-coupled
+# trio. Anything else fails here naming the two spellings, so a
+# typo can never silently disable generation.
+FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): STRING {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF !HAS_KEY($ox, "release_installer_variant") {
+    RETURN ""
+  }
+  LET $raw_variant: STRING = $ox.release_installer_variant
+  LET $variant: STRING = TEXT_TRIM($raw_variant)
+  IF $variant == "" {
+    FAIL "release_installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
+  }
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid release_installer_variant '{{ $variant }}' (want generic or oxdock)"
+  }
+  RETURN $variant
+}
+
+# Manifest repository string: [workspace.package] repository,
+# else [package] repository for single-crate repos, else "".
+# The single owner behind installer repo derivation, beside
+# OXDOCK_METADATA for the release table itself.
+FUNC MANIFEST_REPOSITORY($manifest: MAP<ANY>): STRING {
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "package") {
+      LET $wsp: MAP<ANY> = $ws.package
+      IF HAS_KEY($wsp, "repository") {
+        LET $repo_w: STRING = $wsp.repository
+        RETURN $repo_w
+      }
+    }
+  }
+  IF HAS_KEY($manifest, "package") {
+    LET $pkg: MAP<ANY> = $manifest.package
+    IF HAS_KEY($pkg, "repository") {
+      LET $repo_p: STRING = $pkg.repository
+      RETURN $repo_p
+    }
+  }
+  RETURN ""
+}
+
+# Installer repository URL: the manifest repository normalized
+# to an http(s) URL on whatever host it names (https and http
+# spellings pass through; the git@host:path ssh form converts,
+# collapsing any leading slashes in the path half). A non-empty
+# path after the host is required: a pathless origin names no
+# repository to derive bases from. Trailing slash and .git
+# suffix strip off. Anything else fails here naming the
+# explicit base overrides, so a mirror layout the derivation
+# cannot guess still resolves by declaration.
+FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
+  LET $repo_raw: STRING = MANIFEST_REPOSITORY($manifest)
+  LET $raw: STRING = TEXT_TRIM($repo_raw)
+  LET $url: STRING = ""
+  IF TEXT_STARTS_WITH($raw, "https://") {
+    $url = $raw
+  }
+  IF TEXT_STARTS_WITH($raw, "http://") {
+    $url = $raw
+  }
+  IF TEXT_STARTS_WITH($raw, "git@") {
+    LET $caps: LIST<STRING> = TEXT_EXTRACT($raw, "^git@([^:]+):(.+)$")
+    # TEXT_EXTRACT captures are [whole match, host, path]: 3 entries.
+    IF LEN($caps) != 3 {
+      FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+    }
+    LET $ssh_path: STRING = $caps.2
+    WHILE TEXT_STARTS_WITH($ssh_path, "/") {
+      $ssh_path = TEXT_TRIM_PREFIX($ssh_path, "/")
+    }
+    $url = "https://{{ $caps.1 }}/{{ $ssh_path }}"
+  }
+  IF $url == "" {
+    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+  }
+  $url = TEXT_TRIM_SUFFIX($url, "/")
+  $url = TEXT_TRIM_SUFFIX($url, ".git")
+  $url = TEXT_TRIM_SUFFIX($url, "/")
+  ASSERT_INSTALLER_BASE($url, "installer repository URL")
+  LET $shape: LIST<STRING> = TEXT_EXTRACT($url, "^https?://[^/]+/(.+)$")
+  # TEXT_EXTRACT captures are [whole match, repo path]: 2 entries.
+  IF LEN($shape) != 2 {
+    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+  }
+  RETURN $url
+}
+
+# Latest base: explicit release_installer_latest_base wins
+# (blank fails closed), else <repository URL>/releases/
+# latest/download. The derivation is only a default for the
+# common forge layout: any host or mirror layout declares its
+# own base through the override key.
+FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: MAP<ANY>): STRING {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_installer_latest_base") {
+    LET $raw_latest: STRING = $ox.release_installer_latest_base
+    LET $trimmed_latest: STRING = TEXT_TRIM($raw_latest)
+    LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_latest, "/")
+    IF $override == "" {
+      FAIL "release_installer_latest_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
+    }
+    ASSERT_INSTALLER_BASE($override, "installer latest base")
+    RETURN $override
+  }
+  LET $repo_url: STRING = INSTALLER_REPO_URL($manifest)
+  RETURN "{{ $repo_url }}/releases/latest/download"
+}
+
+# Tag base: explicit release_installer_tag_base wins (blank
+# fails closed), else <repository URL>/releases/download.
+# Per-tag asset directories live under it as <tag_base>/<tag>/.
+FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "release_installer_tag_base") {
+    LET $raw_tag: STRING = $ox.release_installer_tag_base
+    LET $trimmed_tag: STRING = TEXT_TRIM($raw_tag)
+    LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_tag, "/")
+    IF $override == "" {
+      FAIL "release_installer_tag_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
+    }
+    ASSERT_INSTALLER_BASE($override, "installer tag base")
+    RETURN $override
+  }
+  LET $repo_url: STRING = INSTALLER_REPO_URL($manifest)
+  RETURN "{{ $repo_url }}/releases/download"
+}
+
+# Installer product: explicit release_installer_product wins
+# (blank fails closed), else the first resolved release bin.
+# The oxdock variant only ever ships product oxdock, so any
+# other answer fails here naming the generic alternative.
+FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $variant: STRING): STRING {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $product: STRING = ""
+  IF HAS_KEY($ox, "release_installer_product") {
+    LET $raw_product: STRING = $ox.release_installer_product
+    $product = TEXT_TRIM($raw_product)
+    IF $product == "" {
+      FAIL "release_installer_product is set but blank: name a product or remove the key to use the first release bin"
+    }
+  } ELSE {
+    IF LEN($bins) == 0 {
+      FAIL "release_installer_product unset and no release bins resolved: set release_bins or name the installer product explicitly"
+    }
+    $product = $bins.0
+  }
+  ASSERT_PRODUCT_SLUG($product, "installer product")
+  IF $variant == "oxdock" && $product != "oxdock" {
+    FAIL "release_installer_variant oxdock only ships product oxdock (got '{{ $product }}'): use release_installer_variant generic for other products"
+  }
+  RETURN $product
+}
+
+# Generic installer target gate: every resolved target spec's
+# triple must be one the generic scripts can select
+# ($GENERIC_INSTALLER_TARGETS, the single owner above). Runs at
+# resolve so an unsupported target (a GNU Linux triple, say)
+# fails naming the supported set instead of shipping an
+# installer that 404s or refuses on that platform.
+FUNC ASSERT_GENERIC_INSTALLER_TARGETS($specs: LIST<STRING>): VOID {
+  FOR $spec: STRING IN $specs {
+    LET $triple: STRING = SPEC_TRIPLE($spec)
+    LET $supported: BOOL = false
+    FOR $known: STRING IN $GENERIC_INSTALLER_TARGETS {
+      IF $known == $triple {
+        $supported = true
+      }
+    }
+    IF !$supported {
+      FAIL "release target '{{ $triple }}' has no generic installer mapping (supported: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-msvc, aarch64-pc-windows-msvc): align release_targets with the generic installer or drop release_installer_variant"
+    }
+  }
+}
+
 # Default release targets, derived from the table above: one triple
 # per row, in table order. A new default platform lands in the
 # table once and every phase follows with no second list to drift.
@@ -313,6 +534,7 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     LET $os: STRING = ""
     IF CONTAINS($token, "@") {
       LET $caps: LIST<STRING> = TEXT_EXTRACT($token, "^([^@]+)@([^@]+)$")
+      # TEXT_EXTRACT captures are [whole match, triple, runner]: 3 entries.
       IF LEN($caps) != 3 {
         FAIL "malformed release target {{ $token }} (want triple or triple@os with no extra @)"
       }
@@ -339,6 +561,7 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     LET $spec: STRING = "{{ $triple }}@{{ $os }}"
     FOR $have: STRING IN $out {
       LET $have_caps: LIST<STRING> = TEXT_EXTRACT($have, "^([^@]+)@")
+      # TEXT_EXTRACT captures are [whole match, triple]: 2 entries.
       IF LEN($have_caps) == 2 {
         IF $have_caps.1 == $triple {
           IF $have != $spec {
@@ -611,8 +834,8 @@ FUNC ASSERT_RAW_COMPATIBLE($bins: LIST<STRING>, $formats: LIST<STRING>, $want: B
 # Matrix legs: one entry per product and target spec, carrying the
 # runner OS the build job fans out over. Empty when binaries are
 # off: the notes-only release skips the matrix entirely.
-FUNC BUILD_LEGS($bins: LIST<STRING>, $target_specs: LIST<STRING>, $want: BOOL): LIST<LEG> {
-  LET $legs: LIST<LEG> = []
+FUNC BUILD_LEGS($bins: LIST<STRING>, $target_specs: LIST<STRING>, $want: BOOL): LIST<RELEASE_LEG> {
+  LET $legs: LIST<RELEASE_LEG> = []
   IF $want {
     FOR $p: STRING IN $bins {
       FOR $s: STRING IN $target_specs {
@@ -784,6 +1007,95 @@ FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets:
   }
 }
 
+# Generated installer filenames per variant: the single owner
+# behind both the staging collision loop and the resolve-time
+# disjointness gate below. Blank variant generates nothing.
+FUNC INSTALLER_NAMES($variant: STRING): LIST<STRING> {
+  LET $names: LIST<STRING> = []
+  IF $variant != "" {
+    $names = ["install.sh", "install.ps1"]
+  }
+  IF $variant == "oxdock" {
+    LIST_APPEND $names "install.oxfile"
+  }
+  RETURN $names
+}
+
+# Resolve-time disjointness: no declared first-leg asset may
+# share a basename with a generated installer script. Fails at
+# resolve naming the collision instead of dying mid-build,
+# after the first leg already compiled.
+FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): VOID {
+  LET $generated_names: LIST<STRING> = INSTALLER_NAMES($variant)
+  FOR $asset: STRING IN $assets {
+    LET $base: STRING = PATH_BASE($asset)
+    FOR $gen_name: STRING IN $generated_names {
+      IF $base == $gen_name {
+        FAIL "first-leg asset '{{ $asset }}' collides with generated installer '{{ $gen_name }}': remove it from release_first_leg_assets (generation owns that name)"
+      }
+    }
+  }
+}
+
+# Generate the configured installer scripts (RESOLVE_INSTALLER_*)
+# on the first leg only, beside that leg's artifacts: the sweep
+# then hashes and attaches them like ordinary assets with zero
+# pipeline special cases. Generation is one cargo run of the
+# pipeline checkout's oxdock-installer crate (the single owner
+# of both variants' templates), so no installer text lives in
+# this pipeline or in downstream copies. A blank variant stages
+# nothing; a generated basename already present in $out_dir (a
+# packed artifact or a staged first-leg asset) fails instead of
+# overwriting, mirroring STAGE_FIRST_LEG_ASSETS.
+FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $variant: STRING, $product: STRING, $latest_base: STRING, $tag_base: STRING, $version: STRING, $out_dir: STRING): VOID {
+  IF $variant == "" {
+    RETURN
+  }
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
+  }
+  IF $leg_name != $first_leg_name {
+    RETURN
+  }
+  ASSERT_INSTALLER_BASE($latest_base, "installer latest base")
+  ASSERT_INSTALLER_BASE($tag_base, "installer tag base")
+  ASSERT_PRODUCT_SLUG($product, "installer product")
+  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
+  IF $pipeline == "" {
+    FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the leg so oxdock-installer can build from it"
+  }
+  WORKSPACE SYSTEM
+  MKDIR $out_dir
+  LET $names: LIST<STRING> = INSTALLER_NAMES($variant)
+  FOR $name: STRING IN $names {
+    REL::ASSERT_ASSET_NAME($name)
+    LET $dst: STRING = PATH_JOIN($out_dir, $name)
+    LET $dst_kind: STRING = PATH_TYPE($dst)
+    IF $dst_kind != "absent" {
+      FAIL "installer script '{{ $name }}' collides with an existing staged file in leg '{{ $leg_name }}'"
+    }
+  }
+  LET $target_dir: STRING = "{{ $pipeline }}/target/oxdock-installer-target"
+  LET $runner_tmp: STRING = "{{ env:RUNNER_TEMP }}"
+  IF $runner_tmp != "" {
+    $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
+  }
+  # Isolated generation build: run from the pipeline checkout
+  # itself so the caller's cwd toolchain and .cargo/config
+  # cannot contaminate the build (--manifest-path alone does not
+  # stop rustup or cargo walking up from cwd), into the explicit
+  # target dir above. Caller cargo/rust overrides stay unset:
+  # INHERIT_ENV above excludes them, and ENV KEY= would pass an
+  # empty value cargo and rustup reject outright, so the
+  # pipeline lockfile governs the build. Env
+  # and cwd are function-scoped and restore on return. The argv
+  # is a literal list, never a built list variable: RUN $argv
+  # lowers through the shell form and splits path elements that
+  # contain spaces, while every element here is a known scalar.
+  WORKDIR "{{ $pipeline }}"
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest_base, "--tag-base", $tag_base, "--pinned-version", $version, "--out-dir", $out_dir]
+}
+
 # Registry convergence: one dry-run probe, then the 10-round
 # `cargo publish --workspace` convergence on live publishes. The
 # tag gate and release creation stay pipeline-owned, so publish
@@ -853,5 +1165,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE]
-EXPORT [TYPE LEG, TYPE PLAN]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_GENERIC_INSTALLER_TARGETS, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS]
+EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN]

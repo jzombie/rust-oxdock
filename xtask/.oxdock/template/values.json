@@ -1,1 +1,1 @@
-{"name": "xtask", "description": "Workspace task runner: small build and maintenance chores as compiled OxDock scripts."}
+{"name": "xtask", "description": "Workspace task runner: small build and maintenance chores as compiled OxDock scripts, including rebuilding rendered documentation."}

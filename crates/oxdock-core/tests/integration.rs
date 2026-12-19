@@ -25,6 +25,8 @@ mod incremental;
 mod key_path;
 #[path = "integration/let_capture.rs"]
 mod let_capture;
+#[path = "integration/null_narrowing.rs"]
+mod null_narrowing;
 #[path = "integration/parse_args.rs"]
 mod parse_args;
 #[path = "integration/phase_boundary.rs"]
