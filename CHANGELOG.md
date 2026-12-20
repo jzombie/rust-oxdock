@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Installers (`install.sh`/`install.ps1`) no longer hang forever when a connection stalls or a download stops mid-transfer: the transfer times out and fails with a clear error instead. Set `INSTALL_DOWNLOAD_TIMEOUT` (seconds, 1 to 86400, default 60) to tune it; an invalid value fails immediately instead of downloading. The copy-paste install commands are unchanged.
+- Installer downloads are checked before anything is installed: the checksum file is fetched first, incomplete or truncated downloads are rejected, downloads only follow http/https, and your token is never forwarded to a different server across a redirect.
+
 ## [0.55.0-alpha] - 2026-12-19
 
 ### Added
