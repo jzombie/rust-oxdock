@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod common;
+
 use oxdock_installer::{InstallerConfig, Variant};
 use proptest::prelude::*;
 use std::collections::HashMap;
@@ -1047,7 +1049,17 @@ impl DualLoopbackRig {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                let key = k.trim().to_ascii_lowercase();
+                let value = v.trim();
+                // Scheme case is transport-dependent and insignificant.
+                // Canonicalize through the shared owner; the credential
+                // after the scheme keeps its exact case.
+                let value = if key == "authorization" {
+                    common::normalize_auth_scheme(value)
+                } else {
+                    value.to_string()
+                };
+                headers.insert(key, value);
             }
         }
 

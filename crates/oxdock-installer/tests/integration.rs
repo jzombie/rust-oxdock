@@ -3,6 +3,8 @@
 //! local directory, fails closed when the checksum lies, and
 //! both variants parse under their native interpreters.
 
+mod common;
+
 use anyhow::{Context, Result};
 use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_installer::{InstallerConfig, Variant, write_assets};
@@ -599,7 +601,12 @@ impl LoopbackGuard {
     }
 
     fn recorded_auth(&self) -> Vec<(String, String)> {
-        self.recorded_auth.lock().expect("auth record lock").clone()
+        self.recorded_auth
+            .lock()
+            .expect("auth record lock")
+            .iter()
+            .map(|(path, auth)| (path.clone(), common::normalize_auth_scheme(auth)))
+            .collect()
     }
 }
 
@@ -655,12 +662,17 @@ fn serve_loopback(mode: LoopbackMode) -> LoopbackGuard {
                         .lock()
                         .expect("record lock")
                         .push(path.clone());
+                    // Header names match case-insensitively. The value
+                    // keeps its original case: credentials are
+                    // case-sensitive, only the scheme is normalized
+                    // (in recorded_auth, via common).
                     let auth = text
                         .lines()
                         .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("authorization:")
-                                .map(|v| v.trim().to_string())
+                            let (name, value) = l.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
                         })
                         .unwrap_or_default();
                     recorded_auth_thread
