@@ -63,8 +63,16 @@ names. Declare `release_installer_latest_base` and
 layout, and `release_installer_product` for a product other
 than the first release bin. The scripts ride the release
 bundle, so users install with one line against the latest
-base: `curl -fsSL <latest-base>/install.sh | bash` on Unix, or
-`(irm <latest-base>/install.ps1) | iex` on Windows.
+base: `curl -fsSL <latest-base>/install.sh | bash` on Unix,
+or `(irm '<latest-base>/install.ps1') | iex` on Windows.
+The copy-paste stub fetch is interactive (Ctrl+C stops a
+stalled download); the asset downloads inside the scripts
+honor `INSTALL_DOWNLOAD_TIMEOUT` (seconds, default 60), and
+the setup action validates and bounds its own fetch. On Windows
+PowerShell 5.1 without TLS 1.2 enabled, prefix the `irm` line
+with a `[Net.ServicePointManager]::SecurityProtocol`
+assignment adding `Tls12` (`-bor`). See the script headers
+for the exact lines.
 
 The generator binary also runs stand-alone for repos outside
 the pipeline, and as a library for custom generators:

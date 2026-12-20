@@ -60,6 +60,8 @@ Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 ```
 Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
 
+On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+
 For a reproducible install, pin an explicit release:
 
 ```sh

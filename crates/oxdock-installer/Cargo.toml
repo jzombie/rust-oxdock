@@ -25,6 +25,7 @@ oxdock-fs.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
+proptest = { workspace = true }
 oxdock-core.workspace = true
 oxdock-sys-test-utils.workspace = true
 sha2.workspace = true

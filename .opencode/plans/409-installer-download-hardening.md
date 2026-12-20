@@ -124,12 +124,12 @@ placement only, e.g. `install.ps1.tmpl:609, 628, 612, 633` (blank before
   Meaning: connect/headers bound AND mid-body inactivity bound. It is never
   a curl `--max-time` total bound, so a slow-but-progressing multi-megabyte
   download is never aborted for total duration.
-  Validation is identical in all four execution contexts (inner sh, inner
-  PS, outer sh, outer PS): unset *or empty* defaults to 60 (empty must
+  Validation is identical in the inner contexts (inner sh, inner PS)
+  and in the `action.yml` CI legs (outer sh, outer PS): unset *or
+  empty* defaults to 60 (empty must
   equal unset: on Windows/.NET assigning `""` to an env var deletes it,
   so `$env:INSTALL_DOWNLOAD_TIMEOUT` reads back `$null` — treating
-  empty as invalid on Unix would diverge by platform, per
-  `.opencode/plans/TODO-FUZZ.md` constraint 1); non-digit (regex
+  empty as invalid on Unix would diverge by platform); non-digit (regex
   `\A[0-9]{1,6}\z`; no sign, whitespace, float, or hex), zero, or >86400
   fails closed before any network I/O. The 86400 cap also keeps
   PS millisecond multiplication (`sec * 1000`) far inside Int32 and shell
@@ -275,7 +275,7 @@ lands alone in Step 3 so each PR verifies atomically.
 
 `install.sh.tmpl`: extend the `always` VERSION section (line 91) so both
 variants resolve and validate before any download. This is the canonical
-block from `.opencode/plans/TODO-FUZZ.md` (`SH_TIMEOUT_SNIPPET`, imported
+block (drift-gated as `SH_TIMEOUT_SNIPPET` in `fuzz_download.rs`, imported
 verbatim into the Step 10 fuzz harness and drift-checked against the
 render; templates and fuzz constants must stay byte-identical modulo
 trim): `${VAR:-60}` makes unset and empty both default (D1), and the
@@ -391,9 +391,16 @@ differential proptest (inner sh + inner PS, this step's snippet in both).
 
   ```sh
   download_to_file() {
-    local url="$1" dest="$2" part="$2.part" rc
-    if gh_curl "$url" -o "$part"; then
-      mv -f "$part" "$dest"
+    local url="$1" dest="$2" part="$2.part" rc code
+    if code="$(gh_curl "$url" -o "$part" -w '%{http_code}')"; then
+      case "$url:$code" in
+        file://*:000 | http://*:200 | https://*:200) mv -f "$part" "$dest" ;;
+        *)
+          echo "download failed: $url : HTTP $code" >&2
+          rm -f "$part"
+          return 22
+          ;;
+      esac
     else
       rc=$?
       rm -f "$part"
@@ -401,6 +408,12 @@ differential proptest (inner sh + inner PS, this step's snippet in both).
     fi
   }
   ```
+
+  The `-w '%{http_code}'` capture plus the scheme+status case is
+  load-bearing (found by tier-2 fuzz): plain `curl -f` succeeds on
+  3xx-without-Location and 204 responses, which would commit an
+  empty/garbage body the PS helper rejects. Status `000` commits
+  only for `file://` URLs; `http(s)` requires final `200`.
 
   Plain twin: identical skeleton, binding
   `local download_timeout="${DOWNLOAD_TIMEOUT:-60}"` at function top
@@ -441,8 +454,9 @@ only the `-o` passthrough assertions for the `download_to_file`
 callers). Rendered counts at this step (`--connect-timeout`
 occurrences): engine render = 3 (one per `gh_curl` token branch;
 `download_to_file` adds none), generic render = 1 (the single curl
-line in plain `download_to_file`). The header one-liners add 0 until
-Step 7; Step 7 asserts the post-header totals (engine 5, generic 3).
+line in plain `download_to_file`). Step 7's rework keeps the header
+one-liners plain (no timeout flags), so the totals stay engine = 3,
+generic = 1 in the final renders.
 
 Verification (a): loopback stall/trickle harness (build once here, reuse
 in Steps 4 and 6). New helpers in `integration.rs`:
@@ -916,126 +930,44 @@ green.
 
 ## Step 7: Outer-fetch hardening on every entry surface
 
-One commit touching all surfaces below, then regenerate. The inner
-`always`-section TLS/timeout cannot cover these: they execute before
-the script loads.
+Landed design (reworked after implementation feedback rejected the
+original buffered/validated copy-paste forms as unreadable):
 
-Shell form. Two review-proven defects rule out the plain
-`curl ... "${INSTALL_DOWNLOAD_TIMEOUT:-60}" ... | bash` spelling:
-curl accepts `0`/float timeouts (D1: silently disables the bound), and
-without `pipefail` (default in sh, interactive bash/zsh) `curl|bash`
-exits 0 when curl fails (verified locally: invalid option + empty
-stdin -> pipeline exit 0); a mid-body stall also lets `bash` start
-executing a partial top-level script. So the documented form validates
-(D1 semantics; `${VAR:-60}`: unset and empty both ->60)
-and buffers the whole (~30 KB) script before spawning `bash`. The user
-visible shape is unchanged: one line, ends `| bash`, nothing downloaded
-to a file. Pinned adds `export VERSION=vX;` inside the same subshell.
+- Copy-paste surfaces (README, both script headers): plain literal
+  commands only. Shell latest:
+  `curl -fsSL <latest-base>/install.sh | bash`; pinned adds
+  `export VERSION=vX;` inside the same subshell. PowerShell latest:
+  `(irm '<latest-base>/install.ps1') | iex`; pinned sets
+  `$env:VERSION = 'vX';` first. No timeout flags, no scheme lock, no
+  validation subshell on the human-pasted line. Interactive stub
+  fetch relies on Ctrl+C for a stall (recorded like D6).
+- Partial-pipe protection lives inside `install.sh.tmpl`: the whole
+  executable body runs inside `main() { ... }` with `main "$@"` as
+  the last line, so bash executes nothing until the final line
+  parses. A truncated stream therefore runs nothing, with no
+  caller-side buffering and no SIGPIPE surface.
+- PowerShell needs no equivalent wrapper: `irm` returns the full
+  script string before `iex` runs, and the inner
+  `Invoke-DownloadFile` helper enforces its own bounds. The PS 5.1
+  TLS 1.2 prefix is demoted to a header/docs footnote carrying the
+  exact copy-pasteable `-bor` statement.
+- CI legs in `action.yml.tmpl` keep the machine-grade plumbing
+  humans never paste: strict `INSTALL_DOWNLOAD_TIMEOUT` validation
+  (D1 semantics) and scheme pinning before any request. The Unix
+  leg downloads the stub to a file
+  (`mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oxdock-install.XXXXXX"`)
+  inside a subshell whose EXIT trap removes it, then
+  `bash "$stub_file"` (no pipe). The Windows leg keeps validation,
+  the TLS `-bor` guard, and `irm ... -TimeoutSec $t | iex`.
+- `INSTALL_DOWNLOAD_TIMEOUT` governs asset downloads inside
+  `install.sh`/`install.ps1`, not the stub fetch.
 
-```sh
-(t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1;; esac; if [ "$t" -lt 1 ] || [ "$t" -gt 86400 ]; then echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1; fi; if ! s="$(curl -fsSL --connect-timeout "$t" --speed-limit 1024 --speed-time "$t" --max-redirs 10 --proto '=https' --proto-redir '=https' '<url>/install.sh')"; then exit 1; fi; (trap '' PIPE; printf '%s\n' "$s" 2>/dev/null || :) | bash)
-```
-
-Docs surfaces (`install.sh.tmpl` headers, `install.md.tmpl`, root
-README) carry statically `https://` URLs, so the scheme check is
-collapsed at authoring time: exactly one curl invocation with
-`--proto '=https' --proto-redir '=https'` (no `case`, no duplicated
-curl). SIGPIPE guard is load-bearing, not decoration: GitHub Actions
-runs `bash -eo pipefail`; when `bash` reads the script from a pipe it
-stops consuming stdin at the first top-level `exit 0` (engine
-warm-cache hit) and closes the read end. `printf` is a bash builtin
-running in the left-hand subshell, so the kernel delivers SIGPIPE
-directly to that subshell (141) and `|| :` never runs: redirecting
-stderr or appending `|| :` alone does **not** fix it. `(trap ''
-PIPE; printf ... || :)` ignores SIGPIPE in the left subshell only, so
-`write()` returns EPIPE and `|| :` completes with 0; the right-hand
-bash keeps the default disposition and its exit status governs.
-(Equivalent alternative: `bash -c "$s"`, no pipe at all; the guarded
-pipe keeps the documented `| bash` shape.) The validation statement
-(prefix through the `fi;` before the curl capture) is
-`SH_OUTER_VALIDATION_SNIPPET` in the fuzz harness (Step 10); the
-drift gate asserts it plus the full collapsed curl line and the trap
-tail separately.
-
-`if ! s="$(curl ...)"` is the `set -e`-safe capture (bare assignment
-under `set -e` would exit before any `$?` handling; here curl's own
-diagnostic prints and the subshell exits 1). Buffering replaces the
-`main()`-guard restructure of `install.sh`: wrapping the whole script
-in `main() { ... }; main "$@"` would also stop partial execution, but
-touches every top-level statement/trap for a benefit buffering gives
-at the one entry point that streams. Direct `bash install.sh` execution
-reads a complete file, so no guard is needed there. Note PS has no
-equivalent hazard: `irm` returns the complete string or throws before
-`iex` runs anything.
-
-PowerShell form (scriptblock-scoped so no variables leak into the
-caller's session; PS 5.1-safe):
-
-```powershell
-& { $ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }; $ProgressPreference = 'SilentlyContinue'; (irm '<url>/install.ps1' -TimeoutSec $t) | iex }
-```
-
-Details: `$ErrorActionPreference = 'Stop'` opens the scriptblock
-(scoped by `& {}`): without it `irm` inherits the caller's preference
-(`Continue` in interactive PS 5.1 / `powershell.exe -Command`), and a
-failed fetch would not throw before `iex`. `-bor` preserves the caller's existing protocol flags (plain
-assignment would strip e.g. Tls13 process-wide); strict regex before
-the `[int]` cast avoids hex/float/whitespace cast quirks (an over-long
-digit string overflows the cast and throws — still fail-closed before
-`irm`); `$ProgressPreference` assignment is scriptblock-scoped.
-Pinned form wraps the download in VERSION save/restore inside the same
-scriptblock (env vars are process-wide and not scoped by `& {}`):
-`$prevVersion = $env:VERSION; try { $env:VERSION = 'vX'; (irm '<tag-url>' -TimeoutSec $t) | iex } finally { $env:VERSION = $prevVersion }`
-(assigning `$null` back removes the variable, restoring absence).
-No `-UseBasicParsing` on `irm`: that parameter is `Invoke-WebRequest`'s
-(IE/mshtml rendering avoidance); `Invoke-RestMethod` has no such
-parameter on PS 5.1 and never used mshtml parsing. `-TimeoutSec` on
-`irm` to be confirmed on the manual 5.1 host (Appendix item 1) before
-this step merges; pwsh 7 accepts it today.
-
-Per surface:
-
-- `install.ps1.tmpl` / `install.sh.tmpl` header comments: engine and
-  plain sections, latest and pinned (4 PS + 4 shell lines). Keep each
-  explanation block's prose; only the command lines change, plus the
-  Step 8 policy lines where noted.
-- `.oxdock/template/shared/install.md.tmpl` lines 9, 15, 22, 26: same
-  forms with `{{ $global.stub_url_sh }}` / `{{ $global.stub_url_ps1 }}`
-  / workspace URL placeholders. These fences are `sh`/`powershell`
-  language fences, not executed by `docs_conformance`.
-- `crates/oxdock-installer/.oxdock/template/fragments/overview.md.tmpl`
-  lines 58-61: prose summary only — name the bounded forms with literal
-  `60` (`curl -fsSL --connect-timeout 60 ... | bash` /
-  TLS-prefix + `(irm ... -TimeoutSec 60) | iex`) and point at the script
-  headers for the validated forms; the full subshell/scriptblock forms
-  would make the sentence unreadable and this surface executes nothing.
-  Rendered assertion below checks the markers (`--connect-timeout`,
-  `SecurityProtocol`, `-TimeoutSec`) are present.
-- `.oxdock/template/github-actions/setup-action/action.yml.tmpl`:
-  - line 96 (Unix, executed): replace the bare curl pipe with the
-    validate-then-buffer subshell over `"$STUB_URL"` (a variable, so
-    unlike docs surfaces the scheme case stays live):
-    `https://*` -> `--proto '=https' --proto-redir '=https'`;
-    `http://*` -> `--proto '=http,https' --proto-redir '=http,https'`;
-    `*)` -> `echo "unsupported STUB_URL scheme" >&2; exit 1` before any
-    curl. Keep `${GITHUB_TOKEN:+-H ...}` inside the curl call, and use
-    the SIGPIPE-guarded `(trap '' PIPE; printf '%s\n' "$s" 2>/dev/null || :) | bash`
-    tail: this leg is exactly where `bash -eo pipefail` + early
-    warm-cache `exit 0` + macOS 16 KB pipe would otherwise fail a good
-    install with 141.
-  - lines 108-112 (Windows `pwsh` leg, executed): apply the scriptblock
-    form adapted to the leg's variables, opening with
-    `$ErrorActionPreference = 'Stop';`: TLS `-bor` guard, `$t`
-    strict validation, then `(irm $stubUrl -Headers $h -TimeoutSec $t) | iex`.
-    pwsh 7 makes the guard a no-op but the surface stays in sync.
-    This is `PS_OUTER_VALIDATION_SNIPPET` modulo leg variables.
-- Do not add a `TimeoutSec`-style flag to the `oxdock-install-smoke.yml`
-  loopback fixtures (classified out of scope above).
-
-Regenerate: `cargo run -p oxdock-render`, then review the full diff of
-generated outputs (root `README.md`, `install.sh`, `install.ps1`,
-`action.yml`, `crates/oxdock-installer/README.md`, plus anything else
-the renderer touches). Hand-edited generated files are a review reject.
+Surfaces touched: `install.sh.tmpl` and `install.ps1.tmpl` headers,
+`.oxdock/template/shared/install.md.tmpl`,
+`crates/oxdock-installer/.oxdock/template/fragments/overview.md.tmpl`,
+and `.oxdock/template/github-actions/setup-action/action.yml.tmpl`.
+Regenerate with `cargo run -p oxdock-render`; hand-edited generated
+files are a review reject.
 
 Verification (b): rendered-text assertions in `integration.rs` (extend
 the generic test or add a dedicated rendered-surfaces test reading
@@ -1043,44 +975,48 @@ generated scripts via `write_assets`, following the
 `committed_root_installers_match_the_oxdock_render` path derivation at
 `lib.rs:679-684` for root files):
 
-- generated generic + engine `install.sh`: buffered validated subshell
-  (`--connect-timeout "$t"`, SIGPIPE-guarded
-  `(trap '' PIPE; printf '%s\n' "$s" 2>/dev/null || :) | bash`) in both header
-  one-liners, each carrying exactly one `--connect-timeout`; plain
-  `download_to_file` (generic) / `gh_curl` (engine, per Step 2 probe)
-  carry their flags.
-- generated `install.ps1` both variants: `& {` scriptblock form
-  opening `$ErrorActionPreference = 'Stop';`, `SecurityProtocol -bor`,
-  `-notmatch '\A[0-9]{1,6}\z'`, and `-TimeoutSec $t`
-  in the header block (in addition to the in-script guard); pinned
-  lines carry the VERSION save/restore.
-- root `README.md`: both bounded forms present (shell latest + PS
-  latest at minimum; pinned lines too).
-- root `action.yml`: Unix leg is the buffered validated subshell;
-  Windows leg carries `-TimeoutSec` and the `-bor` TLS guard.
-- `crates/oxdock-installer/README.md`: `--connect-timeout`,
-  `SecurityProtocol`, `-TimeoutSec` markers present (prose form).
-- Header `--connect-timeout` totals (moved here from Step 2; counts
-  are occurrences in the whole rendered script): generic = 3 (1 in
-  plain `download_to_file` + latest header 1 + pinned header 1);
-  engine = 5 (3 in `gh_curl` branches + 2 headers). Any other count
-  means a duplicated or dropped curl.
+- generated generic + engine `install.sh`: plain header one-liners
+  (`curl -fsSL <base>/install.sh | bash`, pinned adds
+  `export VERSION=vX;`), zero `--max-time`, no buffered subshell, no
+  `(trap '' PIPE; ...)` tail; body runs inside `main() { ... }` with
+  `main "$@"` as the final lines; `--connect-timeout` occurrences are
+  the inner owners only (engine 3 in `gh_curl`, generic 1 in plain
+  `download_to_file`).
+- generated `install.ps1` both variants: plain header one-liners
+  (`(irm '<base>/install.ps1') | iex`, pinned sets `$env:VERSION`),
+  no `& {` scriptblock, no `-TimeoutSec 60`, no VERSION save/restore;
+  the timeout regex and `-bor` TLS line live in the inner block and
+  the header footnote only.
+- root `README.md`: both plain forms present (shell latest + PS
+  latest at minimum; pinned lines too), exact `-bor` TLS prefix
+  statement for PS 5.1, no buffered/validated outer forms.
+- root `action.yml`: Unix leg validates `INSTALL_DOWNLOAD_TIMEOUT`,
+  scheme-cases the stub URL, downloads to
+  `mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oxdock-install.XXXXXX"`
+  inside a subshell whose EXIT trap removes the file, then
+  `bash "$stub_file"`; Windows leg carries validation, the `-bor`
+  TLS guard, and `-TimeoutSec $t`.
+- `crates/oxdock-installer/README.md`: `curl -fsSL`,
+  `SecurityProtocol`, and `INSTALL_DOWNLOAD_TIMEOUT` markers present
+  (prose form).
 - `cargo test -p oxdock-logic-tests` in this step's own verification
   (docs_conformance / smoke_script_conformance over the touched
   READMEs and header fences): a README/header regression must fail in
   the PR that introduces it, not at Step 9.
-- Behavioral (a) shell-only, added here: run the action-leg live-case
-  buffered subshell (the docs form is `https`-pinned and cannot dial
-  the plaintext loopback) against the loopback `Stall` server with
-  `INSTALL_DOWNLOAD_TIMEOUT=2` (fails nonzero, nothing executes —
-  serve a script whose first line would create a marker file and
-  assert its absence), and with `=0` / `=abc` (fails before any
-  request hits the Record log). SIGPIPE case: serve a >128 KB script
-  (past Linux's 64 KB pipe buffer, not just macOS's 16 KB: a 26 KB
-  payload false-passes on Linux) whose first executed line is
-  `exit 0` (warm-cache shape) followed by comment padding, under
-  `bash -eo pipefail`; assert exit 0, not 141. Unsupported-scheme
-  case: same form with an `ftp://` URL fails before any connection.
+- Behavioral (a) shell: run the extracted Unix action leg against
+  loopback servers: complete stub executes from the file; `Stall`
+  with `INSTALL_DOWNLOAD_TIMEOUT=2` fails bounded with nothing
+  executed; truncated body fails with the partial file never run;
+  `=0`/`=abc` fail before any recorded request; `ftp://` fails
+  closed; a >128 KB early-exit script succeeds via file delivery;
+  no `oxdock-install.*` temp file remains after any case (RUNNER_TEMP
+  pointed at a test tempdir). Behavioral (a) pipe guarantee: a
+  rendered generic `install.sh` with a marker touch right after
+  `main() {`, served truncated mid-body through `curl ... | bash`,
+  executes nothing; the complete stream runs `main()`.
+- Behavioral (a) PowerShell (pwsh-gated): extracted Windows action
+  leg against loopback: complete stub executes; stall fails bounded
+  (<25s at timeout 2); `0`/`abc` fail before any recorded request.
 
 Verification (c): manual PS 5.1 retest is mandatory for this step
 (Appendix items 1-2). Shell header is a comment on every surface, so a
@@ -1177,14 +1113,15 @@ tiers instead, all batched so no case pays a process spawn:
 | 2. Stateful HTTP | `gh_curl`, `Invoke-DownloadFile`, redirect hops, truncated/corrupt bodies | no cross-origin credential leak; termination; filesystem atomicity; nonzero exit on any fault | generated `Vec<HopAction>`, no wall-clock sleeps in the fuzz loop |
 | 3. Template -> AST | renderer output for generated configs | zero `bash -n` / PS `Language.Parser` diagnostics | in-process render, batched parse in one persistent pwsh |
 
-Source of truth: `.opencode/plans/TODO-FUZZ.md` (added by the user) is
-the canonical implementation guide for this step; its harness code is
-imported with the integration fixes noted in tiers 1-2 below. Where
-TODO-FUZZ.md and this plan conflict (PS timeout regex, sums grammar,
-helper text, drift-gate coverage, fused `.part` curl leg, RST teardown,
-vacuous auth check), this plan wins and TODO-FUZZ.md is patched to
-match in the same commit; importing it unpatched deterministically
-fails its own differential and drift gate.
+Source of truth: `crates/oxdock-installer/tests/fuzz_download.rs` is
+the single owner of this harness. The original imported draft
+(`.opencode/plans/TODO-FUZZ.md`, added by the user) was deleted once
+the harness landed in tree; do not recreate a second copy. The
+landed file carries the integration fixes noted in tiers 1-2 below
+(PS timeout regex, sums grammar, helper text, drift-gate coverage,
+fused `.part` curl leg, RST teardown, auth check, outer snippets
+living only in the `action.yml` legs, `main()` guard drift checks,
+and `FileFailurePersistence::Direct` regression persistence).
 Worker lifetime: tests are plain `#[test]` functions driving
 `proptest::test_runner::TestRunner` explicitly
 (`runner.run(&strategy, |case| ...)`), **not** `proptest!` closures:
@@ -1199,9 +1136,11 @@ constructor builds on `Config::default()` (which reads
 `PROPTEST_CASES` at construction; the default case count applies only
 when the env var is absent, so `PROPTEST_CASES=256` keeps working)
 and sets `failure_persistence` to
-`FileFailurePersistence::SourceParallel("proptest-regressions")` with
-`source_file: Some(file!())`, without which manual runners write no
-`proptest-regressions/fuzz_download.txt` seeds.
+`FileFailurePersistence::Direct` pinned at
+`proptest-regressions/fuzz_download.txt` under the crate root
+(`SourceParallel` cannot resolve a crate root from a `tests/` source
+file: it searches upward for `lib.rs`/`main.rs`), with
+`source_file: Some(file!())`.
 `http_hop_sequences_ps` returns immediately when `pwsh` is absent
 (before starting the rig) and constructs its worker directly, with
 no second presence probe. Unix-only helpers carry `#[cfg(unix)]` so
@@ -1221,7 +1160,7 @@ with the accompanying template fix. Run:
 Template drift gate: the harness carries canonical snippet constants
 (`SH_TIMEOUT_SNIPPET`, `PS_TIMEOUT_SNIPPET`, `SH_SUMS_SNIPPET`,
 `PS_SUMS_SNIPPET`, `PS_DOWNLOAD_HELPER`, `SH_OUTER_VALIDATION_SNIPPET`,
-`PS_OUTER_VALIDATION_SNIPPET`) and a `#[ignore]`d
+`PS_OUTER_VALIDATION_SNIPPET`) and the
 `rendered_installers_embed_canonical_hardened_blocks` test, split by
 variant because the committed roots are engine-only
 (`InstallerConfig::oxdock()`, `lib.rs:674`) and Step 5's plain-only
@@ -1460,7 +1399,7 @@ Tier 2 — stateful HTTP protocol fuzz (no sleeps):
   Step 7 -> outer-fetch differential workers for both Step 7 snippets
   (timeout intent says "both Step 7 outer snippets" above: they are
   added by this step, against the same D1 oracle, not before);
-  Step 7 also -> Tier 3 template->AST. TODO-FUZZ.md ships only the
+  Step 7 also -> Tier 3 template->AST. The harness ships only the
   Tier 1/Tier 2 core; items 4-6 and the outer differential are added
   to the harness by their owning steps. Nothing is claimed before its
   step lands.
@@ -1511,7 +1450,7 @@ items remain the evidence).
 | --- | --- | --- |
 | Whitespace lint + cleanup (rider, user-requested) | 0b | (b) rendered-output lint test, both variants x sh/ps1/oxfile; generated diff is blank-line deletions only |
 | Test-shortenable timeout (prerequisite) | 1 | (a) invalid-value fail-closed, shell local + pwsh gated; (b) owner block in both renders/variants |
-| Outer fetch, PowerShell | 7 | (b) all surfaces + rendered diffs; (c) mandatory manual 5.1 |
+| Outer fetch, PowerShell | 7 | (b) plain copy-paste surfaces + bounded/validated action leg; (c) mandatory manual 5.1 (Appendix 1-2) |
 | Engine downloads, PowerShell | 4 | (b) flag/helper counts; (a) pwsh loopback stall, Windows runner |
 | Auth header across redirects, PS 5.1 | 4+6 (gate) | (a) origin-scoped loopback probe: token absent cross-origin, present same-origin; (c) manual 5.1 capture; manual redirects ship in Step 4 from day one |
 | `$ProgressPreference` | 3 | (b) both variants, always section |
@@ -1520,7 +1459,7 @@ items remain the evidence).
 | Machine-level stalls | 8 | No test; accepted text recorded on issue, (c) where reproducible |
 | Non-header execution | 8 | (b) header text both variants; (c) manual policy error |
 | Missing target asset | 5 | (b) sums-before-asset order both plain renders; (a) loopback record shows no tarball request (shell local, PS pwsh) |
-| Outer fetch, shell | 7 | (b) all surfaces; (c) real-host stall run of literal line |
+| Outer fetch, shell | 7 | (b) plain surfaces + `main()` guard; (a) action-leg stall/truncated/file-delivery + truncated-pipe tests; (c) Appendix item 5 |
 | Engine downloads, shell | 2 | (b) `gh_curl` flags via probe; (a) loopback stall bounded loud failure; token probe keeps passing |
 | Generic downloads, shell | 2 | (a) staged installs keep passing + loopback stall case; (b) flags on both plain curls |
 | Mid-body stalls, shell | 2 | (a) trickle loopback case, speed rule fires under short override |
@@ -1592,13 +1531,25 @@ items remain the evidence).
 Host: Windows 10/11, stock Windows PowerShell 5.1 profile, default
 execution policy, no `pwsh` involved. Record output per item on #409.
 
-1. Outer fetch: run the latest and pinned PS one-liners from Step 7
-   verbatim. Confirm: no parser errors, TLS prefix executes cleanly,
-   `irm -TimeoutSec` accepted by 5.1, install completes. Then set
-   `INSTALL_DOWNLOAD_TIMEOUT=5` and point the URL at a non-responding
-   loopback stall listener; confirm loud failure in ~5s, not a hang.
-2. Outer fetch with `INSTALL_DOWNLOAD_TIMEOUT=abc`: confirm immediate
-   loud failure before any network activity.
+1. Outer fetch: run the plain latest and pinned PS one-liners
+   (`(irm '<url>/install.ps1') | iex`) verbatim. Confirm: no parser
+   errors, install completes. Then repeat with the documented
+   PS 5.1 TLS prefix when TLS 1.2 is disabled
+   (`[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`
+   before the `irm` line) and confirm identical success. The plain
+   copy-paste stub fetch carries no timeout flag (interactive
+   Ctrl+C, per the Step 7 rework). For the bounded inner fetch:
+   set `INSTALL_DOWNLOAD_TIMEOUT=5`, `INSTALL_RELEASE_BASE` to a
+   non-responding loopback stall listener, run the script via the
+   piped form, and confirm loud failure in ~5s, not a hang.
+2. Invalid timeout: with `INSTALL_DOWNLOAD_TIMEOUT=abc`, confirm
+   the downloaded `install.ps1` fails closed inside the script
+   before any asset/checksum network request (the stub fetch
+   itself has already happened over the network; that is the
+   accepted interactive-copy-paste behavior). Separately, run the
+   `action.yml` Windows leg snippet with `INSTALL_DOWNLOAD_TIMEOUT=abc`
+   (and `=0`) and confirm failure before the stub fetch: no request
+   reaches the loopback listener.
 3. Redirect auth: run the Step 6 loopback probe under `powershell.exe`;
    attach the target server's captured headers. Confirm no
    `Authorization` header at the cross-origin target and that the
@@ -1606,15 +1557,19 @@ execution policy, no `pwsh` involved. Record output per item on #409.
 4. Non-header execution: run `.\install.ps1`; confirm the error names
    execution policy / "running scripts is disabled on this system"
    matching the header text from Step 8.
-5. Shell outer fetch (Unix host): run the literal Step 7 curl line
-   with the URL rewritten to `https://127.0.0.1:<port>/install.sh`
-   against a raw TCP stall listener (accepts, never speaks) with
-   `INSTALL_DOWNLOAD_TIMEOUT=5`. The scheme **must** be https: the
-   docs form pins `--proto '=https'`, so an `http://` loopback URL
-   aborts instantly with `CURLE_UNSUPPORTED_PROTOCOL` and tests
-   nothing; against https the stalled TLS handshake is what
-   `--connect-timeout` bounds. Confirm bounded loud failure in ~5s
-   and that nothing reaches `bash`.
+5. Shell outer fetch (Unix host), two parts:
+   (a) CI leg: run the `action.yml` Unix file-delivery snippet
+   (validation + scheme case + `curl ... -o "$stub_file"`) with
+   `INSTALL_DOWNLOAD_TIMEOUT=5` against a stall listener; confirm
+   bounded loud failure in ~5s, nothing reaches `bash`, and no
+   `oxdock-install.*` temp file remains.
+   (b) Plain copy-paste form: run
+   `curl -fsSL http://127.0.0.1:<port>/install.sh | bash` against a
+   server that sends a truncated stub (partial script, then FIN).
+   Confirm nothing executes: the script body runs inside `main()`
+   invoked on the last line, which a truncated stream never
+   reaches. A stall (no bytes) on the plain form is interactive:
+   Ctrl+C stops it; there is no timeout flag to bind.
 6. Mid-body: downstream of a trickle server (headers + partial body,
    then silence) with `INSTALL_DOWNLOAD_TIMEOUT=5`, confirm the
    generic PS install aborts in ~5s (helper path) or record the 300s

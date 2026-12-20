@@ -20,6 +20,12 @@
 # the release bundle, so take it from the same tag:
 #
 #   (export VERSION=v0.55.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.sh | bash)
+#
+# Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
+# (seconds, default 60). The stub fetch itself is interactive:
+# Ctrl+C stops a stalled download. The script body runs inside
+# main(), invoked on the last line, so a truncated pipe executes
+# nothing.
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.
@@ -50,12 +56,24 @@
 # fetch the asset and checksums from elsewhere; CI smoke serves a
 # staged branch build over loopback through it.
 
+main() {
 set -euo pipefail
 
 LATEST_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'
 TAG_BASE='https://github.com/jzombie/rust-oxdock/releases/download'
 
 VERSION="${VERSION:-}"
+DOWNLOAD_TIMEOUT="${INSTALL_DOWNLOAD_TIMEOUT:-60}"
+case "$DOWNLOAD_TIMEOUT" in
+  ''|*[!0-9]*|???????*)
+    echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$DOWNLOAD_TIMEOUT': want integer seconds in 1..86400" >&2
+    exit 1
+    ;;
+esac
+if [ "$DOWNLOAD_TIMEOUT" -lt 1 ] || [ "$DOWNLOAD_TIMEOUT" -gt 86400 ]; then
+  echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$DOWNLOAD_TIMEOUT': want integer seconds in 1..86400" >&2
+  exit 1
+fi
 
 CACHE_DIR="${OXDOCK_CACHE_DIR:-$HOME/.cache/oxdock}"
 
@@ -69,6 +87,14 @@ CACHE_DIR="${OXDOCK_CACHE_DIR:-$HOME/.cache/oxdock}"
 # into garbage on expansion. The URL is always argument 1.
 gh_curl() {
   local url="$1"
+  local download_timeout="${DOWNLOAD_TIMEOUT:-60}"
+  local proto proto_redir
+  case "$url" in
+    https://*) proto='=https'; proto_redir='=https' ;;
+    http://*) proto='=http,https'; proto_redir='=http,https' ;;
+    file://*) proto='=file'; proto_redir='=file' ;;
+    *) echo "unsupported URL scheme: $url" >&2; return 1 ;;
+  esac
   local server="${GITHUB_SERVER_URL:-https://github.com}"
   server="${server%/}"
   # Only an https origin with a host may receive the token: an
@@ -80,13 +106,30 @@ gh_curl() {
   esac
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     case "$url" in
-      https://github.com/* | "$server"/*) curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
+      https://github.com/* | "$server"/*) curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
 
-      *) curl -fsSL "$@" ;;
+      *) curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@" ;;
     esac
   else
-    curl -fsSL "$@"
+    curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@"
+  fi
+}
 
+download_to_file() {
+  local url="$1" dest="$2" part="$2.part" rc code
+  if code="$(gh_curl "$url" -o "$part" -w '%{http_code}')"; then
+    case "$url:$code" in
+      file://*:000 | http://*:200 | https://*:200) mv -f "$part" "$dest" ;;
+      *)
+        echo "download failed: $url : HTTP $code" >&2
+        rm -f "$part"
+        return 22
+        ;;
+    esac
+  else
+    rc=$?
+    rm -f "$part"
+    return "$rc"
   fi
 }
 
@@ -199,7 +242,6 @@ verify_asset() {
     (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS 2>/dev/null | sha256sum -c - >/dev/null 2>&1)
   else
     (cd "$VDIR" && awk -v a="$asset" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS 2>/dev/null | shasum -a 256 -c - >/dev/null 2>&1)
-
   fi
 }
 
@@ -291,39 +333,37 @@ else
 
   # Download under the release filename: `sha256sum -c` resolves names
   # from the checksums file, so a renamed download would never verify.
-  gh_curl "$base/$ASSET" -o "$tmp/$ASSET"
+  download_to_file "$base/$ASSET" "$tmp/$ASSET"
 
   # Ephemeral interpreter for non-interpreter products, verified and
   # cached beside the product below. Never placed: only executed.
   if [ "$NEEDS_ENGINE" = true ]; then
-    gh_curl "$base/$ENGINE_ASSET" -o "$tmp/$ENGINE_ASSET"
+    download_to_file "$base/$ENGINE_ASSET" "$tmp/$ENGINE_ASSET"
   fi
 
-  gh_curl "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
+  download_to_file "$base/SHA256SUMS" "$tmp/SHA256SUMS"
 
   # Installer logic rides with the release bundle. An explicit
   # OXDOCK_OXFILE_URL wins over the bundle (pre-merge testing,
   # mirrors). Fetched here, inside population, so warm runs never
   # touch network.
   if [ -n "${OXDOCK_OXFILE_URL:-}" ]; then
-    gh_curl "$OXDOCK_OXFILE_URL" -o "$tmp/install.oxfile"
+    download_to_file "$OXDOCK_OXFILE_URL" "$tmp/install.oxfile"
   else
-    gh_curl "$base/install.oxfile" -o "$tmp/install.oxfile"
-
+    download_to_file "$base/install.oxfile" "$tmp/install.oxfile"
   fi
 
   # The bundled stubs travel beside everything else so execution below
   # hands off to logic matching the engine version, and so a cache warmed
   # by one stub serves the other: every supported release lists both. A
   # missing entry fails closed at verification.
-  gh_curl "$base/install.sh" -o "$tmp/install.sh"
+  download_to_file "$base/install.sh" "$tmp/install.sh"
 
-  gh_curl "$base/install.ps1" -o "$tmp/install.ps1"
+  download_to_file "$base/install.ps1" "$tmp/install.ps1"
   if command -v sha256sum >/dev/null 2>&1; then
     (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null)
   else
     (cd "$tmp" && awk -v a="$ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null)
-
   fi
 
   if [ "$NEEDS_ENGINE" = true ]; then
@@ -331,7 +371,6 @@ else
       (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null)
     else
       (cd "$tmp" && awk -v a="$ENGINE_ASSET" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null)
-
     fi
   fi
 
@@ -352,7 +391,6 @@ else
   trap - EXIT
 
   rm -rf "$tmp"
-
 fi
 
 # Provenance for smoke forensics: which oxfile payload executes below
@@ -363,7 +401,6 @@ if command -v sha256sum >/dev/null 2>&1; then
   oxfile_digest=$(sha256sum "$VDIR/install.oxfile" | cut -d' ' -f1)
 else
   oxfile_digest=$(shasum -a 256 "$VDIR/install.oxfile" | cut -d' ' -f1)
-
 fi
 
 echo "installer oxfile: $oxfile_src $oxfile_digest" >&2
@@ -440,7 +477,6 @@ case "$(uname -s)" in
   MINGW64*|MSYS*|CYGWIN*)
     if [ -z "$OXDOCK_DIR" ] && [ -n "${LOCALAPPDATA:-}" ]; then
       OXDOCK_DIR="$LOCALAPPDATA\Microsoft\WindowsApps"
-
     fi
 
     ;;
@@ -448,7 +484,6 @@ case "$(uname -s)" in
   *)
     if [ -z "$OXDOCK_DIR" ] && [ -n "${HOME:-}" ]; then
       OXDOCK_DIR="$HOME/.local/bin"
-
     fi
 
     ;;
@@ -461,7 +496,6 @@ esac
 # offset in the middle of the script, and the re-executed copy would
 # bridge stub tail as a user script.
 run_installer() {
-
 # Stdin capture, no decisions: a TTY is never drained. Under handoff
 # re-entry the outer copy already drained, so inherit its capture
 # instead of reading the pipe twice.
@@ -477,7 +511,6 @@ if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
       OXDOCK_PIPED_SCRIPT="$stdin_tmp"
     else
       rm -f "$stdin_tmp"
-
     fi
   fi
 fi
@@ -488,7 +521,6 @@ fi
 OXDOCK_INTERACTIVE=""
 if [ -t 0 ]; then
   OXDOCK_INTERACTIVE=true
-
 fi
 
 # Hand off to the release-bundled installer: the executed logic always
@@ -502,7 +534,6 @@ if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
     (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
   else
     (cd "$VDIR" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
-
   fi
 
   OXDOCK_STUB_ACTIVE=1
@@ -518,7 +549,6 @@ if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
   rm -rf "$tmp"
 
   exec bash "$VDIR/install.sh"
-
 fi
 
 # Re-entry owns the inherited capture now: the outer trap died with
@@ -526,7 +556,6 @@ fi
 # re-entry reaches past the handoff above with a capture present.
 if [ -n "${OXDOCK_PIPED_SCRIPT:-}" ] && [ -f "$OXDOCK_PIPED_SCRIPT" ]; then
   trap 'rm -rf "$tmp" "$OXDOCK_PIPED_SCRIPT"' EXIT
-
 fi
 
 (cd "$tmp" && \
@@ -550,7 +579,6 @@ fi
   echo "installer failed with exit code $code" >&2
 
   exit "$code"
-
 }
 
 # CI tail under the proof binary: the oxfile above verified and
@@ -596,9 +624,10 @@ if [ -z "${OXDOCK_PIPED_SCRIPT:-}" ] && [ -n "${GITHUB_PATH:-}" ] && [ -f "$GITH
     echo "installer failed with exit code $code (fresh tail)" >&2
 
     exit "$code"
-
   }
 fi
 }
 
 run_installer
+}
+main "$@"

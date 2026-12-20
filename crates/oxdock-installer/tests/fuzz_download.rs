@@ -1,32 +1,6 @@
-Place this harness in `crates/oxdock-installer/tests/fuzz_download.rs` so Cargo compiles it as a dedicated integration test binary alongside `crates/oxdock-installer/tests/integration.rs`.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-### Required `Cargo.toml` Addition
-
-Wire the existing workspace `proptest` dependency into `crates/oxdock-installer/Cargo.toml`:
-
-```toml
-[dev-dependencies]
-proptest = { workspace = true }
-
-```
-
-### Three Implementation Constraints Surfaced by the Harness
-
-1. **Win32 Empty-Environment Deletion (`""` vs Unset)**: On Windows (and `.NET` `Environment.SetEnvironmentVariable` cross-platform), assigning `""` to an environment variable deletes it from the process block, causing `$env:INSTALL_DOWNLOAD_TIMEOUT` to read back as `$null`. Both `install.sh.tmpl` and `install.ps1.tmpl` must therefore treat unset and `""` identically (defaulting to `60`) so Windows and Unix runners do not diverge on `INSTALL_DOWNLOAD_TIMEOUT=""`.
-2. **`.NET` Silent Truncation on Premature `FIN`**: `.NET` `HttpWebRequest` response streams can return `0` bytes (`EOF`) from `Stream.CopyTo` when a server closes the TCP socket mid-body before `Content-Length` bytes arrive, without throwing an `IOException`. `Invoke-DownloadFile` must check `if ($response.ContentLength -ge 0 -and $file.Length -ne $response.ContentLength)` before committing `.part` to `$OutFile` to match `curl`'s `CURLE_PARTIAL_FILE` (exit 18) rejection.
-3. **Redirect Hop-Count Parity (`--max-redirs 10`)**: `curl -L` defaults to 50 redirects while `Invoke-DownloadFile` caps manual redirects at 10 hops. Pass `--max-redirs 10` in `gh_curl` and plain `curl` calls so redirect-chain termination matches across both runtimes.
-
-### `crates/oxdock-installer/tests/fuzz_download.rs`
-
-The module below uses zero external crates beyond `std` and `proptest`:
-
-* **Bash batch transport** encodes arbitrary bytes as POSIX octal escapes (`\0ooo`) decoded via `printf -v raw '%b'`, preserving embedded newlines without relying on GNU vs BSD `base64 -d`/`-D` flags on macOS Bash 3.2.
-* **PowerShell batch transport** encodes payloads in standard Base64 decoded via `[Convert]::FromBase64String`, holding a single persistent `pwsh` child worker across `proptest` cases so CLR startup cost is paid once per test function rather than once per generated input.
-* **Template drift gate** (`rendered_installers_embed_canonical_hardened_blocks`) asserts that the root `install.sh` and `install.ps1` files contain the exact validation, checksum, and download blocks exercised by the fuzzers; that gate stays red until Steps 1, 2, 4, and 5 land and `cargo run -p oxdock-render` regenerates root artifacts.
-
-
-
-```rust
+use oxdock_installer::{InstallerConfig, Variant};
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -36,7 +10,6 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use oxdock_installer::{InstallerConfig, Variant};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -205,13 +178,12 @@ function Invoke-DownloadFile {
 "#;
 
 const SH_OUTER_VALIDATION_SNIPPET: &str = r#"
-t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1;; esac; if [ "$t" -lt 1 ] || [ "$t" -gt 86400 ]; then echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1; fi;
+t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1;; esac; if [ "$t" -lt 1 ] || [ "$t" -gt 86400 ]; then echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1; fi
 "#;
 
 const PS_OUTER_VALIDATION_SNIPPET: &str = r#"
-$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } };
+$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
 "#;
-
 
 // ---------------------------------------------------------------------------
 // Reference Oracles
@@ -244,12 +216,14 @@ fn rust_sums_oracle(manifest: &str, asset: &str) -> SumsVerdict {
         if line.is_empty() {
             continue;
         }
-        let hex_end = line.find(|c: char| !(c.is_ascii_hexdigit())).unwrap_or(line.len());
+        let hex_end = line
+            .find(|c: char| !(c.is_ascii_hexdigit()))
+            .unwrap_or(line.len());
         if hex_end == 0 {
             continue;
         }
         let rest = &line[hex_end..];
-        if !rest.starts_with(|c: char| c == ' ' || c == '\t') {
+        if !rest.starts_with([' ', '\t']) {
             continue;
         }
         let target = rest.trim_start_matches([' ', '\t']);
@@ -303,7 +277,12 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 fn pwsh_present() -> bool {
     Command::new("pwsh")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.Major"])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$PSVersionTable.PSVersion.Major",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -324,7 +303,11 @@ impl LineWorker {
         let mut child = cmd.spawn().expect("failed to spawn worker process");
         let stdin = child.stdin.take().expect("missing child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("missing child stdout"));
-        Self { child, stdin, stdout }
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
     }
 
     fn request(&mut self, line: &str) -> String {
@@ -391,7 +374,6 @@ fn generic_test_config() -> InstallerConfig {
 }
 
 #[test]
-#[ignore = "enable once Steps 1, 2, 4, 5, and 7 land and oxdock-render updates root scripts"]
 fn rendered_installers_embed_canonical_hardened_blocks() {
     let root = workspace_root();
     let sh = fs::read_to_string(root.join("install.sh")).expect("read root install.sh");
@@ -399,24 +381,124 @@ fn rendered_installers_embed_canonical_hardened_blocks() {
 
     // (a) Root scripts are the engine (oxdock) variant only: plain-only
     // sums stanzas are stripped by assemble() and must NOT be asserted here.
-    assert!(sh.contains(SH_TIMEOUT_SNIPPET.trim()), "root install.sh drifted from SH_TIMEOUT_SNIPPET");
-    assert!(ps.contains(PS_TIMEOUT_SNIPPET.trim()), "root install.ps1 drifted from PS_TIMEOUT_SNIPPET");
-    assert!(ps.contains(PS_DOWNLOAD_HELPER.trim()), "root install.ps1 drifted from PS_DOWNLOAD_HELPER");
-    assert_eq!(sh.matches(SH_OUTER_VALIDATION_SNIPPET.trim()).count(), 2, "root install.sh outer snippet must appear in latest and pinned headers");
-    assert_eq!(ps.matches(PS_OUTER_VALIDATION_SNIPPET.trim()).count(), 2, "root install.ps1 outer snippet must appear in latest and pinned headers");
-    assert!(sh.contains("(trap '' PIPE; printf '%s\\n' \"$s\" 2>/dev/null || :) | bash"), "root install.sh missing SIGPIPE-guarded pipe tail");
-    assert!(sh.contains("--proto '=https' --proto-redir '=https'"), "root install.sh missing collapsed https proto pin");
+    assert!(
+        sh.contains(SH_TIMEOUT_SNIPPET.trim()),
+        "root install.sh drifted from SH_TIMEOUT_SNIPPET"
+    );
+    assert!(
+        ps.contains(PS_TIMEOUT_SNIPPET.trim()),
+        "root install.ps1 drifted from PS_TIMEOUT_SNIPPET"
+    );
+    assert!(
+        ps.contains(PS_DOWNLOAD_HELPER.trim()),
+        "root install.ps1 drifted from PS_DOWNLOAD_HELPER"
+    );
+    assert_eq!(
+        sh.matches("--max-time").count(),
+        0,
+        "root install.sh must carry no total-time cap anywhere"
+    );
+    assert_eq!(
+        ps.matches("-TimeoutSec 60").count(),
+        0,
+        "root install.ps1 headers must stay plain"
+    );
+    assert_eq!(
+        ps.lines()
+            .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm '"))
+            .count(),
+        2,
+        "root install.ps1 headers must be the plain irm pipe form"
+    );
+    assert!(
+        !sh.contains("(trap '' PIPE;") && !sh.contains(SH_OUTER_VALIDATION_SNIPPET.trim()),
+        "root install.sh headers must stay plain; validation lives in action.yml"
+    );
+    assert!(
+        !ps.contains("& { $ErrorActionPreference = 'Stop';"),
+        "root install.ps1 headers must stay plain; validation lives in action.yml"
+    );
+    assert!(
+        sh.contains("\nmain() {\nset -euo pipefail") && sh.trim_end().ends_with("}\nmain \"$@\""),
+        "root install.sh body must run inside main() invoked last"
+    );
+    // The validated outer snippets now live only in the CI legs of
+    // the generated action.yml, where humans never copy-paste them.
+    let action = fs::read_to_string(root.join("action.yml")).expect("read root action.yml");
+    assert!(
+        action.contains(SH_OUTER_VALIDATION_SNIPPET.trim()),
+        "root action.yml Unix leg drifted from SH_OUTER_VALIDATION_SNIPPET"
+    );
+    assert!(
+        action.contains(PS_OUTER_VALIDATION_SNIPPET.trim()),
+        "root action.yml Windows leg drifted from PS_OUTER_VALIDATION_SNIPPET"
+    );
+    assert!(
+        action.contains("-o \"$stub_file\"") && action.contains("bash \"$stub_file\""),
+        "root action.yml Unix leg must deliver the stub by file"
+    );
+    assert!(
+        sh.contains("curl -fsSL https://"),
+        "root install.sh headers must be the plain curl pipe form"
+    );
+    assert_eq!(
+        sh.matches("file://*:000 | http://*:200 | https://*:200")
+            .count(),
+        1,
+        "root install.sh must scope status 000 to file:// transfers only"
+    );
 
     // (b) Generic render (in-process) carries the plain-only sums stanzas.
-    let gsh = generic_test_config().render_sh().expect("render generic sh");
-    let gps = generic_test_config().render_ps1().expect("render generic ps1");
-    assert!(gsh.contains(SH_TIMEOUT_SNIPPET.trim()), "generic install.sh drifted from SH_TIMEOUT_SNIPPET");
-    assert!(gps.contains(PS_TIMEOUT_SNIPPET.trim()), "generic install.ps1 drifted from PS_TIMEOUT_SNIPPET");
-    assert!(gsh.contains(SH_SUMS_SNIPPET.trim()), "generic install.sh drifted from SH_SUMS_SNIPPET");
-    assert!(contains_dedented(&gps, PS_SUMS_SNIPPET), "generic install.ps1 drifted from PS_SUMS_SNIPPET");
-    assert!(gps.contains(PS_DOWNLOAD_HELPER.trim()), "generic install.ps1 drifted from PS_DOWNLOAD_HELPER");
-    assert_eq!(gsh.matches(SH_OUTER_VALIDATION_SNIPPET.trim()).count(), 2, "generic install.sh outer snippet must appear in latest and pinned headers");
-    assert_eq!(gps.matches(PS_OUTER_VALIDATION_SNIPPET.trim()).count(), 2, "generic install.ps1 outer snippet must appear in latest and pinned headers");
+    let gsh = generic_test_config()
+        .render_sh()
+        .expect("render generic sh");
+    let gps = generic_test_config()
+        .render_ps1()
+        .expect("render generic ps1");
+    assert!(
+        gsh.contains(SH_TIMEOUT_SNIPPET.trim()),
+        "generic install.sh drifted from SH_TIMEOUT_SNIPPET"
+    );
+    assert!(
+        gps.contains(PS_TIMEOUT_SNIPPET.trim()),
+        "generic install.ps1 drifted from PS_TIMEOUT_SNIPPET"
+    );
+    assert!(
+        gsh.contains(SH_SUMS_SNIPPET.trim()),
+        "generic install.sh drifted from SH_SUMS_SNIPPET"
+    );
+    assert!(
+        contains_dedented(&gps, PS_SUMS_SNIPPET),
+        "generic install.ps1 drifted from PS_SUMS_SNIPPET"
+    );
+    assert!(
+        gps.contains(PS_DOWNLOAD_HELPER.trim()),
+        "generic install.ps1 drifted from PS_DOWNLOAD_HELPER"
+    );
+    assert_eq!(
+        gsh.matches("--max-time").count(),
+        0,
+        "generic install.sh must carry no total-time cap anywhere"
+    );
+    assert_eq!(
+        gps.matches("-TimeoutSec 60").count(),
+        0,
+        "generic install.ps1 headers must stay plain"
+    );
+    assert!(
+        !gsh.contains("(trap '' PIPE;") && !gsh.contains(SH_OUTER_VALIDATION_SNIPPET.trim()),
+        "generic install.sh headers must stay plain"
+    );
+    assert_eq!(
+        gsh.matches("file://*:000 | http://*:200 | https://*:200")
+            .count(),
+        1,
+        "generic install.sh must scope status 000 to file:// transfers only"
+    );
+    assert!(
+        gsh.contains("\nmain() {\nset -euo pipefail") && gsh.trim_end().ends_with("}\nmain \"$@\""),
+        "generic install.sh body must run inside main() invoked last"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -445,10 +527,18 @@ fn timeout_input_strategy() -> impl Strategy<Value = Option<String>> {
 
 fn fuzz_runner(default_cases: u32) -> proptest::test_runner::TestRunner {
     use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
+    // SourceParallel cannot resolve a crate root from a tests/ source
+    // file (it searches upward for lib.rs/main.rs beside the source),
+    // so pin the regression file absolutely at the crate root.
+    let regression_file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/proptest-regressions/fuzz_download.txt"
+    );
+    if let Some(parent) = Path::new(regression_file).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let mut cfg = Config {
-        failure_persistence: Some(Box::new(FileFailurePersistence::SourceParallel(
-            "proptest-regressions",
-        ))),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(regression_file))),
         source_file: Some(file!()),
         ..Config::default()
     };
@@ -472,7 +562,8 @@ while IFS= read -r line; do
     out="$(unset INSTALL_DOWNLOAD_TIMEOUT; check_one 2>/dev/null)" || out="ERR"
   else
     payload="${{line#SET:}}"
-    printf -v raw '%b' "$payload"
+    raw="$(printf '%b' "$payload"; printf 'x')"
+    raw="${{raw%x}}"
     out="$(INSTALL_DOWNLOAD_TIMEOUT="$raw" check_one 2>/dev/null)" || out="ERR"
   fi
   printf '%s\n' "$out"
@@ -564,11 +655,19 @@ fn timeout_validation_matches_oracle_across_shells() {
                 #[cfg(unix)]
                 {
                     let sh_actual = eval_timeout_batch_bash(&mut sh_worker.borrow_mut(), &batch);
-                    prop_assert_eq!(&expected, &sh_actual, "bash timeout validation diverged from oracle");
+                    prop_assert_eq!(
+                        &expected,
+                        &sh_actual,
+                        "bash timeout validation diverged from oracle"
+                    );
                 }
                 if let Some(ps_worker) = ps_worker.as_ref() {
                     let ps_actual = eval_timeout_batch_pwsh(&mut ps_worker.borrow_mut(), &batch);
-                    prop_assert_eq!(&expected, &ps_actual, "pwsh timeout validation diverged from oracle");
+                    prop_assert_eq!(
+                        &expected,
+                        &ps_actual,
+                        "pwsh timeout validation diverged from oracle"
+                    );
                 }
                 Ok(())
             },
@@ -638,46 +737,47 @@ fn sums_case_strategy() -> impl Strategy<Value = SumsCase> {
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns host shell/pwsh processes")]
-#[ignore = "enable in Step 5"]
 fn sha256sums_lookup_matches_oracle_across_shells() {
     let mut runner = fuzz_runner(32);
-        let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("sums"));
-        let tmp = _tmp_guard.0.clone();
-        fs::create_dir_all(&tmp).expect("create temp dir");
-        let sums_path = tmp.join("SHA256SUMS");
+    let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("sums"));
+    let tmp = _tmp_guard.0.clone();
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    let sums_path = tmp.join("SHA256SUMS");
 
-        #[cfg(unix)]
-        let sh_worker = std::cell::RefCell::new({
-            let script = format!(
-                r#"
+    #[cfg(unix)]
+    let sh_worker = std::cell::RefCell::new({
+        let script = format!(
+            r#"
 set -u
 while IFS='|' read -r asset_oct file_path; do
-  printf -v ASSET '%b' "$asset_oct"
+  ASSET="$(printf '%b' "$asset_oct"; printf 'x')"
+  ASSET="${{ASSET%x}}"
   export ASSET
   tmp="$(dirname "$file_path")"
   TARGET='test-target'
   err_file="$tmp/.sums-err"
-  if hash_out="$( ( {SH_SUMS_SNIPPET}; printf '%s' "$expected" ) 2>"$err_file" )"; then
+  if hash_out="$( ( {SH_SUMS_SNIPPET} printf '%s' "$expected" ) 2>"$err_file" )"; then
     printf 'FOUND:%s\n' "$hash_out"
   else
+    rc=$?
     err="$(tr '\r\n' '  ' <"$err_file")"
     case "$err" in
       *'missing from SHA256SUMS for target'*) printf 'MISSING\n' ;;
       *'duplicate entry for'*) printf 'DUPLICATE\n' ;;
-      *) printf 'ERR:%s\n' "$err" ;;
+      *) printf 'ERR:rc=%s:%s\n' "$rc" "$err" ;;
     esac
   fi
 done
 "#
-            );
-            let mut cmd = Command::new("bash");
-            cmd.args(["-c", &script]);
-            LineWorker::spawn(cmd)
-        });
+        );
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", &script]);
+        LineWorker::spawn(cmd)
+    });
 
-        let ps_worker = pwsh_present().then(|| {
-            let script = format!(
-                r#"
+    let ps_worker = pwsh_present().then(|| {
+        let script = format!(
+            r#"
 $ErrorActionPreference = 'Stop'
 while ($null -ne ($line = [Console]::In.ReadLine())) {{
   $parts = $line -split '\|', 2
@@ -698,67 +798,69 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
   [Console]::Out.Flush()
 }}
 "#
-            );
-            let mut cmd = Command::new("pwsh");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-            LineWorker::spawn(cmd)
-        });
-        let ps_worker = ps_worker.map(std::cell::RefCell::new);
+        );
+        let mut cmd = Command::new("pwsh");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        LineWorker::spawn(cmd)
+    });
+    let ps_worker = ps_worker.map(std::cell::RefCell::new);
 
-        runner
+    runner
         .run(&prop::collection::vec(sums_case_strategy(), 32), |cases| {
-        for case in &cases {
-            fs::write(&sums_path, case.manifest.as_bytes()).expect("write sums fixture");
-            let expected = rust_sums_oracle(&case.manifest, &case.asset);
+            for case in &cases {
+                fs::write(&sums_path, case.manifest.as_bytes()).expect("write sums fixture");
+                let expected = rust_sums_oracle(&case.manifest, &case.asset);
 
-            #[cfg(unix)]
-            {
-                let req = format!(
-                    "{}|{}",
-                    encode_bash_octal(&case.asset),
-                    sums_path.display()
-                );
-                let resp = sh_worker.borrow_mut().request(&req);
-                prop_assert!(!resp.starts_with("ERR:"), "unexpected sh worker error: {resp}");
-                let actual = match resp.as_str() {
-                    "MISSING" => SumsVerdict::Missing,
-                    "DUPLICATE" => SumsVerdict::Duplicate,
-                    other => SumsVerdict::Found(
-                        other.strip_prefix("FOUND:").unwrap_or(other).to_string(),
-                    ),
-                };
-                prop_assert_eq!(&expected, &actual, "awk sums diverged on {:?}", case);
+                #[cfg(unix)]
+                {
+                    let req = format!("{}|{}", encode_bash_octal(&case.asset), sums_path.display());
+                    let resp = sh_worker.borrow_mut().request(&req);
+                    prop_assert!(
+                        !resp.starts_with("ERR:"),
+                        "unexpected sh worker error: {resp}"
+                    );
+                    let actual = match resp.as_str() {
+                        "MISSING" => SumsVerdict::Missing,
+                        "DUPLICATE" => SumsVerdict::Duplicate,
+                        other => SumsVerdict::Found(
+                            other.strip_prefix("FOUND:").unwrap_or(other).to_string(),
+                        ),
+                    };
+                    prop_assert_eq!(&expected, &actual, "awk sums diverged on {:?}", case);
+                }
+
+                if let Some(worker) = ps_worker.as_ref() {
+                    let req = format!(
+                        "{}|{}",
+                        encode_base64(case.asset.as_bytes()),
+                        encode_base64(sums_path.to_string_lossy().as_bytes())
+                    );
+                    let resp = worker.borrow_mut().request(&req);
+                    prop_assert!(
+                        !resp.starts_with("ERR:"),
+                        "unexpected pwsh worker error: {resp}"
+                    );
+                    let actual = match resp.as_str() {
+                        "MISSING" => SumsVerdict::Missing,
+                        "DUPLICATE" => SumsVerdict::Duplicate,
+                        other => SumsVerdict::Found(
+                            other.strip_prefix("FOUND:").unwrap_or(other).to_string(),
+                        ),
+                    };
+                    prop_assert_eq!(&expected, &actual, "pwsh sums diverged on {:?}", case);
+                }
             }
 
-            if let Some(worker) = ps_worker.as_ref() {
-                let req = format!(
-                    "{}|{}",
-                    encode_base64(case.asset.as_bytes()),
-                    encode_base64(sums_path.to_string_lossy().as_bytes())
-                );
-                let resp = worker.borrow_mut().request(&req);
-                prop_assert!(!resp.starts_with("ERR:"), "unexpected pwsh worker error: {resp}");
-                let actual = match resp.as_str() {
-                    "MISSING" => SumsVerdict::Missing,
-                    "DUPLICATE" => SumsVerdict::Duplicate,
-                    other => SumsVerdict::Found(
-                        other.strip_prefix("FOUND:").unwrap_or(other).to_string(),
-                    ),
-                };
-                prop_assert_eq!(&expected, &actual, "pwsh sums diverged on {:?}", case);
-            }
-        }
-
-        Ok(())
+            Ok(())
         })
         .unwrap();
-    }
+}
 
 // ---------------------------------------------------------------------------
 // Fuzz 3: Stateful Dual-Origin HTTP Hop & Fault-Injection Harness
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum OriginKind {
     TrustedA,
     UntrustedB,
@@ -819,9 +921,18 @@ struct RigState {
 
 #[derive(Clone)]
 enum WireResponse {
-    Redirect { status: u16, location: Option<String> },
-    Full { status: u16, body: Vec<u8> },
-    Truncated { declared_len: usize, partial: Vec<u8> },
+    Redirect {
+        status: u16,
+        location: Option<String>,
+    },
+    Full {
+        status: u16,
+        body: Vec<u8>,
+    },
+    Truncated {
+        declared_len: usize,
+        partial: Vec<u8>,
+    },
     RawGarbage(Vec<u8>),
 }
 
@@ -1037,9 +1148,9 @@ impl DualLoopbackRig {
             if matches!(
                 hop.target,
                 RedirectTarget::SelfLoop
-                | RedirectTarget::EmptyLocation
-                | RedirectTarget::DisallowedSchemeFile
-                | RedirectTarget::DisallowedSchemeFtp
+                    | RedirectTarget::EmptyLocation
+                    | RedirectTarget::DisallowedSchemeFile
+                    | RedirectTarget::DisallowedSchemeFtp
             ) {
                 break;
             }
@@ -1144,7 +1255,9 @@ fn http_sequence_strategy() -> impl Strategy<Value = HttpSequence> {
 fn extract_sh_fn(rendered: &str, sig: &str) -> String {
     // Order-independent: find the definition wherever it sits, slice to
     // its column-0 closing brace. No assumption gh_curl precedes it.
-    let start = rendered.find(sig).unwrap_or_else(|| panic!("{sig} in render"));
+    let start = rendered
+        .find(sig)
+        .unwrap_or_else(|| panic!("{sig} in render"));
     let end = rendered[start..]
         .find("\n}\n")
         .map(|i| start + i + 3)
@@ -1153,34 +1266,38 @@ fn extract_sh_fn(rendered: &str, sig: &str) -> String {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "needs loopback TCP listeners and host curl/pwsh processes")]
-#[ignore = "enable in Step 4"]
+#[cfg_attr(
+    miri,
+    ignore = "needs loopback TCP listeners and host curl/pwsh processes"
+)]
 fn http_hop_sequences_ps() {
     if !pwsh_present() {
         return;
     }
     let mut runner = fuzz_runner(32);
-        let rig = DualLoopbackRig::start();
-        let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("http"));
-        let tmp = _tmp_guard.0.clone();
-        fs::create_dir_all(&tmp).expect("create temp dir");
+    let rig = DualLoopbackRig::start();
+    let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("http"));
+    let tmp = _tmp_guard.0.clone();
+    fs::create_dir_all(&tmp).expect("create temp dir");
 
-        let ps_worker = std::cell::RefCell::new({
-            let origin_a = rig.addr_a.clone();
-            // Extract the production helper from the render (never the
-            // hardcoded PS_DOWNLOAD_HELPER constant, which is drift-gate
-            // expected text only).
-            let rendered_ps = oxdock_test_config().render_ps1().expect("render engine ps1");
-            let h_start = rendered_ps
-                .find("function Invoke-DownloadFile {")
-                .expect("Invoke-DownloadFile in render");
-            let h_end = rendered_ps[h_start..]
-                .find("\n}\n")
-                .map(|i| h_start + i + 3)
-                .expect("Invoke-DownloadFile end in render");
-            let helper = &rendered_ps[h_start..h_end];
-            let script = format!(
-                r#"
+    let ps_worker = std::cell::RefCell::new({
+        let origin_a = rig.addr_a.clone();
+        // Extract the production helper from the render (never the
+        // hardcoded PS_DOWNLOAD_HELPER constant, which is drift-gate
+        // expected text only).
+        let rendered_ps = oxdock_test_config()
+            .render_ps1()
+            .expect("render engine ps1");
+        let h_start = rendered_ps
+            .find("function Invoke-DownloadFile {")
+            .expect("Invoke-DownloadFile in render");
+        let h_end = rendered_ps[h_start..]
+            .find("\n}\n")
+            .map(|i| h_start + i + 3)
+            .expect("Invoke-DownloadFile end in render");
+        let helper = &rendered_ps[h_start..h_end];
+        let script = format!(
+            r#"
 $ErrorActionPreference = 'Stop'
 $DownloadTimeoutSec = 5
 $TrustedOrigin = '{origin_a}'
@@ -1207,108 +1324,119 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
   [Console]::Out.Flush()
 }}
 "#
-            );
-            let mut cmd = Command::new("pwsh");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-            LineWorker::spawn(cmd)
-        });
+        );
+        let mut cmd = Command::new("pwsh");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        LineWorker::spawn(cmd)
+    });
 
-        runner
-        .run(&prop::collection::vec(http_sequence_strategy(), 8), |sequences| {
-        for (idx, seq) in sequences.iter().enumerate() {
-            // --- Leg 1: PowerShell Invoke-DownloadFile ---
-            {
-                let mut worker = ps_worker.borrow_mut();
-                let out_ps = tmp.join(format!("ps-out-{idx}.bin"));
-                let part_ps = tmp.join(format!("ps-out-{idx}.bin.part"));
-                let _ = fs::remove_file(&out_ps);
-                let _ = fs::remove_file(&part_ps);
+    runner
+        .run(
+            &prop::collection::vec(http_sequence_strategy(), 8),
+            |sequences| {
+                for (idx, seq) in sequences.iter().enumerate() {
+                    // --- Leg 1: PowerShell Invoke-DownloadFile ---
+                    {
+                        let mut worker = ps_worker.borrow_mut();
+                        let out_ps = tmp.join(format!("ps-out-{idx}.bin"));
+                        let part_ps = tmp.join(format!("ps-out-{idx}.bin.part"));
+                        let _ = fs::remove_file(&out_ps);
+                        let _ = fs::remove_file(&part_ps);
 
-                let (entry_url, expected_body) = rig.load_sequence(seq);
-                let req = format!(
-                    "{}|{}",
-                    encode_base64(entry_url.as_bytes()),
-                    encode_base64(out_ps.to_string_lossy().as_bytes())
-                );
-                let verdict = worker.request(&req);
-                let recorded = rig.take_recorded();
-
-                // Invariant 1: UntrustedB must not receive Authorization on any hop;
-                // every TrustedA hop MUST receive it (a callback returning @{} passes negatively, fails here)
-                for rec in &recorded {
-                    if rec.origin == OriginKind::UntrustedB {
-                        prop_assert!(
-                            !rec.headers.contains_key("authorization"),
-                            "PS leaked Authorization to UntrustedB on {}: {:?}",
-                            rec.path,
-                            seq
+                        let (entry_url, expected_body) = rig.load_sequence(seq);
+                        let req = format!(
+                            "{}|{}",
+                            encode_base64(entry_url.as_bytes()),
+                            encode_base64(out_ps.to_string_lossy().as_bytes())
                         );
-                    }
-                    if rec.origin == OriginKind::TrustedA {
-                        prop_assert_eq!(
-                            rec.headers.get("authorization").map(String::as_str),
-                            Some("Bearer secret-fuzz-token"),
-                            "PS dropped Authorization on TrustedA hop {}: {:?}",
-                            rec.path,
-                            seq
-                        );
+                        let verdict = worker.request(&req);
+                        let recorded = rig.take_recorded();
+
+                        // Invariant 1: UntrustedB must not receive Authorization on any hop;
+                        // every TrustedA hop MUST receive it (a callback returning @{} passes negatively, fails here)
+                        for rec in &recorded {
+                            if rec.origin == OriginKind::UntrustedB {
+                                prop_assert!(
+                                    !rec.headers.contains_key("authorization"),
+                                    "PS leaked Authorization to UntrustedB on {}: {:?}",
+                                    rec.path,
+                                    seq
+                                );
+                            }
+                            if rec.origin == OriginKind::TrustedA {
+                                prop_assert_eq!(
+                                    rec.headers.get("authorization").map(String::as_str),
+                                    Some("Bearer secret-fuzz-token"),
+                                    "PS dropped Authorization on TrustedA hop {}: {:?}",
+                                    rec.path,
+                                    seq
+                                );
+                            }
+                        }
+
+                        // Invariant 2: No leftover .part files
+                        prop_assert!(!part_ps.exists(), "PS leaked .part file on {:?}", seq);
+
+                        // Invariant 3 & 4: Exit verdict & output file atomicity
+                        match &expected_body {
+                            Some(body) => {
+                                prop_assert_eq!(
+                                    &verdict,
+                                    "OK",
+                                    "PS failed valid sequence {:?}",
+                                    seq
+                                );
+                                let disk = fs::read(&out_ps).expect("read PS output");
+                                prop_assert_eq!(&disk, body, "PS payload mismatch");
+                            }
+                            None => {
+                                prop_assert!(
+                                    verdict.starts_with("ERR:"),
+                                    "PS succeeded on faulted sequence {:?}: {}",
+                                    seq,
+                                    verdict
+                                );
+                                prop_assert!(
+                                    !out_ps.exists(),
+                                    "PS left partial destination file on faulted sequence {:?}",
+                                    seq
+                                );
+                            }
+                        }
                     }
                 }
 
-                // Invariant 2: No leftover .part files
-                prop_assert!(!part_ps.exists(), "PS leaked .part file on {:?}", seq);
-
-                // Invariant 3 & 4: Exit verdict & output file atomicity
-                match &expected_body {
-                    Some(body) => {
-                        prop_assert_eq!(&verdict, "OK", "PS failed valid sequence {:?}", seq);
-                        let disk = fs::read(&out_ps).expect("read PS output");
-                        prop_assert_eq!(&disk, body, "PS payload mismatch");
-                    }
-                    None => {
-                        prop_assert!(
-                            verdict.starts_with("ERR:"),
-                            "PS succeeded on faulted sequence {:?}: {}",
-                            seq,
-                            verdict
-                        );
-                        prop_assert!(
-                            !out_ps.exists(),
-                            "PS left partial destination file on faulted sequence {:?}",
-                            seq
-                        );
-                    }
-                }
-            }
-
-        }
-
-        Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
 }
 
 #[test]
 #[cfg(unix)]
-    #[cfg_attr(miri, ignore = "needs loopback TCP listeners and host bash/curl processes")]
-    #[ignore = "enable in Step 2"]
+#[cfg_attr(
+    miri,
+    ignore = "needs loopback TCP listeners and host bash/curl processes"
+)]
 fn http_hop_sequences_sh() {
     let mut runner = fuzz_runner(32);
-        let rig = DualLoopbackRig::start();
-        let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("httpsh"));
-        let tmp = _tmp_guard.0.clone();
-        fs::create_dir_all(&tmp).expect("create temp dir");
+    let rig = DualLoopbackRig::start();
+    let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("httpsh"));
+    let tmp = _tmp_guard.0.clone();
+    fs::create_dir_all(&tmp).expect("create temp dir");
 
-        let engine_sh = oxdock_test_config().render_sh().expect("render engine sh");
-        let generic_sh = generic_test_config().render_sh().expect("render generic sh");
-        let engine_fns = format!(
-            "{}\n{}",
-            extract_sh_fn(&engine_sh, "gh_curl() {"),
-            extract_sh_fn(&engine_sh, "download_to_file() {")
-        );
-        let plain_fns = extract_sh_fn(&generic_sh, "download_to_file() {");
+    let engine_sh = oxdock_test_config().render_sh().expect("render engine sh");
+    let generic_sh = generic_test_config()
+        .render_sh()
+        .expect("render generic sh");
+    let engine_fns = format!(
+        "{}\n{}",
+        extract_sh_fn(&engine_sh, "gh_curl() {"),
+        extract_sh_fn(&engine_sh, "download_to_file() {")
+    );
+    let plain_fns = extract_sh_fn(&generic_sh, "download_to_file() {");
 
-        runner
+    runner
         .run(&prop::collection::vec(http_sequence_strategy(), 8), |sequences| {
         for (idx, seq) in sequences.iter().enumerate() {
             for (label, fns) in [("engine", &engine_fns), ("plain", &plain_fns)] {
@@ -1358,22 +1486,392 @@ fn http_hop_sequences_sh() {
         .unwrap();
 }
 
-```
+// ---------------------------------------------------------------------------
+// Step 7 outer-fetch differential: the validated outer snippets (now
+// living only in the action.yml CI legs; copy-paste headers carry
+// plain literal bounds) follow the same D1 oracle as the inner blocks.
+// ---------------------------------------------------------------------------
 
-### Running the Suite
+#[cfg(unix)]
+fn spawn_sh_outer_worker() -> LineWorker {
+    let script = format!(
+        r#"
+set -u
+check_one() {{
+  {SH_OUTER_VALIDATION_SNIPPET}
+  printf 'OK:%s\n' "$t"
+}}
+while IFS= read -r line; do
+  if [ "$line" = "UNSET" ]; then
+    out="$(unset INSTALL_DOWNLOAD_TIMEOUT; check_one 2>/dev/null)" || out="ERR"
+  else
+    payload="${{line#SET:}}"
+    raw="$(printf '%b' "$payload"; printf 'x')"
+    raw="${{raw%x}}"
+    out="$(INSTALL_DOWNLOAD_TIMEOUT="$raw" check_one 2>/dev/null)" || out="ERR"
+  fi
+  printf '%s\n' "$out"
+done
+"#
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", &script]);
+    LineWorker::spawn(cmd)
+}
 
-* Fast local iteration:
-```sh
-cargo test -p oxdock-installer --test fuzz_download
+fn spawn_pwsh_outer_worker() -> LineWorker {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+function Test-OuterOnce {{
+  {PS_OUTER_VALIDATION_SNIPPET}
+  return $t
+}}
+while ($null -ne ($line = [Console]::In.ReadLine())) {{
+  try {{
+    if ($line -eq 'UNSET') {{
+      Remove-Item Env:INSTALL_DOWNLOAD_TIMEOUT -ErrorAction SilentlyContinue
+    }} else {{
+      $b64 = $line.Substring(4)
+      $raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+      $env:INSTALL_DOWNLOAD_TIMEOUT = $raw
+    }}
+    $v = Test-OuterOnce
+    [Console]::Out.WriteLine("OK:$v")
+  }} catch {{
+    [Console]::Out.WriteLine("ERR")
+  }}
+  [Console]::Out.Flush()
+}}
+"#
+    );
+    let mut cmd = Command::new("pwsh");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    LineWorker::spawn(cmd)
+}
 
-```
+#[test]
+#[cfg_attr(miri, ignore = "spawns host shell/pwsh processes")]
+fn outer_timeout_validation_matches_oracle_across_shells() {
+    let mut runner = fuzz_runner(24);
+    #[cfg(unix)]
+    let sh_worker = std::cell::RefCell::new(spawn_sh_outer_worker());
+    let ps_worker = pwsh_present().then(|| std::cell::RefCell::new(spawn_pwsh_outer_worker()));
+    runner
+        .run(
+            &prop::collection::vec(timeout_input_strategy(), 128),
+            |batch| {
+                let expected: Vec<Option<u32>> = batch
+                    .iter()
+                    .map(|opt| rust_timeout_oracle(opt.as_deref()))
+                    .collect();
+                #[cfg(unix)]
+                {
+                    let sh_actual = eval_timeout_batch_bash(&mut sh_worker.borrow_mut(), &batch);
+                    prop_assert_eq!(&expected, &sh_actual, "bash outer validation diverged");
+                }
+                if let Some(ps_worker) = ps_worker.as_ref() {
+                    let ps_actual = eval_timeout_batch_pwsh(&mut ps_worker.borrow_mut(), &batch);
+                    prop_assert_eq!(&expected, &ps_actual, "pwsh outer validation diverged");
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+}
 
+// ---------------------------------------------------------------------------
+// Tier 3: template -> AST. Generated configs render scripts their
+// native grammars accept; illegal configs are rejected before render.
+// ---------------------------------------------------------------------------
 
-* Extended campaign (nightly CI job; `fuzz_runner` honors `PROPTEST_CASES` over its per-test defaults):
-```sh
-PROPTEST_CASES=256 cargo test -p oxdock-installer --test fuzz_download
+fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
+    let legal_generic =
+        prop::sample::select(vec!["demo", "my-tool", "a1", "x", "prod2"]).prop_map(|p| {
+            (
+                InstallerConfig {
+                    latest_base: format!("https://example.com/{p}/releases/latest/download"),
+                    tag_base: format!("https://example.com/{p}/releases/download"),
+                    product: p.to_string(),
+                    variant: Variant::Generic,
+                    pinned_version: None,
+                },
+                true,
+            )
+        });
+    let legal_oxdock =
+        prop::sample::select(vec!["9.9.9-test", "1.2.3", "0.54.0-alpha"]).prop_map(|v| {
+            (
+                InstallerConfig {
+                    latest_base: "https://github.com/jzombie/rust-oxdock/releases/latest/download"
+                        .to_string(),
+                    tag_base: "https://github.com/jzombie/rust-oxdock/releases/download"
+                        .to_string(),
+                    product: "oxdock".to_string(),
+                    variant: Variant::Oxdock,
+                    pinned_version: Some(v.to_string()),
+                },
+                true,
+            )
+        });
+    let illegal_product = prop::sample::select(vec!["", "-x", "a.b", "a/b", "a b"]).prop_map(|p| {
+        (
+            InstallerConfig {
+                latest_base: "https://example.com/demo/releases/latest/download".to_string(),
+                tag_base: "https://example.com/demo/releases/download".to_string(),
+                product: p.to_string(),
+                variant: Variant::Generic,
+                pinned_version: None,
+            },
+            false,
+        )
+    });
+    let illegal_base = prop::sample::select(vec![
+        "ftp://example.com/x",
+        "https://exa mple.com/x",
+        "example.com/x",
+    ])
+    .prop_map(|b| {
+        (
+            InstallerConfig {
+                latest_base: b.to_string(),
+                tag_base: "https://example.com/demo/releases/download".to_string(),
+                product: "demo".to_string(),
+                variant: Variant::Generic,
+                pinned_version: None,
+            },
+            false,
+        )
+    });
+    prop_oneof![3 => legal_generic, 2 => legal_oxdock, 1 => illegal_product, 1 => illegal_base]
+}
 
-```
+#[cfg(unix)]
+fn spawn_bash_parse_worker() -> LineWorker {
+    let script = r#"
+while IFS= read -r line; do
+  p="$(printf '%b' "$line"; printf 'x')"
+  p="${p%x}"
+  if bash -n "$p" 2>/dev/null; then printf 'OK\n'; else printf 'ERR\n'; fi
+done
+"#;
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", script]);
+    LineWorker::spawn(cmd)
+}
 
+fn spawn_pwsh_parse_worker() -> LineWorker {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+  $tok = $null; $errs = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tok, [ref]$errs)
+  if ($errs.Count -gt 0) { [Console]::Out.WriteLine('ERR') } else { [Console]::Out.WriteLine('OK') }
+  [Console]::Out.Flush()
+}
+"#;
+    let mut cmd = Command::new("pwsh");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    LineWorker::spawn(cmd)
+}
 
-* Regression persistence: when `proptest` shrinks a failing counterexample, it writes the minimal seed to `crates/oxdock-installer/proptest-regressions/fuzz_download.txt`, matching the regression tracking layout in `crates/oxdock-core/proptest-regressions/`. Commit any discovered seed alongside its template fix.
+#[test]
+#[cfg_attr(miri, ignore = "spawns host bash/pwsh processes")]
+fn rendered_configs_parse_under_native_grammars() {
+    let mut runner = fuzz_runner(24);
+    let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("tier3"));
+    let tmp = _tmp_guard.0.clone();
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    #[cfg(unix)]
+    let bash_worker = std::cell::RefCell::new(spawn_bash_parse_worker());
+    let ps_worker = pwsh_present().then(|| std::cell::RefCell::new(spawn_pwsh_parse_worker()));
+    let counter = std::cell::RefCell::new(0usize);
+    runner
+        .run(&config_case_strategy(), |case| {
+            let (cfg, legal) = &case;
+            if !legal {
+                prop_assert!(
+                    cfg.validate().is_err(),
+                    "illegal config must not validate: {cfg:?}"
+                );
+                prop_assert!(cfg.render_sh().is_err(), "illegal config must not render");
+                return Ok(());
+            }
+            let sh = cfg.render_sh().expect("legal sh renders");
+            let ps1 = cfg.render_ps1().expect("legal ps1 renders");
+            prop_assert!(!sh.contains("__OXDOCK_"), "leftover token in sh");
+            prop_assert!(!ps1.contains("__OXDOCK_"), "leftover token in ps1");
+            let n = {
+                let mut c = counter.borrow_mut();
+                *c += 1;
+                *c
+            };
+            #[cfg(unix)]
+            {
+                let sh_path = tmp.join(format!("render-{n}.sh"));
+                fs::write(&sh_path, &sh).expect("write sh render");
+                let resp = bash_worker
+                    .borrow_mut()
+                    .request(&encode_bash_octal(&sh_path.to_string_lossy()));
+                prop_assert_eq!(resp, "OK", "bash -n rejected a legal render: {:?}", cfg);
+            }
+            if let Some(worker) = ps_worker.as_ref() {
+                let ps_path = tmp.join(format!("render-{n}.ps1"));
+                fs::write(&ps_path, &ps1).expect("write ps1 render");
+                let resp = worker
+                    .borrow_mut()
+                    .request(&encode_base64(ps_path.to_string_lossy().as_bytes()));
+                prop_assert_eq!(resp, "OK", "pwsh parser rejected a legal render: {:?}", cfg);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Whitespace-injection metamorphic (Step 0b rules): the oracle is the
+// five lint rules re-evaluated over adjacency in the *original*
+// document, compared against the lint outcome on the mutated one.
+// ---------------------------------------------------------------------------
+
+fn whitespace_rule_violations(text: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !text.ends_with('\n') || text.ends_with("\n\n") {
+        out.push("eof-newline");
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.ends_with([' ', '\t']) {
+            out.push("trailing-ws");
+        }
+        if line.contains('\t') {
+            out.push("tab");
+        }
+        if line.trim().is_empty() {
+            let prev = idx.checked_sub(1).and_then(|i| lines.get(i));
+            let next = lines.get(idx + 1);
+            if prev.is_some_and(|p| p.trim().is_empty()) {
+                out.push("consecutive-blank");
+            }
+            if next.is_some_and(|n| {
+                let t = n.trim();
+                t.starts_with('}') || matches!(t, "fi" | "done" | "esac")
+            }) {
+                out.push("blank-before-closer");
+            }
+            if prev.is_some_and(|p| p.trim_end().ends_with('{')) {
+                out.push("blank-after-opener");
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns host bash processes")]
+fn whitespace_injection_matches_lint_rules() {
+    let mut runner = fuzz_runner(32);
+    let generic_sh = generic_test_config().render_sh().expect("generic sh");
+    let generic_ps = generic_test_config().render_ps1().expect("generic ps1");
+    assert!(whitespace_rule_violations(&generic_sh).is_empty());
+    assert!(whitespace_rule_violations(&generic_ps).is_empty());
+    let _tmp_guard = TempDirGuard::new(unique_fuzz_tmp("wsmeta"));
+    let tmp = _tmp_guard.0.clone();
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    #[cfg(unix)]
+    let bash_worker = std::cell::RefCell::new(spawn_bash_parse_worker());
+    let ps_worker = pwsh_present().then(|| std::cell::RefCell::new(spawn_pwsh_parse_worker()));
+    let counter = std::cell::RefCell::new(0usize);
+    runner
+        .run(
+            &(
+                any::<bool>(),
+                prop::sample::select(vec![0u8, 1, 2]),
+                0usize..4000,
+            ),
+            |(is_sh, kind, raw_idx)| {
+                let base = if is_sh { &generic_sh } else { &generic_ps };
+                let lines: Vec<&str> = base.lines().collect();
+                let idx = raw_idx % lines.len();
+                let owned: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+                let (mutated_lines, expected_dirty) = match kind {
+                    1 => {
+                        let mut m = owned.clone();
+                        m[idx] = format!("{} ", m[idx]);
+                        (m, true)
+                    }
+                    2 => {
+                        let mut m = owned.clone();
+                        m[idx] = format!("{}\t", m[idx]);
+                        (m, true)
+                    }
+                    _ => {
+                        let next_is_closer = {
+                            let t = lines[idx].trim();
+                            t.starts_with('}') || matches!(t, "fi" | "done" | "esac")
+                        };
+                        let prev_blank = idx > 0 && lines[idx - 1].trim().is_empty();
+                        let cur_blank = lines[idx].trim().is_empty();
+                        let prev_opens = idx > 0 && lines[idx - 1].trim_end().ends_with('{');
+                        let mut m = owned.clone();
+                        m.insert(idx, String::new());
+                        (m, next_is_closer || prev_blank || cur_blank || prev_opens)
+                    }
+                };
+                let mutated = mutated_lines.join("\n") + "\n";
+                let actual_dirty = !whitespace_rule_violations(&mutated).is_empty();
+                prop_assert_eq!(
+                    actual_dirty,
+                    expected_dirty,
+                    "kind={} idx={} is_sh={}",
+                    kind,
+                    idx,
+                    is_sh
+                );
+                // Parse invariance only at syntax-safe positions: never
+                // right after a backslash-continued sh line or a
+                // backtick-continued ps1 line. Both legs reuse the
+                // persistent parse workers from tier 3.
+                #[cfg(unix)]
+                if is_sh
+                    && kind == 0
+                    && !expected_dirty
+                    && idx > 0
+                    && !lines[idx - 1].ends_with('\\')
+                {
+                    let n = {
+                        let mut c = counter.borrow_mut();
+                        *c += 1;
+                        *c
+                    };
+                    let path = tmp.join(format!("mut-{n}.sh"));
+                    fs::write(&path, &mutated).expect("write mutated");
+                    let resp = bash_worker
+                        .borrow_mut()
+                        .request(&encode_bash_octal(&path.to_string_lossy()));
+                    prop_assert_eq!(resp, "OK", "blank injection broke bash -n at {}", idx);
+                }
+                if !is_sh
+                    && kind == 0
+                    && !expected_dirty
+                    && (idx == 0 || !lines[idx - 1].ends_with('`'))
+                    && let Some(worker) = ps_worker.as_ref()
+                {
+                    let n = {
+                        let mut c = counter.borrow_mut();
+                        *c += 1;
+                        *c
+                    };
+                    let path = tmp.join(format!("mut-{n}.ps1"));
+                    fs::write(&path, &mutated).expect("write mutated ps1");
+                    let resp = worker
+                        .borrow_mut()
+                        .request(&encode_base64(path.to_string_lossy().as_bytes()));
+                    prop_assert_eq!(resp, "OK", "blank injection broke ps1 parse at {}", idx);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+}

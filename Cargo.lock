@@ -1572,6 +1572,7 @@ dependencies = [
  "oxdock-core",
  "oxdock-fs",
  "oxdock-sys-test-utils",
+ "proptest",
  "sha2",
 ]
 
