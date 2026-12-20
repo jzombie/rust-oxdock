@@ -246,7 +246,7 @@ Templates only; no call-site behavior change beyond adopting the variable.
 
 ```powershell
 $DownloadTimeoutSec = 60
-if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') {
+if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) {
   if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') {
     throw "invalid INSTALL_DOWNLOAD_TIMEOUT '$env:INSTALL_DOWNLOAD_TIMEOUT': want integer seconds in 1..86400"
   }
@@ -607,9 +607,31 @@ function Invoke-DownloadFile {
         try {
           $file = [IO.File]::Create($part)
           try {
-            $stream.CopyTo($file)
-            $file.Flush()
-            $actualLen = $file.Length
+            try {
+              $stream.CopyTo($file)
+              $file.Flush()
+              $actualLen = $file.Length
+            } catch {
+              $actualLen = $file.Length
+              # Some runtimes throw mid-copy on a premature EOF
+              # instead of returning a short body. Only that shape
+              # (no inner exception, premature-EOF type or wording)
+              # defers to the length check below; timeouts, resets,
+              # and disk errors keep their real message. PowerShell
+              # wraps method exceptions, so unwrap before sniffing.
+              $copyEx = $_.Exception
+              $realEx = $copyEx
+              while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
+                $realEx = $realEx.InnerException
+              }
+              $isPrematureEof = ($null -eq $realEx.InnerException) -and (
+                $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
+                $realEx.Message -match 'ended prematurely'
+              )
+              if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
+                throw "download failed: $currentUrl : $($realEx.Message)"
+              }
+            }
           } finally { $file.Dispose() }
           if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
             throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
@@ -1181,7 +1203,7 @@ constants are **complete syntactically valid validation statements**
 mid-quote prefixes: `SH_OUTER_VALIDATION_SNIPPET` is
 `t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) ... exit 1;; esac; if [ "$t" -lt 1 ] || [ "$t" -gt 86400 ]; then ... exit 1; fi;`
 and `PS_OUTER_VALIDATION_SNIPPET` is the complete prefix
-`$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT ...) { ... };`
+`$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT) ...) { ... };`
 (the error-scope/TLS prefix both PS headers share, then the timeout
 validation). The gate asserts `.matches(needle).count() == 2` for both
 outer snippets on both root and generic scripts (latest **and**

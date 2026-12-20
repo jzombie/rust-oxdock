@@ -117,7 +117,7 @@ runs:
         OXDOCK_BINARY_NAME: $\{{ inputs.binary-name }}
         GITHUB_TOKEN: $\{{ github.token }}
       run: |
-        $ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
+        $ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
         $h = @{}; if ($env:GITHUB_TOKEN) { $h.Authorization = "Bearer $env:GITHUB_TOKEN" }
         $stubUrl = '{{ $global.stub_url_ps1 }}'
         if ($env:VERSION -and $env:VERSION -ne 'latest') { $stubUrl = "{{ $global.workspace_url }}/releases/download/$env:VERSION/install.ps1" }

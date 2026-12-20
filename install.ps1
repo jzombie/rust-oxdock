@@ -68,7 +68,7 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 }
 
 $DownloadTimeoutSec = 60
-if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') {
+if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) {
   if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') {
     throw "invalid INSTALL_DOWNLOAD_TIMEOUT '$env:INSTALL_DOWNLOAD_TIMEOUT': want integer seconds in 1..86400"
   }
@@ -137,9 +137,31 @@ function Invoke-DownloadFile {
         try {
           $file = [IO.File]::Create($part)
           try {
-            $stream.CopyTo($file)
-            $file.Flush()
-            $actualLen = $file.Length
+            try {
+              $stream.CopyTo($file)
+              $file.Flush()
+              $actualLen = $file.Length
+            } catch {
+              $actualLen = $file.Length
+              # Some runtimes throw mid-copy on a premature EOF
+              # instead of returning a short body. Only that shape
+              # (no inner exception, premature-EOF type or wording)
+              # defers to the length check below; timeouts, resets,
+              # and disk errors keep their real message. PowerShell
+              # wraps method exceptions, so unwrap before sniffing.
+              $copyEx = $_.Exception
+              $realEx = $copyEx
+              while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
+                $realEx = $realEx.InnerException
+              }
+              $isPrematureEof = ($null -eq $realEx.InnerException) -and (
+                $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
+                $realEx.Message -match 'ended prematurely'
+              )
+              if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
+                throw "download failed: $currentUrl : $($realEx.Message)"
+              }
+            }
           } finally { $file.Dispose() }
           if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
             throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
@@ -155,6 +177,14 @@ function Invoke-DownloadFile {
   }
 }
 
+function Remove-VerbatimPrefix {
+  param([string]$Path)
+  if (-not $Path) { return $Path }
+  if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring(8) }
+  if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+  return $Path
+}
+
 $LatestBase = 'https://github.com/jzombie/rust-oxdock/releases/latest/download'
 
 $TagBase = 'https://github.com/jzombie/rust-oxdock/releases/download'
@@ -162,6 +192,7 @@ $TagBase = 'https://github.com/jzombie/rust-oxdock/releases/download'
 $Version = $env:VERSION
 
 $CacheRoot = if ($env:OXDOCK_CACHE_DIR) { $env:OXDOCK_CACHE_DIR } else { Join-Path $HOME '.cache\oxdock' }
+$CacheRoot = Remove-VerbatimPrefix $CacheRoot
 
 # Authenticate downloads only to the configured server origin
 # (CI bridges GITHUB_TOKEN; users never need one). The bases are
@@ -326,11 +357,11 @@ function Expand-TarballExe {
 # mode too.
 $LatestStale = $false
 $cachedSums = Join-Path $VDir 'SHA256SUMS'
-if ($Version -eq 'latest' -and -not $env:OXDOCK_STUB_ACTIVE -and (Test-Path $cachedSums)) {
+if ($Version -eq 'latest' -and -not $env:OXDOCK_STUB_ACTIVE -and (Test-Path -LiteralPath $cachedSums)) {
   $sumsTmp = Join-Path ([IO.Path]::GetTempPath()) "oxdock-sums-$([Guid]::NewGuid())"
   try {
     Invoke-DownloadFile "$Base/SHA256SUMS" $sumsTmp { param($u) Get-AuthHeaders $u }
-    if ((Get-FileHash $sumsTmp -Algorithm SHA256).Hash -ne (Get-FileHash $cachedSums -Algorithm SHA256).Hash) { $LatestStale = $true }
+    if ((Get-FileHash -LiteralPath $sumsTmp -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $cachedSums -Algorithm SHA256).Hash) { $LatestStale = $true }
   } finally {
     Remove-Item -Force $sumsTmp -ErrorAction SilentlyContinue
   }
@@ -516,7 +547,7 @@ try {
 
   # Destination default lives here in native shell; empty keeps the
   # installer's loud gate. The engine normalizes separators itself.
-  if ($env:INSTALL_DIR) { $env:OXDOCK_DIR = $env:INSTALL_DIR } elseif ($env:LOCALAPPDATA) { $env:OXDOCK_DIR = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps' }
+  if ($env:INSTALL_DIR) { $env:OXDOCK_DIR = Remove-VerbatimPrefix $env:INSTALL_DIR } elseif ($env:LOCALAPPDATA) { $env:OXDOCK_DIR = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps' }
 
   $env:OXDOCK_SHA = $Expected
 

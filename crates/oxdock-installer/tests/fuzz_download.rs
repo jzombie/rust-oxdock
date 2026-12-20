@@ -55,7 +55,7 @@ fi
 
 const PS_TIMEOUT_SNIPPET: &str = r#"
 $DownloadTimeoutSec = 60
-if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') {
+if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) {
   if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') {
     throw "invalid INSTALL_DOWNLOAD_TIMEOUT '$env:INSTALL_DOWNLOAD_TIMEOUT': want integer seconds in 1..86400"
   }
@@ -158,9 +158,31 @@ function Invoke-DownloadFile {
         try {
           $file = [IO.File]::Create($part)
           try {
-            $stream.CopyTo($file)
-            $file.Flush()
-            $actualLen = $file.Length
+            try {
+              $stream.CopyTo($file)
+              $file.Flush()
+              $actualLen = $file.Length
+            } catch {
+              $actualLen = $file.Length
+              # Some runtimes throw mid-copy on a premature EOF
+              # instead of returning a short body. Only that shape
+              # (no inner exception, premature-EOF type or wording)
+              # defers to the length check below; timeouts, resets,
+              # and disk errors keep their real message. PowerShell
+              # wraps method exceptions, so unwrap before sniffing.
+              $copyEx = $_.Exception
+              $realEx = $copyEx
+              while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
+                $realEx = $realEx.InnerException
+              }
+              $isPrematureEof = ($null -eq $realEx.InnerException) -and (
+                $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
+                $realEx.Message -match 'ended prematurely'
+              )
+              if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
+                throw "download failed: $currentUrl : $($realEx.Message)"
+              }
+            }
           } finally { $file.Dispose() }
           if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
             throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
@@ -182,7 +204,7 @@ t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) echo "in
 "#;
 
 const PS_OUTER_VALIDATION_SNIPPET: &str = r#"
-$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if ($null -ne $env:INSTALL_DOWNLOAD_TIMEOUT -and $env:INSTALL_DOWNLOAD_TIMEOUT -ne '') { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
+$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
 "#;
 
 // ---------------------------------------------------------------------------
@@ -374,6 +396,7 @@ fn generic_test_config() -> InstallerConfig {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "reads committed workspace root files")]
 fn rendered_installers_embed_canonical_hardened_blocks() {
     let root = workspace_root();
     let sh = fs::read_to_string(root.join("install.sh")).expect("read root install.sh");

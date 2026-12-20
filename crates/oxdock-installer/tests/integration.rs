@@ -1708,7 +1708,7 @@ fn pwsh_download_helper_file_scheme_auth_and_redirects() -> Result<()> {
           Invoke-DownloadFile '__TRICKLE_URL__' '__TRICKLE_OUT__' $cb
           $results += 'trickle:no-error'
         } catch {
-          $results += 'trickle:error'
+          $results += "trickle:msg=$($_.Exception.Message)"
         }
         $results += "trickle:part=$(Test-Path -LiteralPath '__TRICKLE_OUT__.part'),dest=$(Test-Path -LiteralPath '__TRICKLE_OUT__')"
         try {
@@ -1791,8 +1791,17 @@ fn pwsh_download_helper_file_scheme_auth_and_redirects() -> Result<()> {
         "cross-origin redirect must land the body: {text}"
     );
     assert!(
-        text.contains("trickle:error") && text.contains("trickle:part=False,dest=False"),
+        text.contains("trickle:part=False,dest=False"),
         "trickle must fail bounded leaving no .part: {text}"
+    );
+    let trickle_msg = text
+        .lines()
+        .find(|line| line.starts_with("trickle:msg="))
+        .unwrap_or("");
+    assert!(
+        trickle_msg.starts_with("trickle:msg=download failed:")
+            && !trickle_msg.contains("truncated body"),
+        "trickle timeout must surface as a download failure, not a truncation: {text}"
     );
     assert!(
         text.contains("plain:content=plain-body"),
