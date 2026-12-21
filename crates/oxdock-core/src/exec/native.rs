@@ -1843,6 +1843,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Glob::registration(),
             LoadToml::registration(),
             LoadJson::registration(),
+            WindowsPeImports::registration(),
             HashSha256::registration(),
             Cwd::registration(),
             ParseToml::registration(),
@@ -2910,6 +2911,43 @@ fn load_json<P: ProcessManager>(
 ) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
     super::args::load_json_from_value(&[Value::string(text)], cx)
+}
+
+/// List the DLLs a Windows Portable Executable (PE) image imports.
+///
+/// PE is the executable file format used for Windows `.exe` and
+/// `.dll` files. See the [PE format specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+/// Reads the file passively and parses its import directory:
+/// the image never executes, so an ARM64 PE parses on an x64
+/// host exactly like a native one. Only imported DLL names
+/// are returned, in import order. A file that is not a
+/// well-formed PE image fails instead of reporting no
+/// imports. Compose with `INTERPRETER()` to inspect the
+/// running binary itself: `WINDOWS_PE_IMPORTS(INTERPRETER())`.
+///
+#[oxdock_func(rpn, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
+#[example(
+    name = "imports",
+    code = r###"
+    # The running binary lists its own imported DLLs.
+    IMPORT [STD]
+    [os:windows] {
+      WORKSPACE SYSTEM
+      LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS(INTERPRETER())
+      LET $json: STRING = TO_JSON($imports)
+      LET $has_kernel32: BOOL = TEXT_MATCH($json, "(?i)\"kernel32[.]dll\"")
+      ASSERT_EQ $has_kernel32 true
+    }
+    "###
+)]
+fn windows_pe_imports<P: ProcessManager>(
+    cx: &mut StepCtx<P>,
+    /// Windows PE image path to list the imports of.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    super::args::windows_pe_imports_at_path(&text, cx)
 }
 
 /// Hash a workspace file or directory with SHA-256.

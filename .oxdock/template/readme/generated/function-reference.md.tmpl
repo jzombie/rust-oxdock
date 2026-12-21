@@ -3096,3 +3096,44 @@ IMPORT [STD]
 LET $v: STRING = VERSION()
 ASSERT_CONTAINS $v "."
 ```
+
+### STD::WINDOWS_PE_IMPORTS
+
+List the DLLs a Windows Portable Executable (PE) image imports.
+
+PE is the executable file format used for Windows `.exe` and
+`.dll` files. See the [PE format specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+Reads the file passively and parses its import directory:
+the image never executes, so an ARM64 PE parses on an x64
+host exactly like a native one. Only imported DLL names
+are returned, in import order. A file that is not a
+well-formed PE image fails instead of reporting no
+imports. Compose with `INTERPRETER()` to inspect the
+running binary itself: `WINDOWS_PE_IMPORTS(INTERPRETER())`.
+
+
+**Signature:** `STD::WINDOWS_PE_IMPORTS($path: STRING|PATH): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Windows PE image path to list the imports of.
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: imports**
+
+```oxdock
+# The running binary lists its own imported DLLs.
+IMPORT [STD]
+[os:windows] {
+  WORKSPACE SYSTEM
+  LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS(INTERPRETER())
+  LET $json: STRING = TO_JSON($imports)
+  LET $has_kernel32: BOOL = TEXT_MATCH($json, "(?i)\"kernel32[.]dll\"")
+  ASSERT_EQ $has_kernel32 true
+}
+```

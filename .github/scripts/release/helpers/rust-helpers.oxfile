@@ -884,121 +884,31 @@ FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
   }
 }
 
-# Static-CRT proof for Windows legs: every exe the build produced
-# must import no VC++ runtime DLL. A dynamic-CRT binary exits
-# silently with STATUS_DLL_NOT_FOUND (0xC0000135) on a clean
-# Windows machine, so this runs beside the flag that controls the
-# link. The scan parses the PE import directory (DataDirectory
-# entry 1) and matches only imported DLL names: strings elsewhere
-# in the image (.rdata literals, embedded docs) never count, and
-# the full dynamic family (VCRUNTIME140_1, MSVCP140, ucrtbase,
-# the api-ms-win-crt-* forwards) is covered. PowerShell ships
-# with Windows itself, so no runner tooling assumption rides
-# along. The exe path travels in a block-scoped env var the
-# scan reads: trailing -Command arguments are re-parsed as
-# PowerShell source, so a path must never ride there. Zero
-# executables after a
-# successful build fails closed: unchecked binaries never stage.
+# Static-CRT proof for Windows legs: no built exe may
+# import a dynamic-CRT DLL. WINDOWS_PE_IMPORTS reads the
+# import table passively (any arch, no execution), so a
+# flag lost before cargo (#412) fails on the artifact.
 FUNC ASSERT_STATIC_CRT($target: STRING): VOID {
   IF TEXT_MATCH($target, "-windows-") {
     WORKSPACE SYSTEM
     WORKDIR "{{ env:GITHUB_WORKSPACE }}"
     # GLOB is root-relative, and the SYSTEM root is the
     # filesystem anchor: ride an absolute pattern (the sweep's
-    # shape) and keep only basenames, rebuilding scan paths
+    # shape) and keep only basenames, rebuilding exe paths
     # from the same env WORKDIR uses.
     LET $exes: LIST<STRING> = GLOB("{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/*.exe")
     IF LEN($exes) == 0 {
       FAIL "no Windows executables under target/{{ $target }}/release after cargo build: refusing to ship binaries whose CRT linkage went unchecked"
     }
-    LET $static_crt_scan: STRING = '& {
-$ErrorActionPreference = "Stop"
-$ExePath = $env:OXDOCK_STATIC_CRT_EXE
-if ([string]::IsNullOrEmpty($ExePath)) { exit 1 }
-if ($ExePath.StartsWith("\\?\UNC\", [StringComparison]::OrdinalIgnoreCase)) { $ExePath = "\\" + $ExePath.Substring(8) }
-elseif ($ExePath.StartsWith("\\?\")) { $ExePath = $ExePath.Substring(4) }
-$bytes = [IO.File]::ReadAllBytes($ExePath)
-function Stop-Scan {
-  Write-Host "PE import scan failed closed for $ExePath"
-  exit 1
-}
-function Read-U16([int]$Offset) {
-  if ($Offset -lt 0 -or $Offset + 2 -gt $bytes.Length) { Stop-Scan }
-  return [BitConverter]::ToUInt16($bytes, $Offset)
-}
-function Read-U32([int]$Offset) {
-  if ($Offset -lt 0 -or $Offset + 4 -gt $bytes.Length) { Stop-Scan }
-  return [BitConverter]::ToUInt32($bytes, $Offset)
-}
-if ($bytes.Length -lt 64) { Stop-Scan }
-if ($bytes[0] -ne 77 -or $bytes[1] -ne 90) { Stop-Scan }
-$peOffset = [BitConverter]::ToInt32($bytes, 60)
-if ($peOffset -lt 0 -or $peOffset + 24 -gt $bytes.Length) { Stop-Scan }
-if ($bytes[$peOffset] -ne 80 -or $bytes[$peOffset + 1] -ne 69 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) { Stop-Scan }
-$numberOfSections = Read-U16 ($peOffset + 6)
-$sizeOfOptionalHeader = Read-U16 ($peOffset + 20)
-$optionalOffset = $peOffset + 24
-if ($sizeOfOptionalHeader -lt 2 -or $optionalOffset + $sizeOfOptionalHeader -gt $bytes.Length) { Stop-Scan }
-$magic = Read-U16 $optionalOffset
-if ($magic -eq 0x10B) { $directoryOffset = $optionalOffset + 96 }
-elseif ($magic -eq 0x20B) { $directoryOffset = $optionalOffset + 112 }
-else { Stop-Scan }
-if ($directoryOffset -gt $optionalOffset + $sizeOfOptionalHeader) { Stop-Scan }
-$numberOfDirectories = Read-U32 ($directoryOffset - 4)
-if ($numberOfDirectories -lt 2) { return }
-if ($directoryOffset + 16 -gt $optionalOffset + $sizeOfOptionalHeader) { Stop-Scan }
-$importRva = Read-U32 ($directoryOffset + 8)
-$importSize = Read-U32 ($directoryOffset + 12)
-function Rva-To-Offset([uint32]$Rva) {
-  $sectionOffset = $optionalOffset + $sizeOfOptionalHeader
-  for ($index = 0; $index -lt $numberOfSections; $index++) {
-    $header = $sectionOffset + $index * 40
-    if ($header + 40 -gt $bytes.Length) { Stop-Scan }
-    $virtualSpan = [uint64](Read-U32 ($header + 8))
-    $rawSpan = [uint64](Read-U32 ($header + 16))
-    if ($rawSpan -gt $virtualSpan) { $virtualSpan = $rawSpan }
-    if ($virtualSpan -eq 0) { continue }
-    $virtualAddress = [uint64](Read-U32 ($header + 12))
-    $rva64 = [uint64]$Rva
-    if ($rva64 -ge $virtualAddress -and $rva64 -lt ($virtualAddress + $virtualSpan)) {
-      $delta = $rva64 - $virtualAddress
-      if ($delta -ge $rawSpan) { return -1 }
-      $fileOffset = [uint64](Read-U32 ($header + 20)) + $delta
-      if ($fileOffset -ge [uint64]$bytes.Length) { return -1 }
-      return [int]$fileOffset
-    }
-  }
-  return -1
-}
-if ($importRva -eq 0 -or $importSize -eq 0) { return }
-$descriptorOffset = Rva-To-Offset $importRva
-if ($descriptorOffset -lt 0) { Stop-Scan }
-$dynamicCrt = "^(vcruntime\d+|msvcp\d+|ucrtbase|msvcr\d+|concrt\d+|vccorlib\d+|api-ms-win-crt-).*\.dll$"
-for ($index = 0; ; $index++) {
-  $descriptor = $descriptorOffset + $index * 20
-  if ($descriptor + 20 -gt $bytes.Length) { Stop-Scan }
-  $origThunk = Read-U32 $descriptor
-  $nameRva = Read-U32 ($descriptor + 12)
-  $firstThunk = Read-U32 ($descriptor + 16)
-  if ($origThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) { break }
-  if ($nameRva -eq 0) { Stop-Scan }
-  $nameOffset = Rva-To-Offset $nameRva
-  if ($nameOffset -lt 0) { Stop-Scan }
-  $nameLength = 0
-  while ($nameOffset + $nameLength -lt $bytes.Length -and $bytes[$nameOffset + $nameLength] -ne 0) { $nameLength++ }
-  if ($nameOffset + $nameLength -ge $bytes.Length) { Stop-Scan }
-  $dllName = [Text.Encoding]::ASCII.GetString($bytes, $nameOffset, $nameLength)
-  if ($dllName -match $dynamicCrt) {
-    Write-Host "$ExePath imports the dynamic MSVC CRT DLL ${dllName}: Windows legs must link -C target-feature=+crt-static"
-    exit 1
-  }
-}
-}'
     FOR $found: STRING IN $exes {
       LET $base: STRING = PATH_BASE($found)
       LET $exe: STRING = "{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/{{ $base }}"
-      ENV OXDOCK_STATIC_CRT_EXE="{{ $exe }}"
-      RUN ["powershell", "-NoProfile", "-NonInteractive", "-Command", $static_crt_scan]
+      LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS($exe)
+      FOR $dll: STRING IN $imports {
+        IF TEXT_MATCH($dll, "^(?i)(vcruntime[0-9]+|msvcp[0-9]+|ucrtbase|msvcr[0-9]+|concrt[0-9]+|vccorlib[0-9]+|api-ms-win-crt-).*\\.dll$") {
+          FAIL "{{ $base }} imports the dynamic MSVC CRT DLL {{ $dll }}: Windows legs must link -C target-feature=+crt-static"
+        }
+      }
     }
   }
 }
