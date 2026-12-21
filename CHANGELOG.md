@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
-## [0.55.1-alpha] - 2026-12-20
+## [0.55.1-alpha] - 2026-12-21
+
+### Added
+
+- `STD::WINDOWS_PE_IMPORTS`: lists the DLLs a Windows Portable Executable (PE) image (`.exe` or `.dll`) imports, by reading the file without running it. Files that are not valid PE images fail with a clear error instead of silently reporting no imports. Windows release builds now fail instead of shipping binaries that depend on dynamic MSVC CRT DLLs.
 
 ### Fixed
 
