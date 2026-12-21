@@ -3518,14 +3518,6 @@ const COMPILE_INFO_FEATURES_KEY: &str = "features";
 const COMPILE_INFO_TARGET_FEATURES_KEY: &str = "target_features";
 const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
 
-/// Build-time captured compilation info: typed consts written
-/// by core's build script into `OUT_DIR` (see
-/// `oxdock_fs::env::compile_info_source`). Reading consts here
-/// keeps env-name spellings at the capture site only.
-mod compile_info_capture {
-    include!(concat!(env!("OUT_DIR"), "/compile_info.rs"));
-}
-
 /// Field table for the `COMPILE_INFO` result record. Shared by
 /// the declared return tag and the generated reference docs, so
 /// the shape scripts bind against is the shape the builtin
@@ -3659,7 +3651,7 @@ fn compile_info_fields() -> Arc<[Field]> {
     "###
 )]
 fn compile_info() -> DiagnosticResult<Value> {
-    use compile_info_capture as captured;
+    use crate::compile_info_capture as captured;
     let crt_static = captured::TARGET_FEATURES.contains(&CRT_STATIC_FEATURE);
     let strings = |entries: &[&str]| -> Value {
         Value::list(

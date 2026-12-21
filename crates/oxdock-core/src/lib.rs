@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 extern crate self as oxdock_core;
 
+pub(crate) mod compile_info_capture;
 pub mod exec;
 pub use exec::*;
 pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
