@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.55.1-alpha] - 2026-12-21
+
+### Added
+
+- `STD::COMPILE_INFO`: reports how the running binary was built: OxDock engine version, target and host triples, Cargo profile, optimization level, debug info, enabled features, `RUSTFLAGS`, and whether the C runtime is linked statically. The result is a typed `COMPILE_INFO` record.
+- `STD::WINDOWS_PE_IMPORTS`: lists the DLLs a Windows Portable Executable (PE) image (`.exe` or `.dll`) imports, by reading the file without running it. Files that are not valid PE images fail with a clear error instead of silently reporting no imports. Windows release builds now fail instead of shipping binaries that depend on dynamic MSVC CRT DLLs.
+
+### Fixed
+
+- Installers (`install.sh`/`install.ps1`) no longer hang forever when a connection stalls or a download stops mid-transfer: the transfer times out and fails with a clear error instead. Set `INSTALL_DOWNLOAD_TIMEOUT` (seconds, 1 to 86400, default 60) to tune it; an invalid value fails immediately instead of downloading. The copy-paste install commands are unchanged.
+- Installer downloads are checked before anything is installed: the checksum file is fetched first, incomplete or truncated downloads are rejected, downloads only follow http/https, and your token is never forwarded to a different server across a redirect.
+- Release pipeline (#412): Windows builds no longer lose `-C target-feature=+crt-static` before cargo runs, which had shipped binaries depending on the dynamic MSVC CRT and failing on machines without the VC++ Redistributable. Musl `CC_*` wrappers were staged the same broken way and are fixed alongside.
+
 ## [0.55.0-alpha] - 2026-12-19
 
 ### Added

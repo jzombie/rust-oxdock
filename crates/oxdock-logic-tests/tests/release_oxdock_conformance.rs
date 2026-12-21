@@ -1488,6 +1488,27 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
     // Caller cargo/rust overrides stay unset for the generation
     // build: an ENV KEY= scrub would pass empty values real
     // cargo and rustup reject, so absence is the scrub.
+    let calls = run.manager.calls();
+    let envs = run.manager.call_envs();
+    let generation_envs: Vec<_> = calls
+        .iter()
+        .zip(envs.iter())
+        .filter_map(|(call, staged)| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(staged.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        generation_envs.len(),
+        generations.len(),
+        "every generation invocation must stage an env"
+    );
     for key in [
         "CARGO_BUILD_TARGET",
         "RUSTFLAGS",
@@ -1495,10 +1516,7 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "RUSTUP_TOOLCHAIN",
     ] {
         assert!(
-            run.manager
-                .call_envs()
-                .iter()
-                .all(|env| !env.contains_key(key)),
+            generation_envs.iter().all(|env| !env.contains_key(key)),
             "generation must leave {key} unset, never empty"
         );
     }
@@ -4127,6 +4145,294 @@ fn rust_build_guards_reject_bad_slugs_and_flags() -> Result<()> {
             "extra arg {bad_flag:?} must fail closed: {stderr}"
         );
     }
+    Ok(())
+}
+
+/// Staged child env of the recorded `cargo build` invocation
+/// (the variable-flag RUN lowers through the shell form),
+/// index-aligned with the call log.
+fn cargo_child_env(run: &LibRun) -> std::collections::HashMap<String, String> {
+    run.manager
+        .calls()
+        .iter()
+        .zip(run.manager.call_envs().iter())
+        .find_map(|(call, staged)| match call {
+            Call::Shell(script) if script.contains("cargo build") => Some(staged.clone()),
+            _ => None,
+        })
+        .expect("cargo build invocation must be recorded")
+}
+
+/// Recorded executions of built `.exe` programs. The Windows
+/// import check is passive (`WINDOWS_PE_IMPORTS`), so this
+/// count stays zero on every leg: built exes are read as
+/// files, never run (cross-arch exes could not run anyway).
+fn exe_runs(run: &LibRun) -> usize {
+    run.manager
+        .calls()
+        .iter()
+        .filter(|call| match call {
+            Call::Argv(argv) => argv.first().is_some_and(|arg| arg.ends_with(".exe")),
+            Call::Shell(_) => false,
+        })
+        .count()
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Minimal PE32+ image: one section whose import directory
+/// names `import_dll`, with `embedded` bytes sitting in the
+/// same section unreferenced (the .rdata-literal shape).
+/// The check must judge only the imported name.
+fn synthetic_pe(import_dll: &str, embedded: &str) -> Vec<u8> {
+    const SECTION_RVA: u32 = 0x1000;
+    const SECTION_RAW: usize = 0x200;
+    let mut bytes = vec![0u8; 0x400];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    put_u32(&mut bytes, 60, 64);
+    bytes[64..68].copy_from_slice(b"PE\0\0");
+    let coff = 68;
+    put_u16(&mut bytes, coff + 2, 1);
+    put_u16(&mut bytes, coff + 16, 240);
+    let optional = coff + 20;
+    put_u16(&mut bytes, optional, 0x20B);
+    put_u32(&mut bytes, optional + 108, 16);
+    put_u32(&mut bytes, optional + 112 + 8, SECTION_RVA);
+    put_u32(&mut bytes, optional + 112 + 12, 40);
+    let section = optional + 240;
+    bytes[section..section + 8].copy_from_slice(b".idata\0\0");
+    put_u32(&mut bytes, section + 8, 0x200);
+    put_u32(&mut bytes, section + 12, SECTION_RVA);
+    put_u32(&mut bytes, section + 16, 0x200);
+    put_u32(&mut bytes, section + 20, SECTION_RAW as u32);
+    let name_offset = SECTION_RAW + 40;
+    let name_rva = SECTION_RVA + (name_offset - SECTION_RAW) as u32;
+    put_u32(&mut bytes, SECTION_RAW + 12, name_rva);
+    put_u32(&mut bytes, SECTION_RAW + 16, name_rva);
+    bytes[name_offset..name_offset + import_dll.len()].copy_from_slice(import_dll.as_bytes());
+    let embedded_offset = name_offset + import_dll.len() + 16;
+    bytes[embedded_offset..embedded_offset + embedded.len()].copy_from_slice(embedded.as_bytes());
+    bytes
+}
+
+/// CARGO_BUILD stages its per-target flags only on the branch
+/// that uses them, with the cargo RUN inside the same block.
+/// ENV inside IF is block-scoped and reverts at block exit
+/// (the original shape silently shipped dynamic-CRT Windows
+/// binaries), so the RUN moved inside instead. Branches that
+/// stage nothing pass no empty RUSTFLAGS or CC_* at all: an
+/// empty-but-present var would override cargo config rustflags
+/// and break build scripts probing for presence. Windows legs
+/// additionally check every produced exe's PE imports for
+/// dynamic-CRT DLLs (passively, never executing them);
+/// other legs never check.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn cargo_build_stages_target_flags_in_cargo_child_env() -> Result<()> {
+    // Windows leg: static-CRT rustflags reach the cargo child,
+    // and every produced exe (two synthetic PEs staged here,
+    // since the mocked cargo produces none) passes the
+    // passive import check. The embedded VCRUNTIME140.dll
+    // string is unreferenced data: only imports count, so
+    // the leg must pass with it present.
+    let run = rust_lib_harness()?;
+    let release_dir = run.root.join("target/x86_64-pc-windows-msvc/release")?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.create_dir_all(&release_dir)?;
+    let clean_pe = synthetic_pe("KERNEL32.dll", "VCRUNTIME140.dll");
+    setup.write_file(&release_dir.join("oxdock.exe")?, &clean_pe)?;
+    setup.write_file(&release_dir.join("oxdock-render.exe")?, &clean_pe)?;
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("x86_64-pc-windows-msvc"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert_eq!(
+        staged.get("RUSTFLAGS").map(String::as_str),
+        Some("-C target-feature=+crt-static"),
+        "Windows cargo child must carry the static-CRT rustflags: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl"),
+        "Windows leg must not stage the x86_64 musl CC: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "Windows leg must not stage the aarch64 musl CC: {staged:?}"
+    );
+    // The import check is passive: no built exe was executed.
+    assert_eq!(
+        exe_runs(&run),
+        0,
+        "Windows import check must never run built exes: {:?}",
+        run.manager.calls()
+    );
+    // A darwin leg right after in the same run adds no check.
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-apple-darwin"),
+            list_value(&[]),
+        ],
+    )?;
+    assert_eq!(
+        exe_runs(&run),
+        0,
+        "non-Windows legs must not run built exes: {:?}",
+        run.manager.calls()
+    );
+    // Non-Windows leg: no rustflags staged at all, no check.
+    let run = rust_lib_harness()?;
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-apple-darwin"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "non-Windows cargo child must leave RUSTFLAGS absent (present-but-empty would override cargo config): {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl")
+            && !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "non-musl leg must leave both CC vars absent: {staged:?}"
+    );
+    assert_eq!(exe_runs(&run), 0, "non-Windows legs must not run exes");
+    // Musl leg on its matching host arch: the CC wrapper stages.
+    let run = rust_lib_harness()?;
+    run.manager.respond("uname -m", "x86_64\n");
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("x86_64-unknown-linux-musl"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert_eq!(
+        staged
+            .get("CC_x86_64_unknown_linux_musl")
+            .map(String::as_str),
+        Some("musl-gcc"),
+        "matched musl host must stage musl-gcc: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "musl cargo child must leave RUSTFLAGS absent: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "matched x86_64 musl host must not stage the aarch64 CC: {staged:?}"
+    );
+    assert_eq!(exe_runs(&run), 0, "musl legs must not run exes");
+    // Musl leg on the other host arch: neither wrapper stages
+    // (absent, not empty: build scripts probing presence must
+    // see unset), pinning that nothing stages a wrong-arch
+    // wrapper.
+    let run = rust_lib_harness()?;
+    run.manager.respond("uname -m", "x86_64\n");
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-unknown-linux-musl"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "mismatched musl host must leave the CC absent, never empty: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl"),
+        "mismatched musl host must not stage the other-arch CC: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "musl cargo child must leave RUSTFLAGS absent: {staged:?}"
+    );
+    Ok(())
+}
+
+/// Windows legs fail closed when the build produced no exe to
+/// check: shipping unchecked binaries is the silent
+/// STATUS_DLL_NOT_FOUND failure the check exists to prevent.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn cargo_build_windows_leg_without_executables_fails_closed() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let (_, stderr) = run.call_err(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-pc-windows-msvc"),
+            list_value(&[]),
+        ],
+    );
+    assert!(
+        stderr.contains("no Windows executables"),
+        "missing exes must fail closed naming the unchecked stage: {stderr}"
+    );
+    assert!(
+        run.manager
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Shell(script) if script.contains("cargo build"))),
+        "cargo itself runs (mocked) before the import gate"
+    );
+    Ok(())
+}
+
+/// A Windows leg whose built exe imports a dynamic-CRT DLL
+/// fails closed, named by the imported DLL. The check is
+/// passive: the exe is read as a file, never executed.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn cargo_build_windows_leg_fails_when_exe_imports_dynamic_crt() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let release_dir = run.root.join("target/x86_64-pc-windows-msvc/release")?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.create_dir_all(&release_dir)?;
+    setup.write_file(
+        &release_dir.join("oxdock.exe")?,
+        &synthetic_pe("VCRUNTIME140_1.dll", ""),
+    )?;
+    let (_, stderr) = run.call_err(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("x86_64-pc-windows-msvc"),
+            list_value(&[]),
+        ],
+    );
+    assert!(
+        stderr.contains("VCRUNTIME140_1.dll") && stderr.contains("crt-static"),
+        "dynamic-CRT import must fail naming the DLL and the flag: {stderr}"
+    );
+    assert_eq!(
+        exe_runs(&run),
+        0,
+        "import check must never run built exes: {:?}",
+        run.manager.calls()
+    );
     Ok(())
 }
 

@@ -3,11 +3,19 @@
 //! local directory, fails closed when the checksum lies, and
 //! both variants parse under their native interpreters.
 
+mod common;
+
 use anyhow::{Context, Result};
 use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_installer::{InstallerConfig, Variant, write_assets};
-#[cfg(unix)]
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 fn escape_dsl_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
@@ -54,6 +62,36 @@ fn bash_n_script(script_path: &GuardedPath) -> String {
     .replace("__SCRIPT__", &escape_dsl_string(&script_path.display()))
 }
 
+/// The Unix release target the generated scripts detect on this host.
+#[cfg(unix)]
+fn bundle_target() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-unknown-linux-musl"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "x86_64-unknown-linux-musl"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        "x86_64-unknown-linux-musl"
+    }
+}
+
 /// Stage a one-file bundle (`demo-<target>.tar.gz` plus a correct
 /// or lying `SHA256SUMS`) in `bundle`, and return the asset name.
 /// The Unix target follows the host triple the script detects.
@@ -64,21 +102,7 @@ fn stage_bundle(
     bundle: &GuardedPath,
     lying: bool,
 ) -> Result<String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let target = "aarch64-apple-darwin";
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    let target = "x86_64-apple-darwin";
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let target = "aarch64-unknown-linux-musl";
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let target = "x86_64-unknown-linux-musl";
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )))]
-    let target = "x86_64-unknown-linux-musl";
+    let target = bundle_target();
     let asset = format!("demo-{target}.tar.gz");
     let stage = bundle.join("stage")?;
     resolver.create_dir_all(&stage)?;
@@ -108,7 +132,6 @@ fn stage_bundle(
     Ok(asset)
 }
 
-#[cfg(unix)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -155,10 +178,14 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         ps1_text.contains("[Net.SecurityProtocolType]::Tls12"),
         "generic ps1 must force TLS 1.2 on PowerShell 5.1: {ps1_text}"
     );
+    assert!(
+        ps1_text.contains("$DownloadTimeoutSec = 60"),
+        "generic ps1 must resolve the download timeout owner: {ps1_text}"
+    );
     assert_eq!(
-        ps1_text.matches("-TimeoutSec 60").count(),
-        2,
-        "both generic ps1 downloads must time out instead of hanging: {ps1_text}"
+        ps1_text.matches("Invoke-DownloadFile").count(),
+        3,
+        "generic ps1 downloads (asset, sums) plus the helper definition must route through Invoke-DownloadFile: {ps1_text}"
     );
 
     // Parse gate first: a script bash cannot read never downloads.
@@ -256,9 +283,9 @@ fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
     write_assets(&generic_config(), &scripts).context("generate installers")?;
     let install_sh = scripts.join("install.sh")?;
 
-    for (cfg_name, cfg, guards) in [
-        ("generic", generic_config(), 2usize),
-        ("oxdock", oxdock_config(), 8usize),
+    for (cfg_name, cfg, guards, new_guards) in [
+        ("generic", generic_config(), 0usize, 1usize),
+        ("oxdock", oxdock_config(), 8usize, 0usize),
     ] {
         let dir = root.join(&format!("guard-{cfg_name}"))?;
         write_assets(&cfg, &dir).context("generate installers")?;
@@ -267,6 +294,11 @@ fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
             sh.matches("END { exit (n != 1) }").count(),
             guards,
             "{cfg_name} install.sh must guard every verification site"
+        );
+        assert_eq!(
+            sh.matches("exit 10").count(),
+            new_guards,
+            "{cfg_name} install.sh plain sums guard count"
         );
     }
 
@@ -336,6 +368,8 @@ fn oxdock_sh_gh_curl_sends_token_only_to_https_origins() -> Result<()> {
         "export GITHUB_SERVER_URL=https://git.example.com",
         "gh_curl https://git.example.com/demo.tar.gz -o out >> \"$PROBE_OUT\"",
         "gh_curl https://evil.example/demo.tar.gz -o out >> \"$PROBE_OUT\"",
+        "export DOWNLOAD_TIMEOUT=2",
+        "gh_curl https://github.com/demo.tar.gz -o out >> \"$PROBE_OUT\"",
     ] {
         probe.push_str(line);
         probe.push('\n');
@@ -354,7 +388,39 @@ fn oxdock_sh_gh_curl_sends_token_only_to_https_origins() -> Result<()> {
 
     let text = resolver.read_to_string(&probe_out)?;
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "one recorded curl call per probe: {text}");
+    assert_eq!(lines.len(), 6, "one recorded curl call per probe: {text}");
+    // Every recorded invocation carries the Step 2 bounds: connect
+    // timeout and mid-body inactivity follow DOWNLOAD_TIMEOUT
+    // (default 60), redirect hops are capped, and the scheme lock
+    // follows the URL scheme.
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            line.contains("--speed-limit 1024") && line.contains("--max-redirs 10"),
+            "probe line {idx} must carry the inactivity limit and redirect cap: {line}"
+        );
+    }
+    for line in &lines[..5] {
+        assert!(
+            line.contains("--connect-timeout 60") && line.contains("--speed-time 60"),
+            "default DOWNLOAD_TIMEOUT=60 must bound every call: {line}"
+        );
+    }
+    assert!(
+        lines[0].contains("--proto =http,https --proto-redir =http,https"),
+        "http URLs lock to http,https: {}",
+        lines[0]
+    );
+    for line in [&lines[1], &lines[3], &lines[4], &lines[5]] {
+        assert!(
+            line.contains("--proto =https --proto-redir =https"),
+            "https URLs lock to https only: {line}"
+        );
+    }
+    assert!(
+        lines[5].contains("--connect-timeout 2") && lines[5].contains("--speed-time 2"),
+        "DOWNLOAD_TIMEOUT=2 must reach connect and inactivity bounds: {}",
+        lines[5]
+    );
     let auth = "Authorization: Bearer secret-token";
     assert!(
         !lines[0].contains(auth),
@@ -502,6 +568,1588 @@ fn generated_ps1_parses_under_powershell_grammars() -> Result<()> {
             run_powershell_parse(&root, "pwsh", &ps1)
                 .with_context(|| format!("pwsh parse check for {}", cfg.variant.as_str()))?;
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Loopback harness (issue category (a)): ephemeral-port servers that
+// stall, trickle, or serve staged files. Rust harness code driving a
+// subprocess; never a fixed port.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum LoopbackMode {
+    Stall,
+    Trickle,
+    Record(Arc<HashMap<String, Vec<u8>>>),
+    Truncated(Vec<u8>),
+    RedirectOnce { location: String, body: Vec<u8> },
+}
+
+struct LoopbackGuard {
+    addr: String,
+    recorded: Arc<Mutex<Vec<String>>>,
+    recorded_auth: Arc<Mutex<Vec<(String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LoopbackGuard {
+    fn recorded_paths(&self) -> Vec<String> {
+        self.recorded.lock().expect("record lock").clone()
+    }
+
+    fn recorded_auth(&self) -> Vec<(String, String)> {
+        self.recorded_auth
+            .lock()
+            .expect("auth record lock")
+            .iter()
+            .map(|(path, auth)| (path.clone(), common::normalize_auth_scheme(auth)))
+            .collect()
+    }
+}
+
+impl Drop for LoopbackGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_loopback(mode: LoopbackMode) -> LoopbackGuard {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let addr = format!("http://{}", listener.local_addr().expect("local addr"));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_auth = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let recorded_thread = Arc::clone(&recorded);
+    let recorded_auth_thread = Arc::clone(&recorded_auth);
+    let stop_thread = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while buf.len() < 16 * 1024 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                if stop_thread.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    recorded_thread
+                        .lock()
+                        .expect("record lock")
+                        .push(path.clone());
+                    // Header names match case-insensitively. The value
+                    // keeps its original case: credentials are
+                    // case-sensitive, only the scheme is normalized
+                    // (in recorded_auth, via common).
+                    let auth = text
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    recorded_auth_thread
+                        .lock()
+                        .expect("auth record lock")
+                        .push((path.clone(), auth));
+                    let hold = |stop: &AtomicBool| {
+                        while !stop.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    };
+                    match &mode {
+                        LoopbackMode::Stall => hold(&stop_thread),
+                        LoopbackMode::Trickle => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&[b'x'; 64]);
+                            let _ = stream.flush();
+                            hold(&stop_thread);
+                        }
+                        LoopbackMode::Record(files) => {
+                            let name = path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("")
+                                .split('?')
+                                .next()
+                                .unwrap_or("");
+                            match files.get(name) {
+                                Some(body) => {
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.write_all(body);
+                                }
+                                None => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                }
+                            }
+                            let _ = stream.flush();
+                        }
+                        LoopbackMode::Truncated(partial) => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                partial.len() + 4096
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(partial);
+                            let _ = stream.flush();
+                            // Clean FIN before close: on Windows a bare
+                            // drop can RST mid-CopyTo (WSAECONNRESET)
+                            // instead of delivering the truncated body.
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut drain = [0u8; 256];
+                            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+                        }
+                        LoopbackMode::RedirectOnce { location, body } => {
+                            if path.starts_with("/start") {
+                                let head = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                            } else {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(body);
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+    LoopbackGuard {
+        addr,
+        recorded,
+        recorded_auth,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+#[cfg(unix)]
+fn run_generated_sh(
+    root: &GuardedPath,
+    install_sh: &GuardedPath,
+    envs: &[(&str, String)],
+    inherit: &str,
+) -> Result<()> {
+    let run_script =
+        format!("INHERIT_ENV [{inherit}]\nWORKSPACE SYSTEM\nRUN [\"bash\", \"__INSTALL__\"]\n")
+            .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    parse_and_run(root, &run_script, envs)
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "needs host processes (bash) and a tempdir")]
+fn invalid_download_timeouts_fail_closed_before_network() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let scripts = root.join("scripts-invalid-timeout")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let dest = root.join("dest-invalid-timeout")?;
+    for bad in [
+        "abc",
+        "0",
+        "0.5",
+        "0x10",
+        "+60",
+        " 60",
+        "86401",
+        "0000060",
+        "99999999999999999999",
+    ] {
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            (
+                "INSTALL_RELEASE_BASE",
+                "https://example.invalid/releases".to_string(),
+            ),
+            ("INSTALL_DOWNLOAD_TIMEOUT", bad.to_string()),
+        ];
+        let outcome = run_generated_sh(
+            &root,
+            &install_sh,
+            &envs,
+            "INSTALL_DIR, INSTALL_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT",
+        );
+        assert!(
+            outcome.is_err(),
+            "timeout {bad:?} must fail closed, got success"
+        );
+        assert!(
+            !dest.join("demo")?.exists(),
+            "nothing may be placed on invalid timeout {bad:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl), loopback listener, tempdir"
+)]
+fn generic_sh_stall_and_trickle_fail_bounded() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let scripts = root.join("scripts-stall")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    for (label, mode) in [
+        ("stall", LoopbackMode::Stall),
+        ("trickle", LoopbackMode::Trickle),
+    ] {
+        let server = serve_loopback(mode);
+        let dest = root.join(&format!("dest-{label}"))?;
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            ("INSTALL_RELEASE_BASE", server.addr.clone()),
+            ("INSTALL_DOWNLOAD_TIMEOUT", "2".to_string()),
+        ];
+        let started = Instant::now();
+        let outcome = run_generated_sh(
+            &root,
+            &install_sh,
+            &envs,
+            "INSTALL_DIR, INSTALL_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT",
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "{label} server must fail bounded, got success"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "{label} failure must be bounded: {elapsed:?}"
+        );
+        assert!(!dest.join("demo")?.exists(), "{label} must place nothing");
+        drop(server);
+    }
+    Ok(())
+}
+
+/// Step 5 request order (category (a)): the generic sh fetches
+/// SHA256SUMS first and never requests the tarball when the asset
+/// entry is missing or duplicated; a CRLF sums file installs fine.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl), loopback listener, tempdir"
+)]
+fn generic_sh_sums_first_missing_duplicate_and_crlf() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-sumsorder")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let bundle = root.join("bundle-sumsorder")?;
+    resolver.create_dir_all(&bundle)?;
+    let asset = stage_bundle(&root, &resolver, &bundle, false)?;
+    let tar_bytes = resolver.read_file(&bundle.join(&asset)?)?;
+    let digest = hex(&Sha256::digest(&tar_bytes));
+
+    let serve_and_run = |tag: &str, sums: String| -> Result<(Result<()>, Vec<String>)> {
+        let mut files = HashMap::new();
+        files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+        files.insert(asset.clone(), tar_bytes.clone());
+        let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+        let dest = root.join(&format!("dest-{tag}"))?;
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            ("INSTALL_RELEASE_BASE", record.addr.clone()),
+            ("INSTALL_DOWNLOAD_TIMEOUT", "5".to_string()),
+        ];
+        let outcome = run_generated_sh(
+            &root,
+            &install_sh,
+            &envs,
+            "INSTALL_DIR, INSTALL_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT",
+        );
+        let paths = record.recorded_paths();
+        drop(record);
+        Ok((outcome, paths))
+    };
+    let asset_path = format!("/{asset}");
+
+    // Missing entry: sums fetched, tarball never requested.
+    let (outcome, paths) = serve_and_run(
+        "missing",
+        format!("{}  demo-other.tar.gz\n", "0".repeat(64)),
+    )?;
+    assert!(outcome.is_err(), "missing sums entry must fail closed");
+    assert!(
+        paths.iter().any(|p| p.ends_with("/SHA256SUMS")),
+        "sums must be fetched first: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p == &asset_path),
+        "tarball must not be requested on missing entry: {paths:?}"
+    );
+
+    // Duplicate entry: same refusal before the tarball request.
+    let dup = format!("{digest}  {asset}\n{digest}  {asset}\n");
+    let (outcome, paths) = serve_and_run("duplicate", dup)?;
+    assert!(outcome.is_err(), "duplicate sums entry must fail closed");
+    assert!(
+        !paths.iter().any(|p| p == &asset_path),
+        "tarball must not be requested on duplicate entry: {paths:?}"
+    );
+
+    // CRLF sums: installs, in sums-first order.
+    let crlf = format!("{digest}  {asset}\r\n");
+    let (outcome, paths) = serve_and_run("crlf", crlf)?;
+    outcome.context("CRLF SHA256SUMS must install")?;
+    assert!(
+        paths.first().is_some_and(|p| p.ends_with("/SHA256SUMS"))
+            && paths.iter().any(|p| p == &asset_path),
+        "happy path must be sums-first then asset: {paths:?}"
+    );
+    assert!(
+        root.join("dest-crlf")?.join("demo")?.exists(),
+        "CRLF install must place the binary"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl), loopback listener, tempdir"
+)]
+fn engine_sh_cold_stall_fails_bounded() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let scripts = root.join("scripts-engine-stall")?;
+    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let server = serve_loopback(LoopbackMode::Stall);
+    let cache = root.join("cache-cold")?;
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", server.addr.clone()),
+        ("INSTALL_DOWNLOAD_TIMEOUT", "2".to_string()),
+    ];
+    let started = Instant::now();
+    let outcome = run_generated_sh(
+        &root,
+        &install_sh,
+        &envs,
+        "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT",
+    );
+    let elapsed = started.elapsed();
+    assert!(outcome.is_err(), "cold stall download must fail bounded");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "engine stall must be bounded: {elapsed:?}"
+    );
+    let version_dir = cache.join("latest")?;
+    assert!(
+        !version_dir
+            .join(&format!("oxdock-{}.tar.gz", bundle_target()))?
+            .exists(),
+        "no asset may land in a cold stalled cache"
+    );
+    Ok(())
+}
+
+/// Warm-cache latest probe semantics (Step 2): a stalled probe aborts
+/// loudly within the bound and leaves the warm cache untouched.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl, tar), loopback listener, tempdir"
+)]
+fn engine_sh_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-warm")?;
+    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let install_ps1_bytes = resolver.read_file(&scripts.join("install.ps1")?)?;
+    let install_sh_bytes = resolver.read_file(&install_sh)?;
+
+    // Stage a fake engine bundle: the tarball's `oxdock` binary exits
+    // 0, so population completes without a real interpreter.
+    let bundle = root.join("bundle-warm")?;
+    resolver.create_dir_all(&bundle)?;
+    let stage = bundle.join("stage")?;
+    resolver.create_dir_all(&stage)?;
+    let fake_bin = stage.join("oxdock")?;
+    resolver.write_file(&fake_bin, b"#!/bin/sh\nexit 0\n")?;
+    let chmod_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["chmod", "+x", "__BIN__"]
+    "#}
+    .replace("__BIN__", &escape_dsl_string(&fake_bin.display()));
+    parse_and_run(&root, &chmod_script, &[]).context("chmod fake engine")?;
+    let asset = format!("oxdock-{}.tar.gz", bundle_target());
+    let tar_path = bundle.join(&asset)?;
+    let tar_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "oxdock"]
+    "#}
+    .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+    .replace("__STAGE__", &escape_dsl_string(&stage.display()));
+    parse_and_run(&root, &tar_script, &[]).context("tar fake bundle")?;
+    let oxfile_bytes = b"# dummy installer logic\n".to_vec();
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    files.insert(asset.clone(), resolver.read_file(&tar_path)?);
+    files.insert("install.sh".to_string(), install_sh_bytes);
+    files.insert("install.ps1".to_string(), install_ps1_bytes);
+    files.insert("install.oxfile".to_string(), oxfile_bytes.clone());
+    let mut sums = String::new();
+    for name in [
+        asset.as_str(),
+        "install.sh",
+        "install.ps1",
+        "install.oxfile",
+    ] {
+        let digest = Sha256::digest(&files[name]);
+        sums.push_str(&format!("{}  {}\n", hex(&digest), name));
+    }
+    files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+    let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+
+    let cache = root.join("cache-warm")?;
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", record.addr.clone()),
+    ];
+    run_generated_sh(
+        &root,
+        &install_sh,
+        &envs,
+        "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE",
+    )
+    .context("first (populating) engine run")?;
+    let cached_asset = cache.join("latest")?.join(&asset)?;
+    let before = resolver.read_file(&cached_asset)?;
+    assert!(!before.is_empty(), "warm cache must hold the asset");
+
+    let stall = serve_loopback(LoopbackMode::Stall);
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", stall.addr.clone()),
+        ("INSTALL_DOWNLOAD_TIMEOUT", "1".to_string()),
+    ];
+    let started = Instant::now();
+    let outcome = run_generated_sh(
+        &root,
+        &install_sh,
+        &envs,
+        "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT",
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        outcome.is_err(),
+        "stalled latest probe must abort loudly, got success"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "warm probe stall must be bounded: {elapsed:?}"
+    );
+    let after = resolver.read_file(&cached_asset)?;
+    assert_eq!(before, after, "stalled probe must not touch the warm cache");
+    assert_eq!(
+        stall.recorded_paths(),
+        vec!["/SHA256SUMS".to_string()],
+        "the stalled request must be the warm-cache sums probe, not a cold download"
+    );
+    Ok(())
+}
+
+/// Step 7 action-leg behavior: the Unix leg downloads the stub to
+/// a file (no pipe), after validating INSTALL_DOWNLOAD_TIMEOUT and
+/// the URL scheme. Stalls and truncated bodies fail before anything
+/// executes; a complete stub runs from the file.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl), loopback listener, tempdir"
+)]
+fn outer_fetch_action_leg_is_bounded_and_file_delivered() -> Result<()> {
+    let crate_dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let workspace = crate_dir
+        .strip_suffix("/crates/oxdock-installer")
+        .expect("crate under workspace");
+    let ws_root = GuardedPath::new_root_from_str(workspace).expect("workspace root");
+    let ws_resolver = PathResolver::new_guarded(ws_root.clone(), ws_root.clone())?;
+    let action = ws_resolver.read_to_string(&ws_root.join("action.yml")?)?;
+    let start = action
+        .find("t=\"${INSTALL_DOWNLOAD_TIMEOUT:-60}\"")
+        .context("action leg validation")?;
+    // Take whole lines from the validation start through the
+    // subshell that delivers the stub file.
+    let mut leg_lines: Vec<&str> = Vec::new();
+    for line in action[start..].lines() {
+        leg_lines.push(line.trim_start());
+        if line.trim() == ")" {
+            break;
+        }
+    }
+    assert!(
+        leg_lines.last().is_some_and(|l| l.trim() == ")")
+            && leg_lines.iter().any(|l| l.contains("bash \"$stub_file\"")),
+        "leg extraction must end at the subshell close: {leg_lines:?}"
+    );
+
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let marker = root.join("executed.marker")?;
+    let runner_temp = root.join("runner-temp")?;
+    resolver.create_dir_all(&runner_temp)?;
+    let assert_stub_cleaned = |resolver: &PathResolver| -> Result<()> {
+        let entries = resolver.read_dir_entries(&runner_temp)?;
+        assert!(
+            entries.is_empty(),
+            "stub temp files must be cleaned up, found {} entries",
+            entries.len()
+        );
+        Ok(())
+    };
+
+    let run_leg = |root: &GuardedPath,
+                   resolver: &PathResolver,
+                   tag: &str,
+                   url: &str,
+                   timeout: Option<&str>|
+     -> Result<()> {
+        let mut script = format!("STUB_URL=\"{url}\"\n");
+        for line in &leg_lines {
+            script.push_str(line);
+            script.push('\n');
+        }
+        let script_path = root.join(&format!("leg-{tag}.sh"))?;
+        resolver.write_file(&script_path, script.as_bytes())?;
+        let mut envs: Vec<(&str, String)> =
+            vec![("RUNNER_TEMP", runner_temp.as_path().display().to_string())];
+        let mut inherit = "RUNNER_TEMP".to_string();
+        if let Some(t) = timeout {
+            envs.push(("INSTALL_DOWNLOAD_TIMEOUT", t.to_string()));
+            inherit.push_str(", INSTALL_DOWNLOAD_TIMEOUT");
+        }
+        let run_script = format!(
+            "INHERIT_ENV [{inherit}]\nWORKSPACE SYSTEM\nRUN [\"bash\", \"-eo\", \"pipefail\", \"__LEG__\"]\n"
+        )
+        .replace("__LEG__", &escape_dsl_string(&script_path.display()));
+        parse_and_run(root, &run_script, &envs)
+    };
+
+    // Complete stub: delivered to a file, then executed.
+    {
+        let mut files = HashMap::new();
+        files.insert(
+            "install.sh".to_string(),
+            format!("touch {}\n", marker.display()).into_bytes(),
+        );
+        let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+        let url = format!("{}/install.sh", record.addr);
+        run_leg(&root, &resolver, "ok", &url, Some("5"))
+            .context("complete stub must run from the downloaded file")?;
+        assert!(marker.exists(), "complete stub must have executed");
+        resolver.remove_file(&marker)?;
+        assert_stub_cleaned(&resolver)?;
+    }
+
+    // Stall: bounded failure, nothing executes.
+    let stall = serve_loopback(LoopbackMode::Stall);
+    let started = Instant::now();
+    let outcome = run_leg(&root, &resolver, "stall", &stall.addr, Some("2"));
+    assert!(outcome.is_err(), "stalled outer fetch must fail bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "outer stall must be bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(!marker.exists(), "nothing may execute from a stalled fetch");
+    assert_stub_cleaned(&resolver)?;
+    drop(stall);
+
+    // Truncated body: curl fails, the partial file never runs.
+    let truncated = serve_loopback(LoopbackMode::Truncated(
+        format!("touch {}\n# partial stub\n", marker.display()).into_bytes(),
+    ));
+    let outcome = run_leg(
+        &root,
+        &resolver,
+        "truncated",
+        &format!("{}/install.sh", truncated.addr),
+        Some("5"),
+    );
+    assert!(outcome.is_err(), "truncated outer fetch must fail");
+    assert!(
+        !marker.exists(),
+        "nothing may execute from a truncated fetch"
+    );
+    assert_stub_cleaned(&resolver)?;
+    drop(truncated);
+
+    // Invalid timeouts: fail before any request is recorded.
+    for bad in ["0", "abc"] {
+        let mut files = HashMap::new();
+        files.insert("install.sh".to_string(), b"exit 0\n".to_vec());
+        let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+        let url = format!("{}/install.sh", record.addr);
+        let outcome = run_leg(&root, &resolver, &format!("bad-{bad}"), &url, Some(bad));
+        assert!(outcome.is_err(), "timeout {bad:?} must fail closed");
+        assert!(
+            record.recorded_paths().is_empty(),
+            "timeout {bad:?} must fail before any request"
+        );
+        drop(record);
+    }
+
+    // Unsupported scheme: fail closed before any connection.
+    let outcome = run_leg(
+        &root,
+        &resolver,
+        "ftp",
+        "ftp://127.0.0.1:21/install.sh",
+        Some("2"),
+    );
+    assert!(outcome.is_err(), "ftp STUB_URL must fail closed");
+
+    // Large stub: file delivery has no pipe to break, so an early
+    // exit inside a >128 KB script still succeeds.
+    let mut big = format!("exit 0\n# {}\n", "x".repeat(64));
+    while big.len() < 140 * 1024 {
+        big.push_str(&format!("# {}\n", "y".repeat(200)));
+    }
+    let mut files = HashMap::new();
+    files.insert("big.sh".to_string(), big.into_bytes());
+    let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+    run_leg(
+        &root,
+        &resolver,
+        "big",
+        &format!("{}/big.sh", record.addr),
+        Some("5"),
+    )
+    .context("large stub must run from the file without a pipe")?;
+    assert_stub_cleaned(&resolver)?;
+    Ok(())
+}
+
+/// Step 7 pipe guarantee: the rendered sh body lives inside main(),
+/// invoked on the last line, so a stream truncated mid-body parses
+/// to EOF without running anything. A marker touch placed right
+/// after the main() opening proves execution only happens at EOF.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl), loopback listener, tempdir"
+)]
+fn piped_sh_truncated_stream_executes_nothing() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-pipe")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let render = resolver.read_to_string(&scripts.join("install.sh")?)?;
+    let marker = root.join("piped.marker")?;
+    let probe = render.replacen(
+        "main() {\nset -euo pipefail\n",
+        &format!("main() {{\ntouch {}\nset -euo pipefail\n", marker.display()),
+        1,
+    );
+    assert_ne!(probe, render, "probe insertion must land");
+
+    let run_pipe = |addr: &str| -> Result<()> {
+        let cmd = format!("curl -fsSL --connect-timeout 5 {addr}/install.sh | bash");
+        let run_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["bash", "-c", "__CMD__"]
+        "#}
+        .replace("__CMD__", &escape_dsl_string(&cmd));
+        parse_and_run(&root, &run_script, &[])
+    };
+
+    // Truncated mid-body: bash reaches EOF before main "$@", so the
+    // marker line inside main() never runs.
+    let cut = probe.len() / 2;
+    let truncated = serve_loopback(LoopbackMode::Truncated(probe.as_bytes()[..cut].to_vec()));
+    let outcome = run_pipe(&truncated.addr);
+    assert!(outcome.is_err(), "truncated pipe must fail");
+    assert!(!marker.exists(), "truncated pipe must execute nothing");
+    drop(truncated);
+
+    // Complete stream: main runs and the marker appears.
+    let mut files = HashMap::new();
+    files.insert("install.sh".to_string(), probe.into_bytes());
+    let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+    // The probe script itself installs; point it at a dead base via
+    // env so the run stops fast after the marker touch. The marker
+    // is the assertion, pair/run failure afterwards is expected
+    // noise from the missing bundle: require only the marker.
+    let cmd = format!(
+        "curl -fsSL --connect-timeout 5 {}/install.sh | bash",
+        record.addr
+    );
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_RELEASE_BASE, INSTALL_DIR]
+        WORKSPACE SYSTEM
+        RUN ["bash", "-c", "__CMD__"]
+    "#}
+    .replace("__CMD__", &escape_dsl_string(&cmd));
+    let dest = root.join("dest-pipe")?;
+    let envs = [
+        (
+            "INSTALL_RELEASE_BASE",
+            "https://example.invalid/releases".to_string(),
+        ),
+        ("INSTALL_DIR", dest.as_path().display().to_string()),
+    ];
+    let _ = parse_and_run(&root, &run_script, &envs);
+    assert!(marker.exists(), "complete pipe must execute main()");
+    Ok(())
+}
+
+/// Step 7 rendered-text evidence across generated scripts and the
+/// committed root surfaces.
+#[test]
+#[cfg_attr(miri, ignore = "reads committed workspace root files")]
+fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
+    for (cfg, want_connect) in [(generic_config(), 1usize), (oxdock_config(), 3usize)] {
+        let sh = cfg.render_sh().context("render sh")?;
+        assert_eq!(
+            sh.matches("--connect-timeout").count(),
+            want_connect,
+            "{} sh --connect-timeout occurrences (inner owners only; headers stay plain)",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            sh.matches("--max-time").count(),
+            0,
+            "{} sh must never carry a total-time cap (inner downloads stay unbounded in total)",
+            cfg.variant.as_str()
+        );
+        assert!(
+            sh.contains("| bash") && sh.contains("curl -fsSL "),
+            "{} sh headers must be the plain readable pipe form",
+            cfg.variant.as_str()
+        );
+        assert!(
+            !sh.contains("(trap '' PIPE;") && !sh.contains("s=\"$(curl"),
+            "{} sh headers must not buffer through a subshell",
+            cfg.variant.as_str()
+        );
+        assert!(
+            sh.contains("\nmain() {\nset -euo pipefail")
+                && sh.trim_end().ends_with("}\nmain \"$@\""),
+            "{} sh body must run inside main() invoked on the last line",
+            cfg.variant.as_str()
+        );
+        if cfg.variant.as_str() == "generic" {
+            // Step 5 rendered order: sums download precedes the asset
+            // download in both shells.
+            let sums_at = sh
+                .find("download_to_file \"$BASE/SHA256SUMS\"")
+                .context("generic sh sums download")?;
+            let asset_at = sh
+                .find("download_to_file \"$BASE/$ASSET\"")
+                .context("generic sh asset download")?;
+            assert!(
+                sums_at < asset_at,
+                "generic sh must fetch SHA256SUMS before the asset"
+            );
+            let ps1_text = cfg.render_ps1().context("render generic ps1")?;
+            let sums_at = ps1_text
+                .find("Invoke-DownloadFile \"$Base/SHA256SUMS\"")
+                .context("generic ps1 sums download")?;
+            let asset_at = ps1_text
+                .find("Invoke-DownloadFile \"$Base/$Asset\"")
+                .context("generic ps1 asset download")?;
+            assert!(
+                sums_at < asset_at,
+                "generic ps1 must fetch SHA256SUMS before the asset"
+            );
+        }
+        let ps1 = cfg.render_ps1().context("render ps1")?;
+        assert_eq!(
+            ps1.matches("-TimeoutSec 60").count(),
+            0,
+            "{} ps1 headers must stay plain; the inner helper owns the bound",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.lines()
+                .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm '"))
+                .count(),
+            2,
+            "{} ps1 headers must be the plain irm pipe form",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("& { $ErrorActionPreference = 'Stop';").count(),
+            0,
+            "{} ps1 headers must be the plain irm form",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("-notmatch '\\A[0-9]{1,6}\\z'").count(),
+            1,
+            "{} ps1 timeout regex lives only in the inner block",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("$prevVersion = $env:VERSION").count(),
+            0,
+            "{} ps1 pinned header must stay the plain env assignment",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("-bor [Net.SecurityProtocolType]::Tls12")
+                .count(),
+            2,
+            "{} ps1 TLS 1.2 line (inner set + header footnote)",
+            cfg.variant.as_str()
+        );
+        let progress_lines = ps1
+            .lines()
+            .filter(|l| {
+                l.trim().starts_with("$ProgressPreference") && !l.trim_start().starts_with('#')
+            })
+            .count();
+        assert_eq!(
+            progress_lines,
+            1,
+            "{} ps1 must set ProgressPreference once in-script",
+            cfg.variant.as_str()
+        );
+        assert!(
+            ps1.contains("execution policy") && ps1.contains("running scripts is disabled"),
+            "{} ps1 header must name the execution-policy failure",
+            cfg.variant.as_str()
+        );
+    }
+
+    let crate_dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let workspace = crate_dir
+        .strip_suffix("/crates/oxdock-installer")
+        .expect("crate under workspace");
+    let ws_root = GuardedPath::new_root_from_str(workspace).expect("workspace root");
+    let resolver = PathResolver::new_guarded(ws_root.clone(), ws_root.clone())?;
+    let readme = resolver.read_to_string(&ws_root.join("README.md")?)?;
+    assert!(
+        readme.contains("curl -fsSL ")
+            && readme.contains("(irm '")
+            && !readme.contains("(trap '' PIPE;")
+            && !readme.contains("(t=\"${INSTALL_DOWNLOAD_TIMEOUT"),
+        "root README must carry the plain outer forms"
+    );
+    let action = resolver.read_to_string(&ws_root.join("action.yml")?)?;
+    assert!(
+        action.contains("-TimeoutSec")
+            && action.contains("SecurityProtocol")
+            && action.contains("-o \"$stub_file\"")
+            && action.contains("bash \"$stub_file\"")
+            && !action.contains("(trap '' PIPE;"),
+        "root action.yml legs must be bounded and pipe-free on Unix"
+    );
+    let crate_readme =
+        resolver.read_to_string(&ws_root.join("crates/oxdock-installer/README.md")?)?;
+    assert!(
+        crate_readme.contains("curl -fsSL")
+            && crate_readme.contains("SecurityProtocol")
+            && crate_readme.contains("INSTALL_DOWNLOAD_TIMEOUT"),
+        "installer README must name the plain forms and the inner bound: {crate_readme}"
+    );
+    Ok(())
+}
+
+/// PowerShell behavioral legs (Step 1/4): gated on `pwsh` presence;
+/// mandatory on Windows runners where pwsh ships.
+#[test]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_generic_invalid_timeout_and_stall_fail_closed() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let scripts = root.join("scripts-pwsh-stall")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_ps1 = scripts.join("install.ps1")?;
+    let dest = root.join("dest-pwsh-stall")?;
+    let run_ps1 = |timeout: &str, base: &str| -> Result<()> {
+        let script = indoc::indoc! {r#"
+            INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT]
+            WORKSPACE SYSTEM
+            RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__INSTALL__"]
+        "#}
+        .replace("__INSTALL__", &escape_dsl_string(&install_ps1.display()));
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            ("INSTALL_RELEASE_BASE", base.to_string()),
+            ("INSTALL_DOWNLOAD_TIMEOUT", timeout.to_string()),
+        ];
+        parse_and_run(&root, &script, &envs)
+    };
+    for bad in ["abc", "0"] {
+        assert!(
+            run_ps1(bad, "https://example.invalid/releases").is_err(),
+            "pwsh timeout {bad:?} must fail closed"
+        );
+    }
+    let stall = serve_loopback(LoopbackMode::Stall);
+    let started = Instant::now();
+    let outcome = run_ps1("2", &stall.addr);
+    assert!(outcome.is_err(), "pwsh stall must fail bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "pwsh stall must be bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !dest.join("demo.exe")?.exists() && !dest.join("demo")?.exists(),
+        "pwsh stall must place nothing"
+    );
+
+    // Mid-body trickle: headers arrive, body stalls. Only
+    // ReadWriteTimeout bounds this phase.
+    let trickle = serve_loopback(LoopbackMode::Trickle);
+    let started = Instant::now();
+    let outcome = run_ps1("2", &trickle.addr);
+    assert!(outcome.is_err(), "pwsh trickle must fail bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "pwsh trickle (ReadWriteTimeout) must be bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !dest.join("demo.exe")?.exists() && !dest.join("demo")?.exists(),
+        "pwsh trickle must place nothing"
+    );
+    drop(trickle);
+
+    // Engine variant cold stall through the same helper with auth
+    // headers attached per hop.
+    let engine_scripts = root.join("scripts-pwsh-engine-stall")?;
+    write_assets(&oxdock_config(), &engine_scripts).context("generate engine installers")?;
+    let engine_ps1 = engine_scripts.join("install.ps1")?;
+    let stall2 = serve_loopback(LoopbackMode::Stall);
+    let cache = root.join("cache-pwsh-stall")?;
+    let script = indoc::indoc! {r#"
+        INHERIT_ENV [OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT]
+        WORKSPACE SYSTEM
+        RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&engine_ps1.display()));
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", stall2.addr.clone()),
+        ("INSTALL_DOWNLOAD_TIMEOUT", "2".to_string()),
+    ];
+    let started = Instant::now();
+    let outcome = parse_and_run(&root, &script, &envs);
+    assert!(outcome.is_err(), "pwsh engine stall must fail bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "pwsh engine stall must be bounded: {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+/// Extract one top-level PowerShell function definition (from its
+/// `function Name {` line to the first column-0 closing brace).
+fn extract_ps_function(text: &str, name: &str) -> Result<String> {
+    let start = text
+        .find(&format!("function {name} {{"))
+        .with_context(|| format!("{name} definition"))?;
+    let rest = &text[start..];
+    let rel_end = rest.find("\n}\n").context("function end")?;
+    Ok(rest[..rel_end + 3].to_string())
+}
+
+/// Native path for PowerShell-side URI construction: verbatim
+/// prefixes stripped, single quotes doubled for the probe literal.
+/// The probe computes `([Uri]$raw).AbsoluteUri` on drive paths so
+/// spaces/reserved characters escape inside .NET instead of
+/// breaking a hand-concatenated file URI.
+fn ps_raw_path(path: &GuardedPath) -> String {
+    path.as_path()
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\'', "''")
+}
+
+/// Step 4/6 helper behavior (pwsh-gated): the lifted
+/// `Invoke-DownloadFile` file:// branch and `.part` cleanup, the
+/// lifted `Get-AuthHeaders` origin filter, and redirect hops
+/// (same-origin and cross-origin) through the real callback.
+#[test]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_download_helper_file_scheme_auth_and_redirects() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-pwsh-helper")?;
+    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    let ps1 = resolver.read_to_string(&scripts.join("install.ps1")?)?;
+    let helper = extract_ps_function(&ps1, "Invoke-DownloadFile")?;
+    let auth_fn = extract_ps_function(&ps1, "Get-AuthHeaders")?;
+
+    let src = root.join("payload-src.txt")?;
+    resolver.write_file(&src, b"payload-bytes")?;
+    let out_file = root.join("payload-out.txt")?;
+    let missing_out = root.join("payload-missing.txt")?;
+    let trickle_out = root.join("payload-trickle.txt")?;
+    let same_out = root.join("payload-same.txt")?;
+    let cross_out = root.join("payload-cross.txt")?;
+    let plain_out = root.join("payload-plain.txt")?;
+    let truncated_out = root.join("payload-truncated.txt")?;
+    let results = root.join("helper-results.txt")?;
+
+    let same_origin = serve_loopback(LoopbackMode::RedirectOnce {
+        location: "/final".to_string(),
+        body: b"same-origin-body".to_vec(),
+    });
+    let cross_target = {
+        let mut files = HashMap::new();
+        files.insert("final".to_string(), b"cross-body".to_vec());
+        serve_loopback(LoopbackMode::Record(Arc::new(files)))
+    };
+    let cross_origin = serve_loopback(LoopbackMode::RedirectOnce {
+        location: format!("{}/final", cross_target.addr),
+        body: Vec::new(),
+    });
+    let trickle = serve_loopback(LoopbackMode::Trickle);
+    let plain_origin = serve_loopback(LoopbackMode::RedirectOnce {
+        location: "/final".to_string(),
+        body: b"plain-body".to_vec(),
+    });
+    let truncated_server = serve_loopback(LoopbackMode::Truncated(b"partial-payload".to_vec()));
+
+    let probe = indoc::indoc! {r#"
+        $ErrorActionPreference = 'Stop'
+        $DownloadTimeoutSec = 5
+        $env:GITHUB_TOKEN = 'secret-token'
+        $results = @()
+        __HELPER__
+        __AUTHFN__
+        $cb = { param($u) Get-AuthHeaders $u }
+        $script:evalLog = @()
+        $redirectCb = { param($u) $script:evalLog += $u; if ($u.StartsWith('__SAME_BASE__/') -or $u.StartsWith('__CROSS_BASE__/')) { @{ Authorization = 'Bearer secret-token' } } else { @{} } }
+        function AuthOf($u) {
+          $h = Get-AuthHeaders $u
+          if ($h.ContainsKey('Authorization')) { 'yes' } else { 'no' }
+        }
+        $env:GITHUB_SERVER_URL = 'https://git.example.com'
+        $results += "auth:gh=$(AuthOf 'https://github.com/x'),server=$(AuthOf 'https://git.example.com/x'),evil=$(AuthOf 'https://evil.example/x'),http=$(AuthOf 'http://git.example.com/x')"
+        $env:GITHUB_SERVER_URL = 'https://'
+        $results += "auth-bare:evil=$(AuthOf 'https://evil.example/x'),gh=$(AuthOf 'https://github.com/x')"
+        $srcRaw = '__SRC_RAW__'
+        $srcUrl = if ($srcRaw -match '^[A-Za-z]:') { ([Uri]$srcRaw).AbsoluteUri } else { "file://$srcRaw" }
+        Invoke-DownloadFile $srcUrl '__OUT__' $cb
+        $results += "file:content=$([IO.File]::ReadAllText('__OUT__'))"
+        $results += "file:part=$(Test-Path -LiteralPath '__OUT__.part')"
+        try {
+          $missingRaw = '__MISSING_RAW__'
+          $missingUrl = if ($missingRaw -match '^[A-Za-z]:') { ([Uri]$missingRaw).AbsoluteUri } else { "file://$missingRaw" }
+          Invoke-DownloadFile $missingUrl '__MISSING_OUT__' $cb
+          $results += 'missing:no-error'
+        } catch {
+          $results += "missing:msg=$($_.Exception.Message)"
+        }
+        $results += "missing:part=$(Test-Path -LiteralPath '__MISSING_OUT__.part'),dest=$(Test-Path -LiteralPath '__MISSING_OUT__')"
+        Invoke-DownloadFile '__PLAIN_URL__' '__PLAIN_OUT__' $cb
+        $results += "plain:content=$([IO.File]::ReadAllText('__PLAIN_OUT__'))"
+        Invoke-DownloadFile '__SAME_URL__' '__SAME_OUT__' $redirectCb
+        $results += "same:content=$([IO.File]::ReadAllText('__SAME_OUT__'))"
+        Invoke-DownloadFile '__CROSS_URL__' '__CROSS_OUT__' $redirectCb
+        $results += "cross:content=$([IO.File]::ReadAllText('__CROSS_OUT__'))"
+        $DownloadTimeoutSec = 2
+        try {
+          Invoke-DownloadFile '__TRICKLE_URL__' '__TRICKLE_OUT__' $cb
+          $results += 'trickle:no-error'
+        } catch {
+          $results += "trickle:msg=$($_.Exception.Message)"
+        }
+        $results += "trickle:part=$(Test-Path -LiteralPath '__TRICKLE_OUT__.part'),dest=$(Test-Path -LiteralPath '__TRICKLE_OUT__')"
+        try {
+          Invoke-DownloadFile '__TRUNCATED_URL__' '__TRUNCATED_OUT__' $cb
+          $results += 'truncated:no-error'
+        } catch {
+          $results += "truncated:msg=$($_.Exception.Message)"
+        }
+        $results += "truncated:part=$(Test-Path -LiteralPath '__TRUNCATED_OUT__.part'),dest=$(Test-Path -LiteralPath '__TRUNCATED_OUT__')"
+        $results += "eval:$($script:evalLog -join ',')"
+        [IO.File]::WriteAllLines('__RESULTS__', $results)
+    "#}
+    .replace("__HELPER__", &helper)
+    .replace("__AUTHFN__", &auth_fn)
+    .replace("__SRC_RAW__", &ps_raw_path(&src))
+    .replace("__SAME_BASE__", &same_origin.addr)
+    .replace("__CROSS_BASE__", &cross_origin.addr)
+    .replace("__OUT__", &ps_raw_path(&out_file))
+    .replace(
+        "__MISSING_RAW__",
+        &ps_raw_path(&root.join("does-not-exist.txt")?),
+    )
+    .replace("__MISSING_OUT__", &ps_raw_path(&missing_out))
+    .replace("__TRICKLE_OUT__", &ps_raw_path(&trickle_out))
+    .replace("__SAME_OUT__", &ps_raw_path(&same_out))
+    .replace("__CROSS_OUT__", &ps_raw_path(&cross_out))
+    .replace("__PLAIN_OUT__", &ps_raw_path(&plain_out))
+    .replace("__TRUNCATED_OUT__", &ps_raw_path(&truncated_out))
+    .replace("__RESULTS__", &ps_raw_path(&results))
+    .replace("__SAME_URL__", &format!("{}/start", same_origin.addr))
+    .replace("__CROSS_URL__", &format!("{}/start", cross_origin.addr))
+    .replace("__PLAIN_URL__", &format!("{}/start", plain_origin.addr))
+    .replace(
+        "__TRUNCATED_URL__",
+        &format!("{}/file.bin", truncated_server.addr),
+    )
+    .replace("__TRICKLE_URL__", &format!("{}/file.bin", trickle.addr));
+    let probe_path = root.join("helper-probe.ps1")?;
+    resolver.write_file(&probe_path, probe.as_bytes())?;
+    let run_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__PROBE__"]
+    "#}
+    .replace("__PROBE__", &escape_dsl_string(&probe_path.display()));
+    let started = Instant::now();
+    parse_and_run(&root, &run_script, &[]).context("pwsh helper probe")?;
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "helper probe must be bounded: {:?}",
+        started.elapsed()
+    );
+
+    let text = resolver.read_to_string(&results)?;
+    assert!(
+        text.contains("auth:gh=yes,server=yes,evil=no,http=no"),
+        "auth filter verdicts: {text}"
+    );
+    assert!(
+        text.contains("auth-bare:evil=no,gh=yes"),
+        "bare server verdicts: {text}"
+    );
+    assert!(
+        text.contains("file:content=payload-bytes") && text.contains("file:part=False"),
+        "file:// copy must land dest without .part residue: {text}"
+    );
+    assert!(
+        text.contains("download failed:") && text.contains(": not found"),
+        "missing file:// must fail with not found: {text}"
+    );
+    assert!(
+        text.contains("missing:part=False,dest=False"),
+        "missing file:// must leave neither dest nor .part: {text}"
+    );
+    assert!(
+        text.contains("same:content=same-origin-body"),
+        "same-origin redirect must land the body: {text}"
+    );
+    assert!(
+        text.contains("cross:content=cross-body"),
+        "cross-origin redirect must land the body: {text}"
+    );
+    assert!(
+        text.contains("trickle:part=False,dest=False"),
+        "trickle must fail bounded leaving no .part: {text}"
+    );
+    let trickle_msg = text
+        .lines()
+        .find(|line| line.starts_with("trickle:msg="))
+        .unwrap_or("");
+    assert!(
+        trickle_msg.starts_with("trickle:msg=download failed:")
+            && !trickle_msg.contains("truncated body"),
+        "trickle timeout must surface as a download failure, not a truncation: {text}"
+    );
+    assert!(
+        text.contains("plain:content=plain-body"),
+        "plain-http call through Get-AuthHeaders must land the body: {text}"
+    );
+    assert!(
+        text.contains("truncated body"),
+        "truncated body must be rejected by the ContentLength check: {text}"
+    );
+    assert!(
+        text.contains("truncated:part=False,dest=False"),
+        "truncated body must leave neither dest nor .part: {text}"
+    );
+    assert!(
+        text.contains(&format!("{}/final", cross_target.addr)),
+        "redirect callback must be evaluated for the cross-origin hop too: {text}"
+    );
+    // Non-vacuous hop accounting: the real Get-AuthHeaders callback
+    // withholds the token on plain http, while the origin-scoped
+    // redirect callback attaches same-origin and withholds
+    // cross-origin, per hop.
+    assert_eq!(
+        plain_origin.recorded_auth(),
+        vec![
+            ("/start".to_string(), String::new()),
+            ("/final".to_string(), String::new()),
+        ],
+        "real Get-AuthHeaders callback must never attach on http: {:?}",
+        plain_origin.recorded_auth()
+    );
+    assert_eq!(
+        same_origin.recorded_auth(),
+        vec![
+            ("/start".to_string(), "Bearer secret-token".to_string()),
+            ("/final".to_string(), "Bearer secret-token".to_string()),
+        ],
+        "same-origin hops must both carry the token: {:?}",
+        same_origin.recorded_auth()
+    );
+    assert_eq!(
+        cross_origin.recorded_auth(),
+        vec![("/start".to_string(), "Bearer secret-token".to_string())],
+        "cross-origin first hop must carry the token: {:?}",
+        cross_origin.recorded_auth()
+    );
+    assert_eq!(
+        cross_target.recorded_auth(),
+        vec![("/final".to_string(), String::new())],
+        "cross-origin target must receive no token: {:?}",
+        cross_target.recorded_auth()
+    );
+    Ok(())
+}
+
+/// Step 5 request order for PowerShell (pwsh-gated, Windows):
+/// SHA256SUMS first; missing/duplicate entries never request the
+/// tarball; CRLF sums install.
+#[test]
+#[cfg(windows)]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_generic_sums_first_missing_duplicate_and_crlf() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-pwsh-sums")?;
+    write_assets(&generic_config(), &scripts).context("generate installers")?;
+    let install_ps1 = scripts.join("install.ps1")?;
+    let asset = match std::env::consts::ARCH {
+        "aarch64" => "demo-aarch64-pc-windows-msvc.tar.gz",
+        _ => "demo-x86_64-pc-windows-msvc.tar.gz",
+    };
+
+    // Stage a real tarball carrying demo.exe for the CRLF happy path.
+    let bundle = root.join("bundle-pwsh-sums")?;
+    let stage = bundle.join("stage")?;
+    resolver.create_dir_all(&stage)?;
+    resolver.write_file(&stage.join("demo.exe")?, b"fake-exe-bytes")?;
+    let tar_path = bundle.join(asset)?;
+    let tar_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "demo.exe"]
+    "#}
+    .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+    .replace("__STAGE__", &escape_dsl_string(&stage.display()));
+    parse_and_run(&root, &tar_script, &[]).context("tar the pwsh fixture bundle")?;
+    let tar_bytes = resolver.read_file(&tar_path)?;
+    let digest = hex(&Sha256::digest(&tar_bytes));
+
+    let serve_and_run =
+        |tag: &str, sums: String| -> Result<(Result<()>, Vec<String>, GuardedPath)> {
+            let mut files = HashMap::new();
+            files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+            files.insert(asset.to_string(), tar_bytes.clone());
+            let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+            let dest = root.join(&format!("dest-pwsh-{tag}"))?;
+            let envs = [
+                ("INSTALL_DIR", dest.as_path().display().to_string()),
+                ("INSTALL_RELEASE_BASE", record.addr.clone()),
+                ("INSTALL_DOWNLOAD_TIMEOUT", "5".to_string()),
+            ];
+            let script = indoc::indoc! {r#"
+            INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT]
+            WORKSPACE SYSTEM
+            RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__INSTALL__"]
+        "#}
+            .replace("__INSTALL__", &escape_dsl_string(&install_ps1.display()));
+            let outcome = parse_and_run(&root, &script, &envs);
+            let paths = record.recorded_paths();
+            drop(record);
+            Ok((outcome, paths, dest))
+        };
+    let asset_path = format!("/{asset}");
+
+    let (outcome, paths, _) = serve_and_run(
+        "missing",
+        format!("{}  demo-other.tar.gz\n", "0".repeat(64)),
+    )?;
+    assert!(outcome.is_err(), "pwsh missing sums entry must fail closed");
+    assert!(
+        paths.iter().any(|p| p.ends_with("/SHA256SUMS")) && !paths.iter().any(|p| p == &asset_path),
+        "pwsh missing entry: sums first, tarball never requested: {paths:?}"
+    );
+
+    let dup = format!("{digest}  {asset}\n{digest}  {asset}\n");
+    let (outcome, paths, _) = serve_and_run("duplicate", dup)?;
+    assert!(
+        outcome.is_err(),
+        "pwsh duplicate sums entry must fail closed"
+    );
+    assert!(
+        !paths.iter().any(|p| p == &asset_path),
+        "pwsh duplicate entry: tarball never requested: {paths:?}"
+    );
+
+    let crlf = format!("{digest}  {asset}\r\n");
+    let (outcome, paths, dest) = serve_and_run("crlf", crlf)?;
+    outcome.context("pwsh CRLF SHA256SUMS must install")?;
+    assert!(
+        paths.first().is_some_and(|p| p.ends_with("/SHA256SUMS"))
+            && paths.iter().any(|p| p == &asset_path),
+        "pwsh happy path must be sums-first then asset: {paths:?}"
+    );
+    assert!(
+        dest.join("demo.exe")?.exists(),
+        "pwsh CRLF install must place demo.exe"
+    );
+    Ok(())
+}
+
+/// Step 4 warm-cache probe for PowerShell (pwsh-gated, Windows):
+/// a stalled latest-sums probe fails bounded and leaves the seeded
+/// warm cache byte-identical.
+#[test]
+#[cfg(windows)]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_engine_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let scripts = root.join("scripts-pwsh-warm")?;
+    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    let install_ps1 = scripts.join("install.ps1")?;
+    let asset = match std::env::consts::ARCH {
+        "aarch64" => "oxdock-aarch64-pc-windows-msvc.tar.gz",
+        _ => "oxdock-x86_64-pc-windows-msvc.tar.gz",
+    };
+
+    let cache = root.join("cache-pwsh-warm")?;
+    let vdir = cache.join("latest")?;
+    resolver.create_dir_all(&vdir)?;
+    let mut seeded: Vec<u8> = Vec::new();
+    for (name, bytes) in [
+        (asset.to_string(), b"fake-asset".to_vec()),
+        ("install.ps1".to_string(), b"fake-ps1".to_vec()),
+        ("install.sh".to_string(), b"fake-sh".to_vec()),
+        ("install.oxfile".to_string(), b"fake-ox".to_vec()),
+    ] {
+        resolver.write_file(&vdir.join(&name)?, &bytes)?;
+        seeded
+            .extend_from_slice(format!("{}  {}\n", hex(&Sha256::digest(&bytes)), name).as_bytes());
+    }
+    resolver.write_file(&vdir.join("SHA256SUMS")?, &seeded)?;
+
+    let stall = serve_loopback(LoopbackMode::Stall);
+    let script = indoc::indoc! {r#"
+        INHERIT_ENV [OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, INSTALL_DOWNLOAD_TIMEOUT]
+        WORKSPACE SYSTEM
+        RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_ps1.display()));
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", stall.addr.clone()),
+        ("INSTALL_DOWNLOAD_TIMEOUT", "2".to_string()),
+    ];
+    let started = Instant::now();
+    let outcome = parse_and_run(&root, &script, &envs);
+    assert!(
+        outcome.is_err(),
+        "pwsh stalled warm probe must fail bounded"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "pwsh warm probe stall must be bounded: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        resolver.read_file(&vdir.join(asset)?)?,
+        b"fake-asset",
+        "stalled probe must not touch the warm asset"
+    );
+    assert_eq!(
+        resolver.read_file(&vdir.join("SHA256SUMS")?)?,
+        seeded,
+        "stalled probe must not touch the warm sums"
+    );
+    assert_eq!(
+        stall.recorded_paths(),
+        vec!["/SHA256SUMS".to_string()],
+        "the stalled request must be the warm-cache sums probe, not a cold download"
+    );
+    Ok(())
+}
+
+/// Step 7 Windows action leg (pwsh-gated): the extracted leg
+/// validates INSTALL_DOWNLOAD_TIMEOUT before any request, fails
+/// bounded against a stall server, and runs a complete stub.
+#[test]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_action_windows_leg_is_bounded_and_validated() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let crate_dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let workspace = crate_dir
+        .strip_suffix("/crates/oxdock-installer")
+        .expect("crate under workspace");
+    let ws_root = GuardedPath::new_root_from_str(workspace).expect("workspace root");
+    let ws_resolver = PathResolver::new_guarded(ws_root.clone(), ws_root.clone())?;
+    let action = ws_resolver.read_to_string(&ws_root.join("action.yml")?)?;
+    let start = action
+        .find("$ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6)")
+        .context("windows leg validation")?;
+    let mut leg_lines: Vec<String> = Vec::new();
+    for line in action[start..].lines() {
+        leg_lines.push(line.trim_start().to_string());
+        if line.contains("| iex") {
+            break;
+        }
+    }
+    assert!(
+        leg_lines.last().is_some_and(|l| l.contains("| iex")),
+        "leg extraction must end at the iex line: {leg_lines:?}"
+    );
+
+    let marker = root.join("windows-leg.marker")?;
+    let run_leg = |tag: &str, url: &str, timeout: &str| -> Result<()> {
+        let mut script = String::new();
+        for line in &leg_lines {
+            if line.starts_with("$stubUrl = '") {
+                script.push_str(&format!("$stubUrl = '{url}'\n"));
+            } else {
+                script.push_str(line);
+                script.push('\n');
+            }
+        }
+        let script_path = root.join(&format!("win-leg-{tag}.ps1"))?;
+        resolver.write_file(&script_path, script.as_bytes())?;
+        let run_script = indoc::indoc! {r#"
+            INHERIT_ENV [INSTALL_DOWNLOAD_TIMEOUT]
+            WORKSPACE SYSTEM
+            RUN ["pwsh", "-NoProfile", "-NonInteractive", "-File", "__LEG__"]
+        "#}
+        .replace("__LEG__", &escape_dsl_string(&script_path.display()));
+        parse_and_run(
+            &root,
+            &run_script,
+            &[("INSTALL_DOWNLOAD_TIMEOUT", timeout.to_string())],
+        )
+    };
+
+    // Complete stub executes.
+    {
+        let body = format!(
+            "[IO.File]::WriteAllText('{}', 'ran')\n",
+            ps_raw_path(&marker)
+        );
+        let mut files = HashMap::new();
+        files.insert("install.ps1".to_string(), body.into_bytes());
+        let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+        run_leg("ok", &format!("{}/install.ps1", record.addr), "5")
+            .context("complete windows-leg stub must run")?;
+        assert!(marker.exists(), "windows leg stub must have executed");
+        resolver.remove_file(&marker)?;
+    }
+
+    // Stall: bounded failure.
+    let stall = serve_loopback(LoopbackMode::Stall);
+    let started = Instant::now();
+    let outcome = run_leg("stall", &stall.addr, "2");
+    assert!(outcome.is_err(), "stalled windows leg must fail bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "windows leg stall must be bounded: {:?}",
+        started.elapsed()
+    );
+    drop(stall);
+
+    // Invalid timeouts fail before any request.
+    for bad in ["0", "abc"] {
+        let mut files = HashMap::new();
+        files.insert("install.ps1".to_string(), b"exit 0\n".to_vec());
+        let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+        let outcome = run_leg(
+            &format!("bad-{bad}"),
+            &format!("{}/install.ps1", record.addr),
+            bad,
+        );
+        assert!(
+            outcome.is_err(),
+            "windows leg timeout {bad:?} must fail closed"
+        );
+        assert!(
+            record.recorded_paths().is_empty(),
+            "windows leg timeout {bad:?} must fail before any request"
+        );
+        drop(record);
     }
     Ok(())
 }

@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.55.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.55.1-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -60,14 +60,16 @@ Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 ```
 Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
 
+On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.55.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.sh | bash)
+(export VERSION=v0.55.1-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.55.1-alpha/install.sh | bash)
 ```
 
 ```powershell
-$env:VERSION = 'v0.55.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.ps1') | iex
+$env:VERSION = 'v0.55.1-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.55.1-alpha/install.ps1') | iex
 ```
 
 </details>
@@ -82,7 +84,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.55.0-alpha
+cargo install oxdock@0.55.1-alpha
 ```
 
 From a local checkout:
@@ -96,7 +98,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.55.0-alpha
+cargo add oxdock@0.55.1-alpha
 ```
 
 ### Run a script with the CLI
@@ -4980,6 +4982,68 @@ LET $off: BOOL = BOOL_OR("false", true)
 ASSERT_EQ $off false
 ```
 
+### STD::COMPILE_INFO
+
+Report the compilation info this binary was built with.
+
+Captured at build time as typed consts: target and host
+triples, profile, opt level, debug flag, the exact RUSTFLAGS
+elements, enabled features, target features, and whether
+the target links the C runtime statically. Scripts assert
+compilation flags on the running binary itself instead of
+probing the artifact from outside.
+
+**Signature:** `STD::COMPILE_INFO(): MAP<version: STRING, target: STRING, host: STRING, profile: STRING, opt_level: STRING, debug: BOOL, rustflags: LIST<STRING>, features: LIST<STRING>, target_features: LIST<STRING>, crt_static: BOOL>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Returns:** `MAP<version: STRING, target: STRING, host: STRING, profile: STRING, opt_level: STRING, debug: BOOL, rustflags: LIST<STRING>, features: LIST<STRING>, target_features: LIST<STRING>, crt_static: BOOL>`
+
+  - `version` (`STRING`): OxDock engine version.
+  - `target` (`STRING`): Target triple this binary was built for.
+  - `host` (`STRING`): Host triple the build ran on.
+  - `profile` (`STRING`): Cargo profile this binary was built under.
+  - `opt_level` (`STRING`): Optimization level of the build profile.
+  - `debug` (`BOOL`): True when the build profile carries debug info.
+  - `rustflags` (`LIST<STRING>`): Exact RUSTFLAGS elements passed to this build.
+  - `features` (`LIST<STRING>`): Enabled oxdock-core Cargo features (lowercase, underscore-normalized).
+  - `target_features` (`LIST<STRING>`): Target features enabled for this build target.
+  - `crt_static` (`BOOL`): True when the target links the C runtime statically (crt-static target feature).
+
+**Examples:**
+
+**Example: compile-info**
+
+```oxdock
+# Compilation info reports the flags this binary was built
+# with, so a script can assert linkage properties of the
+# binary running it. The target triple names the platform
+# the binary was built for.
+IMPORT [STD]
+LET $info: COMPILE_INFO = COMPILE_INFO()
+[os:windows] ASSERT_CONTAINS $info.target "windows"
+[os:macos] ASSERT_CONTAINS $info.target "apple-darwin"
+[os:linux] ASSERT_CONTAINS $info.target "linux"
+
+# Typed binds pin the shapes scripts bind against. Profile
+# and debug level are reported as captured: neither implies
+# the other (a debug-profile build can strip debug info and
+# a release build can carry it), so scripts assert the
+# property they need directly.
+LET $profile: STRING = $info.profile
+LET $debug: BOOL = $info.debug
+LET $rustflags: LIST<STRING> = $info.rustflags
+LET $features: LIST<STRING> = $info.features
+LET $target_features: LIST<STRING> = $info.target_features
+
+# crt_static follows the resolved target features cargo
+# captured for this build, not the raw rustflags tokens: a
+# pipeline windows build (which passes the static CRT flag)
+# reads true here, a plain local build reads false, and a
+# musl build reads true with no flag at all.
+ASSERT_EQ $info.crt_static CONTAINS($target_features, "crt-static")
+```
+
 ### STD::CONTAINS
 
 Report whether a `STRING` holds a substring or a `LIST` holds a member.
@@ -7854,6 +7918,47 @@ LET $v: STRING = VERSION()
 ASSERT_CONTAINS $v "."
 ```
 
+### STD::WINDOWS_PE_IMPORTS
+
+List the DLLs a Windows Portable Executable (PE) image imports.
+
+PE is the executable file format used for Windows `.exe` and
+`.dll` files. See the [PE format specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+Reads the file passively and parses its import directory:
+the image never executes, so an ARM64 PE parses on an x64
+host exactly like a native one. Only imported DLL names
+are returned, in import order. A file that is not a
+well-formed PE image fails instead of reporting no
+imports. Compose with `INTERPRETER()` to inspect the
+running binary itself: `WINDOWS_PE_IMPORTS(INTERPRETER())`.
+
+
+**Signature:** `STD::WINDOWS_PE_IMPORTS($path: STRING|PATH): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Windows PE image path to list the imports of.
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: imports**
+
+```oxdock
+# The running binary lists its own imported DLLs.
+IMPORT [STD]
+[os:windows] {
+  WORKSPACE SYSTEM
+  LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS(INTERPRETER())
+  LET $json: STRING = TO_JSON($imports)
+  LET $has_kernel32: BOOL = TEXT_MATCH($json, "(?i)\"kernel32[.]dll\"")
+  ASSERT_EQ $has_kernel32 true
+}
+```
+
 <!-- GENERATED by oxdock-render from function context metadata. Do not edit by hand. -->
 ## Contexts
 
@@ -8445,8 +8550,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.55.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.55.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.55.1-alpha"
+    ASSERT_EQ $b "beta OxDock 0.55.1-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8458,7 +8563,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.55.0-alpha"
+    "alpha OxDock 0.55.1-alpha"
 );
 ```
 
@@ -9146,13 +9251,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.55.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.55.1-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.55.0-alpha",
+  version = "0.55.1-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

@@ -1843,6 +1843,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Glob::registration(),
             LoadToml::registration(),
             LoadJson::registration(),
+            WindowsPeImports::registration(),
             HashSha256::registration(),
             Cwd::registration(),
             ParseToml::registration(),
@@ -1869,6 +1870,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Eof::registration(),
             TaskPoll::registration(),
             Version::registration(),
+            CompileInfo::registration(),
             Interpreter::registration(),
             Argv::registration(),
             ParseArgs::registration(),
@@ -2911,6 +2913,43 @@ fn load_json<P: ProcessManager>(
     super::args::load_json_from_value(&[Value::string(text)], cx)
 }
 
+/// List the DLLs a Windows Portable Executable (PE) image imports.
+///
+/// PE is the executable file format used for Windows `.exe` and
+/// `.dll` files. See the [PE format specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+/// Reads the file passively and parses its import directory:
+/// the image never executes, so an ARM64 PE parses on an x64
+/// host exactly like a native one. Only imported DLL names
+/// are returned, in import order. A file that is not a
+/// well-formed PE image fails instead of reporting no
+/// imports. Compose with `INTERPRETER()` to inspect the
+/// running binary itself: `WINDOWS_PE_IMPORTS(INTERPRETER())`.
+///
+#[oxdock_func(rpn, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
+#[example(
+    name = "imports",
+    code = r###"
+    # The running binary lists its own imported DLLs.
+    IMPORT [STD]
+    [os:windows] {
+      WORKSPACE SYSTEM
+      LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS(INTERPRETER())
+      LET $json: STRING = TO_JSON($imports)
+      LET $has_kernel32: BOOL = TEXT_MATCH($json, "(?i)\"kernel32[.]dll\"")
+      ASSERT_EQ $has_kernel32 true
+    }
+    "###
+)]
+fn windows_pe_imports<P: ProcessManager>(
+    cx: &mut StepCtx<P>,
+    /// Windows PE image path to list the imports of.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    super::args::windows_pe_imports_at_path(&text, cx)
+}
+
 /// Hash a workspace file or directory with SHA-256.
 ///
 /// The argument is always a path: reads through the workspace guard
@@ -3493,6 +3532,233 @@ fn merge_maps(
 )]
 fn version() -> DiagnosticResult<Value> {
     Ok(Value::string(env!("CARGO_PKG_VERSION").to_string()))
+}
+
+/// The target feature that links the C runtime statically.
+/// Matched against the captured target features by
+/// `compile_info` below: cargo's `CARGO_CFG_TARGET_FEATURE`
+/// reflects rustc's resolved target configuration, so this
+/// holds on targets that link statically by default (musl)
+/// exactly as on targets whose build passed the flag.
+const CRT_STATIC_FEATURE: &str = "crt-static";
+
+/// Map keys returned by `compile_info` below. Single owner for
+/// the key spellings: the constructor and its tests name keys
+/// through these constants, never raw strings.
+const COMPILE_INFO_VERSION_KEY: &str = "version";
+const COMPILE_INFO_TARGET_KEY: &str = "target";
+const COMPILE_INFO_HOST_KEY: &str = "host";
+const COMPILE_INFO_PROFILE_KEY: &str = "profile";
+const COMPILE_INFO_OPT_LEVEL_KEY: &str = "opt_level";
+const COMPILE_INFO_DEBUG_KEY: &str = "debug";
+const COMPILE_INFO_RUSTFLAGS_KEY: &str = "rustflags";
+const COMPILE_INFO_FEATURES_KEY: &str = "features";
+const COMPILE_INFO_TARGET_FEATURES_KEY: &str = "target_features";
+const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
+
+/// Name of the exported `STD` record type carrying
+/// `COMPILE_INFO` results: scripts bind it by name
+/// (`LET $info: COMPILE_INFO = COMPILE_INFO()`), the same
+/// `RecordSchema` export plugin modules use (for example
+/// `SSH_SERVE_INFO`). Seeded into every run's type directory
+/// by `std_record_schemas` below.
+pub(super) const COMPILE_INFO_TYPE_NAME: &str = "COMPILE_INFO";
+
+/// `STD` record schemas seeded into every run's type directory
+/// (`TypeSnapshot::new`). Single owner beside the field tables
+/// they project: a schema travels with its producer builtin.
+pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
+    vec![RecordSchema {
+        name: COMPILE_INFO_TYPE_NAME,
+        fields: compile_info_fields(),
+    }]
+}
+
+/// Field table for the `COMPILE_INFO` result record. Shared by
+/// the declared return tag and the generated reference docs, so
+/// the shape scripts bind against is the shape the builtin
+/// builds. Field names come from the `COMPILE_INFO_*_KEY`
+/// constants above: one spelling owner for constructor, schema,
+/// and tests.
+fn compile_info_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: COMPILE_INFO_VERSION_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "OxDock engine version.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_TARGET_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Target triple this binary was built for.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_HOST_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Host triple the build ran on.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_PROFILE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Cargo profile this binary was built under.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_OPT_LEVEL_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Optimization level of the build profile.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_DEBUG_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the build profile carries debug info.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_RUSTFLAGS_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Exact RUSTFLAGS elements passed to this build.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_FEATURES_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Enabled oxdock-core Cargo features (lowercase, underscore-normalized).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_TARGET_FEATURES_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Target features enabled for this build target.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_CRT_STATIC_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the target links the C runtime statically (crt-static target feature).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Report the compilation info this binary was built with.
+///
+/// Captured at build time as typed consts: target and host
+/// triples, profile, opt level, debug flag, the exact RUSTFLAGS
+/// elements, enabled features, target features, and whether
+/// the target links the C runtime statically. Scripts assert
+/// compilation flags on the running binary itself instead of
+/// probing the artifact from outside.
+#[oxdock_func(pure, returns = TypeTag::Record(compile_info_fields()))]
+#[example(
+    name = "compile-info",
+    code = r###"
+    # Compilation info reports the flags this binary was built
+    # with, so a script can assert linkage properties of the
+    # binary running it. The target triple names the platform
+    # the binary was built for.
+    IMPORT [STD]
+    LET $info: COMPILE_INFO = COMPILE_INFO()
+    [os:windows] ASSERT_CONTAINS $info.target "windows"
+    [os:macos] ASSERT_CONTAINS $info.target "apple-darwin"
+    [os:linux] ASSERT_CONTAINS $info.target "linux"
+
+    # Typed binds pin the shapes scripts bind against. Profile
+    # and debug level are reported as captured: neither implies
+    # the other (a debug-profile build can strip debug info and
+    # a release build can carry it), so scripts assert the
+    # property they need directly.
+    LET $profile: STRING = $info.profile
+    LET $debug: BOOL = $info.debug
+    LET $rustflags: LIST<STRING> = $info.rustflags
+    LET $features: LIST<STRING> = $info.features
+    LET $target_features: LIST<STRING> = $info.target_features
+
+    # crt_static follows the resolved target features cargo
+    # captured for this build, not the raw rustflags tokens: a
+    # pipeline windows build (which passes the static CRT flag)
+    # reads true here, a plain local build reads false, and a
+    # musl build reads true with no flag at all.
+    ASSERT_EQ $info.crt_static CONTAINS($target_features, "crt-static")
+    "###
+)]
+fn compile_info() -> DiagnosticResult<Value> {
+    use crate::compile_info_capture as captured;
+    let crt_static = captured::TARGET_FEATURES.contains(&CRT_STATIC_FEATURE);
+    let strings = |entries: &[&str]| -> Value {
+        Value::list(
+            entries
+                .iter()
+                .map(|entry| Value::string(entry.to_string()))
+                .collect(),
+        )
+    };
+    let mut info = BTreeMap::new();
+    info.insert(
+        COMPILE_INFO_VERSION_KEY.to_string(),
+        Value::string(env!("CARGO_PKG_VERSION").to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_TARGET_KEY.to_string(),
+        Value::string(captured::TARGET.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_HOST_KEY.to_string(),
+        Value::string(captured::HOST.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_PROFILE_KEY.to_string(),
+        Value::string(captured::PROFILE.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_OPT_LEVEL_KEY.to_string(),
+        Value::string(captured::OPT_LEVEL.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_DEBUG_KEY.to_string(),
+        Value::bool(captured::DEBUG),
+    );
+    info.insert(
+        COMPILE_INFO_RUSTFLAGS_KEY.to_string(),
+        strings(captured::RUSTFLAGS),
+    );
+    info.insert(
+        COMPILE_INFO_FEATURES_KEY.to_string(),
+        strings(captured::FEATURES),
+    );
+    info.insert(
+        COMPILE_INFO_TARGET_FEATURES_KEY.to_string(),
+        strings(captured::TARGET_FEATURES),
+    );
+    info.insert(
+        COMPILE_INFO_CRT_STATIC_KEY.to_string(),
+        Value::bool(crt_static),
+    );
+    Ok(Value::map(info))
 }
 
 /// List all visible function names.
@@ -6787,6 +7053,94 @@ mod tests {
         assert!(
             err.contains("known functions: T::ECHO"),
             "lists known names: {err}"
+        );
+    }
+
+    #[test]
+    fn compile_info_reports_captured_build_map() {
+        let info = compile_info().expect("compile info builds");
+        let entries = info.as_map().expect("compile info is a map");
+        for key in [
+            COMPILE_INFO_VERSION_KEY,
+            COMPILE_INFO_TARGET_KEY,
+            COMPILE_INFO_HOST_KEY,
+            COMPILE_INFO_PROFILE_KEY,
+            COMPILE_INFO_OPT_LEVEL_KEY,
+            COMPILE_INFO_DEBUG_KEY,
+            COMPILE_INFO_RUSTFLAGS_KEY,
+            COMPILE_INFO_FEATURES_KEY,
+            COMPILE_INFO_TARGET_FEATURES_KEY,
+            COMPILE_INFO_CRT_STATIC_KEY,
+        ] {
+            assert!(
+                entries.contains_key(key),
+                "compile info must carry {key}: {entries:?}"
+            );
+        }
+        let target = entries[COMPILE_INFO_TARGET_KEY]
+            .as_str()
+            .expect("target is a string");
+        assert!(
+            target.contains('-'),
+            "target triple captured at build time: {target}"
+        );
+        assert_eq!(
+            entries[COMPILE_INFO_VERSION_KEY].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "version is the package version"
+        );
+        assert!(
+            entries[COMPILE_INFO_RUSTFLAGS_KEY].as_list().is_some(),
+            "rustflags is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_FEATURES_KEY].as_list().is_some(),
+            "features is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_TARGET_FEATURES_KEY]
+                .as_list()
+                .is_some(),
+            "target_features is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_CRT_STATIC_KEY].as_bool().is_some(),
+            "crt_static is a bool"
+        );
+        assert!(
+            entries[COMPILE_INFO_DEBUG_KEY].as_bool().is_some(),
+            "debug is a bool"
+        );
+        // The declared Record schema names every key the map
+        // carries, in build order, with the types the map holds:
+        // scripts bind against this shape, never a bare MAP<ANY>.
+        let fields = compile_info_fields();
+        assert_eq!(fields.len(), entries.len(), "schema covers every key");
+        for field in fields.iter() {
+            assert!(
+                entries.contains_key(&field.name),
+                "schema field {} must be built: {entries:?}",
+                field.name
+            );
+        }
+        assert_eq!(fields[0].name, COMPILE_INFO_VERSION_KEY);
+        assert!(matches!(fields[0].ty, TypeTag::String));
+        assert!(matches!(&fields[5].ty, TypeTag::Bool));
+        assert!(matches!(&fields[6].ty, TypeTag::ListOf(_)));
+        assert!(matches!(&fields[9].ty, TypeTag::Bool));
+        // The same schema is exported as the named STD record
+        // type scripts bind (`LET $info: COMPILE_INFO = ...`):
+        // the seeded snapshot carries it under STD.
+        let snapshot = TypeSnapshot::new();
+        let registered = snapshot
+            .host_modules
+            .get(STD_MODULE_NAME)
+            .and_then(|module| module.types.get(COMPILE_INFO_TYPE_NAME))
+            .expect("STD seeds the COMPILE_INFO record type");
+        assert!(
+            matches!(&registered.tag, TypeTag::Record(seeded) if seeded.len() == fields.len()),
+            "seeded COMPILE_INFO type must carry the builtin schema: {:?}",
+            registered.tag
         );
     }
 

@@ -670,6 +670,179 @@ mod tests {
         assert!(!assets[1].2 && !assets[2].2);
     }
 
+    /// Step 0b lint rules over one rendered script: no trailing
+    /// whitespace, no tabs, no blank immediately before a closing
+    /// line or after an opening line, no consecutive blanks, and
+    /// exactly one trailing newline at EOF. The fuzz harness's
+    /// whitespace metamorphic re-evaluates the same five rules.
+    fn whitespace_violations(script: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        if !script.ends_with('\n') || script.ends_with("\n\n") {
+            violations.push("exactly one trailing newline at EOF".to_string());
+        }
+        let lines: Vec<&str> = script.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.ends_with([' ', '\t']) {
+                violations.push(format!("trailing whitespace at line {}", idx + 1));
+            }
+            if line.contains('\t') {
+                violations.push(format!("tab at line {}", idx + 1));
+            }
+            if line.trim().is_empty() {
+                let prev = idx.checked_sub(1).and_then(|i| lines.get(i));
+                let next = lines.get(idx + 1);
+                if prev.is_some_and(|p| p.trim().is_empty()) {
+                    violations.push(format!("consecutive blank lines at line {}", idx + 1));
+                }
+                if next.is_some_and(|n| {
+                    let t = n.trim();
+                    t.starts_with('}') || matches!(t, "fi" | "done" | "esac")
+                }) {
+                    violations.push(format!("blank before closing line {}", idx + 2));
+                }
+                if prev.is_some_and(|p| p.trim_end().ends_with('{')) {
+                    violations.push(format!("blank after opening line {}", idx));
+                }
+            }
+        }
+        violations
+    }
+
+    fn assert_clean_whitespace(script: &str, label: &str) {
+        let violations = whitespace_violations(script);
+        assert!(
+            violations.is_empty(),
+            "{label} whitespace lint: {}",
+            violations.join("; ")
+        );
+    }
+
+    #[test]
+    fn rendered_scripts_have_clean_whitespace() {
+        for cfg in [generic(), oxdock()] {
+            let label = format!("{:?}", cfg.variant);
+            assert_clean_whitespace(
+                &cfg.render_sh().expect("sh renders"),
+                &format!("{label} sh"),
+            );
+            assert_clean_whitespace(
+                &cfg.render_ps1().expect("ps1 renders"),
+                &format!("{label} ps1"),
+            );
+            if let Some(oxfile) = cfg.render_oxfile().expect("oxfile renders") {
+                assert_clean_whitespace(&oxfile, &format!("{label} oxfile"));
+            }
+        }
+    }
+
+    #[test]
+    fn assemble_never_panics_on_marker_soup() {
+        use proptest::prelude::*;
+        let soup = prop::collection::vec(
+            prop::sample::select(vec![
+                "#@section always",
+                "#@section engine",
+                "#@section plain",
+                "#@end",
+                "#@section sideways",
+                "line-x",
+                "",
+                "}",
+                "fi",
+            ]),
+            0..24usize,
+        );
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&soup, |lines| {
+                let template = if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                };
+                for variant in [Variant::Generic, Variant::Oxdock] {
+                    if let Ok(out) = assemble(&template, variant) {
+                        prop_assert!(
+                            !out.lines()
+                                .any(|l| l.starts_with("#@section") || l == "#@end"),
+                            "marker leaked into output: {out:?}"
+                        );
+                        for line in out.lines() {
+                            prop_assert!(
+                                lines.iter().any(|l| l == &line),
+                                "output line not in input: {line:?}"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn assemble_filters_well_formed_sections_exactly() {
+        use proptest::prelude::*;
+        let line_pool = prop::sample::select(vec!["a", "b", "}", "x y", "fi"]);
+        let strat = (
+            prop::collection::vec(line_pool.clone(), 0..6usize),
+            prop::collection::vec(line_pool, 0..6usize),
+        );
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&strat, |(engine_lines, plain_lines)| {
+                let template = format!(
+                    "#@section engine\n{}\n#@end\n#@section always\nalways-line\n#@end\n#@section plain\n{}\n#@end\noutside\n",
+                    engine_lines.join("\n"),
+                    plain_lines.join("\n")
+                );
+                let want_oxdock =
+                    format!("{}\nalways-line\noutside\n", engine_lines.join("\n"));
+                let want_generic =
+                    format!("always-line\n{}\noutside\n", plain_lines.join("\n"));
+                prop_assert_eq!(
+                    assemble(&template, Variant::Oxdock).expect("oxdock assembles"),
+                    want_oxdock
+                );
+                prop_assert_eq!(
+                    assemble(&template, Variant::Generic).expect("generic assembles"),
+                    want_generic
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn substitute_normalizes_crlf_and_fails_closed_on_tokens() {
+        use proptest::prelude::*;
+        let strat = any::<String>()
+            .prop_filter("bounded", |s| s.len() <= 120)
+            .prop_map(|s| format!("{s}\r\n__OXDOCK_PRODUCT__\r\n"));
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&strat, |template| {
+                match substitute(&template, &generic()) {
+                    Ok(out) => {
+                        prop_assert!(!out.contains('\r'), "CR leaked: {out:?}");
+                        prop_assert!(!out.contains(TOKEN_PREFIX), "token leaked: {out:?}");
+                        prop_assert_eq!(
+                            substitute(&out, &generic()).expect("fixpoint substitutes"),
+                            out.clone()
+                        );
+                    }
+                    Err(err) => {
+                        prop_assert!(
+                            format!("{err:#}").contains("unsubstituted token"),
+                            "unexpected substitute failure: {err:#}"
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn committed_root_installers_match_the_oxdock_render() {
         // The committed entry copies are this crate's output with

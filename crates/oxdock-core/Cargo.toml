@@ -49,6 +49,9 @@ shell-words.workspace = true
 tar.workspace = true
 toml.workspace = true
 
+[build-dependencies]
+oxdock-fs.workspace = true
+
 [dev-dependencies]
 indoc.workspace = true
 oxdock-exec = { workspace = true, features = ["test-harness"] }
