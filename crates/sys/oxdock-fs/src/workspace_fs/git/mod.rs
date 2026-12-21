@@ -20,14 +20,24 @@ pub use config::{GitIdentity, ensure_git_identity};
 
 #[allow(clippy::disallowed_types)]
 pub fn git_root_from_path(start: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut cur: Option<&std::path::Path> = Some(start);
-    while let Some(dir) = cur {
-        if dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
+    // Host `.git` probing is an unsupported isolation operation under
+    // Miri; callers fall back to the lexical parent or manifest root.
+    #[cfg(miri)]
+    {
+        let _ = start;
+        None
     }
-    None
+    #[cfg(not(miri))]
+    {
+        let mut cur: Option<&std::path::Path> = Some(start);
+        while let Some(dir) = cur {
+            if dir.join(".git").exists() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+        None
+    }
 }
 
 pub fn current_head_commit(root: &GuardedPath) -> DiagnosticResult<Option<String>> {
