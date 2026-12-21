@@ -80,7 +80,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry caches are safe to share: content is pinned by
           # Cargo.lock. `target/` and `~/.cargo/bin/` are NOT cached: a
@@ -112,7 +112,7 @@ jobs:
       # same step works on ubuntu and windows runners without
       # shell bootstrap dependencies.
       - name: Install lint tools
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny,cargo-audit,cargo-sort
           checksum: true
@@ -225,7 +225,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
@@ -325,7 +325,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
@@ -389,7 +389,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-llvm-cov
           checksum: true
@@ -419,7 +419,7 @@ jobs:
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Registry-only, like the lint job: a same-lockfile
           # different-tree `target/` restore can poison incremental
