@@ -30,7 +30,11 @@ impl BuiltinEnv {
             }
             // Derive feature flags from CARGO_CFG_FEATURE when only the feature list is present.
             for feature in cargo_features_from_env() {
-                let key = format!("CARGO_FEATURE_{}", normalize_feature_key(&feature));
+                let key = format!(
+                    "{}{}",
+                    oxdock_env::cargo::FEATURE_PREFIX,
+                    normalize_feature_key(&feature)
+                );
                 values.entry(key).or_insert_with(|| "1".to_string());
             }
         }

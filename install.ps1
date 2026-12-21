@@ -18,7 +18,16 @@
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   $env:VERSION = 'v0.55.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.55.0-alpha/install.ps1') | iex
+#   $env:VERSION = 'v0.55.1-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.55.1-alpha/install.ps1') | iex
+#
+# Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
+# (seconds, default 60). The stub fetch itself is interactive:
+# Ctrl+C stops a stalled download. Run via the piped form above. .\install.ps1 directly fails
+# under the default execution policy ("running scripts is disabled
+# on this system").
+# On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the irm
+# line with a SecurityProtocol assignment adding Tls12 (-bor):
+#   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
 # it when absent.
@@ -50,11 +59,130 @@
 # staged branch build over loopback through it.
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 # PowerShell 5.1 defaults to TLS protocols modern servers
 # reject; the connection then stalls silently.
 if ($PSVersionTable.PSVersion.Major -lt 6) {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+
+$DownloadTimeoutSec = 60
+if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) {
+  if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') {
+    throw "invalid INSTALL_DOWNLOAD_TIMEOUT '$env:INSTALL_DOWNLOAD_TIMEOUT': want integer seconds in 1..86400"
+  }
+  $parsedTimeout = 0
+  if (-not [int]::TryParse($env:INSTALL_DOWNLOAD_TIMEOUT, [ref]$parsedTimeout) -or $parsedTimeout -lt 1 -or $parsedTimeout -gt 86400) {
+    throw "invalid INSTALL_DOWNLOAD_TIMEOUT '$env:INSTALL_DOWNLOAD_TIMEOUT': want integer seconds in 1..86400"
+  }
+  $DownloadTimeoutSec = $parsedTimeout
+}
+
+function Invoke-DownloadFile {
+  param([string]$Url, [string]$OutFile, [scriptblock]$HeadersForUrl)
+  $part = "$OutFile.part"
+  try {
+    $initialUri = [Uri]$Url
+    if ($initialUri.Scheme -eq 'file') {
+      $localPath = $initialUri.LocalPath
+      if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) { throw "download failed: $Url : not found" }
+      Copy-Item -LiteralPath $localPath -Destination $part -Force
+      Move-Item -LiteralPath $part -Destination $OutFile -Force
+      return
+    }
+    if ($initialUri.Scheme -notin 'http', 'https') {
+      throw "download failed: $Url : unsupported scheme '$($initialUri.Scheme)'"
+    }
+    $currentUrl = $Url
+    for ($hop = 0; $hop -le 10; $hop++) {
+      $request = [Net.HttpWebRequest]::Create($currentUrl)
+      $request.Timeout = $DownloadTimeoutSec * 1000
+      $request.ReadWriteTimeout = $DownloadTimeoutSec * 1000
+      $request.AllowAutoRedirect = $false
+      $request.UserAgent = 'oxdock-installer'
+      $headers = @{}
+      if ($HeadersForUrl) { $headers = & $HeadersForUrl $currentUrl }
+      foreach ($name in $headers.Keys) { $request.Headers[$name] = [string]$headers[$name] }
+      try {
+        $response = $request.GetResponse()
+      } catch [Net.WebException] {
+        if ($null -ne $_.Exception.Response) {
+          $response = [Net.HttpWebResponse]$_.Exception.Response
+        } else {
+          throw "download failed: $currentUrl : $($_.Exception.Message)"
+        }
+      } catch {
+        throw "download failed: $currentUrl : $($_.Exception.Message)"
+      }
+      try {
+        $status = [int]$response.StatusCode
+        if ($status -in 301, 302, 303, 307, 308) {
+          $location = $response.Headers['Location']
+          if (-not $location) { throw "download failed: $currentUrl : HTTP $status without Location" }
+          if ($hop -eq 10) { throw "download failed: $Url : too many redirects" }
+          $nextUri = [Uri]::new([Uri]$currentUrl, $location)
+          if ($nextUri.Scheme -notin 'http', 'https') {
+            throw "download failed: $currentUrl : redirect to unsupported scheme '$($nextUri.Scheme)'"
+          }
+          if ($initialUri.Scheme -eq 'https' -and $nextUri.Scheme -ne 'https') {
+            throw "download failed: $currentUrl : refusing HTTPS to HTTP redirect downgrade"
+          }
+          $currentUrl = $nextUri.AbsoluteUri
+          continue
+        }
+        if ($status -ne 200) { throw "download failed: $currentUrl : HTTP $status" }
+        $expectedLen = $response.ContentLength
+        $stream = $response.GetResponseStream()
+        try {
+          $file = [IO.File]::Create($part)
+          try {
+            try {
+              $stream.CopyTo($file)
+              $file.Flush()
+              $actualLen = $file.Length
+            } catch {
+              $actualLen = $file.Length
+              # Some runtimes throw mid-copy on a premature EOF
+              # instead of returning a short body. Only that shape
+              # (no inner exception, premature-EOF type or wording)
+              # defers to the length check below; timeouts, resets,
+              # and disk errors keep their real message. PowerShell
+              # wraps method exceptions, so unwrap before sniffing.
+              $copyEx = $_.Exception
+              $realEx = $copyEx
+              while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
+                $realEx = $realEx.InnerException
+              }
+              $isPrematureEof = ($null -eq $realEx.InnerException) -and (
+                $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
+                $realEx.Message -match 'ended prematurely'
+              )
+              if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
+                throw "download failed: $currentUrl : $($realEx.Message)"
+              }
+            }
+          } finally { $file.Dispose() }
+          if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
+            throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
+          }
+        } finally { $stream.Dispose() }
+        Move-Item -LiteralPath $part -Destination $OutFile -Force
+        return
+      } finally { $response.Dispose() }
+    }
+  } catch {
+    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+    throw
+  }
+}
+
+function Remove-VerbatimPrefix {
+  param([string]$Path)
+  if (-not $Path) { return $Path }
+  if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring(8) }
+  if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+  return $Path
 }
 
 $LatestBase = 'https://github.com/jzombie/rust-oxdock/releases/latest/download'
@@ -64,6 +192,7 @@ $TagBase = 'https://github.com/jzombie/rust-oxdock/releases/download'
 $Version = $env:VERSION
 
 $CacheRoot = if ($env:OXDOCK_CACHE_DIR) { $env:OXDOCK_CACHE_DIR } else { Join-Path $HOME '.cache\oxdock' }
+$CacheRoot = Remove-VerbatimPrefix $CacheRoot
 
 # Authenticate downloads only to the configured server origin
 # (CI bridges GITHUB_TOKEN; users never need one). The bases are
@@ -119,7 +248,6 @@ $ArchTarget = switch ($Arch) {
   'ARM64' { 'aarch64-pc-windows-msvc' }
 
   default { Write-Error "unsupported platform: $Arch"; return }
-
 }
 
 $Asset = "$Product-$ArchTarget.tar.gz"
@@ -202,7 +330,6 @@ function Test-CachedAsset {
   }
 
   return $true
-
 }
 
 # One unpack shape for product and engine alike: stage into a fresh
@@ -230,11 +357,11 @@ function Expand-TarballExe {
 # mode too.
 $LatestStale = $false
 $cachedSums = Join-Path $VDir 'SHA256SUMS'
-if ($Version -eq 'latest' -and -not $env:OXDOCK_STUB_ACTIVE -and (Test-Path $cachedSums)) {
+if ($Version -eq 'latest' -and -not $env:OXDOCK_STUB_ACTIVE -and (Test-Path -LiteralPath $cachedSums)) {
   $sumsTmp = Join-Path ([IO.Path]::GetTempPath()) "oxdock-sums-$([Guid]::NewGuid())"
   try {
-    Invoke-WebRequest "$Base/SHA256SUMS" -Headers (Get-AuthHeaders "$Base/SHA256SUMS") -OutFile $sumsTmp
-    if ((Get-FileHash $sumsTmp -Algorithm SHA256).Hash -ne (Get-FileHash $cachedSums -Algorithm SHA256).Hash) { $LatestStale = $true }
+    Invoke-DownloadFile "$Base/SHA256SUMS" $sumsTmp { param($u) Get-AuthHeaders $u }
+    if ((Get-FileHash -LiteralPath $sumsTmp -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $cachedSums -Algorithm SHA256).Hash) { $LatestStale = $true }
   } finally {
     Remove-Item -Force $sumsTmp -ErrorAction SilentlyContinue
   }
@@ -249,15 +376,15 @@ if ((Test-CachedAsset) -and -not $LatestStale) {
 
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   try {
-    Invoke-WebRequest "$base/$Asset" -Headers (Get-AuthHeaders "$base/$Asset") -OutFile (Join-Path $tmp 'asset.tar.gz')
+    Invoke-DownloadFile "$base/$Asset" (Join-Path $tmp 'asset.tar.gz') { param($u) Get-AuthHeaders $u }
 
     # Ephemeral interpreter for non-interpreter products, cached
     # beside the product below. Never placed: only executed.
     if ($NeedsEngine) {
-      Invoke-WebRequest "$base/$EngineAsset" -Headers (Get-AuthHeaders "$base/$EngineAsset") -OutFile (Join-Path $tmp 'engine.tar.gz')
+      Invoke-DownloadFile "$base/$EngineAsset" (Join-Path $tmp 'engine.tar.gz') { param($u) Get-AuthHeaders $u }
     }
 
-    Invoke-WebRequest "$base/SHA256SUMS" -Headers (Get-AuthHeaders "$base/SHA256SUMS") -OutFile (Join-Path $tmp 'SHA256SUMS')
+    Invoke-DownloadFile "$base/SHA256SUMS" (Join-Path $tmp 'SHA256SUMS') { param($u) Get-AuthHeaders $u }
 
     $expected = Get-SumHash (Join-Path $tmp 'SHA256SUMS') $Asset
     if (-not $expected) { throw "asset $Asset missing from SHA256SUMS" }
@@ -280,19 +407,18 @@ if ((Test-CachedAsset) -and -not $LatestStale) {
     # mirrors). Fetched here, inside population, so warm runs never
     # touch network.
     if ($env:OXDOCK_OXFILE_URL) {
-      Invoke-WebRequest $env:OXDOCK_OXFILE_URL -Headers (Get-AuthHeaders $env:OXDOCK_OXFILE_URL) -OutFile (Join-Path $tmp 'install.oxfile')
+      Invoke-DownloadFile $env:OXDOCK_OXFILE_URL (Join-Path $tmp 'install.oxfile') { param($u) Get-AuthHeaders $u }
     } else {
-      Invoke-WebRequest "$base/install.oxfile" -Headers (Get-AuthHeaders "$base/install.oxfile") -OutFile (Join-Path $tmp 'install.oxfile')
-
+      Invoke-DownloadFile "$base/install.oxfile" (Join-Path $tmp 'install.oxfile') { param($u) Get-AuthHeaders $u }
     }
 
     # The bundled stubs travel beside everything else so execution
     # below hands off to logic matching the engine version, and so a
     # cache warmed by one stub serves the other: every supported release
     # lists both. A missing entry fails closed at verification.
-    Invoke-WebRequest "$base/install.ps1" -Headers (Get-AuthHeaders "$base/install.ps1") -OutFile (Join-Path $tmp 'install.ps1')
+    Invoke-DownloadFile "$base/install.ps1" (Join-Path $tmp 'install.ps1') { param($u) Get-AuthHeaders $u }
 
-    Invoke-WebRequest "$base/install.sh" -Headers (Get-AuthHeaders "$base/install.sh") -OutFile (Join-Path $tmp 'install.sh')
+    Invoke-DownloadFile "$base/install.sh" (Join-Path $tmp 'install.sh') { param($u) Get-AuthHeaders $u }
 
     Move-Item (Join-Path $tmp 'asset.tar.gz') (Join-Path $VDir $Asset) -Force
 
@@ -309,7 +435,6 @@ if ((Test-CachedAsset) -and -not $LatestStale) {
     Move-Item (Join-Path $tmp 'install.sh') (Join-Path $VDir 'install.sh') -Force
   } finally {
     Remove-Item -Recurse -Force $tmp
-
   }
 }
 
@@ -341,7 +466,6 @@ if (-not $env:OXDOCK_STUB_ACTIVE) {
   $stdinText = [string]::Join("`n", @($input))
   if ([string]::IsNullOrWhiteSpace($stdinText) -and [Console]::IsInputRedirected) {
     $stdinText = [Console]::In.ReadToEnd()
-
   }
 
   if (-not [string]::IsNullOrWhiteSpace($stdinText)) {
@@ -354,7 +478,6 @@ if (-not $env:OXDOCK_STUB_ACTIVE) {
     [IO.File]::WriteAllText($stdinFile, $stdinText)
 
     $env:OXDOCK_PIPED_SCRIPT = $stdinFile
-
   }
 
   # Interactive consoles confirm the destination in the oxfile: export
@@ -379,7 +502,6 @@ if (-not $env:OXDOCK_STUB_ACTIVE) {
   & ([scriptblock]::Create((Get-Content -Raw -LiteralPath (Join-Path $VDir 'install.ps1'))))
   if ($LASTEXITCODE -ne 0) { throw "installer failed with exit code $LASTEXITCODE" }
   return
-
 }
 
 # Provenance for smoke forensics: which oxfile payload executes below
@@ -425,7 +547,7 @@ try {
 
   # Destination default lives here in native shell; empty keeps the
   # installer's loud gate. The engine normalizes separators itself.
-  if ($env:INSTALL_DIR) { $env:OXDOCK_DIR = $env:INSTALL_DIR } elseif ($env:LOCALAPPDATA) { $env:OXDOCK_DIR = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps' }
+  if ($env:INSTALL_DIR) { $env:OXDOCK_DIR = Remove-VerbatimPrefix $env:INSTALL_DIR } elseif ($env:LOCALAPPDATA) { $env:OXDOCK_DIR = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps' }
 
   $env:OXDOCK_SHA = $Expected
 
@@ -452,7 +574,6 @@ try {
 
   Push-Location $tmp
   try {
-
     # Absolute script path: the engine resolves relative script names
     # against the workspace root, which would run the checkout's copy
     # instead of the fetched payload above.
@@ -495,11 +616,9 @@ try {
         if ($freshCode -ne 0) { throw "installer failed with exit code $freshCode (fresh tail)" }
       } finally {
         $env:OXDOCK_SKIP_DOWNLOAD = $null
-
       }
     }
   } finally {
-
     # Restore first: deleting the working directory while standing
     # inside it fails as in use and would mask the real error.
     Pop-Location
@@ -514,11 +633,9 @@ try {
       $pipedParent = Split-Path $env:OXDOCK_PIPED_SCRIPT -Parent
       if ($pipedParent -and (Test-Path $pipedParent) -and @(Get-ChildItem $pipedParent -Force).Count -eq 0) {
         Remove-Item -Force $pipedParent
-
       }
     }
   }
 } finally {
   Remove-Item -Recurse -Force $tmp
-
 }

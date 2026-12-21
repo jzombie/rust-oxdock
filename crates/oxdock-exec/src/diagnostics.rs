@@ -4897,6 +4897,50 @@ pub fn std_parse_json_needs_string(actual: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_WINDOWS_PE_IMPORTS_RESOLVE_FAILED: &str =
+    "dsl.std.windows_pe_imports_resolve_failed";
+
+/// `WINDOWS_PE_IMPORTS` path resolution failure. Takes the spelling and the
+/// underlying failure.
+pub fn std_windows_pe_imports_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("failed to resolve PE imports path '{path}': {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_WINDOWS_PE_IMPORTS_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_WINDOWS_PE_IMPORTS_READ_FAILED: &str =
+    "dsl.std.windows_pe_imports_read_failed";
+
+/// `WINDOWS_PE_IMPORTS` file read failure. Takes the spelling and the
+/// underlying failure.
+pub fn std_windows_pe_imports_read_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("failed to read PE imports file '{path}': {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_WINDOWS_PE_IMPORTS_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_WINDOWS_PE_IMPORTS_PARSE_FAILED: &str =
+    "dsl.std.windows_pe_imports_parse_failed";
+
+/// `WINDOWS_PE_IMPORTS` bytes that are not a well-formed PE image. Takes the
+/// spelling and the parser's short reason.
+pub fn std_windows_pe_imports_parse_failed(path: &str, reason: &str) -> Diagnostic {
+    let message = format!("PE import parse failed for '{path}': {reason}");
+    Diagnostic::new(
+        KEY_DSL_STD_WINDOWS_PE_IMPORTS_PARSE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, reason)]),
+    )
+}
+
 pub const KEY_DSL_STD_GLOB_NEEDS_ARG: &str = "dsl.std.glob_needs_arg";
 
 /// `GLOB` without its pattern argument. Parameterless: the arity

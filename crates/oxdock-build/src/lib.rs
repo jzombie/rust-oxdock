@@ -26,16 +26,14 @@ pub fn emit_feature_envs() -> DiagnosticResult<()> {
 }
 
 fn feature_env_lines() -> Vec<String> {
-    let mut features = Vec::new();
     let mut lines = Vec::new();
     for (key, value) in std::env::vars() {
-        if key.starts_with("CARGO_FEATURE_") && value == "1" {
+        if key.starts_with(oxdock_env::cargo::FEATURE_PREFIX) && value == "1" {
             lines.push(format!("cargo:rustc-env={key}={value}"));
-            if let Some(name) = key.strip_prefix("CARGO_FEATURE_") {
-                features.push(name.to_ascii_lowercase());
-            }
         }
     }
+    lines.sort();
+    let features = oxdock_env::enabled_feature_names();
     if !features.is_empty() {
         lines.push(format!(
             "cargo:rustc-env=CARGO_CFG_FEATURE={}",

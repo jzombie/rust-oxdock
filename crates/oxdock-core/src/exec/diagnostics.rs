@@ -392,7 +392,8 @@ pub use oxdock_exec::diagnostics::{
     std_text_invalid_pattern, std_text_needs_needle, std_text_needs_one_based_start,
     std_text_needs_ordered_range, std_text_needs_search, std_to_json_encode_failed,
     std_to_json_non_finite_float, std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
-    tail_chars,
+    std_windows_pe_imports_parse_failed, std_windows_pe_imports_read_failed,
+    std_windows_pe_imports_resolve_failed, tail_chars,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -1527,6 +1528,9 @@ mod tests {
             std_json_parse_failed(&serde_json::from_str::<serde_json::Value>("{bad").unwrap_err())
                 .key(),
             std_parse_json_needs_string("INT").key(),
+            std_windows_pe_imports_resolve_failed("p", &reason_sample("x")).key(),
+            std_windows_pe_imports_read_failed("p", &reason_sample("x")).key(),
+            std_windows_pe_imports_parse_failed("p", "not a PE image").key(),
             std_glob_needs_arg().key(),
             std_glob_needs_string().key(),
             std_glob_resolve_failed(&reason_sample("x")).key(),
@@ -2872,6 +2876,18 @@ mod tests {
         assert_eq!(
             std_parse_json_needs_string("INT").message(),
             "PARSE_JSON expects a STRING, got INT"
+        );
+        assert_eq!(
+            std_windows_pe_imports_resolve_failed("p", &reason_sample("denied")).message(),
+            "failed to resolve PE imports path 'p': denied"
+        );
+        assert_eq!(
+            std_windows_pe_imports_read_failed("p", &reason_sample("denied")).message(),
+            "failed to read PE imports file 'p': denied"
+        );
+        assert_eq!(
+            std_windows_pe_imports_parse_failed("p", "not a PE image").message(),
+            "PE import parse failed for 'p': not a PE image"
         );
         assert_eq!(
             std_glob_needs_arg().message(),

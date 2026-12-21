@@ -235,7 +235,7 @@ jobs:
       # from this staged asset tarball instead, exactly as users
       # receive it, modes included.
       - name: Upload staged release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -371,7 +371,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -471,7 +471,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -562,7 +562,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -678,7 +678,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -770,7 +770,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -862,7 +862,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -949,7 +949,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -1067,7 +1067,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -1183,7 +1183,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -1280,7 +1280,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
@@ -1411,7 +1411,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download staged release
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: smoke-stage-${{ matrix.os }}
           path: ${{ runner.temp }}/oxdock-stage
