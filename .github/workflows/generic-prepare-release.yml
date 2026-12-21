@@ -555,7 +555,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the release notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: |
@@ -791,7 +791,7 @@ jobs:
           oxdock --call DO_BUILD "$SCRIPT_PATH" -- "$LEG_JSON" "$OUT_DIR"
 
       - name: Upload the leg artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leg-${{ matrix.leg.name }}
           path: ${{ runner.temp }}/oxdock-release/artifacts/*
@@ -839,7 +839,7 @@ jobs:
 
       - name: Download leg artifacts
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           # Leg uploads are namespaced (leg-<name>), so a workspace
           # crate with an exotic name can never collide with the
@@ -919,7 +919,7 @@ jobs:
       # release-notes.md and digest DO_RESOLVE wrote, so the bundle
       # carries approved text without re-reading CHANGELOG.
       - name: Download the release notes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-notes
           path: ${{ runner.temp }}/oxdock-release
@@ -960,7 +960,7 @@ jobs:
           set -euo pipefail
           rm -rf "$STAGING_DIR/by-leg"
       - name: Upload the release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle
           path: ${{ runner.temp }}/oxdock-release

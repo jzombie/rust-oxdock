@@ -884,6 +884,35 @@ FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
   }
 }
 
+# Static-CRT proof for Windows legs: no built exe may
+# import a dynamic-CRT DLL. WINDOWS_PE_IMPORTS reads the
+# import table passively (any arch, no execution), so a
+# flag lost before cargo (#412) fails on the artifact.
+FUNC ASSERT_STATIC_CRT($target: STRING): VOID {
+  IF TEXT_MATCH($target, "-windows-") {
+    WORKSPACE SYSTEM
+    WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+    # GLOB is root-relative, and the SYSTEM root is the
+    # filesystem anchor: ride an absolute pattern (the sweep's
+    # shape) and keep only basenames, rebuilding exe paths
+    # from the same env WORKDIR uses.
+    LET $exes: LIST<STRING> = GLOB("{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/*.exe")
+    IF LEN($exes) == 0 {
+      FAIL "no Windows executables under target/{{ $target }}/release after cargo build: refusing to ship binaries whose CRT linkage went unchecked"
+    }
+    FOR $found: STRING IN $exes {
+      LET $base: STRING = PATH_BASE($found)
+      LET $exe: STRING = "{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/{{ $base }}"
+      LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS($exe)
+      FOR $dll: STRING IN $imports {
+        IF TEXT_MATCH($dll, "^(?i)(vcruntime[0-9]+|msvcp[0-9]+|ucrtbase|msvcr[0-9]+|concrt[0-9]+|vccorlib[0-9]+|api-ms-win-crt-).*\\.dll$") {
+          FAIL "{{ $base }} imports the dynamic MSVC CRT DLL {{ $dll }}: Windows legs must link -C target-feature=+crt-static"
+        }
+      }
+    }
+  }
+}
+
 # Compile one package for one target with caller-chosen flags
 # (e.g. ["--all-features"] or ["--no-default-features"]): the
 # toolchain owns no flag policy. RUSTFLAGS and the musl CC wrapper
@@ -893,7 +922,13 @@ FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
 # The variable-flag RUN lowers through the shell form (the DSL has
 # no argv spread), so every element is validated as a single token
 # first through ASSERT_BUILD_ARG. Never build elements from
-# untrusted input.
+# untrusted input. Each flag is staged only on the branch that
+# uses it, with the RUN inside the same block (ENV inside IF is
+# block-scoped and reverts at block exit): branches that stage
+# nothing pass no empty RUSTFLAGS or CC_* at all, because an
+# empty-but-present env var overrides cargo config rustflags and
+# breaks build scripts that probe for presence rather than
+# parsing the cc crate's convention.
 FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID {
   ASSERT_PRODUCT_SLUG($pkg, "release product")
   ASSERT_TARGET_SLUG($target, "release target")
@@ -903,28 +938,45 @@ FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   MKDIR target
+  # Which musl C wrapper this host needs is a plain variable:
+  # assignment inside IF persists to function level, unlike ENV.
+  LET $use_x86_64_musl_cc: BOOL = false
+  LET $use_aarch64_musl_cc: BOOL = false
   IF TEXT_MATCH($target, "linux-musl$") {
     LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
     LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
     IF $target == "x86_64-unknown-linux-musl" {
       IF $host_arch == "x86_64" {
-        ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+        $use_x86_64_musl_cc = true
       }
     }
     IF $target == "aarch64-unknown-linux-musl" {
       IF $host_arch == "aarch64" {
-        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+        $use_aarch64_musl_cc = true
       }
     }
-  }
-  IF TEXT_MATCH($target, "-windows-") {
-    ENV RUSTFLAGS="-C target-feature=+crt-static"
   }
   LET $argv: LIST<STRING> = ["cargo", "build", "--release", "--target", $target, "-p", $pkg]
   FOR $a: STRING IN $extra_args {
     LIST_APPEND $argv $a
   }
-  RUN $argv
+  IF TEXT_MATCH($target, "-windows-") {
+    ENV RUSTFLAGS="-C target-feature=+crt-static"
+    RUN $argv
+  } ELSE {
+    IF $use_x86_64_musl_cc == true {
+      ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+      RUN $argv
+    } ELSE {
+      IF $use_aarch64_musl_cc == true {
+        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+        RUN $argv
+      } ELSE {
+        RUN $argv
+      }
+    }
+  }
+  ASSERT_STATIC_CRT($target)
 }
 
 # Stage one leg's finished files into out_dir: target-qualified

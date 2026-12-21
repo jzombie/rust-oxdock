@@ -355,7 +355,7 @@ fn cache_seed_shares_registry_key_with_rust_checks() -> Result<()> {
         "cache-seed must not declare a push trigger: rust-checks push runs already write the branch keys, and concurrent saves race on the same key"
     );
     let cache_at = seed
-        .find("uses: actions/cache@v4")
+        .find("uses: actions/cache@")
         .context("cache-seed must declare an actions/cache step")?;
     let fetch_at = seed
         .find("cargo\", \"fetch\"")

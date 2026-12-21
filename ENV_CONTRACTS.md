@@ -114,9 +114,14 @@ sanctioned seed or explicit routing. Nothing flows ambiently.
 | [`CARGO_TARGET_DIR`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+CARGO_TARGET_DIR&type=code) | cargo |
 | [`CARGO_INCREMENTAL`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+CARGO_INCREMENTAL&type=code) | cargo |
 | [`CARGO_CFG_FEATURE`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+CARGO_CFG_FEATURE&type=code) | cargo |
+| [`CARGO_CFG_TARGET_FEATURE`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+CARGO_CFG_TARGET_FEATURE&type=code) | cargo |
+| [`CARGO_ENCODED_RUSTFLAGS`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+CARGO_ENCODED_RUSTFLAGS&type=code) | cargo |
 | [`OUT_DIR`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+OUT_DIR&type=code) | cargo::build |
 | [`TARGET`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+TARGET&type=code) | cargo::build |
+| [`HOST`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+HOST&type=code) | cargo::build |
 | [`PROFILE`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+PROFILE&type=code) | cargo::build |
+| [`OPT_LEVEL`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+OPT_LEVEL&type=code) | cargo::build |
+| [`DEBUG`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+DEBUG&type=code) | cargo::build |
 | [`RUSTC`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+RUSTC&type=code) | cargo::build |
 | [`RENDER_CONFIG`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+RENDER_CONFIG&type=code) | render |
 | [`RENDER_PRINT_CHILD`](https://github.com/search?q=repo%3Ajzombie%2Frust-oxdock+RENDER_PRINT_CHILD&type=code) | render |

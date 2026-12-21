@@ -1569,6 +1569,191 @@ pub(crate) fn load_json_from_value<P: ProcessManager>(
     load_json_value(content_str)
 }
 
+/// File core of `WINDOWS_PE_IMPORTS()`: resolve and read the
+/// path, then parse its import directory.
+pub(crate) fn windows_pe_imports_at_path<P: ProcessManager>(
+    path_str: &str,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Value> {
+    let target = cx
+        .state
+        .fs
+        .resolve_read(&cx.state.cwd, path_str)
+        .map_err(|err| args_diag::std_windows_pe_imports_resolve_failed(path_str, &err))?;
+    let bytes = cx
+        .state
+        .fs
+        .read_file(&target)
+        .map_err(|err| args_diag::std_windows_pe_imports_read_failed(path_str, &err))?;
+    let dlls = pe_imported_dlls(&bytes)
+        .map_err(|reason| args_diag::std_windows_pe_imports_parse_failed(path_str, reason))?;
+    Ok(Value::list(dlls.into_iter().map(Value::string).collect()))
+}
+
+/// Parse the DLL names a Windows Portable Executable (PE) image
+/// imports, from its import directory (DataDirectory entry 1). Passive header
+/// read: the image never executes, so any architecture's PE
+/// parses on any host. Only imported names count; DLL-like
+/// strings elsewhere in the image are ignored. Every bounds
+/// or signature failure is an `Err` with a short reason, so
+/// a malformed image fails closed instead of reporting no
+/// imports.
+pub fn pe_imported_dlls(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
+    fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+        bytes
+            .get(offset..offset.checked_add(2)?)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    }
+    fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+        bytes
+            .get(offset..offset.checked_add(4)?)
+            .map(|quad| u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+    }
+
+    if bytes.len() < 64 {
+        return Err("file too small to be a PE image");
+    }
+    if bytes[0] != b'M' || bytes[1] != b'Z' {
+        return Err("missing MZ signature");
+    }
+    let pe_offset = usize::try_from(u32_at(bytes, 60).ok_or("truncated DOS header")?)
+        .map_err(|_| "PE header offset out of bounds")?;
+    if pe_offset
+        .checked_add(24)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err("PE header offset out of bounds");
+    }
+    if bytes[pe_offset..pe_offset + 4] != *b"PE\0\0" {
+        return Err("missing PE signature");
+    }
+    let number_of_sections =
+        usize::from(u16_at(bytes, pe_offset + 6).ok_or("truncated COFF header")?);
+    let size_of_optional =
+        usize::from(u16_at(bytes, pe_offset + 20).ok_or("truncated COFF header")?);
+    let optional_offset = pe_offset + 24;
+    if size_of_optional < 2
+        || optional_offset
+            .checked_add(size_of_optional)
+            .is_none_or(|end| end > bytes.len())
+    {
+        return Err("truncated optional header");
+    }
+    // The full COFF section table must lie inside the file
+    // before any early return below, so a truncated table
+    // fails closed even on images claiming no imports.
+    let section_offset = optional_offset + size_of_optional;
+    if section_offset
+        .checked_add(number_of_sections * 40)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err("truncated section header");
+    }
+    let directory_offset =
+        match u16_at(bytes, optional_offset).ok_or("truncated optional header")? {
+            0x10B => optional_offset + 96,
+            0x20B => optional_offset + 112,
+            _ => return Err("unsupported optional header magic"),
+        };
+    if directory_offset > optional_offset + size_of_optional {
+        return Err("optional header too small for data directories");
+    }
+    let number_of_directories =
+        u32_at(bytes, directory_offset - 4).ok_or("truncated optional header")?;
+    if number_of_directories < 2 {
+        return Ok(Vec::new());
+    }
+    if directory_offset + 16 > optional_offset + size_of_optional {
+        return Err("truncated import directory entry");
+    }
+    let import_rva = u32_at(bytes, directory_offset + 8).ok_or("truncated import directory")?;
+    let import_size = u32_at(bytes, directory_offset + 12).ok_or("truncated import directory")?;
+    if import_rva == 0 || import_size == 0 {
+        return Ok(Vec::new());
+    }
+    // Section-bounded slice for an RVA: at least `min_len`
+    // bytes must remain in the containing section's raw data,
+    // and that raw data must lie inside the file. Reads can
+    // never bleed into a neighbouring section on disk or
+    // into the unbacked virtual tail.
+    let rva_slice = |rva: u32, min_len: usize| -> Result<&[u8], &'static str> {
+        let rva = u64::from(rva);
+        for index in 0..number_of_sections {
+            let header = section_offset + index * 40;
+            let virtual_span =
+                u64::from(u32_at(bytes, header + 8).ok_or("truncated section header")?);
+            let raw_span = u64::from(u32_at(bytes, header + 16).ok_or("truncated section header")?);
+            let span = virtual_span.max(raw_span);
+            if span == 0 {
+                continue;
+            }
+            let virtual_address =
+                u64::from(u32_at(bytes, header + 12).ok_or("truncated section header")?);
+            if rva >= virtual_address && rva < virtual_address + span {
+                let delta = rva - virtual_address;
+                if delta
+                    .checked_add(u64::try_from(min_len).map_err(|_| "RVA out of bounds")?)
+                    .is_none_or(|end| end > raw_span)
+                {
+                    return Err("RVA not backed by section data");
+                }
+                let raw_ptr =
+                    u64::from(u32_at(bytes, header + 20).ok_or("truncated section header")?);
+                let start = usize::try_from(raw_ptr + delta)
+                    .map_err(|_| "RVA not backed by section data")?;
+                let end = usize::try_from(raw_ptr + raw_span)
+                    .map_err(|_| "RVA not backed by section data")?;
+                if end > bytes.len() || start > end {
+                    return Err("RVA not backed by section data");
+                }
+                return Ok(&bytes[start..end]);
+            }
+        }
+        Err("RVA not backed by section data")
+    };
+    fn descriptor_field(descriptor: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            descriptor[offset],
+            descriptor[offset + 1],
+            descriptor[offset + 2],
+            descriptor[offset + 3],
+        ])
+    }
+    let mut dlls = Vec::new();
+    for index in 0.. {
+        let desc_offset = u32::try_from(index * 20).map_err(|_| "import directory overflow")?;
+        let desc_rva = import_rva
+            .checked_add(desc_offset)
+            .ok_or("import directory overflow")?;
+        let descriptor = rva_slice(desc_rva, 20)?;
+        let orig_thunk = descriptor_field(descriptor, 0);
+        let name_rva = descriptor_field(descriptor, 12);
+        let first_thunk = descriptor_field(descriptor, 16);
+        if orig_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if name_rva == 0 {
+            return Err("import descriptor without a name");
+        }
+        let name_bytes = rva_slice(name_rva, 1)?;
+        let nul = name_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or("unterminated DLL name in import directory")?;
+        if nul == 0 {
+            return Err("empty DLL name in import directory");
+        }
+        let raw_name = &name_bytes[..nul];
+        if !raw_name.iter().all(|byte| (0x20..=0x7E).contains(byte)) {
+            return Err("non-ASCII DLL name in import directory");
+        }
+        let name =
+            std::str::from_utf8(raw_name).map_err(|_| "non-ASCII DLL name in import directory")?;
+        dlls.push(name.to_string());
+    }
+    Ok(dlls)
+}
+
 /// Parse TOML content into a DSL `Value`.
 pub fn load_toml_value(content: &str) -> DiagnosticResult<Value> {
     let json_val: serde_json::Value =
@@ -3074,6 +3259,135 @@ mod tests {
                 .expect("string"),
             "{\"task_id\":1}\n"
         );
+    }
+
+    #[test]
+    fn pe_imported_dlls_reads_import_directory_only() {
+        fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+            bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // Minimal PE image: one section whose import
+        // directory names `import_dll`, with `embedded` bytes
+        // sitting in the same section unreferenced.
+        fn synthetic_pe(import_dll: &str, embedded: &str) -> Vec<u8> {
+            synthetic_pe_impl(import_dll, embedded, false)
+        }
+        fn synthetic_pe_impl(import_dll: &str, embedded: &str, pe32: bool) -> Vec<u8> {
+            const SECTION_RVA: u32 = 0x1000;
+            const SECTION_RAW: usize = 0x200;
+            let size_of_optional: u16 = if pe32 { 224 } else { 240 };
+            let directory_offset: usize = if pe32 { 96 } else { 112 };
+            let mut bytes = vec![0u8; 0x400];
+            bytes[0] = b'M';
+            bytes[1] = b'Z';
+            put_u32(&mut bytes, 60, 64);
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            let coff = 68;
+            put_u16(&mut bytes, coff + 2, 1);
+            put_u16(&mut bytes, coff + 16, size_of_optional);
+            let optional = coff + 20;
+            put_u16(&mut bytes, optional, if pe32 { 0x10B } else { 0x20B });
+            put_u32(&mut bytes, optional + directory_offset - 4, 16);
+            put_u32(&mut bytes, optional + directory_offset + 8, SECTION_RVA);
+            put_u32(&mut bytes, optional + directory_offset + 12, 40);
+            let section = optional + usize::from(size_of_optional);
+            bytes[section..section + 8].copy_from_slice(b".idata\0\0");
+            put_u32(&mut bytes, section + 8, 0x200);
+            put_u32(&mut bytes, section + 12, SECTION_RVA);
+            put_u32(&mut bytes, section + 16, 0x200);
+            put_u32(&mut bytes, section + 20, SECTION_RAW as u32);
+            let name_offset = SECTION_RAW + 40;
+            let name_rva = SECTION_RVA + (name_offset - SECTION_RAW) as u32;
+            put_u32(&mut bytes, SECTION_RAW + 12, name_rva);
+            put_u32(&mut bytes, SECTION_RAW + 16, name_rva);
+            bytes[name_offset..name_offset + import_dll.len()]
+                .copy_from_slice(import_dll.as_bytes());
+            let embedded_offset = name_offset + import_dll.len() + 16;
+            bytes[embedded_offset..embedded_offset + embedded.len()]
+                .copy_from_slice(embedded.as_bytes());
+            bytes
+        }
+
+        // Only the imported name counts: the embedded
+        // VCRUNTIME140.dll string is never reported.
+        assert_eq!(
+            pe_imported_dlls(&synthetic_pe("KERNEL32.dll", "VCRUNTIME140.dll")).expect("parse"),
+            vec!["KERNEL32.dll".to_string()]
+        );
+        assert_eq!(
+            pe_imported_dlls(&synthetic_pe("VCRUNTIME140_1.dll", "")).expect("parse"),
+            vec!["VCRUNTIME140_1.dll".to_string()]
+        );
+        // Zero import RVA reads as no imports, not an error.
+        let mut none = synthetic_pe("KERNEL32.dll", "");
+        put_u32(&mut none, 88 + 120, 0);
+        assert_eq!(
+            pe_imported_dlls(&none).expect("parse"),
+            Vec::<String>::new()
+        );
+        // Non-PE, empty, and unbacked-RVA images fail closed.
+        assert!(pe_imported_dlls(b"not a PE image").is_err());
+        assert!(pe_imported_dlls(&[]).is_err());
+        let mut unbacked = synthetic_pe("KERNEL32.dll", "");
+        put_u32(&mut unbacked, 88 + 240 + 8, 0x300);
+        put_u32(&mut unbacked, 88 + 120, 0x1000 + 0x250);
+        assert!(pe_imported_dlls(&unbacked).is_err());
+        // PE32 (0x10B) images parse through the 96-byte
+        // directory offset, preserving the imported spelling.
+        assert_eq!(
+            pe_imported_dlls(&synthetic_pe_impl("kernel32.dll", "", true)).expect("parse"),
+            vec!["kernel32.dll".to_string()]
+        );
+        // A truncated section table fails closed, even on an
+        // image claiming no imports.
+        let mut truncated = synthetic_pe("KERNEL32.dll", "");
+        put_u16(&mut truncated, 68 + 2, 20);
+        assert!(pe_imported_dlls(&truncated).is_err());
+        let mut truncated_none = truncated.clone();
+        put_u32(&mut truncated_none, 88 + 120, 0);
+        assert!(pe_imported_dlls(&truncated_none).is_err());
+        // Empty and non-ASCII DLL names fail closed.
+        assert!(pe_imported_dlls(&synthetic_pe("", "")).is_err());
+        let mut non_ascii = synthetic_pe("KERNEL32.dll", "");
+        non_ascii[0x200 + 40] = 0xFF;
+        assert!(pe_imported_dlls(&non_ascii).is_err());
+        // A descriptor straddling the section raw end fails
+        // closed even though the following bytes would
+        // complete a valid descriptor on disk.
+        let mut desc_bleed = synthetic_pe("KERNEL32.dll", "");
+        desc_bleed.resize(0x600, 0);
+        let descriptor_bytes = desc_bleed[0x200..0x214].to_vec();
+        desc_bleed[0x3F8..0x400].copy_from_slice(&descriptor_bytes[..8]);
+        desc_bleed[0x400..0x40C].copy_from_slice(&descriptor_bytes[8..]);
+        put_u32(&mut desc_bleed, 88 + 120, 0x1000 + 0x1F8);
+        assert!(pe_imported_dlls(&desc_bleed).is_err());
+        // A DLL name with no NUL inside its section fails
+        // closed even though a NUL sits past the raw end.
+        let mut name_bleed = synthetic_pe("KERNEL32.dll", "");
+        name_bleed.resize(0x600, 0);
+        name_bleed[0x3F0..0x400].copy_from_slice(b"AAAAAAAAAAAAAAAA");
+        put_u32(&mut name_bleed, 0x200 + 12, 0x1000 + 0x1F0);
+        assert!(pe_imported_dlls(&name_bleed).is_err());
+    }
+
+    mod pe_props {
+        use crate::exec::args::pe_imported_dlls;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are impractical under Miri isolation")]
+            fn pe_imported_dlls_never_panics_on_arbitrary_bytes(
+                bytes in proptest::collection::vec(any::<u8>(), 0..1024),
+            ) {
+                // Arbitrary bytes may parse or fail; the only
+                // contract is that the parser never panics.
+                let _ = pe_imported_dlls(&bytes);
+            }
+        }
     }
 
     #[test]

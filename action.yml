@@ -2,8 +2,8 @@
 # Setup OxDock for GitHub Actions: one product per call.
 #
 # Installs the `oxdock` interpreter or the `oxdock-render` binary.
-# `release` (default) fetches the versioned stub and pipes it to the
-# host shell; `local` builds the caller's checkout with cargo so
+# `release` (default) downloads the versioned stub to a file and runs
+# it with the host shell; `local` builds the caller's checkout with cargo so
 # unreleased behavior is testable before any tag exists. Inputs cross
 # on `env:`; every decision lives in the stub. Stubs are fetched,
 # never vendored. One call installs one product; use two steps to
@@ -20,7 +20,7 @@ branding:
 
 inputs:
   version:
-    description: Full release tag to install (e.g. v0.55.0-alpha), or `latest` to resolve the newest release. Ignored when source is `local`.
+    description: Full release tag to install (e.g. v0.55.1-alpha), or `latest` to resolve the newest release. Ignored when source is `local`.
     required: false
     default: latest
   source:
@@ -81,7 +81,18 @@ runs:
           ""|latest) ;;
           *) STUB_URL="https://github.com/jzombie/rust-oxdock/releases/download/${VERSION}/install.sh" ;;
         esac
-        curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "$STUB_URL" | bash
+        t="${INSTALL_DOWNLOAD_TIMEOUT:-60}"; case "$t" in ''|*[!0-9]*|???????*) echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1;; esac; if [ "$t" -lt 1 ] || [ "$t" -gt 86400 ]; then echo "invalid INSTALL_DOWNLOAD_TIMEOUT '$t': want integer seconds in 1..86400" >&2; exit 1; fi
+        case "$STUB_URL" in
+          https://*) proto='=https'; proto_redir='=https' ;;
+          http://*) proto='=http,https'; proto_redir='=http,https' ;;
+          *) echo "unsupported STUB_URL scheme" >&2; exit 1 ;;
+        esac
+        (
+          stub_file="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oxdock-install.XXXXXX")"
+          trap 'rm -f "$stub_file"' EXIT
+          curl -fsSL --connect-timeout "$t" --speed-limit 1024 --speed-time "$t" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "$STUB_URL" -o "$stub_file"
+          bash "$stub_file"
+        )
 
     # Windows release leg (pwsh).
     - name: Install OxDock (${{ inputs.product }})
@@ -94,10 +105,11 @@ runs:
         OXDOCK_BINARY_NAME: ${{ inputs.binary-name }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
+        $ErrorActionPreference = 'Stop'; if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }; $t = 60; if (-not [string]::IsNullOrEmpty($env:INSTALL_DOWNLOAD_TIMEOUT)) { if ($env:INSTALL_DOWNLOAD_TIMEOUT -notmatch '\A[0-9]{1,6}\z') { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' }; $t = [int]$env:INSTALL_DOWNLOAD_TIMEOUT; if ($t -lt 1 -or $t -gt 86400) { throw 'invalid INSTALL_DOWNLOAD_TIMEOUT: want integer seconds in 1..86400' } }
         $h = @{}; if ($env:GITHUB_TOKEN) { $h.Authorization = "Bearer $env:GITHUB_TOKEN" }
         $stubUrl = 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1'
         if ($env:VERSION -and $env:VERSION -ne 'latest') { $stubUrl = "https://github.com/jzombie/rust-oxdock/releases/download/$env:VERSION/install.ps1" }
-        (irm $stubUrl -Headers $h) | iex
+        (irm $stubUrl -Headers $h -TimeoutSec $t) | iex
 
     # ---- Toolchain ------------------------------------------------------
     # `local` builds only: release installs never need cargo.

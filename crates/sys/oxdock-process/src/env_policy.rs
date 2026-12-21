@@ -43,7 +43,8 @@ pub fn has_var(envs: &HashMap<String, String>, name: &str) -> bool {
 /// the complete list of host names admitted without an explicit
 /// `INHERIT_ENV` directive. Everything else arrives only by routing.
 pub fn is_sanctioned_seed(name: &str) -> bool {
-    name.starts_with("CARGO_FEATURE_") || name.starts_with("CARGO_CFG_")
+    name.starts_with(oxdock_env::cargo::FEATURE_PREFIX)
+        || name.starts_with(oxdock_env::cargo::CFG_PREFIX)
 }
 
 /// Whether the OS consults `PATH` to resolve `program`: bare names do,

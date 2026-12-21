@@ -16,6 +16,8 @@ Installs to `~/{{ $global.unix_default_suffix }}`. Set `INSTALL_DIR` to choose a
 ```
 Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
 
+On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+
 For a reproducible install, pin an explicit release:
 
 ```sh
