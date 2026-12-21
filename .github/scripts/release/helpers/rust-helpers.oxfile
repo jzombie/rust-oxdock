@@ -989,7 +989,7 @@ for ($index = 0; ; $index++) {
   if ($nameOffset + $nameLength -ge $bytes.Length) { Stop-Scan }
   $dllName = [Text.Encoding]::ASCII.GetString($bytes, $nameOffset, $nameLength)
   if ($dllName -match $dynamicCrt) {
-    Write-Host "$ExePath imports the dynamic MSVC CRT DLL $dllName: Windows legs must link -C target-feature=+crt-static"
+    Write-Host "$ExePath imports the dynamic MSVC CRT DLL ${dllName}: Windows legs must link -C target-feature=+crt-static"
     exit 1
   }
 }

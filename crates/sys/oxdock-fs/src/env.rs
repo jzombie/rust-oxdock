@@ -327,23 +327,25 @@ fn compile_info_source_from(get: impl Fn(&str) -> String, features: Vec<String>)
 }
 
 /// Build-script entry point: write `compile_info_source()` to
-/// `OUT_DIR/compile_info.rs` through the guarded path layer and
-/// emit the rerun directives (build script plus every captured
-/// env key). Single owner behind core's `build.rs`, so the
-/// generating crate never reads `OUT_DIR` itself.
+/// `OUT_DIR/compile_info.rs` and emit the rerun directives
+/// (build script plus every captured env key). Single owner
+/// behind core's `build.rs`, so the generating crate never
+/// reads `OUT_DIR` itself.
 pub fn write_compile_info_to_out_dir() -> Result<(), String> {
-    use crate::{GuardedPath, PathResolver};
-
     let source = compile_info_source();
     let out_dir = std::env::var(cargo::build::OUT_DIR).map_err(|err| err.to_string())?;
-    let root = GuardedPath::new_root_from_str(&out_dir).map_err(|err| err.to_string())?;
-    let target = root
-        .join("compile_info.rs")
-        .map_err(|err| err.to_string())?;
-    let resolver = PathResolver::new_guarded(root.clone(), root).map_err(|err| err.to_string())?;
-    resolver
-        .write_file(&target, source.as_bytes())
-        .map_err(|err| err.to_string())?;
+    // Direct write, not through `PathResolver`: build scripts
+    // execute natively even when compiled with `--cfg miri`
+    // (the nightly lint does this), where the resolver backend
+    // is the in-memory synthetic store and a guarded write
+    // would never reach the disk `include!` reads. Native
+    // joining matters on Windows: verbatim (`\\?\`) OUT_DIR
+    // paths get no `/` to `\` normalization from CreateFileW.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    {
+        let target = std::path::Path::new(&out_dir).join("compile_info.rs");
+        std::fs::write(&target, source.as_bytes()).map_err(|err| err.to_string())?;
+    }
     println!("cargo:rerun-if-changed=build.rs");
     for key in [
         cargo::ENCODED_RUSTFLAGS,
