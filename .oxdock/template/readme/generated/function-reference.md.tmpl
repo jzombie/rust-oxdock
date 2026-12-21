@@ -199,7 +199,7 @@ probing the artifact from outside.
 # binary running it. The target triple names the platform
 # the binary was built for.
 IMPORT [STD]
-LET $info: MAP<ANY> = COMPILE_INFO()
+LET $info: COMPILE_INFO = COMPILE_INFO()
 [os:windows] ASSERT_CONTAINS $info.target "windows"
 [os:macos] ASSERT_CONTAINS $info.target "apple-darwin"
 [os:linux] ASSERT_CONTAINS $info.target "linux"

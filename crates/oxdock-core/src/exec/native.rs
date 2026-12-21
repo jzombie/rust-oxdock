@@ -3518,6 +3518,24 @@ const COMPILE_INFO_FEATURES_KEY: &str = "features";
 const COMPILE_INFO_TARGET_FEATURES_KEY: &str = "target_features";
 const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
 
+/// Name of the exported `STD` record type carrying
+/// `COMPILE_INFO` results: scripts bind it by name
+/// (`LET $info: COMPILE_INFO = COMPILE_INFO()`), the same
+/// `RecordSchema` export plugin modules use (for example
+/// `SSH_SERVE_INFO`). Seeded into every run's type directory
+/// by `std_record_schemas` below.
+pub(super) const COMPILE_INFO_TYPE_NAME: &str = "COMPILE_INFO";
+
+/// `STD` record schemas seeded into every run's type directory
+/// (`TypeSnapshot::new`). Single owner beside the field tables
+/// they project: a schema travels with its producer builtin.
+pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
+    vec![RecordSchema {
+        name: COMPILE_INFO_TYPE_NAME,
+        fields: compile_info_fields(),
+    }]
+}
+
 /// Field table for the `COMPILE_INFO` result record. Shared by
 /// the declared return tag and the generated reference docs, so
 /// the shape scripts bind against is the shape the builtin
@@ -3626,7 +3644,7 @@ fn compile_info_fields() -> Arc<[Field]> {
     # binary running it. The target triple names the platform
     # the binary was built for.
     IMPORT [STD]
-    LET $info: MAP<ANY> = COMPILE_INFO()
+    LET $info: COMPILE_INFO = COMPILE_INFO()
     [os:windows] ASSERT_CONTAINS $info.target "windows"
     [os:macos] ASSERT_CONTAINS $info.target "apple-darwin"
     [os:linux] ASSERT_CONTAINS $info.target "linux"
@@ -7072,6 +7090,20 @@ mod tests {
         assert!(matches!(&fields[5].ty, TypeTag::Bool));
         assert!(matches!(&fields[6].ty, TypeTag::ListOf(_)));
         assert!(matches!(&fields[9].ty, TypeTag::Bool));
+        // The same schema is exported as the named STD record
+        // type scripts bind (`LET $info: COMPILE_INFO = ...`):
+        // the seeded snapshot carries it under STD.
+        let snapshot = TypeSnapshot::new();
+        let registered = snapshot
+            .host_modules
+            .get(STD_MODULE_NAME)
+            .and_then(|module| module.types.get(COMPILE_INFO_TYPE_NAME))
+            .expect("STD seeds the COMPILE_INFO record type");
+        assert!(
+            matches!(&registered.tag, TypeTag::Record(seeded) if seeded.len() == fields.len()),
+            "seeded COMPILE_INFO type must carry the builtin schema: {:?}",
+            registered.tag
+        );
     }
 
     /// Expand `input` through the single streaming placeholder

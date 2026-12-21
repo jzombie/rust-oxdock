@@ -1844,6 +1844,14 @@ impl TypeSnapshot {
                 },
             );
         }
+        for schema in super::native::std_record_schemas() {
+            std_types.types.insert(
+                schema.name.to_string(),
+                RegisteredType {
+                    tag: TypeTag::Record(schema.fields),
+                },
+            );
+        }
         host_modules.insert(crate::STD_MODULE_NAME.to_string(), std_types);
         Self {
             host_modules,
