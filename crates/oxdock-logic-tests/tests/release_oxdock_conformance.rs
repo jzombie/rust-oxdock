@@ -1488,6 +1488,27 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
     // Caller cargo/rust overrides stay unset for the generation
     // build: an ENV KEY= scrub would pass empty values real
     // cargo and rustup reject, so absence is the scrub.
+    let calls = run.manager.calls();
+    let envs = run.manager.call_envs();
+    let generation_envs: Vec<_> = calls
+        .iter()
+        .zip(envs.iter())
+        .filter_map(|(call, staged)| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(staged.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        generation_envs.len(),
+        generations.len(),
+        "every generation invocation must stage an env"
+    );
     for key in [
         "CARGO_BUILD_TARGET",
         "RUSTFLAGS",
@@ -1495,10 +1516,7 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "RUSTUP_TOOLCHAIN",
     ] {
         assert!(
-            run.manager
-                .call_envs()
-                .iter()
-                .all(|env| !env.contains_key(key)),
+            generation_envs.iter().all(|env| !env.contains_key(key)),
             "generation must leave {key} unset, never empty"
         );
     }
@@ -4125,6 +4143,433 @@ fn rust_build_guards_reject_bad_slugs_and_flags() -> Result<()> {
         assert!(
             stderr.contains("invalid build arg"),
             "extra arg {bad_flag:?} must fail closed: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Staged child env of the recorded `cargo build` invocation
+/// (the variable-flag RUN lowers through the shell form),
+/// index-aligned with the call log.
+fn cargo_child_env(run: &LibRun) -> std::collections::HashMap<String, String> {
+    run.manager
+        .calls()
+        .iter()
+        .zip(run.manager.call_envs().iter())
+        .find_map(|(call, staged)| match call {
+            Call::Shell(script) if script.contains("cargo build") => Some(staged.clone()),
+            _ => None,
+        })
+        .expect("cargo build invocation must be recorded")
+}
+
+/// Recorded PowerShell scan invocations, in order.
+fn powershell_scans(run: &LibRun) -> Vec<Vec<String>> {
+    run.manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(argv) if argv.first().map(String::as_str) == Some("powershell") => {
+                Some(argv.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// CARGO_BUILD stages its per-target flags only on the branch
+/// that uses them, with the cargo RUN inside the same block.
+/// ENV inside IF is block-scoped and reverts at block exit
+/// (the original shape silently shipped dynamic-CRT Windows
+/// binaries), so the RUN moved inside instead. Branches that
+/// stage nothing pass no empty RUSTFLAGS or CC_* at all: an
+/// empty-but-present var would override cargo config rustflags
+/// and break build scripts probing for presence. Windows legs
+/// additionally PE-scan every produced exe for dynamic-CRT
+/// imports; other legs never scan.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn cargo_build_stages_target_flags_in_cargo_child_env() -> Result<()> {
+    // Windows leg: static-CRT rustflags reach the cargo child,
+    // and every produced exe (two staged here, since the mocked
+    // cargo produces none) is scanned.
+    let run = rust_lib_harness()?;
+    let release_dir = run.root.join("target/x86_64-pc-windows-msvc/release")?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.create_dir_all(&release_dir)?;
+    setup.write_file(&release_dir.join("oxdock.exe")?, b"placeholder")?;
+    setup.write_file(&release_dir.join("oxdock-render.exe")?, b"placeholder")?;
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("x86_64-pc-windows-msvc"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert_eq!(
+        staged.get("RUSTFLAGS").map(String::as_str),
+        Some("-C target-feature=+crt-static"),
+        "Windows cargo child must carry the static-CRT rustflags: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl"),
+        "Windows leg must not stage the x86_64 musl CC: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "Windows leg must not stage the aarch64 musl CC: {staged:?}"
+    );
+    let scans = powershell_scans(&run);
+    assert_eq!(
+        scans.len(),
+        2,
+        "every Windows exe must be scanned: {scans:?}"
+    );
+    for argv in &scans {
+        let script = argv
+            .iter()
+            .find(|arg| arg.contains("ReadAllBytes"))
+            .expect("scan argv must carry the PE import parser");
+        assert!(
+            script.contains("vcruntime") && script.contains("api-ms-win-crt-"),
+            "scan must match the dynamic-CRT DLL family: {script}"
+        );
+        assert!(
+            !script.contains("ReadAllText"),
+            "scan must parse the import directory, never raw text: {script}"
+        );
+    }
+    // The exe path rides the block-scoped env var, never the
+    // command line: trailing -Command arguments are re-parsed
+    // as PowerShell source, so paths with spaces or
+    // metacharacters would break (or worse) there.
+    let scan_envs: Vec<_> = run
+        .manager
+        .calls()
+        .iter()
+        .zip(run.manager.call_envs().iter())
+        .filter_map(|(call, staged)| match call {
+            Call::Argv(argv) if argv.first().map(String::as_str) == Some("powershell") => {
+                Some(staged.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scan_envs.len(),
+        scans.len(),
+        "every scan call must stage its env: {scan_envs:?}"
+    );
+    for exe in ["oxdock.exe", "oxdock-render.exe"] {
+        assert!(
+            scan_envs.iter().any(|env| env
+                .get("OXDOCK_STATIC_CRT_EXE")
+                .is_some_and(|path| path.ends_with(exe))),
+            "scan env must stage {exe}: {scan_envs:?}"
+        );
+        assert!(
+            scans
+                .iter()
+                .all(|argv| argv.iter().all(|arg| !arg.contains(exe))),
+            "exe path must never appear in scan command text ({exe}): {scans:?}"
+        );
+    }
+    // Staging is block-scoped: a later cargo call in the same
+    // run (a darwin leg right after) carries no scan env.
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-apple-darwin"),
+            list_value(&[]),
+        ],
+    )?;
+    let last_cargo_env = run
+        .manager
+        .calls()
+        .iter()
+        .zip(run.manager.call_envs().iter())
+        .rev()
+        .find_map(|(call, staged)| match call {
+            Call::Shell(script) if script.contains("cargo build") => Some(staged.clone()),
+            _ => None,
+        })
+        .expect("darwin cargo invocation must be recorded");
+    assert!(
+        !last_cargo_env.contains_key("OXDOCK_STATIC_CRT_EXE"),
+        "scan env must revert after its block: {last_cargo_env:?}"
+    );
+    // Non-Windows leg: no rustflags staged at all, no scan.
+    let run = rust_lib_harness()?;
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-apple-darwin"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "non-Windows cargo child must leave RUSTFLAGS absent (present-but-empty would override cargo config): {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl")
+            && !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "non-musl leg must leave both CC vars absent: {staged:?}"
+    );
+    assert!(
+        powershell_scans(&run).is_empty(),
+        "non-Windows legs must not scan"
+    );
+    // Musl leg on its matching host arch: the CC wrapper stages.
+    let run = rust_lib_harness()?;
+    run.manager.respond("uname -m", "x86_64\n");
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("x86_64-unknown-linux-musl"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert_eq!(
+        staged
+            .get("CC_x86_64_unknown_linux_musl")
+            .map(String::as_str),
+        Some("musl-gcc"),
+        "matched musl host must stage musl-gcc: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "musl cargo child must leave RUSTFLAGS absent: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "matched x86_64 musl host must not stage the aarch64 CC: {staged:?}"
+    );
+    assert!(powershell_scans(&run).is_empty(), "musl legs must not scan");
+    // Musl leg on the other host arch: neither wrapper stages
+    // (absent, not empty: build scripts probing presence must
+    // see unset), pinning that nothing stages a wrong-arch
+    // wrapper.
+    let run = rust_lib_harness()?;
+    run.manager.respond("uname -m", "x86_64\n");
+    run.call(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-unknown-linux-musl"),
+            list_value(&[]),
+        ],
+    )?;
+    let staged = cargo_child_env(&run);
+    assert!(
+        !staged.contains_key("CC_aarch64_unknown_linux_musl"),
+        "mismatched musl host must leave the CC absent, never empty: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("CC_x86_64_unknown_linux_musl"),
+        "mismatched musl host must not stage the other-arch CC: {staged:?}"
+    );
+    assert!(
+        !staged.contains_key("RUSTFLAGS"),
+        "musl cargo child must leave RUSTFLAGS absent: {staged:?}"
+    );
+    Ok(())
+}
+
+/// Windows legs fail closed when the build produced no exe to
+/// scan: shipping unchecked binaries is the silent
+/// STATUS_DLL_NOT_FOUND failure the scan exists to prevent.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn cargo_build_windows_leg_without_executables_fails_closed() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let (_, stderr) = run.call_err(
+        "CARGO_BUILD",
+        vec![
+            str_value("oxdock"),
+            str_value("aarch64-pc-windows-msvc"),
+            list_value(&[]),
+        ],
+    );
+    assert!(
+        stderr.contains("no Windows executables"),
+        "missing exes must fail closed naming the unchecked stage: {stderr}"
+    );
+    assert!(
+        run.manager
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Shell(script) if script.contains("cargo build"))),
+        "cargo itself runs (mocked) before the scan gate"
+    );
+    Ok(())
+}
+
+/// The exact PowerShell scanner `ASSERT_STATIC_CRT` ships,
+/// extracted from the oxfile between its single-quote markers
+/// (the script carries no single quotes by construction).
+fn static_crt_scan_script() -> Result<String> {
+    let text = load_helper_file("rust-helpers.oxfile")?;
+    let marker = "LET $static_crt_scan: STRING = '";
+    let start = text.find(marker).context("scan script marker")? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('\'').context("scan script terminator")?;
+    let script = &rest[..end];
+    assert!(
+        script.contains("ReadAllBytes") && script.contains("$env:OXDOCK_STATIC_CRT_EXE"),
+        "extracted text must be the PE scanner: {script}"
+    );
+    Ok(script.to_string())
+}
+
+fn powershell_responds(candidate: &str) -> bool {
+    // Narrow allowance: spawning the host shell binary to probe
+    // availability, same shape as the harness runners.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    {
+        use std::process::Command;
+        Command::new(candidate)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn find_powershell() -> Option<&'static str> {
+    ["powershell", "pwsh"]
+        .into_iter()
+        .find(|candidate| powershell_responds(candidate))
+}
+
+/// Run the extracted scanner the way `ASSERT_STATIC_CRT` does:
+/// the exe path in an env var, never on the command line
+/// (trailing `-Command` arguments are re-parsed as source).
+/// Returns whether the scan passed (exit 0).
+fn run_static_crt_scan(powershell: &str, script: &str, exe: &str) -> Result<bool> {
+    // Narrow allowance: same harness spawn shape as above.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    {
+        use std::process::Command;
+        let output = Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("OXDOCK_STATIC_CRT_EXE", exe)
+            .output()
+            .context("run powershell scan")?;
+        Ok(output.status.success())
+    }
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Minimal PE32+ image: one section whose import directory
+/// names `import_dll`, with `embedded` bytes sitting in the
+/// same section unreferenced (the .rdata-literal shape). The
+/// scanner must judge only the imported name.
+fn synthetic_pe(import_dll: &str, embedded: &str) -> Vec<u8> {
+    const SECTION_RVA: u32 = 0x1000;
+    const SECTION_RAW: usize = 0x200;
+    let mut bytes = vec![0u8; 0x400];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    put_u32(&mut bytes, 60, 64);
+    bytes[64..68].copy_from_slice(b"PE\0\0");
+    let coff = 68;
+    put_u16(&mut bytes, coff + 2, 1);
+    put_u16(&mut bytes, coff + 16, 240);
+    let optional = coff + 20;
+    put_u16(&mut bytes, optional, 0x20B);
+    put_u32(&mut bytes, optional + 108, 16);
+    put_u32(&mut bytes, optional + 112 + 8, SECTION_RVA);
+    put_u32(&mut bytes, optional + 112 + 12, 40);
+    let section = optional + 240;
+    bytes[section..section + 8].copy_from_slice(b".idata\0\0");
+    put_u32(&mut bytes, section + 8, 0x200);
+    put_u32(&mut bytes, section + 12, SECTION_RVA);
+    put_u32(&mut bytes, section + 16, 0x200);
+    put_u32(&mut bytes, section + 20, SECTION_RAW as u32);
+    let name_offset = SECTION_RAW + 40;
+    let name_rva = SECTION_RVA + (name_offset - SECTION_RAW) as u32;
+    put_u32(&mut bytes, SECTION_RAW + 12, name_rva);
+    put_u32(&mut bytes, SECTION_RAW + 16, name_rva);
+    bytes[name_offset..name_offset + import_dll.len()].copy_from_slice(import_dll.as_bytes());
+    let embedded_offset = name_offset + import_dll.len() + 16;
+    bytes[embedded_offset..embedded_offset + embedded.len()].copy_from_slice(embedded.as_bytes());
+    bytes
+}
+
+/// The shipped scanner parses the PE import directory: a DLL
+/// name that merely appears in the image passes, an imported
+/// dynamic-CRT DLL fails, and a non-PE file fails closed.
+/// Gated on a host PowerShell (`powershell` or `pwsh`).
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "needs host powershell and tempdir for synthetic PE images"
+)]
+fn static_crt_scan_parses_pe_imports() -> Result<()> {
+    let Some(powershell) = find_powershell() else {
+        return Ok(());
+    };
+    let script = static_crt_scan_script()?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    // Import RVA pointed into the section's unbacked virtual
+    // tail (VirtualSize past SizeOfRawData): must fail closed,
+    // never bleed into the next section's raw bytes.
+    let mut unbacked = synthetic_pe("KERNEL32.dll", "");
+    put_u32(&mut unbacked, 88 + 240 + 8, 0x300);
+    put_u32(&mut unbacked, 88 + 120, 0x1000 + 0x250);
+    let cases: [(&str, Vec<u8>, bool); 6] = [
+        (
+            "kernel32 (static).exe",
+            synthetic_pe("KERNEL32.dll", "VCRUNTIME140.dll"),
+            true,
+        ),
+        (
+            "vcruntime140_1.exe",
+            synthetic_pe("VCRUNTIME140_1.dll", ""),
+            false,
+        ),
+        ("ucrtbase.exe", synthetic_pe("ucrtbase.dll", ""), false),
+        (
+            "api-ms-crt.exe",
+            synthetic_pe("api-ms-win-crt-runtime-l1-1-0.dll", ""),
+            false,
+        ),
+        ("not-a-pe.exe", b"not a PE image".to_vec(), false),
+        ("unbacked-import.exe", unbacked, false),
+    ];
+    for (name, bytes, expect_pass) in cases {
+        let file = root.join(name)?;
+        setup.write_file(&file, &bytes)?;
+        let exe = file.as_path().display().to_string();
+        let passed = run_static_crt_scan(powershell, &script, &exe)?;
+        assert_eq!(
+            passed, expect_pass,
+            "{name}: scan success must be {expect_pass}"
         );
     }
     Ok(())

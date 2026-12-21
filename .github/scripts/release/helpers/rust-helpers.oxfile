@@ -884,6 +884,125 @@ FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
   }
 }
 
+# Static-CRT proof for Windows legs: every exe the build produced
+# must import no VC++ runtime DLL. A dynamic-CRT binary exits
+# silently with STATUS_DLL_NOT_FOUND (0xC0000135) on a clean
+# Windows machine, so this runs beside the flag that controls the
+# link. The scan parses the PE import directory (DataDirectory
+# entry 1) and matches only imported DLL names: strings elsewhere
+# in the image (.rdata literals, embedded docs) never count, and
+# the full dynamic family (VCRUNTIME140_1, MSVCP140, ucrtbase,
+# the api-ms-win-crt-* forwards) is covered. PowerShell ships
+# with Windows itself, so no runner tooling assumption rides
+# along. The exe path travels in a block-scoped env var the
+# scan reads: trailing -Command arguments are re-parsed as
+# PowerShell source, so a path must never ride there. Zero
+# executables after a
+# successful build fails closed: unchecked binaries never stage.
+FUNC ASSERT_STATIC_CRT($target: STRING): VOID {
+  IF TEXT_MATCH($target, "-windows-") {
+    WORKSPACE SYSTEM
+    WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+    # GLOB is root-relative, and the SYSTEM root is the
+    # filesystem anchor: ride an absolute pattern (the sweep's
+    # shape) and keep only basenames, rebuilding scan paths
+    # from the same env WORKDIR uses.
+    LET $exes: LIST<STRING> = GLOB("{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/*.exe")
+    IF LEN($exes) == 0 {
+      FAIL "no Windows executables under target/{{ $target }}/release after cargo build: refusing to ship binaries whose CRT linkage went unchecked"
+    }
+    LET $static_crt_scan: STRING = '& {
+$ErrorActionPreference = "Stop"
+$ExePath = $env:OXDOCK_STATIC_CRT_EXE
+if ([string]::IsNullOrEmpty($ExePath)) { exit 1 }
+if ($ExePath.StartsWith("\\?\UNC\", [StringComparison]::OrdinalIgnoreCase)) { $ExePath = "\\" + $ExePath.Substring(8) }
+elseif ($ExePath.StartsWith("\\?\")) { $ExePath = $ExePath.Substring(4) }
+$bytes = [IO.File]::ReadAllBytes($ExePath)
+function Stop-Scan {
+  Write-Host "PE import scan failed closed for $ExePath"
+  exit 1
+}
+function Read-U16([int]$Offset) {
+  if ($Offset -lt 0 -or $Offset + 2 -gt $bytes.Length) { Stop-Scan }
+  return [BitConverter]::ToUInt16($bytes, $Offset)
+}
+function Read-U32([int]$Offset) {
+  if ($Offset -lt 0 -or $Offset + 4 -gt $bytes.Length) { Stop-Scan }
+  return [BitConverter]::ToUInt32($bytes, $Offset)
+}
+if ($bytes.Length -lt 64) { Stop-Scan }
+if ($bytes[0] -ne 77 -or $bytes[1] -ne 90) { Stop-Scan }
+$peOffset = [BitConverter]::ToInt32($bytes, 60)
+if ($peOffset -lt 0 -or $peOffset + 24 -gt $bytes.Length) { Stop-Scan }
+if ($bytes[$peOffset] -ne 80 -or $bytes[$peOffset + 1] -ne 69 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) { Stop-Scan }
+$numberOfSections = Read-U16 ($peOffset + 6)
+$sizeOfOptionalHeader = Read-U16 ($peOffset + 20)
+$optionalOffset = $peOffset + 24
+if ($sizeOfOptionalHeader -lt 2 -or $optionalOffset + $sizeOfOptionalHeader -gt $bytes.Length) { Stop-Scan }
+$magic = Read-U16 $optionalOffset
+if ($magic -eq 0x10B) { $directoryOffset = $optionalOffset + 96 }
+elseif ($magic -eq 0x20B) { $directoryOffset = $optionalOffset + 112 }
+else { Stop-Scan }
+if ($directoryOffset -gt $optionalOffset + $sizeOfOptionalHeader) { Stop-Scan }
+$numberOfDirectories = Read-U32 ($directoryOffset - 4)
+if ($numberOfDirectories -lt 2) { return }
+if ($directoryOffset + 16 -gt $optionalOffset + $sizeOfOptionalHeader) { Stop-Scan }
+$importRva = Read-U32 ($directoryOffset + 8)
+$importSize = Read-U32 ($directoryOffset + 12)
+function Rva-To-Offset([uint32]$Rva) {
+  $sectionOffset = $optionalOffset + $sizeOfOptionalHeader
+  for ($index = 0; $index -lt $numberOfSections; $index++) {
+    $header = $sectionOffset + $index * 40
+    if ($header + 40 -gt $bytes.Length) { Stop-Scan }
+    $virtualSpan = [uint64](Read-U32 ($header + 8))
+    $rawSpan = [uint64](Read-U32 ($header + 16))
+    if ($rawSpan -gt $virtualSpan) { $virtualSpan = $rawSpan }
+    if ($virtualSpan -eq 0) { continue }
+    $virtualAddress = [uint64](Read-U32 ($header + 12))
+    $rva64 = [uint64]$Rva
+    if ($rva64 -ge $virtualAddress -and $rva64 -lt ($virtualAddress + $virtualSpan)) {
+      $delta = $rva64 - $virtualAddress
+      if ($delta -ge $rawSpan) { return -1 }
+      $fileOffset = [uint64](Read-U32 ($header + 20)) + $delta
+      if ($fileOffset -ge [uint64]$bytes.Length) { return -1 }
+      return [int]$fileOffset
+    }
+  }
+  return -1
+}
+if ($importRva -eq 0 -or $importSize -eq 0) { return }
+$descriptorOffset = Rva-To-Offset $importRva
+if ($descriptorOffset -lt 0) { Stop-Scan }
+$dynamicCrt = "^(vcruntime\d+|msvcp\d+|ucrtbase|msvcr\d+|concrt\d+|vccorlib\d+|api-ms-win-crt-).*\.dll$"
+for ($index = 0; ; $index++) {
+  $descriptor = $descriptorOffset + $index * 20
+  if ($descriptor + 20 -gt $bytes.Length) { Stop-Scan }
+  $origThunk = Read-U32 $descriptor
+  $nameRva = Read-U32 ($descriptor + 12)
+  $firstThunk = Read-U32 ($descriptor + 16)
+  if ($origThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) { break }
+  if ($nameRva -eq 0) { Stop-Scan }
+  $nameOffset = Rva-To-Offset $nameRva
+  if ($nameOffset -lt 0) { Stop-Scan }
+  $nameLength = 0
+  while ($nameOffset + $nameLength -lt $bytes.Length -and $bytes[$nameOffset + $nameLength] -ne 0) { $nameLength++ }
+  if ($nameOffset + $nameLength -ge $bytes.Length) { Stop-Scan }
+  $dllName = [Text.Encoding]::ASCII.GetString($bytes, $nameOffset, $nameLength)
+  if ($dllName -match $dynamicCrt) {
+    Write-Host "$ExePath imports the dynamic MSVC CRT DLL $dllName: Windows legs must link -C target-feature=+crt-static"
+    exit 1
+  }
+}
+}'
+    FOR $found: STRING IN $exes {
+      LET $base: STRING = PATH_BASE($found)
+      LET $exe: STRING = "{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/{{ $base }}"
+      ENV OXDOCK_STATIC_CRT_EXE="{{ $exe }}"
+      RUN ["powershell", "-NoProfile", "-NonInteractive", "-Command", $static_crt_scan]
+    }
+  }
+}
+
 # Compile one package for one target with caller-chosen flags
 # (e.g. ["--all-features"] or ["--no-default-features"]): the
 # toolchain owns no flag policy. RUSTFLAGS and the musl CC wrapper
@@ -893,7 +1012,13 @@ FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
 # The variable-flag RUN lowers through the shell form (the DSL has
 # no argv spread), so every element is validated as a single token
 # first through ASSERT_BUILD_ARG. Never build elements from
-# untrusted input.
+# untrusted input. Each flag is staged only on the branch that
+# uses it, with the RUN inside the same block (ENV inside IF is
+# block-scoped and reverts at block exit): branches that stage
+# nothing pass no empty RUSTFLAGS or CC_* at all, because an
+# empty-but-present env var overrides cargo config rustflags and
+# breaks build scripts that probe for presence rather than
+# parsing the cc crate's convention.
 FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID {
   ASSERT_PRODUCT_SLUG($pkg, "release product")
   ASSERT_TARGET_SLUG($target, "release target")
@@ -903,28 +1028,45 @@ FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   MKDIR target
+  # Which musl C wrapper this host needs is a plain variable:
+  # assignment inside IF persists to function level, unlike ENV.
+  LET $use_x86_64_musl_cc: BOOL = false
+  LET $use_aarch64_musl_cc: BOOL = false
   IF TEXT_MATCH($target, "linux-musl$") {
     LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
     LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
     IF $target == "x86_64-unknown-linux-musl" {
       IF $host_arch == "x86_64" {
-        ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+        $use_x86_64_musl_cc = true
       }
     }
     IF $target == "aarch64-unknown-linux-musl" {
       IF $host_arch == "aarch64" {
-        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+        $use_aarch64_musl_cc = true
       }
     }
-  }
-  IF TEXT_MATCH($target, "-windows-") {
-    ENV RUSTFLAGS="-C target-feature=+crt-static"
   }
   LET $argv: LIST<STRING> = ["cargo", "build", "--release", "--target", $target, "-p", $pkg]
   FOR $a: STRING IN $extra_args {
     LIST_APPEND $argv $a
   }
-  RUN $argv
+  IF TEXT_MATCH($target, "-windows-") {
+    ENV RUSTFLAGS="-C target-feature=+crt-static"
+    RUN $argv
+  } ELSE {
+    IF $use_x86_64_musl_cc == true {
+      ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+      RUN $argv
+    } ELSE {
+      IF $use_aarch64_musl_cc == true {
+        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+        RUN $argv
+      } ELSE {
+        RUN $argv
+      }
+    }
+  }
+  ASSERT_STATIC_CRT($target)
 }
 
 # Stage one leg's finished files into out_dir: target-qualified

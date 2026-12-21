@@ -95,7 +95,22 @@ pub mod cargo {
         INCREMENTAL = "CARGO_INCREMENTAL",
         /// Cargo-provided enabled-features list.
         CFG_FEATURE = "CARGO_CFG_FEATURE",
+        /// Cargo-provided target-features list for build scripts.
+        CFG_TARGET_FEATURE = "CARGO_CFG_TARGET_FEATURE",
+        /// Cargo-encoded rustflags for build scripts (unit-separator joined).
+        ENCODED_RUSTFLAGS = "CARGO_ENCODED_RUSTFLAGS",
     }
+
+    /// Prefix of the per-feature env names Cargo sets for build
+    /// scripts (`CARGO_FEATURE_<NAME>=1`). A prefix, not a full
+    /// name: deliberately outside `define_names!` so it never
+    /// renders as a variable in the contract inventory.
+    pub const FEATURE_PREFIX: &str = "CARGO_FEATURE_";
+
+    /// Prefix of the per-cfg env names Cargo sets (`CARGO_CFG_*`).
+    /// A prefix, not a full name: deliberately outside
+    /// `define_names!` (see [`FEATURE_PREFIX`]).
+    pub const CFG_PREFIX: &str = "CARGO_CFG_";
 
     /// Names in the build-script protocol (set by Cargo for build scripts,
     /// read by asset materialization).
@@ -105,8 +120,14 @@ pub mod cargo {
             OUT_DIR = "OUT_DIR",
             /// Cargo-provided build target triple.
             TARGET = "TARGET",
+            /// Cargo-provided host triple (cross builds differ from TARGET).
+            HOST = "HOST",
             /// Cargo-provided build profile.
             PROFILE = "PROFILE",
+            /// Cargo-provided optimization level for this profile.
+            OPT_LEVEL = "OPT_LEVEL",
+            /// Cargo-provided debug-info flag for this profile ("true"/"false").
+            DEBUG = "DEBUG",
             /// Toolchain override for rustc probing.
             RUSTC = "RUSTC",
         }
@@ -233,9 +254,137 @@ pub const PLUMBING_INTRO_MD: &str = indoc::indoc! {"
     sanctioned seed or explicit routing. Nothing flows ambiently.
 "};
 
+/// Enabled Cargo feature names (lowercased, sorted) from the
+/// host env: every `CARGO_FEATURE_<NAME>` set to `1`. Single
+/// owner behind the build-script feature forwarders and
+/// compile-info capture, so forwarded feature lists are
+/// deterministic across invocations.
+pub fn enabled_feature_names() -> Vec<String> {
+    feature_names_from(std::env::vars())
+}
+
+fn feature_names_from(vars: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+    let mut features = Vec::new();
+    for (key, value) in vars {
+        if value == "1"
+            && let Some(name) = key.strip_prefix(cargo::FEATURE_PREFIX)
+        {
+            features.push(name.to_ascii_lowercase());
+        }
+    }
+    features.sort();
+    features
+}
+
+/// Rust source capturing this build's compilation info as typed
+/// consts (`TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
+/// `RUSTFLAGS`, `FEATURES`, `TARGET_FEATURES`), for a build
+/// script to write into `OUT_DIR` and the owner crate to
+/// `include!`. `STD::COMPILE_INFO()` reads the captured consts,
+/// so scripts assert compilation flags on the running binary
+/// with no env-name literals at the read site (`env!` accepts
+/// literals only). Lives here (not in `oxdock-build`) because
+/// `oxdock-build` depends on `oxdock-core`: core's own build
+/// script must capture its flags without a dependency cycle.
+/// Lists split at capture over their source grammars: rustflags
+/// arrive unit-separator encoded (cargo's form, the separator
+/// cannot appear inside a flag token), target features arrive
+/// comma-joined over cargo's closed cfg-name grammar (letters,
+/// digits, `_`, `+`, `-`: no commas or quotes inside a token),
+/// features derive from env names.
+pub fn compile_info_source() -> String {
+    compile_info_source_from(captured, enabled_feature_names())
+}
+
+fn compile_info_source_from(get: impl Fn(&str) -> String, features: Vec<String>) -> String {
+    let target = get(cargo::build::TARGET);
+    let host = get(cargo::build::HOST);
+    let profile = get(cargo::build::PROFILE);
+    let opt_level = get(cargo::build::OPT_LEVEL);
+    // Cargo hands DEBUG as a level, not a bare bool: numeric
+    // (`0`, `1`, `2`) and named (`full`, `line-tables-only`,
+    // `line-directives-only`) spellings all occur. Only the
+    // spellings that mean no debug info read false.
+    let debug_raw = get(cargo::build::DEBUG);
+    let debug = !matches!(
+        debug_raw.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "none"
+    );
+    let encoded_rustflags = get(cargo::ENCODED_RUSTFLAGS);
+    let rustflags = captured_entries(&encoded_rustflags);
+    let cfg_target_feature = get(cargo::CFG_TARGET_FEATURE);
+    let target_features = captured_csv_entries(&cfg_target_feature);
+    format!(
+        "pub const TARGET: &str = {target:?};\n\
+         pub const HOST: &str = {host:?};\n\
+         pub const PROFILE: &str = {profile:?};\n\
+         pub const OPT_LEVEL: &str = {opt_level:?};\n\
+         pub const DEBUG: bool = {debug};\n\
+         pub const RUSTFLAGS: &[&str] = &{rustflags:?};\n\
+         pub const FEATURES: &[&str] = &{features:?};\n\
+         pub const TARGET_FEATURES: &[&str] = &{target_features:?};\n"
+    )
+}
+
+/// Build-script entry point: write `compile_info_source()` to
+/// `OUT_DIR/compile_info.rs` through the guarded path layer and
+/// emit the rerun directives (build script plus every captured
+/// env key). Single owner behind core's `build.rs`, so the
+/// generating crate never reads `OUT_DIR` itself.
+pub fn write_compile_info_to_out_dir() -> Result<(), String> {
+    use crate::{GuardedPath, PathResolver};
+
+    let source = compile_info_source();
+    let out_dir = std::env::var(cargo::build::OUT_DIR).map_err(|err| err.to_string())?;
+    let root = GuardedPath::new_root_from_str(&out_dir).map_err(|err| err.to_string())?;
+    let target = root
+        .join("compile_info.rs")
+        .map_err(|err| err.to_string())?;
+    let resolver = PathResolver::new_guarded(root.clone(), root).map_err(|err| err.to_string())?;
+    resolver
+        .write_file(&target, source.as_bytes())
+        .map_err(|err| err.to_string())?;
+    println!("cargo:rerun-if-changed=build.rs");
+    for key in [
+        cargo::ENCODED_RUSTFLAGS,
+        cargo::CFG_TARGET_FEATURE,
+        cargo::build::TARGET,
+        cargo::build::HOST,
+        cargo::build::PROFILE,
+        cargo::build::OPT_LEVEL,
+        cargo::build::DEBUG,
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    Ok(())
+}
+
+fn captured(key: &str) -> String {
+    std::env::var(key).unwrap_or_default()
+}
+
+fn captured_entries(encoded: &str) -> Vec<&str> {
+    encoded
+        .split('\u{1f}')
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+fn captured_csv_entries(csv: &str) -> Vec<&str> {
+    csv.split(',').filter(|entry| !entry.is_empty()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn source_from(vars: &HashMap<&'static str, &'static str>, features: Vec<String>) -> String {
+        compile_info_source_from(
+            |key| vars.get(key).copied().unwrap_or_default().to_string(),
+            features,
+        )
+    }
 
     #[test]
     fn inventories_cover_every_defined_name() {
@@ -284,5 +433,105 @@ mod tests {
             plumbing().len(),
             oxdock::ALL.len() + cargo::ALL.len() + cargo::build::ALL.len() + render::ALL.len()
         );
+    }
+
+    #[test]
+    fn feature_names_from_sorts_and_filters() {
+        // Iteration order is input order here, standing in for
+        // `std::env::vars()` hash order: output must be sorted,
+        // lowercased, and `1`-only regardless.
+        let vars = vec![
+            ("CARGO_FEATURE_BETA".to_string(), "1".to_string()),
+            ("CARGO_FEATURE_DISABLED".to_string(), "0".to_string()),
+            ("CARGO_FEATURE_ALPHA".to_string(), "1".to_string()),
+            ("UNRELATED".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            feature_names_from(vars),
+            ["alpha".to_string(), "beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn compile_info_source_captures_build_env() {
+        let vars = HashMap::from([
+            (cargo::build::TARGET, "x86_64-pc-windows-msvc"),
+            (cargo::build::HOST, "x86_64-pc-windows-msvc"),
+            (cargo::build::PROFILE, "release"),
+            (cargo::build::OPT_LEVEL, "3"),
+            (cargo::build::DEBUG, "false"),
+            (
+                cargo::ENCODED_RUSTFLAGS,
+                "-C\u{1f}target-feature=+crt-static",
+            ),
+            (cargo::CFG_TARGET_FEATURE, "sse2,crt-static"),
+        ]);
+        let features = feature_names_from([
+            ("CARGO_FEATURE_BETA".to_string(), "1".to_string()),
+            ("CARGO_FEATURE_DISABLED".to_string(), "0".to_string()),
+            ("CARGO_FEATURE_ALPHA".to_string(), "1".to_string()),
+        ]);
+        let source = source_from(&vars, features);
+        for expected in [
+            "pub const TARGET: &str = \"x86_64-pc-windows-msvc\";",
+            "pub const HOST: &str = \"x86_64-pc-windows-msvc\";",
+            "pub const PROFILE: &str = \"release\";",
+            "pub const OPT_LEVEL: &str = \"3\";",
+            "pub const DEBUG: bool = false;",
+            "pub const RUSTFLAGS: &[&str] = &[\"-C\", \"target-feature=+crt-static\"];",
+            "pub const FEATURES: &[&str] = &[\"alpha\", \"beta\"];",
+            "pub const TARGET_FEATURES: &[&str] = &[\"sse2\", \"crt-static\"];",
+        ] {
+            assert!(source.contains(expected), "{expected} in {source:?}");
+        }
+    }
+
+    #[test]
+    fn compile_info_debug_levels_normalize() {
+        // Cargo hands DEBUG as a level. Only spellings meaning
+        // no debug info read false; numeric and named levels
+        // (`1`, `2`, `full`, `line-tables-only`) read true.
+        for (raw, expected) in [
+            ("true", true),
+            ("false", false),
+            ("1", true),
+            ("2", true),
+            ("full", true),
+            ("line-tables-only", true),
+            ("line-directives-only", true),
+            ("0", false),
+            ("none", false),
+            ("", false),
+        ] {
+            let vars = HashMap::from([(cargo::build::DEBUG, raw)]);
+            let source = source_from(&vars, Vec::new());
+            assert!(
+                source.contains(&format!("pub const DEBUG: bool = {expected};")),
+                "DEBUG={raw:?} must read {expected}: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_info_source_defaults_absent_vars() {
+        // Absent vars default empty, proven without touching
+        // the process env (mutating `environ` races concurrent
+        // `getenv` callers in the same test binary): the pure
+        // capture over an empty map plus the real `captured`
+        // lookup of a definitely-unset key cover both paths.
+        let source = source_from(&HashMap::new(), Vec::new());
+        assert!(
+            source.contains("pub const TARGET: &str = \"\";"),
+            "absent target defaults empty: {source:?}"
+        );
+        assert!(
+            source.contains("pub const OPT_LEVEL: &str = \"\";"),
+            "absent opt level defaults empty: {source:?}"
+        );
+        assert!(
+            source.contains("pub const RUSTFLAGS: &[&str] = &[];"),
+            "absent rustflags default empty: {source:?}"
+        );
+        assert_eq!(captured("__OXDOCK_DEFINITELY_UNSET_ENV_KEY__"), "");
     }
 }

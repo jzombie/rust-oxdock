@@ -1869,6 +1869,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Eof::registration(),
             TaskPoll::registration(),
             Version::registration(),
+            CompileInfo::registration(),
             Interpreter::registration(),
             Argv::registration(),
             ParseArgs::registration(),
@@ -3493,6 +3494,223 @@ fn merge_maps(
 )]
 fn version() -> DiagnosticResult<Value> {
     Ok(Value::string(env!("CARGO_PKG_VERSION").to_string()))
+}
+
+/// The target feature that links the C runtime statically.
+/// Matched against the captured target features by
+/// `compile_info` below: cargo's `CARGO_CFG_TARGET_FEATURE`
+/// reflects rustc's resolved target configuration, so this
+/// holds on targets that link statically by default (musl)
+/// exactly as on targets whose build passed the flag.
+const CRT_STATIC_FEATURE: &str = "crt-static";
+
+/// Map keys returned by `compile_info` below. Single owner for
+/// the key spellings: the constructor and its tests name keys
+/// through these constants, never raw strings.
+const COMPILE_INFO_VERSION_KEY: &str = "version";
+const COMPILE_INFO_TARGET_KEY: &str = "target";
+const COMPILE_INFO_HOST_KEY: &str = "host";
+const COMPILE_INFO_PROFILE_KEY: &str = "profile";
+const COMPILE_INFO_OPT_LEVEL_KEY: &str = "opt_level";
+const COMPILE_INFO_DEBUG_KEY: &str = "debug";
+const COMPILE_INFO_RUSTFLAGS_KEY: &str = "rustflags";
+const COMPILE_INFO_FEATURES_KEY: &str = "features";
+const COMPILE_INFO_TARGET_FEATURES_KEY: &str = "target_features";
+const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
+
+/// Build-time captured compilation info: typed consts written
+/// by core's build script into `OUT_DIR` (see
+/// `oxdock_fs::env::compile_info_source`). Reading consts here
+/// keeps env-name spellings at the capture site only.
+mod compile_info_capture {
+    include!(concat!(env!("OUT_DIR"), "/compile_info.rs"));
+}
+
+/// Field table for the `COMPILE_INFO` result record. Shared by
+/// the declared return tag and the generated reference docs, so
+/// the shape scripts bind against is the shape the builtin
+/// builds. Field names come from the `COMPILE_INFO_*_KEY`
+/// constants above: one spelling owner for constructor, schema,
+/// and tests.
+fn compile_info_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: COMPILE_INFO_VERSION_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "OxDock engine version.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_TARGET_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Target triple this binary was built for.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_HOST_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Host triple the build ran on.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_PROFILE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Cargo profile this binary was built under.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_OPT_LEVEL_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Optimization level of the build profile.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_DEBUG_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the build profile carries debug info.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_RUSTFLAGS_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Exact RUSTFLAGS elements passed to this build.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_FEATURES_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Enabled oxdock-core Cargo features (lowercase, underscore-normalized).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_TARGET_FEATURES_KEY.to_string(),
+            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+            docs: "Target features enabled for this build target.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: COMPILE_INFO_CRT_STATIC_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the target links the C runtime statically (crt-static target feature).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Report the compilation info this binary was built with.
+///
+/// Captured at build time as typed consts: target and host
+/// triples, profile, opt level, debug flag, the exact RUSTFLAGS
+/// elements, enabled features, target features, and whether
+/// the target links the C runtime statically. Scripts assert
+/// compilation flags on the running binary itself instead of
+/// probing the artifact from outside.
+#[oxdock_func(pure, returns = TypeTag::Record(compile_info_fields()))]
+#[example(
+    name = "compile-info",
+    code = r###"
+    # Compilation info reports the flags this binary was built
+    # with, so a script can assert linkage properties of the
+    # binary running it. The target triple names the platform
+    # the binary was built for.
+    IMPORT [STD]
+    LET $info: MAP<ANY> = COMPILE_INFO()
+    [os:windows] ASSERT_CONTAINS $info.target "windows"
+    [os:macos] ASSERT_CONTAINS $info.target "apple-darwin"
+    [os:linux] ASSERT_CONTAINS $info.target "linux"
+
+    # Typed binds pin the shapes scripts bind against. Profile
+    # and debug level are reported as captured: neither implies
+    # the other (a debug-profile build can strip debug info and
+    # a release build can carry it), so scripts assert the
+    # property they need directly.
+    LET $profile: STRING = $info.profile
+    LET $debug: BOOL = $info.debug
+    LET $rustflags: LIST<STRING> = $info.rustflags
+    LET $features: LIST<STRING> = $info.features
+    LET $target_features: LIST<STRING> = $info.target_features
+
+    # crt_static follows the resolved target features cargo
+    # captured for this build, not the raw rustflags tokens: a
+    # pipeline windows build (which passes the static CRT flag)
+    # reads true here, a plain local build reads false, and a
+    # musl build reads true with no flag at all.
+    ASSERT_EQ $info.crt_static CONTAINS($target_features, "crt-static")
+    "###
+)]
+fn compile_info() -> DiagnosticResult<Value> {
+    use compile_info_capture as captured;
+    let crt_static = captured::TARGET_FEATURES.contains(&CRT_STATIC_FEATURE);
+    let strings = |entries: &[&str]| -> Value {
+        Value::list(
+            entries
+                .iter()
+                .map(|entry| Value::string(entry.to_string()))
+                .collect(),
+        )
+    };
+    let mut info = BTreeMap::new();
+    info.insert(
+        COMPILE_INFO_VERSION_KEY.to_string(),
+        Value::string(env!("CARGO_PKG_VERSION").to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_TARGET_KEY.to_string(),
+        Value::string(captured::TARGET.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_HOST_KEY.to_string(),
+        Value::string(captured::HOST.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_PROFILE_KEY.to_string(),
+        Value::string(captured::PROFILE.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_OPT_LEVEL_KEY.to_string(),
+        Value::string(captured::OPT_LEVEL.to_string()),
+    );
+    info.insert(
+        COMPILE_INFO_DEBUG_KEY.to_string(),
+        Value::bool(captured::DEBUG),
+    );
+    info.insert(
+        COMPILE_INFO_RUSTFLAGS_KEY.to_string(),
+        strings(captured::RUSTFLAGS),
+    );
+    info.insert(
+        COMPILE_INFO_FEATURES_KEY.to_string(),
+        strings(captured::FEATURES),
+    );
+    info.insert(
+        COMPILE_INFO_TARGET_FEATURES_KEY.to_string(),
+        strings(captured::TARGET_FEATURES),
+    );
+    info.insert(
+        COMPILE_INFO_CRT_STATIC_KEY.to_string(),
+        Value::bool(crt_static),
+    );
+    Ok(Value::map(info))
 }
 
 /// List all visible function names.
@@ -6788,6 +7006,80 @@ mod tests {
             err.contains("known functions: T::ECHO"),
             "lists known names: {err}"
         );
+    }
+
+    #[test]
+    fn compile_info_reports_captured_build_map() {
+        let info = compile_info().expect("compile info builds");
+        let entries = info.as_map().expect("compile info is a map");
+        for key in [
+            COMPILE_INFO_VERSION_KEY,
+            COMPILE_INFO_TARGET_KEY,
+            COMPILE_INFO_HOST_KEY,
+            COMPILE_INFO_PROFILE_KEY,
+            COMPILE_INFO_OPT_LEVEL_KEY,
+            COMPILE_INFO_DEBUG_KEY,
+            COMPILE_INFO_RUSTFLAGS_KEY,
+            COMPILE_INFO_FEATURES_KEY,
+            COMPILE_INFO_TARGET_FEATURES_KEY,
+            COMPILE_INFO_CRT_STATIC_KEY,
+        ] {
+            assert!(
+                entries.contains_key(key),
+                "compile info must carry {key}: {entries:?}"
+            );
+        }
+        let target = entries[COMPILE_INFO_TARGET_KEY]
+            .as_str()
+            .expect("target is a string");
+        assert!(
+            target.contains('-'),
+            "target triple captured at build time: {target}"
+        );
+        assert_eq!(
+            entries[COMPILE_INFO_VERSION_KEY].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "version is the package version"
+        );
+        assert!(
+            entries[COMPILE_INFO_RUSTFLAGS_KEY].as_list().is_some(),
+            "rustflags is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_FEATURES_KEY].as_list().is_some(),
+            "features is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_TARGET_FEATURES_KEY]
+                .as_list()
+                .is_some(),
+            "target_features is a list"
+        );
+        assert!(
+            entries[COMPILE_INFO_CRT_STATIC_KEY].as_bool().is_some(),
+            "crt_static is a bool"
+        );
+        assert!(
+            entries[COMPILE_INFO_DEBUG_KEY].as_bool().is_some(),
+            "debug is a bool"
+        );
+        // The declared Record schema names every key the map
+        // carries, in build order, with the types the map holds:
+        // scripts bind against this shape, never a bare MAP<ANY>.
+        let fields = compile_info_fields();
+        assert_eq!(fields.len(), entries.len(), "schema covers every key");
+        for field in fields.iter() {
+            assert!(
+                entries.contains_key(&field.name),
+                "schema field {} must be built: {entries:?}",
+                field.name
+            );
+        }
+        assert_eq!(fields[0].name, COMPILE_INFO_VERSION_KEY);
+        assert!(matches!(fields[0].ty, TypeTag::String));
+        assert!(matches!(&fields[5].ty, TypeTag::Bool));
+        assert!(matches!(&fields[6].ty, TypeTag::ListOf(_)));
+        assert!(matches!(&fields[9].ty, TypeTag::Bool));
     }
 
     /// Expand `input` through the single streaming placeholder
