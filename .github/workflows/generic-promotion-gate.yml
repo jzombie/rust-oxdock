@@ -4,52 +4,55 @@
 # successful gate checks from push runs on the staging branch,
 # so nothing uncertified reaches main.
 #
-# This is the reusable gate downstream repositories call
-# (OxDock's own caller is oxdock-promotion-gate.yml in this repo): the
-# logic lives here once, as an OxDock script over the
-# caller's checkout, reading the staging branch, promotion
-# target, and required check names from the caller's
-# promotion manifest section
-# (`[workspace.metadata.promotion_gate]` in Cargo.toml, separate
-# from the release configuration; single-crate repos declare the
-# same table at `[package.metadata.promotion_gate]`). Downstream
-# callers keep only the triggers, permissions, and this pin:
+# Caller contract:
+# - Manifest (Cargo.toml): [workspace.metadata.promotion_gate]
+#   Single-crate repos: [package.metadata.promotion_gate]
+#   Keys: staging_branch, target_branch, required_checks
+# - Caller permissions: contents: read; checks: read; actions: read
+# - Caller job:
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-promotion-gate.yml@<sha>
+#     with: event_name, base_ref, base_sha, pr_number, pr_head_sha
+#   Example shape: oxdock-promotion-gate.yml (this repo)
 #
-#   name: promotion-gate
-#   on:
-#     pull_request_target:
-#       branches: [main]
-#     merge_group:
-#       branches: [main]
-#   permissions:
-#     contents: read
-#     checks: read
-#     actions: read
-#   jobs:
-#     promotion-gate:
-#       name: promotion-gate
-#       uses: jzombie/rust-oxdock/.github/workflows/generic-promotion-gate.yml@<sha>
-#       with:
-#         event_name: ${{ github.event_name }}
-#         base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
-#         base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-#         pr_number: ${{ github.event.pull_request.number }}
-#         pr_head_sha: ${{ github.event.pull_request.head.sha }}
+# Security model:
+# - Policy source: base_sha commit object
+#   Never: the merge_group checkout tree
+# - Reads: git objects and API only
+#   Never executes: PR-supplied code
+# - Fetched SHAs: OID-verified
+# - git merge-tree: fails closed on conflicts
 #
-# Caller wrappers trigger under `pull_request_target` and
-# `merge_group` so the workflow definition comes from the
-# base branch, never from the PR being gated. Event facts
-# arrive as inputs: inside a reusable workflow the trigger
-# reads as the call, so only the caller can supply them
-# faithfully. Policy is anchored to the base commit SHA,
-# never read from the checkout tree: under `merge_group`
-# that tree is the queued PR's own merge, and letting it
-# supply the manifest would let a PR rewrite its own gate.
-# The script only reads git objects and the API, never
-# PR-supplied code: the merge tree is computed from
-# immutable SHAs (base tip and trigger head, OID-verified
-# after transport), and `git merge-tree` fails closed on
-# conflicts.
+# Public repositories: GitHub blocks `pull_request_target`
+# there by default, and a blocked gate startup-fails with no
+# check run instead of reporting a failure. Opt the caller
+# workflow in once with a repository Actions event policy
+# scoped to its path:
+#
+#   gh api -X POST repos/{owner}/{repo}/actions/policies \
+#     -H "X-GitHub-Api-Version: 2026-03-10" --input policy.json
+#
+# with policy.json (`<caller>.yml` is your caller workflow
+# file name: the wrapper that triggers on `pull_request_target`
+# and calls this gate, for example `oxdock-promotion-gate.yml`
+# in this repo; `{owner}` and `{repo}` in the command are your
+# GitHub owner and repository names):
+#
+#   {
+#     "name": "Allow promotion gate triggers",
+#     "enforcement": "active",
+#     "conditions": {
+#       "workflow_path": {
+#         "include": [".github/workflows/<caller>.yml"],
+#         "exclude": []
+#       }
+#     },
+#     "rules": [{
+#       "type": "restrict_action_events",
+#       "parameters": {
+#         "allowed_events": ["pull_request_target", "merge_group"]
+#       }
+#     }]
+#   }
 
 name: promotion-gate
 
