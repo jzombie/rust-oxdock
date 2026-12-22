@@ -222,6 +222,58 @@ fn is_template_group(g: &proc_macro2::Group) -> bool {
     )
 }
 
+/// True when a brace group's first entry (after any leading `#`
+/// comment lines) has map shape: a key token, single `:`, value.
+fn is_map_literal_brace(g: &proc_macro2::Group) -> bool {
+    let tokens: Vec<TokenTree> = g.stream().into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tt = &tokens[i];
+        if matches!(tt, TokenTree::Punct(p) if p.as_char() == '#') {
+            let span = tt.span();
+            let glued_brace = span.start() != span.end()
+                && matches!(
+                    tokens.get(i + 1),
+                    Some(TokenTree::Group(ng))
+                        if ng.delimiter() == Delimiter::Brace
+                            && span.end() == ng.span().start()
+                );
+            if !glued_brace && span.start() != span.end() {
+                let mut comment_line = span.start().line;
+                i += 1;
+                while i < tokens.len() {
+                    let s = tokens[i].span();
+                    if s.start() == s.end() || s.start().line != comment_line {
+                        break;
+                    }
+                    comment_line = s.end().line;
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    let (Some(first), Some(TokenTree::Punct(colon)), Some(third)) =
+        (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2))
+    else {
+        return false;
+    };
+    if colon.as_char() != ':'
+        || matches!(third, TokenTree::Punct(p) if matches!(p.as_char(), ':' | ';'))
+    {
+        return false;
+    }
+    match first {
+        TokenTree::Ident(_) => true,
+        TokenTree::Literal(lit) => {
+            let s = lit.to_string();
+            s.starts_with('"') || s.starts_with('\'')
+        }
+        _ => false,
+    }
+}
+
 /// Emit a `{{ ... }}` template placeholder on the current line,
 /// reconstructing interior spacing from span positions.
 fn emit_template_placeholder(
@@ -260,6 +312,7 @@ fn emit_template_placeholder(
         in_guard,
         &mut capture_has_inner,
         &mut inner_span_end,
+        false,
     );
     let trailing_space = inner_span_end
         .map(|end| span.end().line == end.line && span.end().column > end.column + 2)
@@ -267,6 +320,18 @@ fn emit_template_placeholder(
     let close_text = if trailing_space { " }}" } else { "}}" };
     push_fragment(line, close_text, false);
     *last_span_end = Some(span.end());
+}
+
+/// True when a rebuilt line ends where an expression continues
+/// (`=`, `:`, `(`, `[`, `,`, or `IN`): a following group is an
+/// expression (map, list, call args), not a statement block.
+fn line_continues_expr(trimmed: &str) -> bool {
+    trimmed.ends_with('=')
+        || trimmed.ends_with(':')
+        || trimmed.ends_with('(')
+        || trimmed.ends_with('[')
+        || trimmed.ends_with(',')
+        || trimmed.split_whitespace().last() == Some(KEYWORD_IN)
 }
 
 /// True when a rebuilt line still awaits its inner command: a bare
@@ -382,6 +447,7 @@ fn walk(
     in_guard: bool,
     capture_has_inner: &mut bool,
     last_span_end: &mut Option<LineColumn>,
+    statement_context: bool,
 ) {
     let tokens: Vec<TokenTree> = ts.into_iter().collect();
     let mut idx = 0;
@@ -400,6 +466,10 @@ fn walk(
     // runs, and stray apostrophes or backslashes can fail its lexer.
     let mut open_block = false;
     let mut block_run = String::new();
+    // Open `#` comment's source line: same-line tokens rebuild verbatim.
+    let mut hash_comment_line: Option<usize> = None;
+    // End span of a glued payload `#`: the next token appends directly.
+    let mut glued_hash_end: Option<LineColumn> = None;
     // Previous sibling token's span, for adjacency proof: synthetic
     // (`quote!`) spans are zero-width or alias onto one call-site
     // span, so only a non-degenerate predecessor proves a real
@@ -412,6 +482,9 @@ fn walk(
         let prev_end_before = *last_span_end;
         let prev_nondegenerate = prev_token_span.is_some_and(|(start, end)| start != end);
         prev_token_span = Some((span.start(), span.end()));
+        let glue_after_hash = glued_hash_end
+            .take()
+            .is_some_and(|end| span.start() != span.end() && end == span.start());
         if open_block {
             let gap = prev_end_before
                 .map(|prev| crate::tok::span_gap_text(prev, span.start()))
@@ -444,6 +517,31 @@ fn walk(
             }
             idx += 1;
             continue;
+        }
+        if let Some(comment_line) = hash_comment_line {
+            if span.start() == span.end() || span.start().line != comment_line {
+                finalize_line(lines, line, capture_has_inner);
+                hash_comment_line = None;
+            } else {
+                let gap = prev_end_before
+                    .map(|prev| crate::tok::span_gap_text(prev, span.start()))
+                    .unwrap_or_default();
+                line.push_str(&gap);
+                line.push_str(&crate::tok::token_tree_verbatim(&tt));
+                block_run.clear();
+                *last_was_command = false;
+                *last_span_end = Some(span.end());
+                if span.end().line != comment_line {
+                    let tail = line.rsplit('\n').next().unwrap_or(line.as_str());
+                    hash_comment_line = if tail.trim_start().starts_with('#') {
+                        Some(span.end().line)
+                    } else {
+                        None
+                    };
+                }
+                idx += 1;
+                continue;
+            }
         }
         let raw_gap = last_span_end
             .map(|prev| span_gap_requires_space(prev, span.start()))
@@ -530,6 +628,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
+                                    false,
                                 );
                                 push_fragment(line, &close.to_string(), false);
                             }
@@ -548,6 +647,7 @@ fn walk(
                             // 3. DSL statement block: WITH_IO [...] {, FOR ..., LET ...
                             //    Attach opening brace to the current line, then walk body.
                             else if !trimmed.is_empty() {
+                                let inner_statement_context = !is_map_literal_brace(&g);
                                 push_fragment(line, &open.to_string(), gap_space);
                                 finalize_line(lines, line, capture_has_inner);
                                 *last_was_command = false;
@@ -561,6 +661,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
+                                    inner_statement_context,
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
@@ -582,6 +683,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
+                                    !is_map_literal_brace(&g),
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 line.push(close);
@@ -598,12 +700,7 @@ fn walk(
                             // syntactic so it also holds for synthetic spans
                             // (e.g. `quote!`), where line numbers carry no signal.
                             let trimmed_here = line.trim_end();
-                            let continues_expr = trimmed_here.ends_with('=')
-                                || trimmed_here.ends_with(':')
-                                || trimmed_here.ends_with('(')
-                                || trimmed_here.ends_with('[')
-                                || trimmed_here.ends_with(',')
-                                || trimmed_here.split_whitespace().last() == Some(KEYWORD_IN);
+                            let continues_expr = line_continues_expr(trimmed_here);
                             // A bracket opening on a later line than the
                             // previous token starts a new statement (a
                             // leading guard), even right after a bare
@@ -630,6 +727,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
+                                    false,
                                 );
                                 // A synthesized `]` never glues onto
                                 // a same-line `#` comment: the close
@@ -666,6 +764,7 @@ fn walk(
                                     true,
                                     capture_has_inner,
                                     &mut inner_span_end,
+                                    false,
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
@@ -709,6 +808,7 @@ fn walk(
                                 in_guard,
                                 capture_has_inner,
                                 &mut inner_span_end,
+                                false,
                             );
                             // A synthesized `)` never glues onto a
                             // same-line `#` comment: the close is
@@ -736,6 +836,7 @@ fn walk(
                         in_guard,
                         capture_has_inner,
                         &mut inner_span_end,
+                        statement_context,
                     );
                 }
                 *last_span_end = Some(span.end());
@@ -861,13 +962,43 @@ fn walk(
                 // letting `push_fragment` invent spacing the grammar
                 // cannot skip. (No trailing space can exist here: pushes
                 // never leave any, so gluing is always faithful.)
-                if in_guard && matches!(ch, '(' | ')' | ',' | '[' | ']' | ':' | '|' | '$') {
+                let starts_hash_brace = ch == '#'
+                    && span.start() != span.end()
+                    && matches!(
+                        next,
+                        Some(TokenTree::Group(g))
+                            if g.delimiter() == Delimiter::Brace
+                                && span.end() == g.span().start()
+                    );
+                let hash_glued_prev = ch == '#'
+                    && (statement_context || starts_hash_brace)
+                    && !line.trim().is_empty()
+                    && span.start() != span.end()
+                    && prev_nondegenerate
+                    && prev_end_before == Some(span.start());
+                if (in_guard && matches!(ch, '(' | ')' | ',' | '[' | ']' | ':' | '|' | '$'))
+                    || hash_glued_prev
+                    || (glue_after_hash && ch != ';')
+                {
                     line.push(ch);
                 } else {
                     push_fragment(line, &ch.to_string(), force_space);
                 }
                 *last_was_command = false;
                 *last_span_end = Some(span.end());
+                if hash_glued_prev && !starts_hash_brace {
+                    glued_hash_end = Some(span.end());
+                }
+                // Only a glued brace group keeps the `#{expr}` reading.
+                if ch == '#'
+                    && !hash_glued_prev
+                    && !in_guard
+                    && !in_interpolation
+                    && span.start() != span.end()
+                    && !starts_hash_brace
+                {
+                    hash_comment_line = Some(span.start().line);
+                }
                 // `;` ends statements everywhere except inside guards,
                 // where the key charset admits it literally.
                 if ch == ';' && !in_guard {
@@ -1016,7 +1147,9 @@ fn walk(
                 // Guard structural punctuation glues to the next token:
                 // `(env`, `,env` need no space (the grammar takes none),
                 // while word-word junctions keep source spacing below.
-                if in_guard && line.trim_end().ends_with(['(', ',', '[', ':', '|', '$']) {
+                if (in_guard && line.trim_end().ends_with(['(', ',', '[', ':', '|', '$']))
+                    || glue_after_hash
+                {
                     line.push_str(&ident_text);
                 } else {
                     push_fragment(line, &ident_text, *last_was_command || gap_space);
@@ -1099,6 +1232,7 @@ pub fn script_from_braced_tokens(ts: &TokenStream2) -> String {
         false,
         &mut capture_has_inner,
         &mut last_span_end,
+        true,
     );
     finalize_line(&mut lines, &mut current, &mut capture_has_inner);
     lines.join("\n")
@@ -1268,6 +1402,263 @@ mod tests {
                 .unwrap_or_else(|e| panic!("string parse for {text:?}: {e}"));
             assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
         }
+    }
+
+    #[test]
+    fn braced_hash_comment_captures_to_end_of_source_line() {
+        // Rule (issue #326): `#` text is opaque to end of line. rustc
+        // strips a URL's `//`, leaving the comment anchored at `https:`.
+        let url_text = "# see https://example.com/issues/1\nECHO hi";
+        let ts: proc_macro2::TokenStream = url_text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert_eq!(
+            script.lines().next(),
+            Some("# see https:"),
+            "comment must stay one line: {script:?}"
+        );
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string = crate::parse_script(url_text, mock_lower).expect("string parse");
+        assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
+        assert_eq!(braced.len(), 1, "comment adds no step: {script:?}");
+
+        // `//` comments never tokenize; both pathways drop them.
+        for text in [
+            "# type the doc; see https://example.com/issues/1\nECHO hi",
+            "# use { foo } and (bar) and [baz]; done\nECHO hi",
+            "#cmd; still comment\nECHO hi",
+            "# Does {things}; fast.\nFUNC FOO(): STRING {\nRETURN \"x\"\n}",
+            "// comment; still comment\nECHO hi",
+            "// use { foo } and (bar) and [baz]; done\nECHO hi",
+            "ECHO hi // trailing; comment\nECHO yo",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let braced = parse_braced_tokens(&ts, mock_lower)
+                .unwrap_or_else(|e| panic!("braced parse for {text:?}: {e}"));
+            let string = crate::parse_script(text, mock_lower)
+                .unwrap_or_else(|e| panic!("string parse for {text:?}: {e}"));
+            assert_eq!(braced, string, "pathways must agree on {text:?}");
+        }
+        // Without `//`, the rebuild is verbatim.
+        let text = "# use { foo } and (bar) and [baz]; done\nECHO hi";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert_eq!(script_from_braced_tokens(&ts), text);
+        // FUNC docs carry the punctuation; it never leaks as steps.
+        let text = "# Does {things}; fast.\nFUNC FOO(): STRING {\nRETURN \"x\"\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        match &parse_braced_tokens(&ts, mock_lower).expect("braced parse")[0].kind {
+            StepKind::FuncDef { docs, .. } => assert_eq!(
+                docs.as_ref().map(|(_, full)| full.as_str()),
+                Some("Does {things}; fast.")
+            ),
+            other => panic!("expected FuncDef, saw {other:?}"),
+        }
+        // Boundary: `;` outside a comment splits; `#{x}` is not a comment.
+        let text = "ECHO a; # note; more\nECHO b";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        assert_eq!(steps.len(), 2, "steps: {steps:?}");
+        for (step, want) in steps.iter().zip(["a", "b"]) {
+            match &step.kind {
+                StepKind::Echo(arg) => assert_eq!(arg.as_str(), want),
+                other => panic!("expected Echo, saw {other:?}"),
+            }
+        }
+        let text = "ECHO #{x}\nECHO hi";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string = crate::parse_script(text, mock_lower).expect("string parse");
+        assert_eq!(braced, string, "`#{{x}}` interpolation must survive");
+        // The rejected trailing shape fails on both pathways.
+        let text = "ECHO hi # trailing; comment\nECHO yo";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert!(
+            parse_braced_tokens(&ts, mock_lower).is_err(),
+            "braced trailing-`;` comment text must fail like the string form"
+        );
+        assert!(
+            crate::parse_script(text, mock_lower).is_err(),
+            "string trailing-`;` comment text must fail (the parity anchor)"
+        );
+        // Gapped `# {`, multi-line groups, trailing gap comments.
+        for text in [
+            "# { foo }; bar\nECHO hi",
+            "# {json} payload; notes\nECHO hi",
+            "# see (\n#   foo\n# ) for details; more\nECHO hi",
+            "# shapes {\n#   foo\n# }; done\nECHO hi",
+            "LET $m: MAP = {\nkey_path: \"x\" # Fixed; relative\n}\nECHO hi",
+            "LET $m: MAP = {\nkey_path: \"x\"#Fixed; relative\n}\nECHO hi",
+            "IF ($a == 1 &&\n$b == 2 # note; more\n) {\nECHO hi\n}",
+            "IF ($a == 1 &&\n$b == 2#note; more\n) {\nECHO hi\n}",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let braced = parse_braced_tokens(&ts, mock_lower)
+                .unwrap_or_else(|e| panic!("braced parse for {text:?}: {e}"));
+            let string = crate::parse_script(text, mock_lower)
+                .unwrap_or_else(|e| panic!("string parse for {text:?}: {e}"));
+            assert_eq!(braced, string, "pathways must agree on {text:?}");
+        }
+        // Glued `#` is payload: `;` still splits, blocks still lower.
+        for (text, shell) in [
+            ("RUN echo a#b; ECHO yo", "echo a#b"),
+            ("RUN echo --color=#fff; ECHO yo", "echo --color=#fff"),
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            assert_eq!(
+                script_from_braced_tokens(&ts),
+                format!("RUN {shell};\nECHO yo"),
+                "rebuilt: {text:?}"
+            );
+            let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+            assert_eq!(steps.len(), 2, "steps: {steps:?}");
+            match &steps[0].kind {
+                StepKind::Run(arg) => assert_eq!(arg.as_str(), shell),
+                other => panic!("expected Run, saw {other:?}"),
+            }
+            match &steps[1].kind {
+                StepKind::Echo(arg) => assert_eq!(arg.as_str(), "yo"),
+                other => panic!("expected Echo, saw {other:?}"),
+            }
+        }
+        let text = "ECHO a#b; IF true { ECHO ok }";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        assert_eq!(steps.len(), 2, "steps: {steps:?}");
+        match &steps[0].kind {
+            StepKind::Echo(arg) => assert_eq!(arg.as_str(), "a#b"),
+            other => panic!("expected Echo, saw {other:?}"),
+        }
+        assert!(
+            matches!(steps[1].kind, StepKind::If { .. }),
+            "block lowering lost: {steps:?}"
+        );
+        // Glued `#` stays payload inside statement blocks too.
+        let text = "IF true {\nRUN echo a#b; ECHO yo\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert_eq!(
+            script_from_braced_tokens(&ts),
+            "IF true {\nRUN echo a#b;\nECHO yo\n}"
+        );
+        let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        assert_eq!(steps.len(), 1, "steps: {steps:?}");
+        let StepKind::If { then_body, .. } = &steps[0].kind else {
+            panic!("expected If, saw {:?}", steps[0].kind);
+        };
+        assert_eq!(then_body.len(), 2, "then_body: {then_body:?}");
+        match &then_body[0].kind {
+            StepKind::Run(arg) => assert_eq!(arg.as_str(), "echo a#b"),
+            other => panic!("expected Run, saw {other:?}"),
+        }
+        match &then_body[1].kind {
+            StepKind::Echo(arg) => assert_eq!(arg.as_str(), "yo"),
+            other => panic!("expected Echo, saw {other:?}"),
+        }
+        let text = "IF true {\nECHO a#b; IF true { ECHO ok }\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        assert_eq!(steps.len(), 1, "steps: {steps:?}");
+        let StepKind::If { then_body, .. } = &steps[0].kind else {
+            panic!("expected If, saw {:?}", steps[0].kind);
+        };
+        assert_eq!(then_body.len(), 2, "then_body: {then_body:?}");
+        match &then_body[0].kind {
+            StepKind::Echo(arg) => assert_eq!(arg.as_str(), "a#b"),
+            other => panic!("expected Echo, saw {other:?}"),
+        }
+        assert!(
+            matches!(then_body[1].kind, StepKind::If { .. }),
+            "inner block lowering lost: {then_body:?}"
+        );
+        // Literal-after-`#` and glued interpolation stay gapless nested.
+        let text = "IF true {\nECHO a#1; IF true { ECHO ok }\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let steps = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let StepKind::If { then_body, .. } = &steps[0].kind else {
+            panic!("expected If, saw {:?}", steps[0].kind);
+        };
+        assert_eq!(then_body.len(), 2, "then_body: {then_body:?}");
+        match &then_body[0].kind {
+            StepKind::Echo(arg) => assert_eq!(arg.as_str(), "a#1"),
+            other => panic!("expected Echo, saw {other:?}"),
+        }
+        assert!(
+            matches!(then_body[1].kind, StepKind::If { .. }),
+            "inner block lowering lost: {then_body:?}"
+        );
+        let text = "IF true {\nECHO prefix#{x}\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert_eq!(
+            script_from_braced_tokens(&ts),
+            "IF true {\nECHO prefix#{x}\n}"
+        );
+        // Block-capture braces are statements, not maps.
+        let text = "LET $s: STRING = {\nRUN echo a#b; ECHO yo\nRETURN \"ok\"\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert_eq!(
+            script_from_braced_tokens(&ts),
+            "LET $s: STRING = {\nRUN echo a#b;\nECHO yo\nRETURN \"ok\"\n}"
+        );
+        assert_eq!(
+            parse_braced_tokens(&ts, mock_lower)
+                .expect("braced parse")
+                .len(),
+            1
+        );
+        // RETURN braces with map shape are maps.
+        let text = "FUNC FOO(): MAP {\nRETURN {\nkey_path: \"x\"#Fixed; relative\n}\n}";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        assert_eq!(
+            parse_braced_tokens(&ts, mock_lower).expect("braced parse"),
+            crate::parse_script(text, mock_lower).expect("string parse"),
+            "pathways must agree on {text:?}"
+        );
+        // Glued `#{expr}` stays gapless in expressions.
+        for text in [
+            "LET $xs: LIST<STRING> = [prefix#{x}]",
+            "LET $m: MAP = { k: prefix#{x} }",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert!(
+                script.contains("prefix#{x}") && !script.contains("prefix #"),
+                "rebuilt: {script:?}"
+            );
+        }
+        // Synthetic spans keep the spaced reading after `#`.
+        let ts = proc_macro2::TokenStream::from_iter([
+            TokenTree::Ident(proc_macro2::Ident::new(
+                "ECHO",
+                proc_macro2::Span::call_site(),
+            )),
+            TokenTree::Punct(proc_macro2::Punct::new('#', Spacing::Alone)),
+            TokenTree::Ident(proc_macro2::Ident::new(
+                "hi",
+                proc_macro2::Span::call_site(),
+            )),
+        ]);
+        assert_eq!(script_from_braced_tokens(&ts), "ECHO # hi");
+        // Foreign spans exit capture instead of being absorbed.
+        let mut ts: proc_macro2::TokenStream = "# note; words\n".parse().expect("tokens");
+        ts.extend([
+            TokenTree::Ident(proc_macro2::Ident::new(
+                "ECHO",
+                proc_macro2::Span::call_site(),
+            )),
+            TokenTree::Ident(proc_macro2::Ident::new(
+                "synthetic",
+                proc_macro2::Span::call_site(),
+            )),
+        ]);
+        assert_eq!(
+            script_from_braced_tokens(&ts),
+            "# note; words\nECHO synthetic"
+        );
+        let mut ts: proc_macro2::TokenStream = "\n\n# note; words\n".parse().expect("tokens");
+        ts.extend(
+            "ECHO yo"
+                .parse::<proc_macro2::TokenStream>()
+                .expect("tokens"),
+        );
+        assert_eq!(script_from_braced_tokens(&ts), "# note; words\nECHO yo");
     }
 
     #[test]

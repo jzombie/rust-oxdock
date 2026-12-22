@@ -661,6 +661,104 @@ fn macro_hash_comments_and_gapless_interpolation() {
 }
 
 #[test]
+fn macro_hash_comment_with_url_and_punctuation_stays_opaque() {
+    // Rule (issue #326): `#` text is opaque to end of line.
+    let word = "hi";
+    let steps = oxdock! {
+        # Does {things}; fast.
+        FUNC GREET(): STRING {
+            RETURN "hi"
+        }
+        IF true {
+            # type the doc; see https://github.com/jzombie/rust-oxdock/issues/254
+            # shapes { foo } (bar) [baz]; done
+            # { foo }; bar
+            // type the doc; see https://example.com/issues/254; done
+            ECHO #word
+        }
+    };
+    assert_eq!(steps.len(), 2, "comments must not add steps: {steps:?}");
+    match &steps[0].kind {
+        oxdock_parser::StepKind::FuncDef { docs, .. } => assert_eq!(
+            docs.as_ref().map(|(_, full)| full.as_str()),
+            Some("Does {things}; fast."),
+            "doc punctuation must survive verbatim"
+        ),
+        other => panic!("expected FuncDef, got {other:?}"),
+    }
+    match &steps[1].kind {
+        oxdock_parser::StepKind::If { then_body, .. } => {
+            assert_eq!(then_body.len(), 1, "nested comments add no steps");
+            match &then_body[0].kind {
+                oxdock_parser::StepKind::Echo(arg) => {
+                    assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+                }
+                other => panic!("expected Echo, got {other:?}"),
+            }
+        }
+        other => panic!("expected If, got {other:?}"),
+    }
+    assert_macro_string_roundtrip(&steps);
+    // Captured tokens after a generated comment stay live code.
+    macro_rules! generated {
+        ($($t:tt)*) => {
+            oxdock! {
+                # generated; note
+                $($t)*
+            }
+        };
+    }
+    let generated_steps = generated! { ECHO #word };
+    assert_eq!(
+        generated_steps.len(),
+        1,
+        "captured step swallowed: {generated_steps:?}"
+    );
+    match &generated_steps[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => {
+            assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+        }
+        other => panic!("expected Echo, got {other:?}"),
+    }
+    // Quoted `#` is payload: `;` splits and the block still lowers.
+    let glued = oxdock! {
+        ECHO "a#b"; IF true { ECHO #word }
+    };
+    assert_eq!(glued.len(), 2, "steps: {glued:?}");
+    match &glued[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => assert_eq!(arg.as_str(), "a#b"),
+        other => panic!("expected Echo, got {other:?}"),
+    }
+    assert!(
+        matches!(glued[1].kind, oxdock_parser::StepKind::If { .. }),
+        "block lowering lost: {glued:?}"
+    );
+    // Glued `#` stays payload inside nested blocks.
+    let nested = oxdock! {
+        IF true { RUN echo --color=#123; ECHO #word }
+    };
+    assert_eq!(nested.len(), 1, "steps: {nested:?}");
+    match &nested[0].kind {
+        oxdock_parser::StepKind::If { then_body, .. } => {
+            assert_eq!(then_body.len(), 2, "then_body: {then_body:?}");
+            match &then_body[0].kind {
+                oxdock_parser::StepKind::Run(arg) => {
+                    assert_eq!(arg.as_str(), "echo --color=#123")
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            match &then_body[1].kind {
+                oxdock_parser::StepKind::Echo(arg) => {
+                    assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+                }
+                other => panic!("expected Echo, got {other:?}"),
+            }
+        }
+        other => panic!("expected If, got {other:?}"),
+    }
+}
+
+#[test]
 fn macro_func_docs_associate_per_function_including_nested() {
     // Association proof inside the real macro: distinct docs per
     // function, a blank-line orphan attaching to nothing, and a nested
