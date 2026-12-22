@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- [breaking] Scripts are affected: unary `!` now requires a `BOOL` operand statically (#408). `LET $b: BOOL = !0` and `!LEN($bins)` fail at compile time with `dsl.check.not_type` instead of passing validation and failing at runtime; write `LEN($bins) == 0` for the length check. `ANY` operands still defer to the runtime guard.
+- [breaking] Scripts are affected: every `BOOL` context now rejects concrete non-`BOOL` types statically under one rule: `IF`, `ELSE IF`, and `WHILE` conditions, bare `SWITCH` cases, and the always evaluated left operand of `&&` and `||` fail with `dsl.check.condition_type` (a `VOID` condition fails with `dsl.check.void_to_condition`). Short-circuited right operands stay unchecked statically and are decided by the runtime guard only when reached. Valid scripts are unchanged; scripts that would have failed at runtime now fail before any step executes.
+- Operator operand admissibility is unified behind `OperandDomain` in `oxdock-types`: the static checker owns concrete type rejection, the binder inserts `ExpectBool` and `ExpectNumeric` guards at bool and numeric operand sites (including compiled math streams), and the runtime guards are the sole runtime admissibility gates. A concrete non-numeric operand beside an `ANY` sibling now also rejects statically: `$a + "s"` and `$a < "s"` with `$a: ANY` fail with `dsl.check.arithmetic_type` and `dsl.check.ordering_type`, because rejection precedes deferral and the concrete operand can never become numeric.
+
 ## [0.55.1-alpha] - 2026-12-21
 
 ### Added
