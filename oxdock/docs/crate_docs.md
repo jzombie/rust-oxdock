@@ -1177,6 +1177,40 @@ LET $out_body: STRING = READ outer.txt
 ASSERT_EQ $out_body "some_value-production"
 ```
 
+A guard by itself does not open a scope. `[env:STAGE_IT] ENV MODE=staging` is a conditional assignment in the enclosing scope, so the new value persists. The same predicate in front of `{` does both jobs: it gates the block and scopes every assignment inside it, so those values revert when the block closes, even though the guarded single assignment before it stuck.
+
+```oxdock
+# A guarded single assignment persists in the enclosing scope.
+ENV MODE=production
+ENV STAGE_IT=yes
+[env:STAGE_IT] ENV MODE=staging
+LET $staged: STRING = "{{ env:MODE }}"
+ASSERT_EQ $staged "staging"
+
+# The same guard on a block opens a scope instead, so the
+# assignment inside reverts when the block closes.
+[env:STAGE_IT] {
+    ENV MODE=temporary
+    WRITE inner.txt "{{ env:MODE }}"
+}
+
+# MODE is staging again after the block, and the file written
+# inside the block persists.
+LET $in_block: STRING = READ inner.txt
+ASSERT_EQ $in_block "temporary"
+LET $back: STRING = "{{ env:MODE }}"
+ASSERT_EQ $back "staging"
+
+# A false guard skips the whole block, so its assignment
+# never happens at all.
+[not(env:STAGE_IT)] {
+    ENV MODE=never
+    WRITE never.txt "{{ env:MODE }}"
+}
+LET $still: STRING = "{{ env:MODE }}"
+ASSERT_EQ $still "staging"
+```
+
 Pipes cross scope boundaries the same way files do: a handle bound
 inside stays usable after the block exits.
 
@@ -4019,6 +4053,40 @@ ASSERT_EQ $inner_body "staging"
 
 LET $outer_body: STRING = READ outer.txt
 ASSERT_EQ $outer_body "production"
+```
+
+**Example: guarded assignment persists, guarded block reverts**
+
+```oxdock
+# A guarded single assignment persists in the enclosing scope.
+ENV MODE=production
+ENV STAGE_IT=yes
+[env:STAGE_IT] ENV MODE=staging
+LET $staged: STRING = "{{ env:MODE }}"
+ASSERT_EQ $staged "staging"
+
+# The same guard on a block opens a scope instead, so the
+# assignment inside reverts when the block closes.
+[env:STAGE_IT] {
+    ENV MODE=temporary
+    WRITE inner.txt "{{ env:MODE }}"
+}
+
+# MODE is staging again after the block, and the file written
+# inside the block persists.
+LET $in_block: STRING = READ inner.txt
+ASSERT_EQ $in_block "temporary"
+LET $back: STRING = "{{ env:MODE }}"
+ASSERT_EQ $back "staging"
+
+# A false guard skips the whole block, so its assignment
+# never happens at all.
+[not(env:STAGE_IT)] {
+    ENV MODE=never
+    WRITE never.txt "{{ env:MODE }}"
+}
+LET $still: STRING = "{{ env:MODE }}"
+ASSERT_EQ $still "staging"
 ```
 
 **Example: shell reads env per platform**

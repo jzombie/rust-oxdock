@@ -2072,6 +2072,37 @@ declare_commands! {
                 LET $outer_body: STRING = READ outer.txt
                 ASSERT_EQ $outer_body "production"
             "#} },
+            Example { name: "guarded assignment persists, guarded block reverts", fence_meta: None, code: indoc! {r#"
+                # A guarded single assignment persists in the enclosing scope.
+                ENV MODE=production
+                ENV STAGE_IT=yes
+                [env:STAGE_IT] ENV MODE=staging
+                LET $staged: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $staged "staging"
+
+                # The same guard on a block opens a scope instead, so the
+                # assignment inside reverts when the block closes.
+                [env:STAGE_IT] {
+                    ENV MODE=temporary
+                    WRITE inner.txt "{{ env:MODE }}"
+                }
+
+                # MODE is staging again after the block, and the file written
+                # inside the block persists.
+                LET $in_block: STRING = READ inner.txt
+                ASSERT_EQ $in_block "temporary"
+                LET $back: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $back "staging"
+
+                # A false guard skips the whole block, so its assignment
+                # never happens at all.
+                [not(env:STAGE_IT)] {
+                    ENV MODE=never
+                    WRITE never.txt "{{ env:MODE }}"
+                }
+                LET $still: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $still "staging"
+            "#} },
             Example { name: "shell reads env per platform", fence_meta: None, code: indoc! {r#"
                 # A shell command reads its own environment, with
                 # per-platform spelling: quoted "$VAR" passes the parser
