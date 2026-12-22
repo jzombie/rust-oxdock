@@ -385,10 +385,66 @@ fn walk(
 ) {
     let tokens: Vec<TokenTree> = ts.into_iter().collect();
     let mut idx = 0;
+    // Open-string state for this token stream: `block_run`
+    // accumulates the current span-contiguous literal run, and once it
+    // opens a `"""` block (or a dangling quote from a spanning literal)
+    // with no close (the shared `scan_buffer_tail` owns that scan,
+    // splitting at consumed boundaries so trailing bytes a spanning
+    // literal carried over survive), every following token until the
+    // close is payload and rebuilds verbatim.
+    // Bare runs between inner quotes (`width="14"`) arrive shredded as
+    // digit, ident, punct, or group tokens; the normal arms would pad
+    // them with invented spaces or split them as statements. Those
+    // runs must still tokenize as valid `rustc` tokens: `//` or `/*`
+    // inside inner quotes is stripped as a Rust comment before this
+    // runs, and stray apostrophes or backslashes can fail its lexer.
+    let mut open_block = false;
+    let mut block_run = String::new();
+    // Previous sibling token's span, for adjacency proof: synthetic
+    // (`quote!`) spans are zero-width or alias onto one call-site
+    // span, so only a non-degenerate predecessor proves a real
+    // source gap (or lack of one) between the two tokens.
+    let mut prev_token_span: Option<(LineColumn, LineColumn)> = None;
     while idx < tokens.len() {
         let tt = tokens[idx].clone();
         let next = tokens.get(idx + 1);
         let span = tt.span();
+        let prev_end_before = *last_span_end;
+        let prev_nondegenerate = prev_token_span.is_some_and(|(start, end)| start != end);
+        prev_token_span = Some((span.start(), span.end()));
+        if open_block {
+            let gap = prev_end_before
+                .map(|prev| crate::tok::span_gap_text(prev, span.start()))
+                .unwrap_or_default();
+            let chunk = format!("{}{}", gap, crate::tok::token_tree_verbatim(&tt));
+            line.push_str(&chunk);
+            block_run.push_str(&chunk);
+            *last_was_command = false;
+            *last_span_end = Some(span.end());
+            // Stay in raw mode while the run still ends inside an
+            // open segment: a `"""` block, or a dangling quote a
+            // spanning literal left around a normal quoted string
+            // sitting between two odd-quote blocks (its bare content
+            // tokens are payload too). Trimming to the tail boundary
+            // keeps only the active segment, so chained spanning
+            // literals never re-scan completed blocks. A clean run
+            // exits raw mode with nothing retained.
+            match crate::tok::scan_buffer_tail(&block_run) {
+                (
+                    start,
+                    crate::tok::BufferTail::OpenBlock(_) | crate::tok::BufferTail::OpenQuote(_),
+                ) => {
+                    block_run.drain(..start);
+                    open_block = true;
+                }
+                (_, crate::tok::BufferTail::Clean) => {
+                    block_run.clear();
+                    open_block = false;
+                }
+            }
+            idx += 1;
+            continue;
+        }
         let raw_gap = last_span_end
             .map(|prev| span_gap_requires_space(prev, span.start()))
             .unwrap_or(false);
@@ -453,6 +509,7 @@ fn walk(
         }
         match tt {
             TokenTree::Group(g) => {
+                block_run.clear();
                 if let Some((open, close)) = delim_pair(g.delimiter()) {
                     match g.delimiter() {
                         Delimiter::Brace => {
@@ -688,22 +745,25 @@ fn walk(
                 // Fused string runs: Rust lexes `"""..."""` as adjacent
                 // string literals, and the string grammar reads contiguous
                 // literals with no gap. Rebuilding them spaced would glue a
-                // different value (or shred a block), so a quote junction
-                // with no span gap fuses verbatim instead. Spaced literals
+                // different value (or shred a block), so a literal with
+                // no span gap before it fuses verbatim instead. Spaced literals
                 // keep their separating space. Synthetic (`quote!`) spans
-                // are zero-width and carry no adjacency signal, so they
-                // always take the spaced reading. Blocks holding raw `"`
-                // cannot pass here at all: the lexer ends the literal at
-                // every quote, shredding content into idents and puncts
-                // that read as separate arguments. That shape is
-                // indistinguishable from legitimate multi-arg statements,
-                // so it stays string-pathway-only by construction.
-                let fuse = frag.starts_with('"')
-                    && line.trim_end().ends_with('"')
-                    && span.start() != span.end()
-                    && last_span_end
+                // carry no adjacency signal, so they always take the spaced
+                // reading. Once a fused run opens a `"""` block, the
+                // raw-mode branch above rebuilds the shredded payload
+                // tokens verbatim until the close. Inner-quoted runs must
+                // still tokenize as valid `rustc` tokens (`//` there is a
+                // stripped Rust comment, not payload); see the walker
+                // header.
+                let contiguous = span.start() != span.end()
+                    && prev_end_before
                         .map(|prev| prev == span.start())
                         .unwrap_or(false);
+                // Adjacency is only proof when the previous token
+                // carried a real span: synthetic streams alias every
+                // span onto the call site and keep the spaced
+                // reading (`ECHO "a"`, never `ECHO"a"`).
+                let fuse = contiguous && prev_nondegenerate;
                 // Contiguous quote junctions fuse regardless of context;
                 // structural junctions inside guards glue for the same
                 // reason: the grammar takes no gap in either spot.
@@ -714,8 +774,40 @@ fn walk(
                 }
                 *last_was_command = false;
                 *last_span_end = Some(span.end());
+                // Track the contiguous literal run for block opening:
+                // a gap starts a fresh run and the non-literal arms
+                // clear it. The shared tail scan finds an open segment
+                // anywhere in the run (a glued prefix ahead of `"""`
+                // hides nothing, and a dangling quote from a spanning
+                // literal opens raw collection just like a block).
+                // Trimming to the tail boundary keeps only the active
+                // segment. A clean run is retained, not cleared: a
+                // shredded `"""` opening arrives as individually clean
+                // pieces (`""` then `"...`) that only read as a block
+                // once accumulated, and the raw branch above trims
+                // from there on.
+                if !contiguous {
+                    block_run.clear();
+                }
+                block_run.push_str(&frag);
+                if !in_guard && !in_interpolation {
+                    match crate::tok::scan_buffer_tail(&block_run) {
+                        (
+                            start,
+                            crate::tok::BufferTail::OpenBlock(_)
+                            | crate::tok::BufferTail::OpenQuote(_),
+                        ) => {
+                            block_run.drain(..start);
+                            open_block = true;
+                        }
+                        (_, crate::tok::BufferTail::Clean) => {
+                            open_block = false;
+                        }
+                    }
+                }
             }
             TokenTree::Punct(p) => {
+                block_run.clear();
                 let ch = p.as_char();
                 let mut force_space = gap_space || (*last_was_command && ch != ';');
                 // Glued dashes in RUN shell text stay glued (`W-XYZ`):
@@ -783,6 +875,7 @@ fn walk(
                 }
             }
             TokenTree::Ident(ident) => {
+                block_run.clear();
                 let ident_text = ident.to_string();
                 if in_interpolation {
                     push_fragment(line, &ident_text, false);
@@ -1387,26 +1480,47 @@ mod tests {
     }
 
     #[test]
-    fn braced_quote_shredding_divergence_is_pinned() {
-        // KNOWN DIVERGENCE, not parity: a block holding a raw `"` cannot
-        // cross a token stream (the lexer ends the literal at every
-        // quote), so the string path reads one block while the token
-        // path reads glued fragments. The shape is indistinguishable
-        // from legitimate multi-arg statements, so no walker rule can
-        // separate them. This test locks the divergence in place: if
-        // either side shifts, it fails and forces a conscious decision.
+    fn braced_quote_shredding_block_matches_string_path() {
+        // Rule: a block holding a raw `"` crosses a token stream
+        // shredded at every quote, but span-contiguous pieces fuse
+        // back to source spelling and the payload tokens between
+        // inner quotes rebuild verbatim. Bare digit runs
+        // (`width="14"`), floats, negatives, idents, and groups
+        // carry no invented padding, and braced and string forms
+        // agree exactly. Spaced literals outside a block keep
+        // their separating space (see the adjacent gap tests).
+        // Boundary: inner-quoted runs must still tokenize as valid
+        // `rustc` tokens (`//` there is stripped as a Rust comment
+        // before the macro runs), so comment-like payloads stay
+        // file-input only.
+        for text in [
+            "ECHO \"\"\"\nsay \"hi\"\n\"\"\"",
+            "ECHO \"\"\"<svg width=\"14\" height=\"20\"></svg>\"\"\"",
+            "WRITE out.svg \"\"\"<svg width=\"14\"></svg>\"\"\"",
+            "ECHO \"\"\"<svg a=\"2.5\" b=\"-3\" c=\"x-y\" d=\"(1,2)\" e=\"true\"></svg>\"\"\"",
+            "ECHO \"\"\"<svg points=\"14 20\"></svg>\"\"\"",
+            "ECHO \"\"\"<p>{{ $w }}</p><svg width=\"14\"></svg>\"\"\"",
+            "ECHO \"\"\"\n<svg width=\"14\">\n\"\"\"\nWRITE out.txt done",
+            "ECHO \"\"\"3\" bolt\"\"\"\nECHO \"\"\"5\" pipe width=\"14\" ok\"\"\"",
+            "ECHO \"\"\"3\" bolt\"\"\"\nECHO \"hello\"\nECHO \"\"\"5\" ok\"\"\"",
+            "ECHO \"\"\"\n    <svg viewBox=\"0 0\n        100 100\"></svg>\n    \"\"\"",
+            "ECHO \"\"\"<svg data-cfg=\"{\n        a: 1\n    }\" width=\"14\"></svg>\"\"\"",
+            "LET $a: STRING = \"\"\"open \"(\" \"\"\"\nLET $b: STRING = \"\"\" \")\" width=\"14\" \"\"\"",
+            "ECHO prefix\"\"\"<svg width=\"14\"></svg>\"\"\"",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert_eq!(script, text, "rebuild must be verbatim for {text:?}");
+            let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+            let string = crate::parse_script(text, mock_lower).expect("string parse");
+            assert_eq!(braced, string, "pathways must agree on {text:?}");
+        }
         let text = "ECHO \"\"\"\nsay \"hi\"\n\"\"\"";
         let string = crate::parse_script(text, mock_lower).expect("string parse");
         match &string[0].kind {
             StepKind::Echo(arg) => assert_eq!(arg.as_str(), "say \"hi\""),
             other => panic!("expected Echo, saw {:?}", other),
         }
-        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
-        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
-        assert_ne!(
-            braced, string,
-            "if these ever agree, delete this test and celebrate"
-        );
     }
 
     #[test]

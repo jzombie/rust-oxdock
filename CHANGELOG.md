@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- `oxdock!` triple-quoted blocks (`"""..."""`) no longer corrupt plain values inside them (#285): `width="14"` stays `width="14"` instead of becoming `width=" 14 "`. Braced macros now match file and CLI scripts.
+- Adjacent blocks touching other strings or groups, wrapped lines losing their indentation, and glued prefixes such as `--svg="""..."""` are fixed too.
+- Note: `//` inside inner quotes (for example a URL) is stripped as a Rust comment before the macro runs. Use a file or CLI script, or escape the quotes, for such payloads.
+
 ## [0.55.1-alpha] - 2026-12-21
 
 ### Added
