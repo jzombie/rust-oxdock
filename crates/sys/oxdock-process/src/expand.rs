@@ -5,9 +5,13 @@ use oxdock_diagnostics::DiagnosticResult;
 
 use crate::diagnostics as expand_diag;
 
-/// Maximum bytes to buffer while scanning for closing delimiter.
-/// If exceeded without finding closing delimiter, buffered bytes are flushed as literals.
-const MAX_PLACEHOLDER_SCAN: usize = 1024;
+/// Maximum bytes to buffer while scanning for the closing
+/// delimiter. Closed placeholders up to this size resolve
+/// normally (long banner bodies included); past it, expansion
+/// fails closed with [`crate::diagnostics::placeholder_too_large`]
+/// instead of flushing buffered bytes as literal template text,
+/// which would leak unexpanded macros into generated files.
+const MAX_PLACEHOLDER_SCAN: usize = 64 * 1024;
 
 /// Configurable delimiter syntax for template expansion. Fixed to
 /// two bytes per side by construction: the scanner indexes both
@@ -37,8 +41,11 @@ pub type RawPlaceholderResolver = Arc<dyn Fn(&str) -> DiagnosticResult<String> +
 ///
 /// Processes input bytes incrementally, resolving every placeholder
 /// body through the caller-supplied [`RawPlaceholderResolver`].
-/// At most `MAX_PLACEHOLDER_SCAN` bytes are held in buffer. Plain
-/// text streams flush immediately with zero buffering.
+/// At most `MAX_PLACEHOLDER_SCAN` bytes are held in buffer; past
+/// that, scanning fails closed. Plain text streams flush
+/// immediately with zero buffering. The closer search itself runs
+/// through the parser's shared `PlaceholderCloseScan`, so a closer
+/// inside a string arg never ends a placeholder.
 pub struct StreamingExpand {
     /// Bytes accumulated as key payload inside the delimiters (no open delimiter prefix).
     buffer: Vec<u8>,
@@ -47,10 +54,12 @@ pub struct StreamingExpand {
     raw_resolver: RawPlaceholderResolver,
     /// State: are we currently inside a placeholder?
     in_placeholder: bool,
+    /// Shared closer scan for the current placeholder: quote state
+    /// and a held first closer byte persist across chunks inside
+    /// it, so chunk splits cannot change where the placeholder ends.
+    close_scan: oxdock_parser::template::PlaceholderCloseScan,
     /// Trailing opening byte from previous chunk : deferred across chunks.
     pending_brace: bool,
-    /// Trailing closing byte from previous chunk : deferred across chunks.
-    pending_close_brace: bool,
     /// Trailing backslash from previous chunk : deferred across chunks so
     /// `\{{` split across a boundary still emits a literal opener.
     pending_escape: bool,
@@ -71,8 +80,8 @@ impl StreamingExpand {
             buffer: Vec::with_capacity(256),
             raw_resolver: resolver,
             in_placeholder: false,
+            close_scan: oxdock_parser::template::PlaceholderCloseScan::new(delimiters.close),
             pending_brace: false,
-            pending_close_brace: false,
             pending_escape: false,
             pending_escape_brace: false,
             delimiters,
@@ -85,6 +94,15 @@ impl StreamingExpand {
         (self.raw_resolver)(key)
     }
 
+    /// Enter a placeholder: fresh buffer and a fresh shared closer
+    /// scan, so no quote or held-closer state leaks between
+    /// placeholders.
+    fn enter_placeholder(&mut self) {
+        self.in_placeholder = true;
+        self.buffer.clear();
+        self.close_scan = oxdock_parser::template::PlaceholderCloseScan::new(self.delimiters.close);
+    }
+
     /// Process a chunk of input bytes, writing expanded output to `out`.
     /// Returns early on empty input to preserve pending boundary state.
     pub fn process_bytes(&mut self, input: &[u8], out: &mut Vec<u8>) -> DiagnosticResult<usize> {
@@ -95,32 +113,17 @@ impl StreamingExpand {
         let start_len = out.len();
         let mut i = 0;
 
-        // Handle pending close brace from previous chunk
-        if self.pending_close_brace {
-            self.pending_close_brace = false;
-            if input[0] == self.delimiters.close[1] {
-                // Confirmed close delimiter across boundary : extract key, resolve, emit
-                let key = extract_key(&self.buffer);
-                let value = self.resolve_key(&key)?;
-                out.extend_from_slice(value.as_bytes());
-                self.buffer.clear();
-                self.in_placeholder = false;
-                i = self.delimiters.close.len() - 1; // Skip input[0] (the second byte)
-            } else {
-                // Lone closing byte : treat as literal part of key
-                // Push it to buffer, then let scan_placeholder process input[0]
-                self.buffer.push(self.delimiters.close[0]);
-                i = 0; // Do NOT skip input[0]: let scan_placeholder handle it
-            }
-        }
+        // A held first closer byte from the previous chunk needs no
+        // preamble here: the shared close scan already holds it, and
+        // the placeholder scan below feeds this chunk's first byte
+        // into it, resolving or releasing the held byte as content.
 
         // Handle pending open brace from previous chunk
         if self.pending_brace {
             self.pending_brace = false;
             if input[0] == self.delimiters.open[1] {
                 // Confirmed `{{` across boundary : enter PlaceholderScan
-                self.in_placeholder = true;
-                self.buffer.clear();
+                self.enter_placeholder();
                 i = 1; // Skip the second open byte
             } else {
                 // Single open byte was just a literal : flush it
@@ -202,8 +205,7 @@ impl StreamingExpand {
             } else if input[i] == self.delimiters.open[0] {
                 if i + 1 < input.len() && input[i + 1] == self.delimiters.open[1] {
                     // Found open delimiter : enter PlaceholderScan
-                    self.in_placeholder = true;
-                    self.buffer.clear();
+                    self.enter_placeholder();
                     i += 2;
                     i = self.scan_placeholder(input, i, out)?;
                 } else if i + 1 == input.len() {
@@ -231,10 +233,13 @@ impl StreamingExpand {
 
     /// Flush remaining buffer. Incomplete placeholders are treated as literals.
     pub fn flush(mut self, out: &mut Vec<u8>) -> DiagnosticResult<()> {
-        // Emit deferred closing byte if present
-        if self.pending_close_brace {
+        // Emit held first closer byte if present: it never completed
+        // the delimiter, so it is literal placeholder content. The
+        // push can cross the scan cap (a MAX-sized body plus this
+        // byte), which still fails closed here.
+        if self.in_placeholder && self.close_scan.has_held_close() {
             self.buffer.push(self.delimiters.close[0]);
-            self.pending_close_brace = false;
+            self.check_placeholder_limit()?;
         }
         // Emit deferred opening byte if present
         if self.pending_brace {
@@ -272,7 +277,33 @@ impl StreamingExpand {
         Ok(String::from_utf8(out).unwrap_or_default())
     }
 
-    /// Scan for closing delimiter starting at position `i`.
+    /// Fail closed once the buffered placeholder body passes the
+    /// scan cap. The diagnostic prefix backs up to a UTF-8
+    /// boundary so a multi-byte character straddling the prefix
+    /// cut never renders as replacement characters. Only buffered
+    /// content counts: a closed body of exactly
+    /// `MAX_PLACEHOLDER_SCAN` bytes still resolves.
+    fn check_placeholder_limit(&self) -> DiagnosticResult<()> {
+        if self.buffer.len() > MAX_PLACEHOLDER_SCAN {
+            let mut prefix_len = self.buffer.len().min(64);
+            while prefix_len < self.buffer.len()
+                && prefix_len > 0
+                && (self.buffer[prefix_len] & 0b1100_0000) == 0b1000_0000
+            {
+                prefix_len -= 1;
+            }
+            let prefix = String::from_utf8_lossy(&self.buffer[..prefix_len]).into_owned();
+            return Err(expand_diag::placeholder_too_large(
+                MAX_PLACEHOLDER_SCAN,
+                &prefix,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scan for the closing delimiter starting at position `i`,
+    /// feeding every byte through the shared close scan so a
+    /// closer inside a string arg cannot end the placeholder.
     /// Returns the next position to process after the placeholder.
     fn scan_placeholder(
         &mut self,
@@ -280,34 +311,34 @@ impl StreamingExpand {
         mut i: usize,
         out: &mut Vec<u8>,
     ) -> DiagnosticResult<usize> {
+        use oxdock_parser::template::PlaceholderCloseFeed;
         while i < input.len() {
-            if input[i] == self.delimiters.close[0] {
-                if i + 1 < input.len() && input[i + 1] == self.delimiters.close[1] {
+            let byte = input[i];
+            i += 1;
+            match self.close_scan.feed(byte) {
+                PlaceholderCloseFeed::Content => {
+                    self.buffer.push(byte);
+                }
+                PlaceholderCloseFeed::CloseFirst => {}
+                PlaceholderCloseFeed::HeldCloseThenContent => {
+                    self.buffer.push(self.delimiters.close[0]);
+                    self.buffer.push(byte);
+                }
+                PlaceholderCloseFeed::HeldCloseThenCloseFirst => {
+                    self.buffer.push(self.delimiters.close[0]);
+                }
+                PlaceholderCloseFeed::CloseComplete => {
                     // Found closing delimiter : extract key, resolve, emit expansion
                     let key = extract_key(&self.buffer);
                     let value = self.resolve_key(&key)?;
                     out.extend_from_slice(value.as_bytes());
                     self.buffer.clear();
                     self.in_placeholder = false;
-                    return Ok(i + 2);
-                }
-                if i + 1 == input.len() {
-                    // Closing byte is the LAST byte : defer to next chunk
-                    self.pending_close_brace = true;
-                    return Ok(i + 1);
+                    return Ok(i);
                 }
             }
-            self.buffer.push(input[i]);
-            i += 1;
 
-            // Buffer limit exceeded : flush as literal
-            if self.buffer.len() > MAX_PLACEHOLDER_SCAN {
-                out.extend_from_slice(&self.delimiters.open);
-                out.extend_from_slice(&self.buffer);
-                self.buffer.clear();
-                self.in_placeholder = false;
-                return Ok(i);
-            }
+            self.check_placeholder_limit()?;
         }
         Ok(i)
     }
@@ -638,14 +669,124 @@ mod tests {
 
     #[test]
     fn buffer_limit_exceeded() {
+        // Past the scan cap with no closing delimiter, expansion
+        // fails closed with a keyed diagnostic instead of flushing
+        // the buffered bytes as literal template text.
         let expander = stub_writer(&[]);
         let mut input = b"{{ ".to_vec();
-        input.extend(std::iter::repeat_n(b'x', 2000));
-        let result = expander
-            .expand_string(&String::from_utf8_lossy(&input))
-            .unwrap();
-        assert!(result.starts_with("{{ "));
-        assert!(result.len() > 1024);
+        input.extend(std::iter::repeat_n(b'x', MAX_PLACEHOLDER_SCAN + 1));
+        let result = expander.expand_string(&String::from_utf8_lossy(&input));
+        let err = result.expect_err("oversized placeholder must fail");
+        assert_eq!(
+            err.key(),
+            expand_diag::placeholder_too_large(MAX_PLACEHOLDER_SCAN, "").key()
+        );
+    }
+
+    #[test]
+    fn closed_placeholder_at_limit_resolves() {
+        // Boundary: a body of exactly MAX_PLACEHOLDER_SCAN bytes
+        // plus its closer resolves; the held first closer byte is
+        // delimiter, not content, so it must not trip the cap.
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{}", key.len())));
+        let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
+        let mut input = "{{".to_string();
+        input.extend(std::iter::repeat_n('x', MAX_PLACEHOLDER_SCAN));
+        input.push_str("}}");
+        let result = expander.expand_string(&input).unwrap();
+        assert_eq!(result, format!("R:{MAX_PLACEHOLDER_SCAN}"));
+    }
+
+    #[test]
+    fn unclosed_placeholder_at_limit_plus_held_byte_fails_in_flush() {
+        // Boundary twin: MAX content bytes plus a lone trailing
+        // closer byte at EOF become MAX + 1 buffered bytes in
+        // flush, which fails closed there with the cap key.
+        let expander = stub_writer(&[]);
+        let mut input = "{{".to_string();
+        input.extend(std::iter::repeat_n('x', MAX_PLACEHOLDER_SCAN));
+        input.push('}');
+        let err = expander
+            .expand_string(&input)
+            .expect_err("MAX body plus held byte must fail in flush");
+        assert_eq!(
+            err.key(),
+            expand_diag::placeholder_too_large(MAX_PLACEHOLDER_SCAN, "").key()
+        );
+    }
+
+    #[test]
+    fn oversized_prefix_never_splits_a_codepoint() {
+        // The diagnostic prefix cuts at 64 bytes; a multi-byte
+        // character straddling that cut backs up to its boundary
+        // instead of rendering replacement characters.
+        let expander = stub_writer(&[]);
+        let mut input = "{{".to_string();
+        input.extend(std::iter::repeat_n('x', 63));
+        input.push('é');
+        input.extend(std::iter::repeat_n('x', MAX_PLACEHOLDER_SCAN));
+        let err = expander
+            .expand_string(&input)
+            .expect_err("oversized placeholder must fail");
+        assert!(
+            !err.message().contains('\u{fffd}'),
+            "prefix must not split a codepoint: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn long_placeholder_within_limit_resolves() {
+        // A closed placeholder past the old 1024-byte flush point
+        // resolves normally: long banner bodies are legal input.
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{}", key.len())));
+        let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
+        let mut input = "{{ ".to_string();
+        input.extend(std::iter::repeat_n('x', 2000));
+        input.push_str(" }}");
+        let result = expander.expand_string(&input).unwrap();
+        assert_eq!(result, "R:2000");
+    }
+
+    #[test]
+    fn close_inside_string_args_does_not_end_placeholder() {
+        // The resolver receives the whole call: `}}` inside double,
+        // single, and triple-quoted args is arg text, and an escaped
+        // quote keeps its string open across the expression.
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{key}")));
+        for (input, key) in [
+            ("{{ FOO(\"a}}b\") }}", "FOO(\"a}}b\")"),
+            ("{{ FOO('a}}b') }}", "FOO('a}}b')"),
+            ("{{ FOO(\"\"\"a}}b\"\"\") }}", "FOO(\"\"\"a}}b\"\"\")"),
+            (r#"{{ FOO("a\"}}b") }}"#, r#"FOO("a\"}}b")"#),
+            (
+                "{{ COMMENT::BANNER(\"T\", \"\"\"Only (`if: ${{ inputs.x }}`) runs.\"\"\", \"#\", $d) }}",
+                "COMMENT::BANNER(\"T\", \"\"\"Only (`if: ${{ inputs.x }}`) runs.\"\"\", \"#\", $d)",
+            ),
+        ] {
+            let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw.clone());
+            let result = expander.expand_string(input).unwrap();
+            assert_eq!(result, format!("R:{key}"), "input {input}");
+        }
+    }
+
+    #[test]
+    fn close_inside_strings_survives_one_byte_chunks() {
+        // Every chunk-boundary alignment of quote opens, escapes,
+        // triple closers, and the placeholder close agrees with the
+        // whole-input scan.
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{key}")));
+        let text = r#"{{ FOO("""${{ inputs.x }}""", "a\"}}b") }}"#;
+        let mut expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
+        let mut out = Vec::new();
+        for chunk in text.as_bytes().chunks(1) {
+            expander.process_bytes(chunk, &mut out).unwrap();
+        }
+        expander.flush(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            r#"R:FOO("""${{ inputs.x }}""", "a\"}}b")"#,
+        );
     }
 
     #[test]

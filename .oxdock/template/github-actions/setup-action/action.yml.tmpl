@@ -125,7 +125,10 @@ runs:
 
     {{ COMMENT::SECTION(
         "Toolchain",
-        """`local` builds only: release installs never need cargo.""",
+        """
+        `local` builds only (`if: ${{ inputs.source == 'local' }}`):
+        release installs never need cargo.
+        """,
         "#",
         "    ")
     }}

@@ -7,8 +7,12 @@
 //!   backslash and never escapes what follows it.
 //! - A lone backslash escapes nothing for scanning: only the
 //!   backslash is literal, the next character reprocesses normally.
-//! - `{{` opens only when a matching `}}` follows; otherwise the rest
-//!   is literal text, exactly as expansion renders it verbatim.
+//! - `{{` opens only when a matching `}}` follows outside every
+//!   string literal in the placeholder body (`".."`, `'..'`, and
+//!   `""".."""` blocks with backslash escapes honored, exactly as
+//!   [`scan_atoms`] reads them); otherwise the rest is literal text,
+//!   exactly as expansion renders it verbatim. A `}}` inside a
+//!   string is arg text, so `${{ inputs.x }}` rides in call args.
 //! - Placeholder keys arrive trimmed; closers never nest.
 //! - Byte-oriented and allocation-free: braces and the backslash are
 //!   ASCII, so no multibyte character can match, and every cut lands
@@ -442,36 +446,96 @@ fn parse_block_literal(src: &str) -> DiagnosticResult<String> {
             if i + 3 != src.len() {
                 return Err(template_diag::template_block_trailing_text(src));
             }
-            return Ok(crate::command::lower_block_string(src));
+            return Ok(unescape_escaped_opener(
+                &crate::command::lower_block_string(src),
+            ));
         }
         i += 1;
     }
     Err(template_diag::template_block_unterminated(src))
 }
 
-/// Unescape a quoted literal: `\\` and the enclosing quote only.
-/// Anything else keeps its backslash so template text stays predictable.
+/// Unescape a quoted literal: `\\`, the enclosing quote, and the
+/// `\{{` opener escape only. Anything else keeps its backslash so
+/// template text stays predictable. `\{{` folds here, in the one
+/// placeholder-arg string unescaper, because arg values are
+/// terminal: the braces become literal text in the value, exactly
+/// like the plain-text `\{{` escape in template text.
 fn unescape_literal(src: &str, quote: char) -> DiagnosticResult<String> {
     let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars();
+    let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some(q) if q == quote => out.push(quote),
-            Some(other) => {
+        match chars.peek() {
+            Some('\\') => {
+                chars.next();
                 out.push('\\');
-                out.push(other);
             }
+            Some(&q) if q == quote => {
+                chars.next();
+                out.push(quote);
+            }
+            Some('{') => {
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.next() == Some('{') {
+                    chars.next();
+                    chars.next();
+                    out.push_str("{{");
+                } else {
+                    out.push('\\');
+                }
+            }
+            Some(_) => out.push('\\'),
             None => {
                 return Err(template_diag::template_string_unterminated_escape());
             }
         }
     }
     Ok(out)
+}
+
+/// Fold `\{{` to literal `{{` in a lowered block literal, leaving
+/// every other escape byte-identical: block lowering passes escapes
+/// verbatim for runtime template expansion, but placeholder arg
+/// values are terminal, so the opener escape folds here instead.
+/// Backslash runs pair exactly like [`unescape_literal`]: a run of
+/// `k` backslashes immediately before `{{` emits `k / 2` backslashes
+/// plus literal `{{`, so `\\{{` keeps one backslash and `\\\{{`
+/// folds to `\{{`, identical to the quoted spellings.
+fn unescape_escaped_opener(src: &str) -> String {
+    if !src.contains("\\{{") {
+        return src.to_string();
+    }
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            let count = i - run_start;
+            if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+                for _ in 0..(count / 2) {
+                    out.push('\\');
+                }
+                out.push_str("{{");
+                i += 2;
+            } else {
+                out.push_str(&src[run_start..i]);
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().expect("valid utf-8 slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Unescape one literal template text span: the single owner for DSL
@@ -1199,6 +1263,179 @@ fn collect_call_arg_vars(src: &str, out: &mut Vec<TemplateVar>) {
         TemplateArg::Str(_) | TemplateArg::Scalar(_) | TemplateArg::Invalid(_) => {}
     }
 }
+/// How one fed byte classified against the placeholder closer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderCloseFeed {
+    /// Ordinary placeholder content: buffer the byte.
+    Content,
+    /// First byte of a possible closer outside every string: hold
+    /// it (do not buffer yet) until the next byte decides.
+    CloseFirst,
+    /// This byte completes the closer outside every string: the
+    /// held first byte and this byte are the delimiter, not content.
+    CloseComplete,
+    /// The held first byte turned out to be content, and this byte
+    /// is content too: buffer the held closer byte, then this byte.
+    HeldCloseThenContent,
+    /// The held first byte turned out to be content, and this byte
+    /// starts a new possible closer: buffer the held closer byte,
+    /// then hold this byte.
+    HeldCloseThenCloseFirst,
+}
+
+/// Quote state of a [`PlaceholderCloseScan`]: outside every string,
+/// inside a single-line string, or inside a `"""` block. Quote
+/// rules mirror [`scan_atoms`] exactly: a backslash escapes the
+/// next byte inside a string, `"` opens a block only when two more
+/// quotes follow, and an unescaped `"""` closes a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseScanState {
+    Outside,
+    /// Saw one `"` outside a string: single-line or block opener.
+    DoubleQuotePending,
+    /// Saw two `"` outside a string: a third opens a block, any
+    /// other byte means the pair was an empty single-line string.
+    DoubleQuotePending2,
+    /// Inside a single-line string delimited by the quote byte.
+    InSingle(u8),
+    /// Inside a single-line string, previous byte was a backslash.
+    InSingleEscaped(u8),
+    /// Inside a `"""` block: escape flag plus consecutive closing
+    /// quote count (0, 1, or 2 pending quotes).
+    InTriple {
+        escaped: bool,
+        quotes: u8,
+    },
+}
+
+/// Single owner for where a placeholder ends: the incremental
+/// close-delimiter scan behind [`TemplateSegments`] and the
+/// streaming file expander, so whole-string and chunked expansion
+/// agree on every `}}` byte-for-byte, including splits across
+/// chunk boundaries (quote opens, escapes, triple closers, and the
+/// closer pair itself all persist in this state).
+#[derive(Debug, Clone)]
+pub struct PlaceholderCloseScan {
+    close: [u8; 2],
+    state: CloseScanState,
+    pending_close: bool,
+}
+
+impl PlaceholderCloseScan {
+    /// Start a scan for the two-byte `close` delimiter.
+    pub fn new(close: [u8; 2]) -> Self {
+        Self {
+            close,
+            state: CloseScanState::Outside,
+            pending_close: false,
+        }
+    }
+
+    /// Feed one placeholder-body byte; see [`PlaceholderCloseFeed`]
+    /// for how the caller buffers it.
+    pub fn feed(&mut self, byte: u8) -> PlaceholderCloseFeed {
+        if self.pending_close {
+            self.pending_close = false;
+            if byte == self.close[1] {
+                return PlaceholderCloseFeed::CloseComplete;
+            }
+            return match self.feed_outside(byte) {
+                PlaceholderCloseFeed::CloseFirst => PlaceholderCloseFeed::HeldCloseThenCloseFirst,
+                _ => PlaceholderCloseFeed::HeldCloseThenContent,
+            };
+        }
+        match self.state {
+            CloseScanState::Outside => self.feed_outside(byte),
+            CloseScanState::DoubleQuotePending => {
+                if byte == b'"' {
+                    self.state = CloseScanState::DoubleQuotePending2;
+                } else {
+                    self.state = CloseScanState::InSingle(b'"');
+                    return self.feed_single(byte, b'"');
+                }
+                PlaceholderCloseFeed::Content
+            }
+            CloseScanState::DoubleQuotePending2 => {
+                if byte == b'"' {
+                    self.state = CloseScanState::InTriple {
+                        escaped: false,
+                        quotes: 0,
+                    };
+                    PlaceholderCloseFeed::Content
+                } else {
+                    // The pair closed an empty single-line string;
+                    // this byte is outside it again.
+                    self.state = CloseScanState::Outside;
+                    self.feed_outside(byte)
+                }
+            }
+            CloseScanState::InSingle(quote) => self.feed_single(byte, quote),
+            CloseScanState::InSingleEscaped(quote) => {
+                self.state = CloseScanState::InSingle(quote);
+                PlaceholderCloseFeed::Content
+            }
+            CloseScanState::InTriple { escaped, quotes } => {
+                if escaped {
+                    self.state = CloseScanState::InTriple {
+                        escaped: false,
+                        quotes: 0,
+                    };
+                } else if byte == b'\\' {
+                    self.state = CloseScanState::InTriple {
+                        escaped: true,
+                        quotes: 0,
+                    };
+                } else if byte == b'"' {
+                    let quotes = quotes + 1;
+                    self.state = if quotes == 3 {
+                        CloseScanState::Outside
+                    } else {
+                        CloseScanState::InTriple {
+                            escaped: false,
+                            quotes,
+                        }
+                    };
+                } else {
+                    self.state = CloseScanState::InTriple {
+                        escaped: false,
+                        quotes: 0,
+                    };
+                }
+                PlaceholderCloseFeed::Content
+            }
+        }
+    }
+
+    /// Whether a held first closer byte is waiting for its second.
+    pub fn has_held_close(&self) -> bool {
+        self.pending_close
+    }
+
+    fn feed_outside(&mut self, byte: u8) -> PlaceholderCloseFeed {
+        if byte == self.close[0] {
+            self.pending_close = true;
+            PlaceholderCloseFeed::CloseFirst
+        } else if byte == b'"' {
+            self.state = CloseScanState::DoubleQuotePending;
+            PlaceholderCloseFeed::Content
+        } else if byte == b'\'' {
+            self.state = CloseScanState::InSingle(b'\'');
+            PlaceholderCloseFeed::Content
+        } else {
+            PlaceholderCloseFeed::Content
+        }
+    }
+
+    fn feed_single(&mut self, byte: u8, quote: u8) -> PlaceholderCloseFeed {
+        if byte == b'\\' {
+            self.state = CloseScanState::InSingleEscaped(quote);
+        } else if byte == quote {
+            self.state = CloseScanState::Outside;
+        }
+        PlaceholderCloseFeed::Content
+    }
+}
+
 /// Allocation-free segment iterator over template text. See the module
 /// docs for the exact rules; the unit tests below pin every escape
 /// and boundary shape.
@@ -1253,13 +1490,22 @@ impl<'a> Iterator for TemplateSegments<'a> {
                 continue;
             }
             if bytes[i] == b'{' && i + 1 < len && bytes[i + 1] == b'{' {
+                // The shared close scan owns the end: `}}` inside a
+                // string arg never closes, so the closer is the byte
+                // before the completing feed plus that byte.
+                let mut scan = PlaceholderCloseScan::new(*b"}}");
                 let mut j = i + 2;
-                while j + 1 < len && !(bytes[j] == b'}' && bytes[j + 1] == b'}') {
+                let mut close_at = None;
+                while j < len {
+                    if scan.feed(bytes[j]) == PlaceholderCloseFeed::CloseComplete {
+                        close_at = Some(j - 1);
+                        break;
+                    }
                     j += 1;
                 }
-                if j + 1 >= len {
+                let Some(j) = close_at else {
                     break;
-                }
+                };
                 let key = text[i + 2..j].trim();
                 let raw = &text[i..j + 2];
                 if i > start {
@@ -1344,6 +1590,49 @@ mod tests {
         assert_eq!(
             segments("\\{{{x}}"),
             vec![TemplateSegment::Text("\\{{{x}}")],
+        );
+    }
+
+    #[test]
+    fn close_inside_string_args_does_not_end_placeholder() {
+        // `}}` inside any string spelling is arg text, never the
+        // placeholder closer: GitHub expressions such as
+        // `${{ inputs.x }}` ride inside banner bodies verbatim.
+        assert_eq!(
+            segments("{{ FOO(\"a}}b\") }}"),
+            vec![TemplateSegment::Placeholder {
+                key: "FOO(\"a}}b\")",
+                raw: "{{ FOO(\"a}}b\") }}"
+            }],
+        );
+        assert_eq!(
+            segments("{{ FOO('a}}b') }}"),
+            vec![TemplateSegment::Placeholder {
+                key: "FOO('a}}b')",
+                raw: "{{ FOO('a}}b') }}"
+            }],
+        );
+        assert_eq!(
+            segments("{{ FOO(\"\"\"a}}b\"\"\") }}"),
+            vec![TemplateSegment::Placeholder {
+                key: "FOO(\"\"\"a}}b\"\"\")",
+                raw: "{{ FOO(\"\"\"a}}b\"\"\") }}"
+            }],
+        );
+        // An escaped quote keeps the string open, so the `}}` after
+        // it stays arg text; the real closer follows the string.
+        assert_eq!(
+            segments(r#"{{ FOO("a\"}}b") }}"#),
+            vec![TemplateSegment::Placeholder {
+                key: r#"FOO("a\"}}b")"#,
+                raw: r#"{{ FOO("a\"}}b") }}"#
+            }],
+        );
+        // An unterminated string has no matching closer outside it:
+        // the tail stays literal text, exactly like an unclosed opener.
+        assert_eq!(
+            segments("{{ FOO(\"abc }}tail"),
+            vec![TemplateSegment::Text("{{ FOO(\"abc }}tail")],
         );
     }
 
@@ -1619,6 +1908,98 @@ mod tests {
         assert_eq!(plain, "Release installs");
         assert_eq!(single, plain);
         assert_eq!(block, plain);
+    }
+
+    #[test]
+    fn string_literal_escaped_opener_unescapes_to_literal_braces() {
+        use super::parse_string_literal;
+        // `\{{` inside a placeholder string arg is the plain-text
+        // escape spelling: the value carries literal `{{`, so a
+        // GitHub expression written `$\{{ inputs.x }}` renders as
+        // `${{ inputs.x }}`. Plain `{{` in the arg stays verbatim,
+        // and an escaped backslash before braces keeps one backslash.
+        for src in ["\"a\\{{b\"", "'a\\{{b'", "\"\"\"a\\{{b\"\"\""] {
+            assert_eq!(
+                parse_string_literal(src).expect("literal").expect("ok"),
+                "a{{b",
+                "spelling {src} must unescape the opener"
+            );
+        }
+        assert_eq!(
+            parse_string_literal("\"a{{b}}c\"")
+                .expect("literal")
+                .expect("ok"),
+            "a{{b}}c"
+        );
+        assert_eq!(
+            parse_string_literal("\"a\\\\{{b\"")
+                .expect("literal")
+                .expect("ok"),
+            "a\\{{b"
+        );
+        assert_eq!(
+            parse_string_literal("\"\"\"a\\\\{{b\"\"\"")
+                .expect("literal")
+                .expect("ok"),
+            "a\\{{b"
+        );
+        // Backslash runs pair identically in every spelling: `k`
+        // backslashes before `{{` keep `k / 2`, so the block form
+        // cannot diverge from the quoted forms on longer runs.
+        for src in ["\"a\\\\\\{{b\"", "'a\\\\\\{{b'", "\"\"\"a\\\\\\{{b\"\"\""] {
+            assert_eq!(
+                parse_string_literal(src).expect("literal").expect("ok"),
+                "a\\{{b",
+                "3-backslash spelling {src}"
+            );
+        }
+        for src in [
+            "\"a\\\\\\\\{{b\"",
+            "'a\\\\\\\\{{b'",
+            "\"\"\"a\\\\\\\\{{b\"\"\"",
+        ] {
+            assert_eq!(
+                parse_string_literal(src).expect("literal").expect("ok"),
+                "a\\\\{{b",
+                "4-backslash spelling {src}"
+            );
+        }
+        // Runs not before `{{` stay byte-identical in block form.
+        assert_eq!(
+            parse_string_literal("\"\"\"a\\\\b\\{{c\"\"\"")
+                .expect("literal")
+                .expect("ok"),
+            "a\\\\b{{c"
+        );
+    }
+
+    #[test]
+    fn banner_call_arg_agrees_across_segment_and_lowering() {
+        // One chain, one answer: segmentation finds the whole call,
+        // the call grammar splits its args, and string lowering
+        // folds the escaped opener. Static reads and both runtime
+        // expansions share this chain, so they cannot disagree.
+        use super::{
+            TemplateSegment, parse_placeholder_call, parse_string_literal, split_placeholder_args,
+        };
+        let text =
+            "{{ COMMENT::BANNER(\"T\", \"\"\"Only (`if: $\\{{ inputs.x }}`) runs.\"\"\", \"#\") }}";
+        let segs = segments(text);
+        assert_eq!(segs.len(), 1, "one placeholder: {segs:?}");
+        let TemplateSegment::Placeholder { key, .. } = segs[0] else {
+            panic!("expected placeholder, got {:?}", segs[0]);
+        };
+        let call = parse_placeholder_call(key).expect("call parses");
+        assert_eq!(call.module, Some("COMMENT"));
+        assert_eq!(call.name, "BANNER");
+        let args = split_placeholder_args(call.args_raw);
+        assert_eq!(args.len(), 3, "args: {args:?}");
+        assert_eq!(
+            parse_string_literal(&args[1])
+                .expect("literal")
+                .expect("ok"),
+            "Only (`if: ${{ inputs.x }}`) runs."
+        );
     }
 
     #[test]

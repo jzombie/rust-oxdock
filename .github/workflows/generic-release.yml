@@ -3,10 +3,11 @@
 #
 # The whole shared pipeline behind one reusable-workflow call:
 # prepare stages the verified bundle, then finalize jobs here
-# publish it. The live job carries the
-# caller's `release` environment gate and maps the publish
-# token onto its step alone; the dry-run job loads no
-# credential. Prepare and dry-run narrow to `contents: read`;
+# publish it. The live job (`if: ${{ !inputs.dry_run }}`)
+# carries the caller's `release` environment gate and maps the
+# publish token onto its step alone; the dry-run job
+# (`if: ${{ inputs.dry_run }}`) loads no credential. Prepare and
+# dry-run narrow to `contents: read`;
 # `release` has no permissions block: it inherits the caller
 # job's declared map exactly: declare explicit
 # `permissions:` (add `id-token: write` only for OIDC trusted

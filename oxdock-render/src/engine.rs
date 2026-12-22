@@ -404,6 +404,86 @@ mod tests {
         );
     }
 
+    /// Banner-shaped call table for fragment tests: returns the
+    /// body argument verbatim, so tests pin scanner and arg
+    /// lowering without the real `COMMENT` plugin registration.
+    fn banner_call_table() -> std::sync::Arc<oxdock_core::PureTable> {
+        let mut comment = HashMap::new();
+        comment.insert(
+            "BANNER".to_string(),
+            Arc::new(|args: Vec<Value>| {
+                if args.len() != 4 {
+                    return Err(oxdock_diagnostics::Diagnostic::new(
+                        "test.render.arity",
+                        format!("BANNER expects 4 arguments, got {}", args.len()),
+                        oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                    ));
+                }
+                Ok(args[1].clone())
+            }) as oxdock_core::PureFn,
+        );
+        let mut table = HashMap::new();
+        table.insert("COMMENT".to_string(), comment);
+        std::sync::Arc::new(table)
+    }
+
+    #[test]
+    fn banner_body_github_expression_renders_literally() {
+        // Regression for the banner-expression break: a `${{ }}`
+        // expression inside the `"""` body must not close the
+        // placeholder, and the `\{{` escape spelling folds to the
+        // same literal braces as the plain spelling.
+        let vars = map(&[("template_dir", Value::string(String::new()))]);
+        let env = Value::map(BTreeMap::new());
+        let table = banner_call_table();
+        for raw in [
+            indoc::indoc! {r##"
+                {{ COMMENT::BANNER(
+                    "Title",
+                    """
+                    Only (`if: $\{{ inputs.x }}`) runs.
+                    """,
+                    "#",
+                    $template_dir)
+                }}
+            "##},
+            indoc::indoc! {r##"
+                {{ COMMENT::BANNER(
+                    "Title",
+                    """
+                    Only (`if: ${{ inputs.x }}`) runs.
+                    """,
+                    "#",
+                    $template_dir)
+                }}
+            "##},
+        ] {
+            let out = render_fragment(raw, &vars, &env, Some(table.clone()))
+                .expect("banner with expression in body must render");
+            assert_eq!(
+                out.as_str().expect("string"),
+                "Only (`if: ${{ inputs.x }}`) runs.",
+                "template: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_placeholder_fails_closed() {
+        // Past the scan cap with no closer, fragment expansion
+        // errors with the keyed diagnostic instead of leaking the
+        // unexpanded placeholder into generated output.
+        let empty = Value::map(BTreeMap::new());
+        let mut raw = "{{ ".to_string();
+        raw.extend(std::iter::repeat_n('x', 64 * 1024 + 1));
+        let err = render_fragment(&raw, &empty, &empty, None)
+            .expect_err("oversized placeholder must fail");
+        assert_eq!(
+            err.key(),
+            oxdock_process::diagnostics::placeholder_too_large(64 * 1024, "").key()
+        );
+    }
+
     #[test]
     fn fragment_placeholder_call_rejects_unknown_functions() {
         let empty = Value::map(BTreeMap::new());
