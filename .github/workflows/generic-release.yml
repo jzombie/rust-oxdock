@@ -25,7 +25,7 @@
 # Caller shape:
 #
 #   release:
-#     uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.55.1-alpha  # or-custom-pin
+#     uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.56.0-alpha  # or-custom-pin
 #     permissions:
 #       contents: write
 #       id-token: write   # only for OIDC trusted publishing
