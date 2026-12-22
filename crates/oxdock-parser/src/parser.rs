@@ -89,8 +89,8 @@ use crate::ast::{
 use crate::command::ArgType;
 use crate::commands::{
     BindRhs, InsToken, apply_unary_neg, canonical_assignment_arg, check_tty_wrapping,
-    classify_numeric_text, is_known_command, lower_env_tokens, lower_expand_tokens, make_arith,
-    make_compare, reject_boundary,
+    classify_numeric_text, invalid_float_literal, is_known_command, lower_env_tokens,
+    lower_expand_tokens, make_arith, make_compare, numeric_shape_ok, reject_boundary,
 };
 use crate::constants::{
     INJECT_PREFIX, INJECT_SUFFIX, KEY_PATH_SEPARATOR_CHAR, KEYWORD_AS, KEYWORD_ASYNC,
@@ -7249,22 +7249,35 @@ fn is_env_key(w: &str) -> bool {
 /// no `\`, so expression runs containing one fail here (never drift
 /// into a string the grammar rejects).
 fn expr_bare_run(cur: &mut Cursor, leading_dash: bool) -> Result<String, TokenError> {
+    let out = joint_bare_run(cur, leading_dash, false)
+        .ok_or_else(|| cur.err("missing expression operand"))?;
+    if out.contains('\\') {
+        return Err(cur.err("unexpected escape in expression"));
+    }
+    Ok(out)
+}
+
+/// The joint-run core behind [`expr_bare_run`]: one owner for the
+/// bare-word charset and its joint continuation loop. `None` means
+/// the head token is not a bare-word start. Error naming for a
+/// rejected leading-dot float reuses the same core with
+/// `allow_dot_lead` so the attempted spelling reads whole.
+fn joint_bare_run(cur: &mut Cursor, leading_dash: bool, allow_dot_lead: bool) -> Option<String> {
     let mut out = String::new();
     if leading_dash {
         match cur.next() {
             Some(t) if matches!(&t.kind, TokKind::Punct('-')) => out.push('-'),
-            _ => return Err(cur.err("missing expression operand")),
+            _ => return None,
         }
     }
-    match cur.next() {
-        Some(t) => match &t.kind {
-            TokKind::Word(w) => out.push_str(w),
-            // Leading `/` (operand position only; operators are
-            // consumed by the tiers before operands parse).
-            TokKind::Punct('/') => out.push('/'),
-            _ => return Err(cur.err("missing expression operand")),
-        },
-        None => return Err(cur.err("missing expression operand")),
+    let t = cur.next()?;
+    match &t.kind {
+        TokKind::Word(w) => out.push_str(w),
+        // Leading `/` (operand position only; operators are
+        // consumed by the tiers before operands parse).
+        TokKind::Punct('/') => out.push('/'),
+        TokKind::Punct('.') if allow_dot_lead => out.push('.'),
+        _ => return None,
     }
     loop {
         let next = match cur.toks.get(cur.pos) {
@@ -7287,22 +7300,33 @@ fn expr_bare_run(cur: &mut Cursor, leading_dash: bool) -> Result<String, TokenEr
             _ => break,
         }
     }
-    if out.contains('\\') {
-        return Err(cur.err("unexpected escape in expression"));
-    }
-    Ok(out)
+    Some(out)
 }
 
-/// Numeric literal head: digit-led word plus joint `.digits` tails.
-/// Callers apply the separator-shape gate and the follower rule, then
-/// the shared classifier.
-fn number_head(cur: &mut Cursor) -> Option<String> {
-    let first = match cur.toks.get(cur.pos).map(|t| &t.kind) {
-        Some(TokKind::Word(w)) if w.chars().next().is_some_and(|c| c.is_ascii_digit()) => w.clone(),
+/// Numeric literal head: a digit-led word, or a leading `.` gaplessly
+/// followed by a digit-led word (`.5`), plus joint `.digits` tails in
+/// both shapes. Returns the rejoined text, the token count consumed,
+/// and whether the head led with a dot. Callers apply the
+/// separator-shape gate and the follower rule, then the shared
+/// classifier.
+fn number_head(cur: &Cursor) -> Option<(String, usize, bool)> {
+    let (mut text, mut pos, leading_dot) = match cur.toks.get(cur.pos).map(|t| &t.kind) {
+        Some(TokKind::Word(w)) if w.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+            (w.clone(), cur.pos + 1, false)
+        }
+        Some(TokKind::Punct('.'))
+            if matches!(
+                cur.toks.get(cur.pos + 1).map(|t| &t.kind),
+                Some(TokKind::Word(w)) if w.chars().next().is_some_and(|c| c.is_ascii_digit())
+            ) && cur.toks.get(cur.pos + 1).is_some_and(|t| t.joint) =>
+        {
+            match &cur.toks[cur.pos + 1].kind {
+                TokKind::Word(w) => (format!(".{w}"), cur.pos + 2, true),
+                _ => return None,
+            }
+        }
         _ => return None,
     };
-    let mut text = first;
-    let mut pos = cur.pos + 1;
     loop {
         let dot = matches!(
             cur.toks.get(pos).map(|t| &t.kind),
@@ -7321,26 +7345,7 @@ fn number_head(cur: &mut Cursor) -> Option<String> {
         }
         pos += 2;
     }
-    Some(text)
-}
-
-/// `_`-separator shape gate mirroring the `numeric_literal` rule:
-/// digits with single-underscore separators, at most one fraction.
-fn numeric_shape_ok(text: &str) -> bool {
-    let mut parts = text.split('.');
-    let int_part = parts.next().unwrap_or("");
-    let frac_part = parts.next();
-    if parts.next().is_some() {
-        return false;
-    }
-    fn run_ok(s: &str) -> bool {
-        !s.is_empty()
-            && s.chars().all(|c| c.is_ascii_digit() || c == '_')
-            && !s.starts_with('_')
-            && !s.ends_with('_')
-            && !s.contains("__")
-    }
-    run_ok(int_part) && frac_part.is_none_or(run_ok)
+    Some((text, pos - cur.pos, leading_dot))
 }
 
 /// Follower rule mirroring the `numeric_literal` trailing guard
@@ -7492,6 +7497,7 @@ fn parse_expr_atom(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError>
             }
             parse_bare_atom(cur, ctx, false)
         }
+        Some(TokKind::Punct('.')) => parse_numeric_atom(cur, ctx),
         Some(TokKind::Punct('-')) => parse_bare_atom(cur, ctx, true),
         Some(TokKind::Punct('/')) => parse_bare_atom(cur, ctx, false),
         _ => Err(cur.err("missing expression operand")),
@@ -7516,30 +7522,23 @@ fn parse_bare_atom(
 }
 
 /// Numeric atom: rejoin dotted tails, apply the shape gate and the
-/// follower rule, then the shared classifier. Anything failing the
-/// gate or follower reparses as a bare word (durations, versions,
-/// paths), exactly like the grammar's numeric-literal-or-bare-word
-/// order.
+/// follower rule, then the shared classifier. Digit-led failures
+/// reparse as a bare word (durations, versions, paths), exactly like
+/// the grammar's numeric-literal-or-bare-word order; a leading-dot
+/// failure can never be a bare word (the shape admits no `.` lead),
+/// so it fails closed as `invalid float literal` naming the whole
+/// gapless run.
 fn parse_numeric_atom(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> {
-    let start = cur.pos;
-    let text = number_head(cur).ok_or_else(|| cur.err("missing expression operand"))?;
-    let consumed = {
-        let mut n = 1;
-        let mut p = start + 1;
-        while matches!(cur.toks.get(p).map(|t| &t.kind), Some(TokKind::Punct('.')))
-            && cur.toks.get(p).is_some_and(|t| t.joint)
-            && matches!(
-                cur.toks.get(p + 1).map(|t| &t.kind),
-                Some(TokKind::Word(w)) if w.chars().all(|c| c.is_ascii_digit() || c == '_')
-            )
-            && cur.toks.get(p + 1).is_some_and(|t| t.joint)
-        {
-            n += 2;
-            p += 2;
-        }
-        n
-    };
+    let (text, consumed, leading_dot) =
+        number_head(cur).ok_or_else(|| cur.err("missing expression operand"))?;
     if !numeric_shape_ok(&text) || number_falls_to_bare(cur, consumed) {
+        if leading_dot {
+            let run = joint_bare_run(cur, false, true).unwrap_or(text);
+            return Err(match classify_numeric_text(&run) {
+                Err(msg) => cur.err(msg),
+                Ok(_) => cur.err(invalid_float_literal(&run)),
+            });
+        }
         return parse_bare_atom(cur, ctx, false);
     }
     cur.pos += consumed;
@@ -10283,6 +10282,47 @@ mod tests {
         let new = parse_tokens(&toks, lower)
             .unwrap_or_else(|e| panic!("token path must parse {text:?}: {e}"));
         assert_eq!(new, old, "token/string-lex mismatch for {text:?}");
+    }
+
+    #[test]
+    fn token_and_string_paths_agree_on_leading_dot_floats() {
+        // `.5` stages the `0.5` float on every frontend: string lex,
+        // raw token lex, and the `rustc` token stream (which glues
+        // `5.5` into one literal after a leading dot). Type-spelled
+        // defaults canonicalize through the same spelling text.
+        for text in [
+            "LET $x: FLOAT = .5",
+            "LET $x: FLOAT = -.5",
+            "LET $x: FLOAT = .5 + .25",
+            "LET $i: FLOAT = 5\n$i = $i * .5\nECHO $i",
+            "RETURN .5",
+            "FUNC FOO($v: FLOAT): FLOAT { RETURN $v }\nLET $x: FLOAT = FOO(.5)",
+            "LET $x: LIST = [.5, -.25]",
+            "LET $x: MAP = {a: .5}",
+            "LET $x: MAP<ratio: FLOAT = .5> = {ratio: .5}",
+            "LET $x: FLOAT = .5_0",
+        ] {
+            assert_parity(text);
+        }
+        // Malformed leading-dot floats fail with the same wording on
+        // both frontends, never the generic missing-operand span.
+        for text in ["LET $x: FLOAT = .5s", "LET $x: FLOAT = .5.5"] {
+            let err = crate::parse_script(text, lower).expect_err("must fail");
+            assert!(
+                err.to_string().contains("invalid float literal"),
+                "string path names the float: {err}"
+            );
+            #[cfg(feature = "proc-macro-api")]
+            {
+                let ts: proc_macro2::TokenStream = text.parse().expect("must tokenize");
+                let toks = crate::tok::lex_tokens(&ts).expect("token lex must succeed");
+                let err = parse_tokens(&toks, lower).expect_err("must fail");
+                assert!(
+                    err.to_string().contains("invalid float literal"),
+                    "token path names the float: {err}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -480,21 +480,31 @@ fn parse_spelled_literal(text: &str) -> Result<(SpelledDefault, &str), Diagnosti
     if bytes.first() == Some(&b'-') {
         i += 1;
     }
-    let int_start = i;
-    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
-        i += 1;
-    }
-    if i == int_start {
-        return Err(dsl_diag::spelling_expected_literal(
-            &decode_spelling_fragment(text),
-        ));
-    }
     let mut is_float = false;
+    // Leading-dot floats (`-.5`, `.5`) carry no integer digits: the
+    // dot plus fraction digits is the whole literal.
     if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
         is_float = true;
         i += 1;
         while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
             i += 1;
+        }
+    } else {
+        let int_start = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == int_start {
+            return Err(dsl_diag::spelling_expected_literal(
+                &decode_spelling_fragment(text),
+            ));
+        }
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
+            is_float = true;
+            i += 1;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
         }
     }
     let (num, rest) = text.split_at(i);
@@ -757,6 +767,16 @@ mod tests {
                 Value::float(2.5),
             ),
             (
+                "MAP<ratio: FLOAT = .5>",
+                "MAP<ratio: FLOAT = 0.5>",
+                Value::float(0.5),
+            ),
+            (
+                "MAP<ratio: FLOAT = -.5>",
+                "MAP<ratio: FLOAT = -0.5>",
+                Value::float(-0.5),
+            ),
+            (
                 "MAP<on: BOOL = true>",
                 "MAP<on: BOOL = true>",
                 Value::bool(true),
@@ -814,6 +834,8 @@ mod tests {
             "MAP<a: INT = >",
             "MAP<a: INT = x>",
             "MAP<a: INT = 1.2.3>",
+            "MAP<a: FLOAT = .5.5>",
+            "MAP<a: FLOAT = .5s>",
             "MAP<a: INT = \"x>",
             "MAP<a: INT = 9999999999999999999999>",
         ] {

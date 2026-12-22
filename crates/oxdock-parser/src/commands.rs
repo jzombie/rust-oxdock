@@ -7841,18 +7841,55 @@ pub(crate) fn expr_to_rpn(expr: &Expr) -> Option<Vec<MathOp>> {
     }
 }
 
+/// Single owner for the `invalid float literal` wording: the
+/// classifier and the token backend's leading-dot rejection share it.
+pub(crate) fn invalid_float_literal(text: &str) -> String {
+    format!("invalid float literal {text:?}")
+}
+
+/// `_`-separator shape gate mirroring the `numeric_literal` rule:
+/// digits with single-underscore separators, at most one fraction.
+/// A leading dot (`".5"`) carries an empty integer part and is
+/// allowed only with a fraction.
+pub(crate) fn numeric_shape_ok(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    fn run_ok(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit() || c == '_')
+            && !s.starts_with('_')
+            && !s.ends_with('_')
+            && !s.contains("__")
+    }
+    let int_ok = if int_part.is_empty() {
+        frac_part.is_some()
+    } else {
+        run_ok(int_part)
+    };
+    int_ok && frac_part.is_none_or(run_ok)
+}
+
 /// Pure numeric classification (the token backend gates
-/// `_`-separator shape before calling: the classifier strips them, so
-/// `1__0` must never reach it as numeric). Returns the literal,
-/// `UnsignedIntBoundary` staging, or the exact pest error text.
+/// `_`-separator shape before calling for the bare-word fallback:
+/// the classifier strips them, so `1__0` must never reach it as
+/// numeric; dot-shaped texts re-check the shape here so a
+/// leading-dot attempt fails as `invalid float literal`, never as a
+/// silently accepted exponent or stripped separator). Returns the
+/// literal, `UnsignedIntBoundary` staging, or the exact pest error
+/// text.
 pub(crate) fn classify_numeric_text(text: &str) -> Result<Expr, String> {
     let clean = text.replace('_', "");
     if clean.contains('.') {
-        let parsed: f64 = clean
-            .parse()
-            .map_err(|_| format!("invalid float literal {text:?}"))?;
+        if !numeric_shape_ok(text) {
+            return Err(invalid_float_literal(text));
+        }
+        let parsed: f64 = clean.parse().map_err(|_| invalid_float_literal(text))?;
         if !parsed.is_finite() {
-            return Err(format!("invalid float literal {text:?}"));
+            return Err(invalid_float_literal(text));
         }
         return Ok(Expr::Literal(Value::float(parsed)));
     }
