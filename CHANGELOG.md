@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.56.0-alpha] - 2026-12-22
+
+### Added
+
+- Modulo operator `%` for INT arithmetic (#381): same precedence and left associativity as `*` and `/`, INT only (a `FLOAT` operand fails statically with `dsl.check.mod_type`, an `ANY` holding a `FLOAT` fails at the runtime guard with `dsl.eval.mod_operand_needs_int`), remainder keeps the dividend sign, and remainder by zero fails closed with `dsl.eval.arith_overflow_div_zero`. The release-notes leap-year helper now uses `% 4`, `% 100`, and `% 400` directly.
+- Leading-dot float literals (#351): `.5` parses as `FLOAT` `0.5` in expression positions including `LET`, assignment, math, `RETURN`, and call arguments, and `-.5` negates through the unary minus prefix. Grouped fraction separators ride along (`.5_0` is `0.5`), and type-spelled defaults accept the spelling and canonicalize it (`MAP<ratio: FLOAT = .5>` renders `MAP<ratio: FLOAT = 0.5>`). Gapless followers that cannot be part of a number (`.5s`, `.5.5`) fail with `invalid float literal` naming the attempted spelling instead of the generic missing-operand error. Bare words that merely start with digits (`30s`, `1.0.0`, `123/456`) keep their string reading.
+
+### Fixed
+
+- [breaking] Scripts are affected: conditions use one truthiness rule instead of requiring `BOOL` (#408). Nonzero numbers are truthy; zero, `NaN`, empty lists/maps, zero durations/paths, and `null` are falsy. `"false"` is falsy; unspellable text fails at runtime. Handles and `VOID` still fail statically.
+- [breaking] Scripts are affected: both operands of `&&` and `||` are checked statically, undefined names included. Short-circuiting remains runtime-only, so `$x != 0 && 10 / $x > 2` still never divides by zero.
+- Operator operand admissibility stays unified behind `OperandDomain`: static rejection for concrete types, binder-inserted guards at operand sites. Numeric rules unchanged (`$a + "s"` still fails with `dsl.check.arithmetic_type`).
+- `oxdock!`: triple-quoted blocks (`"""..."""`) no longer corrupt plain values inside them (#285). Limitation: `//` inside inner quotes is stripped by rustc; use a file or CLI script, or escape the quotes.
+- `oxdock!`: `#` comments containing URLs or punctuation no longer leak tokens as commands (#326). Glued `#` (`a#b`, `--color=#fff`) stays payload. Limitation: `//` in a comment URL is stripped by rustc before the macro runs.
+- `COMMENT::BANNER` bodies can now contain `${{ ... }}` expressions (#392). Placeholders over 64 KiB with no closer fail with `proc.expand.placeholder_too_large` instead of flushing as literal text.
+
 ## [0.55.1-alpha] - 2026-12-21
 
 ### Added

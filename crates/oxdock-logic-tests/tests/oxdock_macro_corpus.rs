@@ -661,6 +661,104 @@ fn macro_hash_comments_and_gapless_interpolation() {
 }
 
 #[test]
+fn macro_hash_comment_with_url_and_punctuation_stays_opaque() {
+    // Rule (issue #326): `#` text is opaque to end of line.
+    let word = "hi";
+    let steps = oxdock! {
+        # Does {things}; fast.
+        FUNC GREET(): STRING {
+            RETURN "hi"
+        }
+        IF true {
+            # type the doc; see https://github.com/jzombie/rust-oxdock/issues/254
+            # shapes { foo } (bar) [baz]; done
+            # { foo }; bar
+            // type the doc; see https://example.com/issues/254; done
+            ECHO #word
+        }
+    };
+    assert_eq!(steps.len(), 2, "comments must not add steps: {steps:?}");
+    match &steps[0].kind {
+        oxdock_parser::StepKind::FuncDef { docs, .. } => assert_eq!(
+            docs.as_ref().map(|(_, full)| full.as_str()),
+            Some("Does {things}; fast."),
+            "doc punctuation must survive verbatim"
+        ),
+        other => panic!("expected FuncDef, got {other:?}"),
+    }
+    match &steps[1].kind {
+        oxdock_parser::StepKind::If { then_body, .. } => {
+            assert_eq!(then_body.len(), 1, "nested comments add no steps");
+            match &then_body[0].kind {
+                oxdock_parser::StepKind::Echo(arg) => {
+                    assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+                }
+                other => panic!("expected Echo, got {other:?}"),
+            }
+        }
+        other => panic!("expected If, got {other:?}"),
+    }
+    assert_macro_string_roundtrip(&steps);
+    // Captured tokens after a generated comment stay live code.
+    macro_rules! generated {
+        ($($t:tt)*) => {
+            oxdock! {
+                # generated; note
+                $($t)*
+            }
+        };
+    }
+    let generated_steps = generated! { ECHO #word };
+    assert_eq!(
+        generated_steps.len(),
+        1,
+        "captured step swallowed: {generated_steps:?}"
+    );
+    match &generated_steps[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => {
+            assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+        }
+        other => panic!("expected Echo, got {other:?}"),
+    }
+    // Quoted `#` is payload: `;` splits and the block still lowers.
+    let glued = oxdock! {
+        ECHO "a#b"; IF true { ECHO #word }
+    };
+    assert_eq!(glued.len(), 2, "steps: {glued:?}");
+    match &glued[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => assert_eq!(arg.as_str(), "a#b"),
+        other => panic!("expected Echo, got {other:?}"),
+    }
+    assert!(
+        matches!(glued[1].kind, oxdock_parser::StepKind::If { .. }),
+        "block lowering lost: {glued:?}"
+    );
+    // Glued `#` stays payload inside nested blocks.
+    let nested = oxdock! {
+        IF true { RUN echo --color=#123; ECHO #word }
+    };
+    assert_eq!(nested.len(), 1, "steps: {nested:?}");
+    match &nested[0].kind {
+        oxdock_parser::StepKind::If { then_body, .. } => {
+            assert_eq!(then_body.len(), 2, "then_body: {then_body:?}");
+            match &then_body[0].kind {
+                oxdock_parser::StepKind::Run(arg) => {
+                    assert_eq!(arg.as_str(), "echo --color=#123")
+                }
+                other => panic!("expected Run, got {other:?}"),
+            }
+            match &then_body[1].kind {
+                oxdock_parser::StepKind::Echo(arg) => {
+                    assert_eq!(arg, &oxdock_parser::Arg::String("hi".to_string(), false));
+                }
+                other => panic!("expected Echo, got {other:?}"),
+            }
+        }
+        other => panic!("expected If, got {other:?}"),
+    }
+}
+
+#[test]
 fn macro_func_docs_associate_per_function_including_nested() {
     // Association proof inside the real macro: distinct docs per
     // function, a blank-line orphan attaching to nothing, and a nested
@@ -1264,5 +1362,160 @@ fn step_shell(kind: &oxdock_parser::StepKind) -> oxdock_parser::Step {
         scope: oxdock_parser::ScopeMarkers::NONE,
         line: 0,
         col: 0,
+    }
+}
+
+#[test]
+fn macro_triple_block_bare_runs_render_verbatim() {
+    // Bare runs between inner quotes shred into digit and ident
+    // tokens in a real `rustc` stream. The macro rebuild must keep
+    // them verbatim: no invented padding around `14` or `auto`,
+    // exactly as the CLI string path renders the same block.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO """<svg width="14" height="auto"></svg>"""
+    };
+    match &steps[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => {
+            assert_eq!(
+                arg,
+                &oxdock_parser::Arg::String(
+                    "<svg width=\"14\" height=\"auto\"></svg>".to_string(),
+                    true
+                )
+            );
+        }
+        other => panic!("expected Echo, got {:?}", other),
+    }
+}
+
+#[test]
+fn macro_odd_quote_blocks_split_at_consumed_boundary() {
+    // Each block carries an odd inner-quote count, so `rustc` pairs
+    // the first block's third closing quote with the second block's
+    // first opening quote into one spanning literal. The rebuild
+    // splits at the consumed boundary: both blocks and the second
+    // `ECHO` stay exact, with no padding around `5` or `14`.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO """3" 4"""
+        ECHO """5" pipe width="14" ok"""
+    };
+    assert_eq!(steps.len(), 2, "got: {steps:?}");
+    for (step, want) in [&steps[0], &steps[1]]
+        .into_iter()
+        .zip(["3\" 4", "5\" pipe width=\"14\" ok"])
+    {
+        match &step.kind {
+            oxdock_parser::StepKind::Echo(arg) => {
+                assert_eq!(arg.as_str(), want);
+            }
+            other => panic!("expected Echo, got {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn macro_group_straddled_blocks_render_verbatim() {
+    // The `(` in the first block and the `)` in the second pair
+    // into one `rustc` group token carrying both block boundaries.
+    // Its verbatim spelling keeps both payloads exact.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO """open "(" """
+        ECHO """ ")" width="14" """
+    };
+    assert_eq!(steps.len(), 2, "got: {steps:?}");
+    for (step, want) in [&steps[0], &steps[1]]
+        .into_iter()
+        .zip(["open \"(\" ", " \")\" width=\"14\" "])
+    {
+        match &step.kind {
+            oxdock_parser::StepKind::Echo(arg) => {
+                assert_eq!(arg.as_str(), want);
+            }
+            other => panic!("expected Echo, got {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn macro_glued_prefix_block_renders_verbatim() {
+    // A glued prefix ahead of `"""` (here `--svg=`) hides nothing:
+    // the block still opens and its digit run stays unpadded.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO --svg="""<svg width="14"></svg>"""
+    };
+    match &steps[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => {
+            assert!(
+                arg.as_str().contains("width=\"14\""),
+                "digit run padded in glued arg: {}",
+                arg.as_str()
+            );
+            assert!(
+                !arg.as_str().contains("\" 14 \""),
+                "digit run padded in glued arg: {}",
+                arg.as_str()
+            );
+        }
+        other => panic!("expected Echo, got {:?}", other),
+    }
+    let expected = oxdock_parser::parse_script(
+        "ECHO --svg=\"\"\"<svg width=\"14\"></svg>\"\"\"",
+        oxdock_parser::lower_command,
+    )
+    .expect("string parse");
+    assert!(
+        step_content_eq(&steps[0], &expected[0]),
+        "glued macro arg differs from string path: {:?} vs {:?}",
+        steps[0].kind,
+        expected[0].kind
+    );
+}
+
+#[test]
+fn macro_interleaved_string_between_odd_quote_blocks() {
+    // A normal quoted string between two odd-inner-quote blocks:
+    // `rustc` pairs each block boundary with a quote of `"hello"`,
+    // leaving a dangling quote around the bare `hello` ident. Raw
+    // collection must stay active across that open quote (not only
+    // across open blocks) or the middle string is lost and the
+    // third block seizes up with invented padding. The first block
+    // uses a digit segment: an ident glued to a quote is a `rustc`
+    // prefixed-literal lex error in a real `.rs` file (the `bolt`
+    // form is covered by the fallback-fed unit tests).
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO """3" 4"""
+        ECHO "hello"
+        ECHO """5" ok"""
+    };
+    assert_eq!(steps.len(), 3, "got: {steps:?}");
+    for (step, want) in [&steps[0], &steps[1], &steps[2]]
+        .into_iter()
+        .zip(["3\" 4", "hello", "5\" ok"])
+    {
+        match &step.kind {
+            oxdock_parser::StepKind::Echo(arg) => {
+                assert_eq!(arg.as_str(), want);
+            }
+            other => panic!("expected Echo, got {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn macro_multiline_bare_run_keeps_indentation() {
+    // A bare run wrapped onto a continued line keeps that line's
+    // leading indentation: dedent strips only the closing
+    // delimiter's baseline, never the run's own indent.
+    let steps: Vec<oxdock_parser::Step> = oxdock! {
+        ECHO """
+            <svg viewBox="0 0
+                100 100"></svg>
+            """
+    };
+    match &steps[0].kind {
+        oxdock_parser::StepKind::Echo(arg) => {
+            assert_eq!(arg.as_str(), "<svg viewBox=\"0 0\n    100 100\"></svg>");
+        }
+        other => panic!("expected Echo, got {:?}", other),
     }
 }

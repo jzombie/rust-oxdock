@@ -20,7 +20,7 @@ branding:
 
 inputs:
   version:
-    description: Full release tag to install (e.g. v0.55.1-alpha), or `latest` to resolve the newest release. Ignored when source is `local`.
+    description: Full release tag to install (e.g. v0.56.0-alpha), or `latest` to resolve the newest release. Ignored when source is `local`.
     required: false
     default: latest
   source:
@@ -112,7 +112,8 @@ runs:
         (irm $stubUrl -Headers $h -TimeoutSec $t) | iex
 
     # ---- Toolchain ------------------------------------------------------
-    # `local` builds only: release installs never need cargo.
+    # `local` builds only (`if: ${{ inputs.source == 'local' }}`):
+    # release installs never need cargo.
     - name: Install Rust
       if: ${{ inputs.source == 'local' }}
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

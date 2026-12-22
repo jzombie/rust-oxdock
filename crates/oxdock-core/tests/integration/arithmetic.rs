@@ -2,7 +2,8 @@
 //! and `INT()`/`FLOAT()` conversions over `LET`-captured strings.
 
 use indoc::indoc;
-use oxdock_core::{ExecIo, run_steps_with_context_result_with_io};
+use oxdock_core::exec::diagnostics as exec_diag;
+use oxdock_core::{Engine, ExecIo, run_steps_with_context_result_with_io};
 use oxdock_fs::{GuardedPath, GuardedTempDir};
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
@@ -35,20 +36,58 @@ fn arithmetic_over_captured_strings() {
 }
 
 #[test]
-fn logical_operators_short_circuit() {
-    // `||`/`&&` never evaluate the skipped side: `$missing` is undefined,
-    // yet neither errors.
+fn leading_dot_floats_evaluate_like_zero_led() {
+    // The issue repro end to end: `.5` after an operator in an
+    // assignment stages the `0.5` float and evaluates to 2.5.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let script = indoc! {r#"
-        LET $a: BOOL = true || $missing
-        LET $b: BOOL = false && $missing
-        LET $c: BOOL = $a && $b == false
+        LET $i: FLOAT = 5
+        $i = $i * .5
+        ASSERT_EQ $i 2.5
+        LET $n: FLOAT = -.5
+        LET $neg: BOOL = $n < 0
+        ASSERT_EQ $neg true
+        LET $h: FLOAT = 1
+        $h = $h * .5
+        ASSERT_EQ $h .5
+    "#};
+    run_script(&root, script).expect("leading-dot floats evaluate");
+}
+
+#[test]
+fn logical_operators_short_circuit() {
+    // Short-circuiting is a runtime evaluation rule only: the
+    // static checker walks both operands, so an undefined name on
+    // the right fails before execution even when the left side
+    // would skip it. A declared right side still never evaluates
+    // when skipped (no side effect, no division by zero).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for script in [
+        "LET $a: BOOL = true || $missing\n",
+        "LET $b: BOOL = false && $missing\n",
+    ] {
+        let err =
+            run_script(&root, script).expect_err("undefined right operand must fail statically");
+        assert!(err.to_string().contains("undefined variable"), "{err}");
+    }
+    let script = indoc! {r#"
+        FUNC TOUCH(): BOOL {
+            WRITE touched.txt yes
+            RETURN true
+        }
+        LET $a: BOOL = true || TOUCH()
+        LET $b: BOOL = false && TOUCH()
         ASSERT_EQ $a true
         ASSERT_EQ $b false
-        ASSERT_EQ $c true
+        LET $t: STRING = PATH_TYPE("touched.txt")
+        ASSERT_EQ $t "absent"
+        LET $x: INT = 0
+        LET $c: BOOL = $x != 0 && 10 / $x > 2
+        ASSERT_EQ $c false
     "#};
-    run_script(&root, script).expect("short-circuit");
+    run_script(&root, script).expect("short-circuit skips evaluation");
 }
 
 #[test]
@@ -72,7 +111,7 @@ fn wrapped_conditions_evaluate() {
             WRITE fallback.txt yes
         }
         IF false &&
-            $missing {
+            $a {
             WRITE bad.txt no
         } ELSE {
             WRITE sc.txt yes
@@ -383,6 +422,734 @@ fn ordering_on_non_numerics_fails() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     run_script(&root, "LET $x: BOOL = \"a\" < \"b\"\n").expect_err("ordering strings must fail");
+}
+
+#[test]
+fn not_operand_uses_truthiness() {
+    // `!` reads every operand through the one truthiness rule:
+    // zero numbers and empty collections negate to true, nonzero
+    // to false, and `STRING` operands read through the `BOOL`
+    // spellings. Handles and `VOID` have no truthiness and fail
+    // statically naming `!`, before any step executes.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $a: BOOL = !0
+                ASSERT_EQ $a true
+                LET $b: BOOL = !5
+                ASSERT_EQ $b false
+                LET $c: BOOL = !0.0
+                ASSERT_EQ $c true
+                LET $d: BOOL = !LEN("")
+                ASSERT_EQ $d true
+                LET $e: BOOL = !LEN("x")
+                ASSERT_EQ $e false
+                LET $f: BOOL = !"false"
+                ASSERT_EQ $f true
+                LET $g: BOOL = !"true"
+                ASSERT_EQ $g false
+                LET $h: BOOL = ![]
+                ASSERT_EQ $h true
+            "#},
+        )
+        .expect("truthy and falsy `!` operands pass");
+    // Static means before execution: the leading `WRITE` never runs.
+    let script = indoc! {r#"
+        WRITE marker.txt "ran"
+        LET $p: PIPE
+        LET $b: BOOL = !$p
+    "#};
+    let err = Engine::new()
+        .run_script(&root, script)
+        .expect_err("handle `!` operand must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_NOT_TYPE);
+    assert!(
+        err.to_string()
+            .contains("unary '!' requires a truthy value, got PIPE"),
+        "{err}"
+    );
+    assert!(!root.join("marker.txt").unwrap().exists());
+    // A `VOID` operand is rejected on the void path, not as a type miss.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                FUNC PING(): VOID {
+                    ECHO hi
+                }
+                LET $b: BOOL = !PING()
+            "#},
+        )
+        .expect_err("VOID `!` operand must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_VOID_TO_NOT);
+    assert!(
+        err.to_string().contains("VOID has no value to negate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn not_operand_any_defers_to_runtime() {
+    // An `ANY` operand defers truthiness to the runtime guard:
+    // `0` is falsy so `!$x` passes, while text with no boolean
+    // spelling fails naming `!`, not a condition.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $x: ANY = 0
+                LET $b: BOOL = !$x
+                ASSERT_EQ $b true
+                LET $y: ANY = "false"
+                LET $c: BOOL = !$y
+                ASSERT_EQ $c true
+                LET $z: ANY = 2
+                LET $d: BOOL = !$z
+                ASSERT_EQ $d false
+            "#},
+        )
+        .expect("ANY truthiness passes the guard");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $x: ANY = "hello"
+                LET $b: BOOL = !$x
+            "#},
+        )
+        .expect_err("runtime `!` on unparseable STRING must fail");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL);
+    assert!(
+        err.to_string()
+            .contains("unary '!' requires a truthy value, found STRING(\"hello\")"),
+        "{err}"
+    );
+    assert!(
+        !err.to_string()
+            .contains("condition requires a truthy value"),
+        "{err}"
+    );
+}
+
+#[test]
+fn not_operand_bool_passes_both_layers() {
+    // The adjacent legal shapes: `$flag: BOOL` negates
+    // statically and at runtime, double negation round-trips, and
+    // `LEN("") == 0` remains available for emptiness.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $flag: BOOL = true
+                LET $b: BOOL = !$flag
+                ASSERT_EQ $b false
+                LET $dbl: BOOL = !!$flag
+                ASSERT_EQ $dbl true
+                LET $empty: BOOL = LEN("") == 0
+                ASSERT_EQ $empty true
+                LET $off: BOOL = false
+                IF !$off {
+                    WRITE negated.txt "yes"
+                }
+                LET $txt: STRING = READ negated.txt
+                ASSERT_EQ $txt "yes"
+            "#},
+        )
+        .expect("BOOL `!` operands pass both layers");
+}
+
+#[test]
+fn condition_operands_use_truthiness() {
+    // Every truthiness context shares the one rule and the static
+    // owner: `INT` conditions pass in `IF`, `ELSE IF`, `WHILE`,
+    // bare `SWITCH` cases, and both `&&`/`||` operands, while
+    // handles reject statically in each of them.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $n: INT = 2
+                IF $n {
+                    WRITE if.txt yes
+                }
+                IF false {
+                    WRITE bad1.txt no
+                } ELSE IF $n {
+                    WRITE elseif.txt yes
+                }
+                LET $m: INT = 0
+                WHILE $m {
+                    WRITE bad2.txt no
+                }
+                SWITCH {
+                    CASE $n {
+                        WRITE switch.txt yes
+                    }
+                    DEFAULT {
+                        WRITE bad3.txt no
+                    }
+                }
+                LET $b: BOOL = $n && true
+                ASSERT_EQ $b true
+                LET $c: BOOL = true && $n
+                ASSERT_EQ $c true
+                LET $z: INT = 0
+                LET $d: BOOL = $z || false
+                ASSERT_EQ $d false
+                LET $s: STRING = "false"
+                IF $s {
+                    WRITE bad4.txt no
+                } ELSE {
+                    WRITE str.txt falsy
+                }
+                LET $t: STRING = "true"
+                IF $t {
+                    WRITE strue.txt yes
+                }
+                LET $if_body: STRING = READ if.txt
+                ASSERT_EQ $if_body "yes"
+                LET $elseif_body: STRING = READ elseif.txt
+                ASSERT_EQ $elseif_body "yes"
+                LET $switch_body: STRING = READ switch.txt
+                ASSERT_EQ $switch_body "yes"
+                LET $str_body: STRING = READ str.txt
+                ASSERT_EQ $str_body "falsy"
+                LET $strue_body: STRING = READ strue.txt
+                ASSERT_EQ $strue_body "yes"
+            "#},
+        )
+        .expect("INT and BOOL-spelled STRING conditions pass");
+    for script in [
+        indoc! {r#"
+            LET $p: PIPE
+            IF $p {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
+            IF false {
+                ECHO hi
+            } ELSE IF $p {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
+            WHILE $p {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
+            LET $b: BOOL = $p && true
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
+            LET $b: BOOL = true && $p
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
+            SWITCH {
+                CASE $p {
+                    ECHO hi
+                }
+            }
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("handle condition must fail statically");
+        assert_eq!(
+            err.key(),
+            exec_diag::KEY_DSL_CHECK_CONDITION_TYPE,
+            "{script}"
+        );
+        assert!(
+            err.to_string()
+                .contains("condition requires a truthy value, got PIPE"),
+            "{err}"
+        );
+    }
+    // A `VOID` condition is rejected on the void path.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                FUNC PING(): VOID {
+                    ECHO hi
+                }
+                IF PING() {
+                    ECHO hi
+                }
+            "#},
+        )
+        .expect_err("VOID condition must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_VOID_TO_CONDITION);
+    assert!(
+        err.to_string().contains("VOID has no value in a condition"),
+        "{err}"
+    );
+}
+
+#[test]
+fn condition_any_defers_to_runtime_guard() {
+    // `ANY` conditions defer to the binder-inserted runtime guard:
+    // reached operands convert through truthiness (text with no
+    // boolean spelling fails naming the condition), while
+    // short-circuited operands never evaluate and stay sound
+    // even when their value has no truthiness.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for script in [
+        indoc! {r#"
+            LET $x: ANY = "hello"
+            IF $x {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $x: ANY = "hello"
+            LET $b: BOOL = true && $x
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("runtime condition guard must reject unparseable STRING");
+        assert_eq!(
+            err.key(),
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "{script}"
+        );
+        assert!(
+            err.to_string()
+                .contains("condition requires a truthy value, found STRING(\"hello\")"),
+            "{err}"
+        );
+    }
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $x: ANY = 0
+                IF $x {
+                    WRITE bad.txt no
+                }
+                LET $t: STRING = PATH_TYPE("bad.txt")
+                ASSERT_EQ $t "absent"
+                LET $b: BOOL = true && $x
+                ASSERT_EQ $b false
+                LET $y: ANY = "hello"
+                LET $c: BOOL = false && $y
+                ASSERT_EQ $c false
+                LET $d: BOOL = true || $y
+                ASSERT_EQ $d true
+            "#},
+        )
+        .expect("falsy ANY passes; short-circuited operands never reach the guard");
+}
+
+#[test]
+fn concrete_string_without_boolean_spelling_fails_at_runtime() {
+    // A concrete `STRING` is statically truthy-typed, so text with
+    // no boolean spelling (empty string included) passes the
+    // static pass and fails at the runtime guard in both `IF` and
+    // `!`. The adjacent legal spellings (`"false"`/`"true"`) pass
+    // in `condition_operands_use_truthiness`.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key, needle) in [
+        (
+            indoc! {r#"
+                LET $s: STRING = "hello"
+                IF $s {
+                    ECHO hi
+                }
+            "#},
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "condition requires a truthy value, found STRING(\"hello\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = ""
+                IF $s {
+                    ECHO hi
+                }
+            "#},
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "condition requires a truthy value, found STRING(\"\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = "hello"
+                LET $b: BOOL = !$s
+            "#},
+            exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL,
+            "unary '!' requires a truthy value, found STRING(\"hello\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = ""
+                LET $b: BOOL = !$s
+            "#},
+            exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL,
+            "unary '!' requires a truthy value, found STRING(\"\")",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("concrete unspellable STRING must fail at runtime");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+}
+
+#[test]
+fn numeric_guards_defer_for_any() {
+    // Numeric contexts share the same ownership split: concrete
+    // non-numerics fail statically (covered by the arithmetic
+    // suite), `ANY` operands defer to the binder-inserted guards
+    // on both the AST and compiled-math paths, and numeric `ANY`
+    // values pass.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = -$a
+            "#},
+            exec_diag::KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
+            "unary '-' requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a + 1
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+            "arithmetic requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a + { RETURN 1 }
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+            "arithmetic requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $b: BOOL = $a < 1
+            "#},
+            exec_diag::KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC,
+            "ordering comparison requires Int or Float, found STRING(\"s\")",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("runtime numeric guard must reject STRING");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+    // A concrete non-numeric operand rejects statically even when
+    // its sibling is `ANY`: `Reject` precedes `Defer`, so `$a + "s"`
+    // can never defer in the hope that `$a` holds a number.
+    for (script, key) in [
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a + "s"
+            "#},
+            exec_diag::KEY_DSL_CHECK_ARITHMETIC_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = "s" + $a
+            "#},
+            exec_diag::KEY_DSL_CHECK_ARITHMETIC_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $b: BOOL = $a < "s"
+            "#},
+            exec_diag::KEY_DSL_CHECK_ORDERING_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $b: BOOL = "s" < $a
+            "#},
+            exec_diag::KEY_DSL_CHECK_ORDERING_TYPE,
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("concrete non-numeric beside ANY must fail statically");
+        assert_eq!(err.key(), key, "{script}: {err}");
+    }
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a + 1
+                ASSERT_EQ $n 3
+                LET $m: INT = -$a
+                LET $neg: INT = -2
+                ASSERT_EQ $m $neg
+                LET $b: BOOL = $a < 3
+                ASSERT_EQ $b true
+            "#},
+        )
+        .expect("numeric ANY values pass the guards");
+}
+
+#[test]
+fn modulo_remainder_precedence_and_leap_years() {
+    // `%` is INT remainder at the `*`/`/` tier: 2026 % 4 leaves 2,
+    // precedence and left associativity match `*` and `/`, and the
+    // sign follows the dividend (truncated division).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $r: INT = 2026 % 4
+                ASSERT_EQ $r 2
+                LET $p: INT = 2 + 10 % 4 * 3
+                ASSERT_EQ $p 8
+                LET $assoc: INT = 20 % 6 % 4
+                ASSERT_EQ $assoc 2
+                LET $neg: INT = -7 % 3
+                LET $neg_one: INT = -1
+                ASSERT_EQ $neg $neg_one
+                LET $year: INT = 2026
+                LET $step: INT = 4
+                LET $dyn: INT = $year % $step
+                ASSERT_EQ $dyn 2
+            "#},
+        )
+        .expect("modulo computes remainders");
+    // The leap-year rule that motivated `%`: divisible-by-4 years
+    // leap, century years do not, quadricentennial years leap again.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $year: INT = 2000
+                LET $leap: BOOL = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap true
+                $year = 1900
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+                $year = 2024
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap true
+                $year = 2023
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+                $year = 2100
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+            "#},
+        )
+        .expect("leap-year rule over % 4, % 100, and % 400");
+}
+
+#[test]
+fn modulo_rejects_float_and_bad_operands() {
+    // Modulo is INT only on both paths: concrete FLOAT (or any
+    // concrete non-INT) operands fail statically with the modulo
+    // key, `ANY` operands defer to the integer guard, and the
+    // guard names the found value. Remainder by zero fails closed
+    // at runtime with the shared overflow/divide-by-zero key.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key) in [
+        (
+            indoc! {r#"
+                LET $f: FLOAT = 5.5
+                LET $n: INT = $f % 2
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $n: INT = 5 % 2.0
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = "s"
+                LET $n: INT = $s % 2
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            // Reject precedes Defer: a concrete FLOAT beside an
+            // `ANY` sibling rejects statically, never deferring.
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a % 1.5
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 5.5
+                LET $n: INT = $a % 2
+            "#},
+            exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a % { RETURN 1 }
+            "#},
+            exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
+        ),
+        (
+            indoc! {r#"
+                LET $z: INT = 0
+                LET $n: INT = 2026 % $z
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+        ),
+        (
+            indoc! {r#"
+                LET $n: INT = 5 % 0
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("bad modulo operand must fail closed");
+        assert_eq!(err.key(), key, "{script}: {err}");
+    }
+    // The adjacent legal shapes still pass: an `ANY` holding an
+    // INT passes through both the compiled-math and AST paths.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2026
+                LET $n: INT = $a % 4
+                ASSERT_EQ $n 2
+                LET $m: INT = $a % { RETURN 4 }
+                ASSERT_EQ $m 2
+            "#},
+        )
+        .expect("INT modulo passes");
+}
+
+#[test]
+fn modulo_guard_rejects_before_right_side_effects() {
+    // Guard elision is domain-aware: the left operand is an
+    // arithmetic node whose Numeric result does not satisfy the
+    // Mod context's Integer domain, so it keeps its Mod guard.
+    // On the AST path that guard rejects the FLOAT(2.5) sum
+    // before the right operand's block ever runs: no leaked
+    // write, and the failure names the modulo key.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 1.5
+                LET $n: INT = ($a + { RETURN 1 }) % { WRITE leaked.txt "ran"; RETURN 2 }
+            "#},
+        )
+        .expect_err("FLOAT arithmetic result must fail the modulo guard");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT);
+    assert!(
+        err.to_string()
+            .contains("modulo requires Int, found FLOAT(2.5)"),
+        "{err}"
+    );
+    assert!(
+        !root.join("leaked.txt").unwrap().exists(),
+        "right operand must not run after the left guard rejects"
+    );
+    // The adjacent legal shapes pass the same guard: an INT sum
+    // through the AST path, and a modulo result (Integer domain)
+    // nested under modulo, which elides soundly.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2026
+                LET $n: INT = ($a + { RETURN 1 }) % { RETURN 4 }
+                ASSERT_EQ $n 3
+                LET $m: INT = ($a % 100) % 4
+                ASSERT_EQ $m 2
+            "#},
+        )
+        .expect("INT modulo operands pass");
 }
 
 #[test]

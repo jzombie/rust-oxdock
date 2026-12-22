@@ -5,6 +5,7 @@ use oxdock_fs::to_forward_slashes;
 use oxdock_parser::{ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
+use oxdock_types::{NumericContext, TruthinessContext, parse_bool_str, truthiness};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,37 +14,6 @@ use super::state::ExecState;
 use super::steps::StepCtx;
 use super::type_binder::BoundExpr;
 use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
-
-/// Single mismatch constructor for the coercion path: names the
-/// expected tag structurally and the word the value holds. All
-/// Single BOOL spelling for the whole runtime: trim, case-insensitive
-/// `true`/`false`, plus `1`/`0`, plus `yes`/`no`/`on`/`off`. Empty is
-/// `None`: an empty string is not a boolean, so declared-but-absent
-/// names (which read empty) fail here instead of silently picking a
-/// polarity. Flag sites state their own absent-default explicitly
-/// through `STD::BOOL_OR`. Anything else is `None` too. One rule,
-/// no piecemeal.
-pub(crate) fn parse_bool_str(s: &str) -> Option<bool> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.eq_ignore_ascii_case("true")
-        || t.eq_ignore_ascii_case("yes")
-        || t.eq_ignore_ascii_case("on")
-        || t == "1"
-    {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("false")
-        || t.eq_ignore_ascii_case("no")
-        || t.eq_ignore_ascii_case("off")
-        || t == "0"
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
 
 /// Strict return-slot check for host functions: the value a host body
 /// hands back must satisfy its declared `returns` tag exactly. Shape
@@ -628,33 +598,75 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
         }
         BoundExpr::Logical { op, left, right } => {
             let left_val = evaluate_expr(left, cx)?;
-            let left_truthy = is_truthy(&left_val)?;
+            let left_truthy = guaranteed_truthy(&left_val);
             match op {
                 LogicalOp::Or => {
                     if left_truthy {
                         Ok(Value::bool(true))
                     } else {
-                        Ok(Value::bool(is_truthy(&evaluate_expr(right, cx)?)?))
+                        Ok(Value::bool(guaranteed_truthy(&evaluate_expr(right, cx)?)))
                     }
                 }
                 LogicalOp::And => {
                     if !left_truthy {
                         Ok(Value::bool(false))
                     } else {
-                        Ok(Value::bool(is_truthy(&evaluate_expr(right, cx)?)?))
+                        Ok(Value::bool(guaranteed_truthy(&evaluate_expr(right, cx)?)))
                     }
                 }
             }
         }
-        BoundExpr::Not(inner) => Ok(Value::bool(!is_truthy(&evaluate_expr(inner, cx)?)?)),
+        BoundExpr::Not(inner) => Ok(Value::bool(!guaranteed_truthy(&evaluate_expr(inner, cx)?))),
+        // The sole runtime admissibility gates. The binder inserts
+        // these nodes at every truthiness/numeric operand. The
+        // truthiness guard converts every non-`BOOL` truthy value
+        // through the one `truthiness` rule into a `BOOL` word
+        // consumers trust, and rejects deferred `ANY` values plus
+        // concrete `STRING` values with no boolean spelling. The
+        // static checker owns handle/`VOID` (truthiness) and
+        // concrete non-numeric (numeric) rejection. Wording
+        // dispatches on the context the binder stamped at insertion.
+        BoundExpr::ExpectTruthy { inner, ctx } => {
+            let value = evaluate_expr(inner, cx)?;
+            match truthiness(&value) {
+                Some(b) => Ok(Value::bool(b)),
+                None => Err(match ctx {
+                    TruthinessContext::Condition => args_diag::eval_condition_needs_truthy(&value),
+                    TruthinessContext::UnaryNot => args_diag::eval_not_needs_truthy(&value),
+                }),
+            }
+        }
+        BoundExpr::ExpectNumeric { inner, ctx } => {
+            let value = evaluate_expr(inner, cx)?;
+            expect_numeric_value(*ctx, &value)?;
+            Ok(value)
+        }
     }
 }
 
-/// Check if a value is truthy. Only `BOOL` words are accepted; all other types produce a TypeError.
-pub(crate) fn is_truthy(val: &Value) -> DiagnosticResult<bool> {
-    match val.as_bool() {
-        Some(b) => Ok(b),
-        None => Err(args_diag::eval_condition_needs_bool(val)),
+/// Read a word the binder's `ExpectTruthy` guard has already
+/// converted to `BOOL`. Consumers never re-decide admissibility:
+/// a non-`BOOL` word here means the guard insertion contract was
+/// bypassed (a hand-built bound program), which is an internal
+/// invariant failure, not a user Type Error.
+pub(crate) fn guaranteed_truthy(val: &Value) -> bool {
+    val.as_bool()
+        .expect("binder ExpectTruthy guard guarantees a BOOL word")
+}
+
+/// The numeric guard behind `ExpectNumeric` nodes and compiled-math
+/// guard ops: one membership query against the context domain
+/// shared by every numeric context, wording dispatched by `ctx`.
+fn expect_numeric_value(ctx: NumericContext, val: &Value) -> DiagnosticResult<()> {
+    if ctx.domain().admits_value(val) {
+        Ok(())
+    } else {
+        Err(match ctx {
+            NumericContext::Neg => args_diag::eval_neg_needs_numeric(val),
+            NumericContext::Arith => args_diag::eval_arith_operand_needs_numeric(val),
+            NumericContext::Ordering => args_diag::eval_ordering_operand_needs_numeric(val),
+            NumericContext::Mod => args_diag::eval_mod_operand_needs_int(val),
+        })
     }
 }
 
@@ -995,43 +1007,62 @@ fn as_f64_value(val: &Value) -> Option<f64> {
     }
 }
 
-/// Shared integer/float arithmetic: `Int x Int -> Int` (checked, integer
-/// division, div-by-zero and overflow bail); any `Float` operand promotes
-/// (`Int as f64`) to `Float`; float div-by-zero bails; non-finite results
-/// bail rather than storing; anything else is a Type Error.
+/// Shared integer/float arithmetic computation: `Int x Int -> Int`
+/// (checked, integer division, div-by-zero and overflow bail); any
+/// `Float` operand promotes (`Int as f64`) to `Float`; float
+/// div-by-zero bails; non-finite results bail rather than storing.
+/// Modulo is INT only: a `Float` operand never promotes into a
+/// float remainder. Operand admissibility is not decided here:
+/// binder-inserted numeric guards guarantee numeric operands
+/// (integer guards for modulo), and the failures above are
+/// computation outcomes (overflow, division by zero), not domain
+/// decisions.
 fn apply_arith(op: ArithOp, left: Value, right: Value) -> DiagnosticResult<Value> {
+    if matches!(op, ArithOp::Mod) {
+        let (a, b) = left
+            .as_i64()
+            .zip(right.as_i64())
+            .expect("binder integer guard guarantees INT operands");
+        return a
+            .checked_rem(b)
+            .map(Value::int)
+            .ok_or_else(args_diag::eval_arith_overflow_div_zero);
+    }
     if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
         let v = match op {
             ArithOp::Add => a.checked_add(b),
             ArithOp::Sub => a.checked_sub(b),
             ArithOp::Mul => a.checked_mul(b),
             ArithOp::Div => a.checked_div(b),
+            ArithOp::Mod => unreachable!("modulo handled above"),
         };
         return v
             .map(Value::int)
             .ok_or_else(args_diag::eval_arith_overflow_div_zero);
     }
-    {
-        let (Some(a), Some(b)) = (as_f64_value(&left), as_f64_value(&right)) else {
-            return Err(args_diag::eval_arith_needs_numeric(&left, &right));
-        };
-        if matches!(op, ArithOp::Div) && b == 0.0 {
-            return Err(args_diag::eval_float_div_zero());
-        }
-        let v = match op {
-            ArithOp::Add => a + b,
-            ArithOp::Sub => a - b,
-            ArithOp::Mul => a * b,
-            ArithOp::Div => a / b,
-        };
-        if v.is_finite() {
-            Ok(Value::float(v))
-        } else {
-            Err(args_diag::eval_non_finite_result())
-        }
+    let (a, b) = as_f64_value(&left)
+        .zip(as_f64_value(&right))
+        .expect("binder numeric guard guarantees numeric operands");
+    if matches!(op, ArithOp::Div) && b == 0.0 {
+        return Err(args_diag::eval_float_div_zero());
+    }
+    let v = match op {
+        ArithOp::Add => a + b,
+        ArithOp::Sub => a - b,
+        ArithOp::Mul => a * b,
+        ArithOp::Div => a / b,
+        ArithOp::Mod => unreachable!("modulo handled above"),
+    };
+    if v.is_finite() {
+        Ok(Value::float(v))
+    } else {
+        Err(args_diag::eval_non_finite_result())
     }
 }
 
+/// Unary negation computation. The operand is guaranteed numeric
+/// by the binder guard; integer overflow remains a computation
+/// outcome.
 fn apply_neg(val: Value) -> DiagnosticResult<Value> {
     if let Some(n) = val.as_i64() {
         return n
@@ -1039,34 +1070,35 @@ fn apply_neg(val: Value) -> DiagnosticResult<Value> {
             .map(Value::int)
             .ok_or_else(args_diag::eval_neg_overflow);
     }
-    if let Some(f) = val.as_f64() {
-        if f.is_finite() {
-            return Ok(Value::float(-f));
-        }
-        return Err(args_diag::eval_non_finite_result());
-    }
-    Err(args_diag::eval_neg_needs_numeric(&val))
+    let f = val
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .expect("binder numeric guard guarantees a numeric operand");
+    Ok(Value::float(-f))
 }
 
-/// Strict value equality for `SWITCH` matching: the `==` branch of
-/// [`apply_compare`] without the `Value` wrapper.
-/// Numerics compare across `INT` and `FLOAT`; every other cross-type
-/// pair is unequal.
+/// Strict value equality for `SWITCH` matching and membership
+/// tests: delegates to the single `==` computation owner
+/// ([`apply_compare`]) instead of restating numeric-or-strict
+/// equality here. Numerics compare across `INT` and `FLOAT`;
+/// every other cross-type pair is unequal.
 pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
-    if let (Some(a), Some(b)) = (as_f64_value(left), as_f64_value(right)) {
-        return a == b;
-    }
-    left == right
+    guaranteed_truthy(
+        &apply_compare(CompareOp::Eq, left, right).expect("equality computation cannot fail"),
+    )
 }
 
-/// Shared comparison: both `Int`/`Float` compare numerically (`1 == 1.0` is
-/// true, exact equality, no epsilon). Exactness follows binary fractions:
-/// decimals whose reduced denominator is a power of 2 (0.5, 0.25, 0.75)
-/// compare cleanly, while denominators containing factor 5 (0.1, 0.2, 0.3)
-/// are repeating fractions in binary, so `0.1 + 0.2 == 0.3` is false.
-/// The LET reference documents this with examples. `==`/`!=` are otherwise
-/// strict: cross-type words compare unequal (`"true" == true` is false),
-/// matching `ASSERT_EQ` value equality; ordering on non-numerics bails.
+/// Shared comparison computation: both `Int`/`Float` compare
+/// numerically (`1 == 1.0` is true, exact equality, no epsilon).
+/// Exactness follows binary fractions: decimals whose reduced
+/// denominator is a power of 2 (0.5, 0.25, 0.75) compare cleanly,
+/// while denominators containing factor 5 (0.1, 0.2, 0.3) are
+/// repeating fractions in binary, so `0.1 + 0.2 == 0.3` is false.
+/// The LET reference documents this with examples. `==`/`!=` are
+/// otherwise strict: cross-type words compare unequal
+/// (`"true" == true` is false), matching `ASSERT_EQ` value
+/// equality. Ordering admissibility is not decided here: binder
+/// numeric guards guarantee numeric ordering operands.
 fn apply_compare(op: CompareOp, left: &Value, right: &Value) -> DiagnosticResult<Value> {
     if let (Some(a), Some(b)) = (as_f64_value(left), as_f64_value(right)) {
         // Both numeric (finite floats; ints always qualify).
@@ -1093,17 +1125,13 @@ fn apply_compare(op: CompareOp, left: &Value, right: &Value) -> DiagnosticResult
         return Ok(Value::bool(result));
     }
     match op {
-        CompareOp::Eq | CompareOp::Ne => {
-            let equal = left == right;
-            let result = match op {
-                CompareOp::Eq => equal,
-                CompareOp::Ne => !equal,
-                _ => return Err(args_diag::eval_compare_equality_shape()),
-            };
-            Ok(Value::bool(result))
-        }
+        CompareOp::Eq => Ok(Value::bool(left == right)),
+        CompareOp::Ne => Ok(Value::bool(left != right)),
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-            Err(args_diag::eval_ordering_needs_numeric(left, right))
+            let _guaranteed: (f64, f64) = as_f64_value(left)
+                .zip(as_f64_value(right))
+                .expect("binder numeric guard guarantees numeric ordering operands");
+            unreachable!("numeric ordering operands are handled above")
         }
     }
 }
@@ -1405,6 +1433,23 @@ fn evaluate_compiled_math<P: ProcessManager>(
                 let _ = load_var_binding(cx.state, name)?;
                 stack.push(Value::map(super::handlers::inspect_var_map(cx, name)?));
             }
+            // Binder-inserted guards peek without consuming; the
+            // consuming ops below are computation-only.
+            MathOp::ExpectNumeric { ctx } => {
+                let top = stack
+                    .last()
+                    .ok_or_else(args_diag::eval_math_stack_underflow)?;
+                expect_numeric_value(*ctx, top)?;
+            }
+            MathOp::ExpectNumericPair { ctx } => {
+                if stack.len() < 2 {
+                    return Err(args_diag::eval_math_stack_underflow());
+                }
+                let left = &stack[stack.len() - 2];
+                let right = &stack[stack.len() - 1];
+                expect_numeric_value(*ctx, left)?;
+                expect_numeric_value(*ctx, right)?;
+            }
             MathOp::Neg => {
                 let val = pop_stack(&mut stack)?;
                 stack.push(apply_neg(val)?);
@@ -1428,6 +1473,11 @@ fn evaluate_compiled_math<P: ProcessManager>(
                 let right = pop_stack(&mut stack)?;
                 let left = pop_stack(&mut stack)?;
                 stack.push(apply_arith(ArithOp::Div, left, right)?);
+            }
+            MathOp::Mod => {
+                let right = pop_stack(&mut stack)?;
+                let left = pop_stack(&mut stack)?;
+                stack.push(apply_arith(ArithOp::Mod, left, right)?);
             }
             MathOp::Lt => {
                 let right = pop_stack(&mut stack)?;
@@ -3397,14 +3447,30 @@ mod tests {
             Value::int(5)
         );
         assert!(apply_arith(ArithOp::Div, Value::int(1), Value::int(0)).is_err());
+        assert_eq!(
+            apply_arith(ArithOp::Mod, Value::int(2026), Value::int(4)).unwrap(),
+            Value::int(2)
+        );
+        assert_eq!(
+            apply_arith(ArithOp::Mod, Value::int(-7), Value::int(3)).unwrap(),
+            Value::int(-1),
+            "remainder keeps the dividend sign (truncated division)"
+        );
+        assert!(
+            apply_arith(ArithOp::Mod, Value::int(1), Value::int(0)).is_err(),
+            "modulo by zero must bail"
+        );
+        assert!(
+            apply_arith(ArithOp::Mod, Value::int(i64::MIN), Value::int(-1)).is_err(),
+            "MIN % -1 overflows and must bail"
+        );
         assert!(
             apply_arith(ArithOp::Add, Value::int(i64::MAX), Value::int(1)).is_err(),
             "int overflow must bail"
         );
-        assert!(
-            apply_arith(ArithOp::Add, Value::string("a".to_string()), Value::int(1)).is_err(),
-            "string arithmetic must be a Type Error"
-        );
+        // Non-numeric operands never reach computation: the binder
+        // guard (and the static owner for concrete types) decides
+        // admissibility, covered by the integration guard tests.
         assert!(apply_neg(Value::int(i64::MIN)).is_err());
     }
 
@@ -3415,6 +3481,10 @@ mod tests {
             Value::float(3.5)
         );
         assert!(apply_arith(ArithOp::Div, Value::float(1.0), Value::float(0.0)).is_err());
+        // Modulo never promotes. A FLOAT operand never reaches
+        // computation: the binder integer guard rejects it first
+        // (covered by the integration guard tests), so there is
+        // no float-remainder outcome to assert here.
     }
 
     #[test]
@@ -3436,15 +3506,10 @@ mod tests {
             .unwrap(),
             Value::bool(true)
         );
-        assert!(
-            apply_compare(
-                CompareOp::Lt,
-                &Value::string("a".to_string()),
-                &Value::string("b".to_string())
-            )
-            .is_err(),
-            "ordering on strings must bail"
-        );
+        // Ordering on non-numerics never reaches computation: the
+        // binder guard (and the static owner for concrete types)
+        // decides admissibility, covered by the integration guard
+        // tests.
     }
 
     #[test]

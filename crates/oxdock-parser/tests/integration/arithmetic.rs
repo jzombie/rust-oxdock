@@ -32,6 +32,85 @@ fn int_and_float_literals_bind() {
 }
 
 #[test]
+fn leading_dot_float_literals_bind_like_zero_led() {
+    // `.5` is `0.5`: the value, unary negation, math, assignment, and
+    // call-arg positions all stage exactly like the zero-led spelling.
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = .5\n"),
+        Expr::Literal(Value::float(0.5))
+    );
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = .5\n"),
+        parse_assign_expr("LET $f: FLOAT = 0.5\n")
+    );
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = -.5\n"),
+        Expr::Literal(Value::float(-0.5))
+    );
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = .5 + .25\n"),
+        Expr::Literal(Value::float(0.75))
+    );
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = 2 * .5\n"),
+        Expr::Literal(Value::float(1.0))
+    );
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = (.5)\n"),
+        Expr::Literal(Value::float(0.5))
+    );
+    // Grouped fraction digits ride the leading dot too.
+    assert_eq!(
+        parse_assign_expr("LET $f: FLOAT = .5_0\n"),
+        Expr::Literal(Value::float(0.5))
+    );
+    for (leading, zero_led) in [
+        ("$i = $i * .5\n", "$i = $i * 0.5\n"),
+        ("RETURN .5\n", "RETURN 0.5\n"),
+        ("LET $f: FLOAT = FOO(.5)\n", "LET $f: FLOAT = FOO(0.5)\n"),
+        (
+            "LET $l: LIST = [.5, -.25]\n",
+            "LET $l: LIST = [0.5, -0.25]\n",
+        ),
+    ] {
+        assert_eq!(
+            parse_with_math(leading, mock_lower).expect("leading-dot parses"),
+            parse_with_math(zero_led, mock_lower).expect("zero-led parses"),
+            "{leading:?} must stage like {zero_led:?}"
+        );
+    }
+}
+
+#[test]
+fn leading_dot_float_followers_fail_as_invalid_float() {
+    // Gapless followers that cannot be part of a number fail naming
+    // the attempted literal, never the generic missing-operand span.
+    for spelling in [".5s", ".5.5", ".5/2", ".5_", ".5e10"] {
+        let err = parse_with_math(&format!("LET $f: FLOAT = {spelling}\n"), mock_lower)
+            .expect_err("malformed leading-dot float must fail");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("invalid float literal {spelling:?}")),
+            "{spelling}: {text}"
+        );
+        assert!(
+            !text.contains("missing expression operand"),
+            "{spelling}: {text}"
+        );
+    }
+    // A dot not gaplessly followed by a digit is no float attempt at
+    // all: the missing-operand failure stands.
+    for spelling in [".hidden", "._5", ". 5"] {
+        let err = parse_with_math(&format!("LET $f: FLOAT = {spelling}\n"), mock_lower)
+            .expect_err("non-float dot must fail");
+        assert!(
+            err.to_string().contains("missing expression operand"),
+            "{spelling}: {err}"
+        );
+    }
+}
+
+#[test]
 fn bare_word_boundaries_keep_literal_reading() {
     // Durations, paths, versions, and flags must not split on digits/`-`/`/`.
     for word in ["30s", "100ms", "123/456", "1.0.0", "-f"] {

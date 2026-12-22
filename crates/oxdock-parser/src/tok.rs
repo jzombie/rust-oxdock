@@ -222,7 +222,7 @@ fn is_delim(c: char) -> bool {
 /// Scan one string literal at the head of `s` (which must start with
 /// `"`, `'`, or `"""`), mirroring the `quoted_string` / `block_string`
 /// pest rules. Returns the token kind plus bytes consumed.
-fn scan_string(s: &str) -> Result<(TokKind, usize), String> {
+pub(crate) fn scan_string(s: &str) -> Result<(TokKind, usize), String> {
     if s.starts_with("\"\"\"") {
         let mut end = 3;
         while end < s.len() {
@@ -304,6 +304,83 @@ fn lex_string_spelling(s: &str, joint: bool) -> Result<Vec<Tok>, String> {
         return Err("empty string spelling".to_string());
     }
     Ok(out)
+}
+
+/// Where a reconstructed buffer ends: clean (every segment closed),
+/// inside an unterminated `"""` block, or inside an unterminated
+/// single/double-quoted string. The offset is where that trailing
+/// segment starts. Both token frontends share this scan so a block
+/// that closes mid-buffer splits at the consumed boundary instead of
+/// discarding or ignoring the trailing bytes.
+#[cfg(feature = "proc-macro-api")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferTail {
+    Clean,
+    OpenBlock(usize),
+    OpenQuote(usize),
+}
+
+/// Scan a reconstructed fragment (fused string spellings plus any
+/// DSL debris a spanning literal carried across a block boundary)
+/// segment by segment: complete strings and blocks advance past
+/// themselves via [`scan_string`], words and punctuation advance one
+/// char, and line comments outside quotes (`//` anywhere, `#` at
+/// line start, mirroring `lex_str`) skip to end of line. Returns the
+/// offset where the trailing unterminated segment starts (`buf.len()`
+/// when clean) plus its kind.
+#[cfg(feature = "proc-macro-api")]
+pub(crate) fn scan_buffer_tail(buf: &str) -> (usize, BufferTail) {
+    fn at_line_start(buf: &str, pos: usize) -> bool {
+        let line_start = buf[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        buf[line_start..pos].chars().all(|c| c == ' ' || c == '\t')
+    }
+    let mut pos = 0;
+    while pos < buf.len() {
+        let rest = &buf[pos..];
+        let c = rest.chars().next().unwrap();
+        if c.is_whitespace() {
+            pos += c.len_utf8();
+            continue;
+        }
+        if rest.starts_with("//") || (c == '#' && at_line_start(buf, pos)) {
+            pos += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("\"\"\"") {
+            match scan_string(rest) {
+                Ok((_, used)) => pos += used,
+                Err(_) => return (pos, BufferTail::OpenBlock(pos)),
+            }
+            continue;
+        }
+        if c == '"' || (c == '\'' && quote_opens_before(&buf[..pos])) {
+            match scan_string(rest) {
+                Ok((_, used)) => pos += used,
+                Err(_) => return (pos, BufferTail::OpenQuote(pos)),
+            }
+            continue;
+        }
+        pos += c.len_utf8();
+    }
+    (buf.len(), BufferTail::Clean)
+}
+
+/// True when `s` is exactly a run of adjacent complete string
+/// spellings (the pure pending shape `lex_string_spelling` owns).
+#[cfg(feature = "proc-macro-api")]
+fn spelling_is_pure_strings(s: &str) -> bool {
+    let mut pos = 0;
+    while pos < s.len() {
+        let rest = &s[pos..];
+        if !(rest.starts_with('"') || rest.starts_with('\'')) {
+            return false;
+        }
+        match scan_string(rest) {
+            Ok((_, used)) => pos += used,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// A `'` opens a string where a gap precedes it (`= 'hi'`, `['a']`);
@@ -829,12 +906,91 @@ pub fn lex_str(s: &str) -> Result<Vec<Tok>, LexError> {
     lex_str_inner(s)
 }
 
+/// Whitespace between two span positions: newlines for line advances
+/// (plus the next column's worth of leading indentation, which is
+/// payload inside multiline blocks), one space per column otherwise.
+/// Reconstructs the gap between shredded block pieces from span
+/// coordinates alone.
+#[cfg(feature = "proc-macro-api")]
+pub(crate) fn span_gap_text(
+    prev: proc_macro2::LineColumn,
+    next: proc_macro2::LineColumn,
+) -> String {
+    if next.line > prev.line {
+        let mut out = "\n".repeat(next.line - prev.line);
+        out.push_str(&" ".repeat(next.column));
+        out
+    } else if next.line == prev.line && next.column > prev.column {
+        " ".repeat(next.column - prev.column)
+    } else {
+        String::new()
+    }
+}
+
+/// Verbatim source spelling of one token tree, rebuilding group
+/// interiors from span gaps instead of `Display` spacing. Used for
+/// tokens shredded out of a triple-quoted block, where every byte
+/// between the delimiters is payload. Inner-quoted runs must still
+/// tokenize as valid `rustc` tokens: comment or char-lexer hazards
+/// there are stripped or rejected before a proc macro runs.
+#[cfg(feature = "proc-macro-api")]
+pub(crate) fn token_tree_verbatim(tt: &proc_macro2::TokenTree) -> String {
+    use proc_macro2::{Delimiter, TokenTree};
+    match tt {
+        TokenTree::Group(g) => {
+            let (open, close) = match g.delimiter() {
+                Delimiter::Parenthesis => ('(', ')'),
+                Delimiter::Bracket => ('[', ']'),
+                Delimiter::Brace => ('{', '}'),
+                Delimiter::None => ('\0', '\0'),
+            };
+            let start = g.span().start();
+            let end = g.span().end();
+            let mut out = String::new();
+            if open != '\0' {
+                out.push(open);
+            }
+            let mut prev = proc_macro2::LineColumn {
+                line: start.line,
+                // `Delimiter::None` groups have no opener in source, so
+                // their first inner token baselines at the group start.
+                column: if open != '\0' {
+                    start.column + 1
+                } else {
+                    start.column
+                },
+            };
+            for inner in g.stream() {
+                out.push_str(&span_gap_text(prev, inner.span().start()));
+                out.push_str(&token_tree_verbatim(&inner));
+                prev = inner.span().end();
+            }
+            if close != '\0' {
+                let close_pos = proc_macro2::LineColumn {
+                    line: end.line,
+                    column: end.column.saturating_sub(1),
+                };
+                out.push_str(&span_gap_text(prev, close_pos));
+                out.push(close);
+            }
+            out
+        }
+        TokenTree::Ident(ident) => ident.to_string(),
+        TokenTree::Literal(lit) => lit.to_string(),
+        TokenTree::Punct(p) => p.as_char().to_string(),
+    }
+}
+
 /// Lex a `TokenStream` into the same context-free tokens. Newlines come
 /// from span positions only (one per line advanced, inside groups too);
 /// no syntax is consulted. Span-adjacent string shreds fuse back to
 /// source spelling before `lex_string_spelling`; degenerate
 /// (zero-width, e.g. `quote!`) spans carry no adjacency signal, so
-/// literals there take the spaced reading.
+/// literals there take the spaced reading. Runs between inner quotes
+/// arrive as bare `rustc` tokens, so they must tokenize cleanly there:
+/// `//` or `/*` inside inner quotes is stripped as a Rust comment
+/// before this runs (use file input or escaped quotes for such
+/// payloads, e.g. `xmlns="http://..."` after an even quote count).
 #[cfg(feature = "proc-macro-api")]
 pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
     use proc_macro2::{Delimiter, Spacing, TokenTree};
@@ -847,6 +1003,11 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
         /// Fused raw spellings of an adjacent string-literal run plus
         /// the joint flag of its first piece.
         pending_str: Option<(String, bool)>,
+        /// Start coordinates of the pending run's first piece (`0`
+        /// when unknown). Only used to rebase fragment-relative
+        /// positions when a spanning literal splits the run.
+        pending_line: usize,
+        pending_col: usize,
         /// Start coordinates of the token currently being scanned
         /// (1-based; `0` means unknown). Set by `note_position` from
         /// each token's own span; degenerate spans record `(0, 0)`.
@@ -862,6 +1023,8 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
                 prev_end: None,
                 prev_joint: false,
                 pending_str: None,
+                pending_line: 0,
+                pending_col: 0,
                 mark_line: 0,
                 mark_col: 0,
             }
@@ -902,15 +1065,131 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
             self.prev_joint = false;
         }
 
-        fn flush_str(&mut self) -> Result<(), LexError> {
-            if let Some((raw, joint)) = self.pending_str.take() {
-                let toks = lex_string_spelling(&raw, joint).map_err(|m| LexError {
+        /// True when the pending fused run ends inside an open
+        /// string segment, wherever that segment starts in the run
+        /// (a glued string or word prefix ahead of `"""` does not
+        /// hide it). Both shapes stay in raw collection: an open
+        /// `"""` block, and a dangling `"` an open quote left by a
+        /// spanning literal when a normal quoted string sits between
+        /// two odd-quote blocks (its content then arrives as bare
+        /// tokens). Every following token until the close is payload,
+        /// whatever shape `rustc` shredded it into (bare digits
+        /// between inner quotes, idents, punctuation, groups).
+        fn pending_open_string(&self) -> bool {
+            match &self.pending_str {
+                Some((raw, _)) => matches!(
+                    scan_buffer_tail(raw).1,
+                    BufferTail::OpenBlock(_) | BufferTail::OpenQuote(_)
+                ),
+                None => false,
+            }
+        }
+
+        /// Emit one pending fragment: pure string spellings keep the
+        /// `lex_string_spelling` reading; fragments carrying DSL
+        /// debris from a spanning literal (a completed block, then
+        /// the next statement's words, then an opening quote) lex
+        /// through `lex_str_inner` with the pending joint and start
+        /// coordinates rebased onto the first token.
+        fn emit_raw(
+            &mut self,
+            raw: &str,
+            joint: bool,
+            line: usize,
+            col: usize,
+        ) -> Result<(), LexError> {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            if spelling_is_pure_strings(raw) {
+                let toks = lex_string_spelling(raw, joint).map_err(|m| LexError {
                     line: 0,
                     col: 0,
                     msg: m,
                     kind: None,
                 })?;
                 self.out.extend(toks);
+                return Ok(());
+            }
+            let mut toks = lex_str_inner(raw)?;
+            if let Some(first) = toks.first_mut() {
+                first.joint = joint;
+            }
+            if line > 0 {
+                for tok in &mut toks {
+                    if tok.line > 0 {
+                        if tok.line == 1 && col > 0 {
+                            tok.col += col - 1;
+                        }
+                        tok.line += line - 1;
+                    }
+                }
+            }
+            self.out.extend(toks);
+            Ok(())
+        }
+
+        /// Split the pending run at a completed segment boundary:
+        /// when an append closed a block and left DSL debris plus an
+        /// unterminated quote behind, emit everything before that
+        /// quote now and keep the quote as the new pending run, so
+        /// the next fused piece can complete the next block. Pure
+        /// string runs and still-open blocks stay pending for the
+        /// next fusion. Emission failures defer (the run is restored
+        /// whole); the eventual flush re-lexes and reports for real.
+        fn settle_pending(&mut self) -> Result<(), LexError> {
+            let Some((raw, joint)) = self.pending_str.take() else {
+                return Ok(());
+            };
+            let (line, col) = (self.pending_line, self.pending_col);
+            let (start, tail) = scan_buffer_tail(&raw);
+            let keep = match tail {
+                BufferTail::OpenBlock(_) => true,
+                BufferTail::Clean => spelling_is_pure_strings(&raw),
+                BufferTail::OpenQuote(_) => spelling_is_pure_strings(&raw[..start]),
+            };
+            if keep {
+                self.pending_str = Some((raw, joint));
+                return Ok(());
+            }
+            let emit_upto = match tail {
+                BufferTail::Clean => raw.len(),
+                _ => start,
+            };
+            if self.emit_raw(&raw[..emit_upto], joint, line, col).is_err() {
+                self.pending_str = Some((raw, joint));
+                return Ok(());
+            }
+            if emit_upto < raw.len() {
+                let prefix = &raw[..emit_upto];
+                let newlines = prefix.matches('\n').count();
+                let tail_joint = !prefix.ends_with(|c: char| c.is_whitespace());
+                let (tline, tcol) = if line > 0 {
+                    let tcol = if newlines == 0 {
+                        if col > 0 {
+                            col + prefix.chars().count()
+                        } else {
+                            0
+                        }
+                    } else {
+                        let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        prefix[line_start..].chars().count() + 1
+                    };
+                    (line + newlines, tcol)
+                } else {
+                    (0, 0)
+                };
+                self.pending_str = Some((raw[emit_upto..].to_string(), tail_joint));
+                self.pending_line = tline;
+                self.pending_col = tcol;
+            }
+            Ok(())
+        }
+
+        fn flush_str(&mut self) -> Result<(), LexError> {
+            if let Some((raw, joint)) = self.pending_str.take() {
+                let (line, col) = (self.pending_line, self.pending_col);
+                self.emit_raw(&raw, joint, line, col)?;
             }
             Ok(())
         }
@@ -929,6 +1208,33 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
 
         fn walk_trees(&mut self, trees: &[TokenTree]) -> Result<(), LexError> {
             for tt in trees {
+                // Inside an open string segment (a triple-quoted
+                // block, or a dangling quote a spanning literal left
+                // around a normal quoted string between blocks) every
+                // token is payload: fuse its verbatim spelling (plus
+                // the span gap before it) into the pending run instead
+                // of flushing an unterminated string. Bare runs
+                // between inner quotes (`width="14"`) arrive as digit,
+                // ident, punct, or group tokens here. Degenerate spans
+                // carry no adjacency signal and keep the spaced
+                // reading below.
+                let (start, end) = (tt.span().start(), tt.span().end());
+                if start != end && self.pending_open_string() {
+                    let gap = self
+                        .prev_end
+                        .map(|prev| span_gap_text(prev, start))
+                        .unwrap_or_default();
+                    let spelling = token_tree_verbatim(tt);
+                    if let Some((raw, _)) = &mut self.pending_str {
+                        raw.push_str(&gap);
+                        raw.push_str(&spelling);
+                    }
+                    self.prev_end = Some(end);
+                    self.prev_joint = false;
+                    self.gapped = false;
+                    self.settle_pending()?;
+                    continue;
+                }
                 match tt {
                     TokenTree::Group(g) => {
                         let (start, end) = (g.span().start(), g.span().end());
@@ -997,16 +1303,21 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
                             && self.prev_end.map(|p| p == start).unwrap_or(false)
                         {
                             // Shredded `"""` run (or `"a""b"`): fuse raw.
+                            if self.pending_str.is_none() {
+                                self.pending_line = start.line;
+                                self.pending_col = start.column + 1;
+                            }
                             let raw = match self.pending_str.take() {
                                 Some((mut raw, joint)) => {
                                     raw.push_str(&spelling);
                                     (raw, joint)
                                 }
-                                None => (spelling, false),
+                                None => (spelling, !self.gapped),
                             };
                             self.pending_str = Some(raw);
                             self.prev_end = Some(end);
                             self.prev_joint = false;
+                            self.settle_pending()?;
                             continue;
                         }
                         self.flush_str()?;
@@ -1014,6 +1325,8 @@ pub fn lex_tokens(ts: &proc_macro2::TokenStream) -> Result<Vec<Tok>, LexError> {
                         if stringy {
                             let joint = !self.gapped;
                             self.pending_str = Some((spelling, joint));
+                            self.pending_line = self.mark_line;
+                            self.pending_col = self.mark_col;
                             self.gapped = false;
                         } else {
                             self.push(TokKind::Word(spelling));
@@ -1314,6 +1627,110 @@ mod tests {
             "ECHO \"\"\"hi\"\"\"",
             vec![w("ECHO"), block_tok("\"\"\"hi\"\"\"")],
         );
+    }
+
+    #[cfg(feature = "proc-macro-api")]
+    #[test]
+    fn both_frontends_agree_on_block_with_bare_runs() {
+        // Bare runs between inner quotes shred into digit, punct,
+        // ident, and group tokens. Inside an open block they fuse
+        // back verbatim: one block token, no padding, same as the
+        // string lexer. Spaced literals outside a block are not
+        // fused (see `degenerate_spans_take_spaced_reading` and the
+        // gap cases in `both_frontends_agree_on_commands`).
+        assert_both(
+            "ECHO \"\"\"<svg width=\"14\"></svg>\"\"\"",
+            vec![w("ECHO"), block_tok("\"\"\"<svg width=\"14\"></svg>\"\"\"")],
+        );
+        assert_both(
+            "ECHO \"\"\"<svg a=\"2.5\" b=\"-3\" c=\"x-y\" d=\"(1,2)\" e=\"true\"></svg>\"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok(
+                    "\"\"\"<svg a=\"2.5\" b=\"-3\" c=\"x-y\" d=\"(1,2)\" e=\"true\"></svg>\"\"\"",
+                ),
+            ],
+        );
+        assert_both(
+            "ECHO \"\"\"<svg points=\"14 20\"></svg>\"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok("\"\"\"<svg points=\"14 20\"></svg>\"\"\""),
+            ],
+        );
+        // Two blocks with odd inner-quote counts: `rustc` pairs the
+        // third closing quote of the first with the first opening
+        // quote of the second into one spanning literal. The split
+        // at the consumed boundary keeps both blocks and the word
+        // between them exact.
+        assert_both(
+            "ECHO \"\"\"3\" bolt\"\"\"\nECHO \"\"\"5\" pipe width=\"14\" ok\"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok("\"\"\"3\" bolt\"\"\""),
+                nl(),
+                w("ECHO"),
+                block_tok("\"\"\"5\" pipe width=\"14\" ok\"\"\""),
+            ],
+        );
+        // A normal quoted string between two odd-quote blocks: the
+        // spanning literals pair each block boundary with a quote of
+        // `"hello"`, leaving a dangling `"` (an open quote, not an
+        // open block) around the bare `hello` ident. Raw collection
+        // must stay active across it or the flush dies unterminated.
+        assert_both(
+            "ECHO \"\"\"3\" bolt\"\"\"\nECHO \"hello\"\nECHO \"\"\"5\" ok\"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok("\"\"\"3\" bolt\"\"\""),
+                nl(),
+                w("ECHO"),
+                str_tok("hello"),
+                nl(),
+                w("ECHO"),
+                block_tok("\"\"\"5\" ok\"\"\""),
+            ],
+        );
+        // Multiline bare runs keep their leading indentation on
+        // continued lines, in digits and in groups alike.
+        assert_both(
+            "ECHO \"\"\"\n    <svg viewBox=\"0 0\n        100 100\"></svg>\n    \"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok("\"\"\"\n    <svg viewBox=\"0 0\n        100 100\"></svg>\n    \"\"\""),
+            ],
+        );
+        assert_both(
+            "ECHO \"\"\"<svg data-cfg=\"{\n        a: 1\n    }\" width=\"14\"></svg>\"\"\"",
+            vec![
+                w("ECHO"),
+                block_tok(
+                    "\"\"\"<svg data-cfg=\"{\n        a: 1\n    }\" width=\"14\"></svg>\"\"\"",
+                ),
+            ],
+        );
+        // A glued word prefix ahead of `"""` hides nothing: the
+        // block token stays joint with the prefix, as `lex_str`
+        // reads it.
+        assert_both(
+            "ECHO prefix\"\"\"<svg width=\"14\"></svg>\"\"\"",
+            vec![
+                w("ECHO"),
+                w("prefix"),
+                Tok::fresh(
+                    TokKind::BlockStr("\"\"\"<svg width=\"14\"></svg>\"\"\"".to_string()),
+                    true,
+                ),
+            ],
+        );
+        // Paired delimiters straddling two blocks: the group token
+        // carries the first block's close and the second's open in
+        // one spelling. Both frontends still agree token for token.
+        let text = "LET $a: STRING = \"\"\"open \"(\" \"\"\"\nLET $b: STRING = \"\"\" \")\" width=\"14\" \"\"\"";
+        let from_str = lex_str(text).expect("string lex must succeed");
+        let ts: proc_macro2::TokenStream = text.parse().expect("must tokenize");
+        let from_tokens = lex_tokens(&ts).expect("token lex must succeed");
+        assert_eq!(from_tokens, from_str, "group-straddled blocks for {text:?}");
     }
 
     #[cfg(feature = "proc-macro-api")]

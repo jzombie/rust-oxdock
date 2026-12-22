@@ -124,6 +124,22 @@ pub fn invalid_placeholder_format(key: &str) -> Diagnostic {
     )
 }
 
+/// Placeholder past the streaming scan cap with no closing
+/// delimiter inside it. Takes the cap and the buffered prefix;
+/// rendering lives here. Fails closed: an oversized placeholder is
+/// never flushed as literal text, which would leak unexpanded
+/// macros into generated files with no diagnostic.
+pub fn placeholder_too_large(limit: usize, prefix: &str) -> Diagnostic {
+    let message = format!(
+        "placeholder exceeds the {limit}-byte scan limit without a closing delimiter: '{prefix}'"
+    );
+    Diagnostic::new(
+        "proc.expand.placeholder_too_large",
+        message,
+        Diagnostic::make_fields(&[(FIELD_LIMIT, &limit.to_string()), (FIELD_KEY, prefix)]),
+    )
+}
+
 /// Placeholder call with no registered resolver. Takes the module and
 /// function names; quoting lives here.
 pub fn call_without_registry(module: &str, name: &str) -> Diagnostic {
@@ -694,6 +710,7 @@ mod tests {
             undefined_script_var("x", None).key(),
             missing_step_override("n", None).key(),
             invalid_placeholder_format("k").key(),
+            placeholder_too_large(65536, "k").key(),
             call_without_registry("M", "F").key(),
             call_arg_too_deep(8).key(),
             call_arg_empty_var().key(),
@@ -796,6 +813,10 @@ mod tests {
         assert_eq!(
             call_arg_too_deep(8).message(),
             "placeholder call argument nests too deep (limit 8)"
+        );
+        assert_eq!(
+            placeholder_too_large(65536, "{{ x").message(),
+            "placeholder exceeds the 65536-byte scan limit without a closing delimiter: '{{ x'"
         );
         // `ExitStatus` Display is platform-specific (`exit status: N`
         // on Unix, `exit code: N` on Windows): interpolate the value

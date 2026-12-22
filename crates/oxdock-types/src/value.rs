@@ -99,7 +99,91 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
 // ---------------------------------------------------------------------------
 
 /// 64-bit signed integer, e.g. an exit code.
+///
+/// `INT` and `FLOAT` together are the numeric operand types for
+/// arithmetic (`+`, `-`, `*`, `/`, unary `-`) and ordering
+/// (`<`, `<=`, `>`, `>=`). A known non-numeric operand fails
+/// before the first step runs. An `ANY` operand defers to a
+/// runtime guard that names the found value, and a concrete
+/// non-numeric beside an `ANY` sibling still fails statically:
+/// it can never become numeric, whatever the sibling holds.
+/// Remainder (`%`) is INT only, at the `*` and `/` tier: a
+/// `FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
+/// fails at the runtime guard, and the remainder keeps the
+/// dividend sign. Division or remainder by zero fails at
+/// runtime. Equality is separate: `==` and `!=` never error on
+/// type, and cross-type words are unequal. A nonzero `INT` is
+/// also truthy where a condition is expected (see `BOOL`).
 #[oxdock_type(crate_path = "::oxdock_types", name = "INT", inline)]
+#[example(
+    name = "numeric ANY operands pass at runtime",
+    code = r###"
+    # An ANY holding a number passes the runtime guard.
+    LET $a: ANY = 2
+    LET $n: INT = $a + 1
+    ASSERT_EQ $n 3
+
+    # Unary minus and ordering guard the same way.
+    LET $neg: INT = -2
+    LET $m: INT = -$a
+    ASSERT_EQ $m $neg
+    LET $b: BOOL = $a < 3
+    ASSERT_EQ $b true
+    "###
+)]
+#[example(
+    name = "numeric ANY holding text fails at runtime",
+    fence_meta = "expect_error:\"arithmetic requires Int or Float, found STRING\"",
+    code = r###"
+    # An ANY holding text reaches the runtime guard, which names the found value.
+    LET $a: ANY = "s"
+    LET $n: INT = $a + 1
+    "###
+)]
+#[example(
+    name = "concrete text beside ANY fails statically",
+    fence_meta = "expect_error:\"arithmetic requires Int or Float\"",
+    code = r###"
+    # A concrete STRING beside ANY never defers: it can never become numeric, so the check fails before any step runs.
+    LET $a: ANY = 2
+    LET $n: INT = $a + "s"
+    "###
+)]
+#[example(
+    name = "remainder at the multiplication tier",
+    code = r###"
+    # Remainder shares the * and / tier, so 2026 % 4 leaves 2.
+    LET $r: INT = 2026 % 4
+    ASSERT_EQ $r 2
+
+    # Precedence and left associativity match * and /.
+    LET $p: INT = 2 + 10 % 4 * 3
+    ASSERT_EQ $p 8
+
+    # The sign follows the dividend, like truncated division.
+    LET $n: INT = -7 % 3
+    LET $neg: INT = -1
+    ASSERT_EQ $n $neg
+    "###
+)]
+#[example(
+    name = "FLOAT remainder fails statically",
+    fence_meta = "expect_error:\"modulo requires Int\"",
+    code = r###"
+    # FLOAT never takes a remainder, even beside an INT.
+    LET $f: FLOAT = 5.5
+    LET $n: INT = $f % 2
+    "###
+)]
+#[example(
+    name = "remainder by zero fails at runtime",
+    fence_meta = "expect_error:\"arithmetic error: integer overflow or division by zero\"",
+    code = r###"
+    # Remainder by zero fails closed at runtime.
+    LET $z: INT = 0
+    LET $n: INT = 2026 % $z
+    "###
+)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct IntValue(pub i64);
 
@@ -120,7 +204,83 @@ struct FloatValue(pub f64);
 struct StringValue(pub String);
 
 /// Boolean `true` or `false`.
+///
+/// Truthiness is defined here, once, for every condition
+/// position (`!`, `IF`/`ELSE IF`, `WHILE`, bare `SWITCH` cases,
+/// `&&`/`||` operands): a `BOOL` is itself, `INT` and `FLOAT`
+/// are falsy only at zero (`NaN` included), `LIST` and `MAP`
+/// are falsy only when empty, `NULL` is falsy, `DURATION` is
+/// falsy only at zero, an empty `PATH` is falsy, and a `STRING`
+/// reads through the same spellings as `BOOL` binding coercion
+/// (`"false"` is falsy, `"true"` is truthy; text with no boolean
+/// spelling, empty string included, is a type error). Handles
+/// and `VOID` have no truthiness: a known handle or `VOID`
+/// condition fails before the first step runs. `&&` and `||`
+/// return `BOOL`, never an operand.
 #[oxdock_type(crate_path = "::oxdock_types", name = "BOOL", inline)]
+#[example(
+    name = "truthiness across types",
+    code = r###"
+    IMPORT [STD]
+
+    # INT zero is falsy, so negating LEN of an empty string is true.
+    LET $empty: BOOL = !LEN("")
+    ASSERT_EQ $empty true
+
+    # A nonzero INT is truthy as a condition.
+    LET $n: INT = 2
+    IF $n {
+        WRITE n.txt yes
+    }
+    LET $n_body: STRING = READ n.txt
+    ASSERT_EQ $n_body "yes"
+
+    # STRING conditions read through the BOOL spellings.
+    LET $flag: STRING = "false"
+    IF $flag {
+        WRITE bad.txt no
+    } ELSE {
+        WRITE flag.txt falsy
+    }
+    LET $flag_body: STRING = READ flag.txt
+    ASSERT_EQ $flag_body "falsy"
+    "###
+)]
+#[example(
+    name = "handle condition fails statically",
+    fence_meta = "expect_error:\"condition requires a truthy value, got PIPE\"",
+    code = r###"
+    # A known PIPE fails before any step runs: handles have no truthiness.
+    LET $p: PIPE
+    IF $p {
+        ECHO hi
+    }
+    "###
+)]
+#[example(
+    name = "ANY holding unparseable text fails at runtime",
+    fence_meta = "expect_error:\"condition requires a truthy value, found STRING\"",
+    code = r###"
+    # ANY defers to the runtime guard, which names the found value.
+    LET $x: ANY = "hello"
+    IF $x {
+        ECHO hi
+    }
+    "###
+)]
+#[example(
+    name = "short-circuited ANY operands never reach the guard",
+    code = r###"
+    # false && skips the right operand, so the guard never sees the unparseable STRING.
+    LET $x: ANY = "hello"
+    LET $b: BOOL = false && $x
+    ASSERT_EQ $b false
+
+    # true || skips it too.
+    LET $c: BOOL = true || $x
+    ASSERT_EQ $c true
+    "###
+)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BoolValue(pub bool);
 

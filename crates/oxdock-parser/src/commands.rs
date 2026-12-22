@@ -2072,6 +2072,37 @@ declare_commands! {
                 LET $outer_body: STRING = READ outer.txt
                 ASSERT_EQ $outer_body "production"
             "#} },
+            Example { name: "guarded assignment persists, guarded block reverts", fence_meta: None, code: indoc! {r#"
+                # A guarded single assignment persists in the enclosing scope.
+                ENV MODE=production
+                ENV STAGE_IT=yes
+                [env:STAGE_IT] ENV MODE=staging
+                LET $staged: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $staged "staging"
+
+                # The same guard on a block opens a scope instead, so the
+                # assignment inside reverts when the block closes.
+                [env:STAGE_IT] {
+                    ENV MODE=temporary
+                    WRITE inner.txt "{{ env:MODE }}"
+                }
+
+                # MODE is staging again after the block, and the file written
+                # inside the block persists.
+                LET $in_block: STRING = READ inner.txt
+                ASSERT_EQ $in_block "temporary"
+                LET $back: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $back "staging"
+
+                # A false guard skips the whole block, so its assignment
+                # never happens at all.
+                [not(env:STAGE_IT)] {
+                    ENV MODE=never
+                    WRITE never.txt "{{ env:MODE }}"
+                }
+                LET $still: STRING = "{{ env:MODE }}"
+                ASSERT_EQ $still "staging"
+            "#} },
             Example { name: "shell reads env per platform", fence_meta: None, code: indoc! {r#"
                 # A shell command reads its own environment, with
                 # per-platform spelling: quoted "$VAR" passes the parser
@@ -3753,9 +3784,15 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 The condition is evaluated as a boolean expression.
 
                 Prefix `!` negates (`IF !false`); `&&` binds tighter than
-                `||`, and both short-circuit, so `IF true || $missing`
-                never evaluates the right side. Only Bool values are
-                accepted as conditions. A long condition may wrap
+                `||`. Both operands are checked before the first step
+                runs, undefined names included, while evaluation
+                short-circuits at runtime, so `IF true || $missing` is
+                a static error while a guarded right side such as
+                `$x != 0 && 10 / $x > 2` never divides by zero.
+                Conditions read through the one truthiness rule (see
+                `BOOL`): numbers are falsy only at zero, strings read
+                through the `BOOL` spellings, and handles and `VOID`
+                fail statically. A long condition may wrap
                 across lines after a binary operator (`&&`, `||`, a
                 comparison, arithmetic) or before a leading one: the
                 continuation line belongs to the same `IF`.
@@ -3838,6 +3875,39 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 ASSERT_EQ $t2 "absent"
             "#},
                 },
+                Example {
+                    name: "truthy conditions",
+                    fence_meta: None,
+                    code: indoc! {r#"
+                # A nonzero INT condition runs its branch.
+                LET $n: INT = 2
+                IF $n {
+                  WRITE n.txt yes
+                }
+                LET $n_body: STRING = READ n.txt
+                ASSERT_EQ $n_body "yes"
+
+                # Both logical operands read through truthiness and return BOOL.
+                LET $b: BOOL = $n && true
+                ASSERT_EQ $b true
+                LET $z: INT = 0
+                LET $c: BOOL = $z || false
+                ASSERT_EQ $c false
+            "#},
+                },
+                Example {
+                    name: "handle condition fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A known PIPE fails before any step runs: handles have no truthiness.
+                LET $p: PIPE
+                IF $p {
+                  ECHO hi
+                }
+            "#},
+                },
             ],
         },
         CommandMeta {
@@ -3855,10 +3925,14 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 (`CASE "help", "h"`) instead of stacking bodies.
 
                 With no discriminant (`SWITCH { ... }`), each `CASE`
-                carries its own boolean condition (a call counts: any
-                expression evaluating to `BOOL`), and the first true arm
-                runs. Conditions evaluate in order and stop at the first
-                match, so later calls never run. A final `DEFAULT` arm
+                carries its own truthiness condition (a call counts: any
+                truthy expression), and the first true arm
+                runs. Bare cases follow the `IF` truthiness rule: a
+                known handle or `VOID` case fails before the first
+                step runs, and an `ANY` case defers to the runtime
+                guard. Conditions evaluate
+                in order and stop at the first match, so later calls
+                never run. A final `DEFAULT` arm
                 runs when nothing matched; without one, no match is a
                 no-op.
 
@@ -3915,6 +3989,21 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 LET $band: STRING = READ band.txt
                 ASSERT_EQ $band "mid"
+            "#},
+                },
+                Example {
+                    name: "bare CASE with handle fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A bare CASE is a condition: a known PIPE fails before any step runs.
+                LET $p: PIPE
+                SWITCH {
+                  CASE $p {
+                    ECHO hi
+                  }
+                }
             "#},
                 },
                 Example {
@@ -4181,8 +4270,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 walk, but their own LETs never leak out (see FUNC).
 
                 The right-hand side is always an expression — literals, lists, maps,
-                arithmetic (`+ - * /` with `*`/`/` binding tighter, unary `-`,
-                parentheses), comparisons (`< <= > >=` binding tighter than
+                arithmetic (`+ - * / %` with `*`, `/`, and `%` binding
+                tighter, unary `-`, parentheses), comparisons (`< <= > >=` binding tighter than
                 `== !=`), logical `&&` (tighter) and `||` with short-circuit,
                 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
                 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
@@ -4202,13 +4291,26 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
                 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
                 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-                Division by zero, overflow, and non-finite results are errors.
+                Remainder `%` (same tier as `*` and `/`) is INT only and
+                keeps the dividend sign, so `2026 % 4` is `2` and
+                `-7 % 3` is `-1`. Division or remainder by zero, overflow,
+                and non-finite results are errors.
                 Both numeric sides compare numerically (`1 == 1.0` is true);
                 otherwise `==`/`!=` are strict (cross-type words are unequal,
                 so `"true" == true` is false) and ordering on
                 non-numerics is a Type Error. Constant subtrees fold at parse
                 time and dynamic arithmetic compiles to flat RPN with
                 identical semantics.
+
+                Truthiness operands (`!`, conditions, `&&`/`||`) read
+                through the one truthiness rule documented under
+                `BOOL`; `+`, `-`, `*`, `/`, and ordering operands take
+                only `INT` or `FLOAT`, while `%` operands take only
+                `INT`, so a known operand outside its domain fails
+                before the first step runs. `ANY` operands defer to
+                runtime guards that name the found value, except that
+                a concrete operand outside the domain beside an `ANY`
+                sibling still fails statically.
 
                 Float equality is exact with no epsilon. Floats store decimals
                 in binary, so a value is exact only when its reduced fraction
@@ -5588,8 +5690,10 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             syntax: "WHILE <bool-expr> { <commands> }",
             summary: "Loop while a condition holds.",
             description: indoc! {r#"
-                Re-evaluates a Bool condition each iteration (same is_truthy rule as IF;
-                non-Bool is a type error).
+                Re-evaluates a Bool condition each iteration (the IF
+                truthiness rule: a known handle or `VOID` fails before
+                the first step runs, and an `ANY` condition defers to
+                a runtime guard that names the found value).
 
                 Each iteration runs in a fresh scope; mutate outer state with $var = ...
                 so the next check observes it. BREAK exits the loop; CONTINUE skips to
@@ -5598,10 +5702,11 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             args: &[],
             flags: &[],
             default_output: None,
-            examples: &[Example {
-                name: "while loop",
-                fence_meta: None,
-                code: indoc! {r#"
+            examples: &[
+                Example {
+                    name: "while loop",
+                    fence_meta: None,
+                    code: indoc! {r#"
                 # The condition re-evaluates every iteration: three passes, then stop.
                 LET $n: INT = 0
                 WHILE $n < 3 {
@@ -5613,7 +5718,21 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 LET $tick: STRING = READ tick.txt
                 ASSERT_EQ $tick "2"
             "#},
-            }],
+                },
+                Example {
+                    name: "handle condition fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A known PIPE fails before any step runs: handles have no truthiness.
+                LET $p: PIPE
+                WHILE $p {
+                  ECHO hi
+                }
+            "#},
+                },
+            ],
         },
         CommandMeta {
             in_index: true,
@@ -7545,6 +7664,7 @@ fn fold_arith_values(op: ArithOp, left: &Value, right: &Value) -> Option<Value> 
                 ArithOp::Sub => a.checked_sub(b)?,
                 ArithOp::Mul => a.checked_mul(b)?,
                 ArithOp::Div => a.checked_div(b)?,
+                ArithOp::Mod => a.checked_rem(b)?,
             };
             Some(Value::int(v))
         }
@@ -7569,6 +7689,9 @@ fn fold_float(op: ArithOp, a: f64, b: f64) -> Option<Value> {
             }
             a / b
         }
+        // Modulo is INT only: never fold a float remainder. The
+        // unfolded RPN reaches the static INT rule, which rejects.
+        ArithOp::Mod => return None,
     };
     if v.is_finite() {
         Some(Value::float(v))
@@ -7644,6 +7767,7 @@ pub(crate) fn make_arith(
             ArithOp::Sub => MathOp::Sub,
             ArithOp::Mul => MathOp::Mul,
             ArithOp::Div => MathOp::Div,
+            ArithOp::Mod => MathOp::Mod,
         });
         return Ok(Expr::CompiledMath(lops));
     }
@@ -7724,6 +7848,7 @@ pub(crate) fn expr_to_rpn(expr: &Expr) -> Option<Vec<MathOp>> {
                 ArithOp::Sub => MathOp::Sub,
                 ArithOp::Mul => MathOp::Mul,
                 ArithOp::Div => MathOp::Div,
+                ArithOp::Mod => MathOp::Mod,
             });
             Some(ops)
         }
@@ -7747,18 +7872,55 @@ pub(crate) fn expr_to_rpn(expr: &Expr) -> Option<Vec<MathOp>> {
     }
 }
 
+/// Single owner for the `invalid float literal` wording: the
+/// classifier and the token backend's leading-dot rejection share it.
+pub(crate) fn invalid_float_literal(text: &str) -> String {
+    format!("invalid float literal {text:?}")
+}
+
+/// `_`-separator shape gate mirroring the `numeric_literal` rule:
+/// digits with single-underscore separators, at most one fraction.
+/// A leading dot (`".5"`) carries an empty integer part and is
+/// allowed only with a fraction.
+pub(crate) fn numeric_shape_ok(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    fn run_ok(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit() || c == '_')
+            && !s.starts_with('_')
+            && !s.ends_with('_')
+            && !s.contains("__")
+    }
+    let int_ok = if int_part.is_empty() {
+        frac_part.is_some()
+    } else {
+        run_ok(int_part)
+    };
+    int_ok && frac_part.is_none_or(run_ok)
+}
+
 /// Pure numeric classification (the token backend gates
-/// `_`-separator shape before calling: the classifier strips them, so
-/// `1__0` must never reach it as numeric). Returns the literal,
-/// `UnsignedIntBoundary` staging, or the exact pest error text.
+/// `_`-separator shape before calling for the bare-word fallback:
+/// the classifier strips them, so `1__0` must never reach it as
+/// numeric; dot-shaped texts re-check the shape here so a
+/// leading-dot attempt fails as `invalid float literal`, never as a
+/// silently accepted exponent or stripped separator). Returns the
+/// literal, `UnsignedIntBoundary` staging, or the exact pest error
+/// text.
 pub(crate) fn classify_numeric_text(text: &str) -> Result<Expr, String> {
     let clean = text.replace('_', "");
     if clean.contains('.') {
-        let parsed: f64 = clean
-            .parse()
-            .map_err(|_| format!("invalid float literal {text:?}"))?;
+        if !numeric_shape_ok(text) {
+            return Err(invalid_float_literal(text));
+        }
+        let parsed: f64 = clean.parse().map_err(|_| invalid_float_literal(text))?;
         if !parsed.is_finite() {
-            return Err(format!("invalid float literal {text:?}"));
+            return Err(invalid_float_literal(text));
         }
         return Ok(Expr::Literal(Value::float(parsed)));
     }

@@ -27,6 +27,29 @@ fn macro_nested_arithmetic_folds_and_runs() {
 }
 
 #[test]
+fn macro_modulo_matches_parsed_runtime() {
+    // Modulo through `emit_math_op`: a dynamic remainder emits
+    // `MathOp::Mod` and runs exactly like the parsed spelling.
+    let via_macro = oxdock! {
+        LET $year: INT = 2026
+        LET $r: INT = $year % 4
+        WRITE rem.txt "{{ $r }}"
+    };
+    let via_parse = oxdock_core::parse_script(indoc! {r#"
+        LET $year: INT = 2026
+        LET $r: INT = $year % 4
+        WRITE rem.txt "{{ $r }}"
+    "#})
+    .unwrap();
+    assert_eq!(via_macro, via_parse);
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &via_macro);
+    assert_eq!(read_file(&root, "rem.txt"), "2");
+}
+
+#[test]
 fn macro_dynamic_rpn_matches_runtime() {
     // RPN path through `emit_math_op`: vars, call, ordering, Inspect op.
     let steps = oxdock! {
@@ -194,6 +217,32 @@ fn macro_emitted_steps_equal_parsed_steps() {
     "#})
     .unwrap();
     assert_eq!(via_macro, via_parse);
+}
+
+#[test]
+fn macro_leading_dot_float_matches_parsed_runtime() {
+    // `.5` through the `rustc` token stream stages exactly like the
+    // string frontend: the macro path never sees a float token here,
+    // only `.` plus `5`, so both frontends must reassemble `0.5`.
+    let via_macro = oxdock! {
+        LET $i: FLOAT = 5
+        $i = $i * .5
+        LET $n: FLOAT = -.5
+        WRITE ratio.txt "{{ $i }}|{{ $n }}"
+    };
+    let via_parse = oxdock_core::parse_script(indoc! {r#"
+        LET $i: FLOAT = 5
+        $i = $i * .5
+        LET $n: FLOAT = -.5
+        WRITE ratio.txt "{{ $i }}|{{ $n }}"
+    "#})
+    .unwrap();
+    assert_eq!(via_macro, via_parse);
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &via_macro);
+    assert_eq!(read_file(&root, "ratio.txt"), "2.5|-0.5");
 }
 
 #[test]

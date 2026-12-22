@@ -1652,6 +1652,18 @@ pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_MOD_TYPE: &str = "dsl.check.mod_type";
+
+/// Static non-INT modulo operand. Takes the location prefix.
+pub fn check_mod_type(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: modulo requires Int");
+    Diagnostic::new(
+        KEY_DSL_CHECK_MOD_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
+    )
+}
+
 pub const KEY_DSL_CHECK_VOID_TO_NEGATE: &str = "dsl.check.void_to_negate";
 
 /// Static `VOID` under unary negation. Takes the location prefix.
@@ -1674,6 +1686,56 @@ pub fn check_negate_type(prefix: &str, actual: &str) -> Diagnostic {
         KEY_DSL_CHECK_NEGATE_TYPE,
         message,
         Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_NOT_TYPE: &str = "dsl.check.not_type";
+
+/// Static operand with no truthiness to unary `!` (a handle).
+/// Takes the location prefix and the actual type name.
+pub fn check_not_truthy(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: unary '!' requires a truthy value, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_CHECK_NOT_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_VOID_TO_NOT: &str = "dsl.check.void_to_not";
+
+/// Static `VOID` under unary `!`. Takes the location prefix.
+pub fn check_void_to_not(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}{VOID_TYPE_NAME} has no value to negate");
+    Diagnostic::new(
+        KEY_DSL_CHECK_VOID_TO_NOT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_CONDITION_TYPE: &str = "dsl.check.condition_type";
+
+/// Static condition with no truthiness (a handle). Takes the
+/// location prefix and the actual type name.
+pub fn check_condition_truthy(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: condition requires a truthy value, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_CHECK_CONDITION_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_VOID_TO_CONDITION: &str = "dsl.check.void_to_condition";
+
+/// Static `VOID` in a condition. Takes the location prefix.
+pub fn check_void_to_condition(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}{VOID_TYPE_NAME} has no value in a condition");
+    Diagnostic::new(
+        KEY_DSL_CHECK_VOID_TO_CONDITION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
 
@@ -2961,6 +3023,12 @@ mod tests {
         assert_eq!(field(&diag, "prefix"), "step 1: ");
         assert!(diag.source().is_none());
 
+        let diag = check_mod_type("step 1: ");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_MOD_TYPE);
+        assert_eq!(diag.message(), "step 1: Type Error: modulo requires Int");
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert!(diag.source().is_none());
+
         let diag = check_void_to_negate("");
         assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_NEGATE);
         assert_eq!(diag.message(), "VOID has no value to negate");
@@ -2975,6 +3043,38 @@ mod tests {
         );
         assert_eq!(field(&diag, "prefix"), "");
         assert_eq!(field(&diag, "actual"), "STRING");
+        assert!(diag.source().is_none());
+
+        let diag = check_not_truthy("step 1: ", "PIPE");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_NOT_TYPE);
+        assert_eq!(
+            diag.message(),
+            "step 1: Type Error: unary '!' requires a truthy value, got PIPE"
+        );
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert_eq!(field(&diag, "actual"), "PIPE");
+        assert!(diag.source().is_none());
+
+        let diag = check_void_to_not("");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_NOT);
+        assert_eq!(diag.message(), "VOID has no value to negate");
+        assert_eq!(field(&diag, "prefix"), "");
+        assert!(diag.source().is_none());
+
+        let diag = check_condition_truthy("step 1: ", "PIPE");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_CONDITION_TYPE);
+        assert_eq!(
+            diag.message(),
+            "step 1: Type Error: condition requires a truthy value, got PIPE"
+        );
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert_eq!(field(&diag, "actual"), "PIPE");
+        assert!(diag.source().is_none());
+
+        let diag = check_void_to_condition("");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_CONDITION);
+        assert_eq!(diag.message(), "VOID has no value in a condition");
+        assert_eq!(field(&diag, "prefix"), "");
         assert!(diag.source().is_none());
 
         let diag = check_void_to_compare("step 1: ");

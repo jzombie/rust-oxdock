@@ -1594,41 +1594,31 @@ fn declared_bool_vs_string_treatment_differs() {
         "BOOL false must skip the IF branch"
     );
 
-    // A STRING variable is not a valid condition.
+    // A STRING condition reads through the same BOOL spellings as
+    // BOOL binding coercion: "false" is falsy and "true" is truthy.
     let steps = crate::parse_script(indoc! {r#"
-        LET $s: STRING = "!true"
-        IF $s {
-            WRITE x.txt "hi"
+        LET $no: STRING = "false"
+        IF $no {
+            WRITE wrong.txt "string false was truthy"
+        }
+        LET $yes: STRING = "true"
+        IF $yes {
+            WRITE right.txt "string true ran"
         }
     "#})
     .expect("parse");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("STRING condition must fail");
+    let (_cwd, files) = run_with_mock_fs(&steps);
+    let content = |name: &str| {
+        files
+            .iter()
+            .find(|(k, _)| k.ends_with(name))
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+    };
     assert!(
-        format!("{err:#}").contains("must be a Bool"),
-        "unexpected error: {err:#}"
+        content("wrong.txt").is_none(),
+        "STRING \"false\" must skip the IF branch"
     );
+    assert_eq!(content("right.txt"), Some("string true ran".to_string()));
 }
 
 #[test]
