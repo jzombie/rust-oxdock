@@ -36,6 +36,26 @@ fn arithmetic_over_captured_strings() {
 }
 
 #[test]
+fn leading_dot_floats_evaluate_like_zero_led() {
+    // The issue repro end to end: `.5` after an operator in an
+    // assignment stages the `0.5` float and evaluates to 2.5.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        LET $i: FLOAT = 5
+        $i = $i * .5
+        ASSERT_EQ $i 2.5
+        LET $n: FLOAT = -.5
+        LET $neg: BOOL = $n < 0
+        ASSERT_EQ $neg true
+        LET $h: FLOAT = 1
+        $h = $h * .5
+        ASSERT_EQ $h .5
+    "#};
+    run_script(&root, script).expect("leading-dot floats evaluate");
+}
+
+#[test]
 fn logical_operators_short_circuit() {
     // Short-circuiting is a runtime evaluation rule only: the
     // static checker walks both operands, so an undefined name on

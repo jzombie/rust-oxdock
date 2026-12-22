@@ -84,7 +84,6 @@ fn arb_invalid_numeric() -> impl Strategy<Value = String> {
                 s.insert(at, c);
                 s
             }),
-        run.clone().prop_map(|d| format!(".{d}")),
         run.clone().prop_map(|d| format!("{d}.")),
     ]
 }
@@ -165,6 +164,33 @@ proptest! {
         prop_assert_eq!(
             lower_initializer(&format!("-{grouped}")),
             lower_initializer(&format!("-{plain}")),
+        );
+    }
+
+    /// Leading-dot spellings stage exactly what zero-led ones do,
+    /// grouped or plain, signed or unsigned: `.{frac}` is `0.{frac}`.
+    #[test]
+    fn leading_dot_float_spellings_stage_identically(
+        frac_digits in prop::collection::vec(0..10u8, 1..400),
+        frac_cuts in arb_cuts(),
+    ) {
+        let frac: String = frac_digits.iter().map(|d| (b'0' + d) as char).collect();
+        let grouped = grouped(&frac, frac_cuts);
+        prop_assert_eq!(
+            lower_initializer(&format!(".{frac}")),
+            lower_initializer(&format!("0.{frac}")),
+        );
+        prop_assert_eq!(
+            lower_initializer(&format!(".{grouped}")),
+            lower_initializer(&format!("0.{frac}")),
+        );
+        prop_assert_eq!(
+            lower_initializer(&format!("-.{frac}")),
+            lower_initializer(&format!("-0.{frac}")),
+        );
+        prop_assert_eq!(
+            lower_initializer(&format!("-.{grouped}")),
+            lower_initializer(&format!("-0.{frac}")),
         );
     }
 
