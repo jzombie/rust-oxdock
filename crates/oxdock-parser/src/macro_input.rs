@@ -976,9 +976,10 @@ fn walk(
                     && span.start() != span.end()
                     && prev_nondegenerate
                     && prev_end_before == Some(span.start());
-                if in_guard && matches!(ch, '(' | ')' | ',' | '[' | ']' | ':' | '|' | '$') {
-                    line.push(ch);
-                } else if hash_glued_prev || (glue_after_hash && ch != ';') {
+                if (in_guard && matches!(ch, '(' | ')' | ',' | '[' | ']' | ':' | '|' | '$'))
+                    || hash_glued_prev
+                    || (glue_after_hash && ch != ';')
+                {
                     line.push(ch);
                 } else {
                     push_fragment(line, &ch.to_string(), force_space);
@@ -1146,9 +1147,9 @@ fn walk(
                 // Guard structural punctuation glues to the next token:
                 // `(env`, `,env` need no space (the grammar takes none),
                 // while word-word junctions keep source spacing below.
-                if in_guard && line.trim_end().ends_with(['(', ',', '[', ':', '|', '$']) {
-                    line.push_str(&ident_text);
-                } else if glue_after_hash {
+                if (in_guard && line.trim_end().ends_with(['(', ',', '[', ':', '|', '$']))
+                    || glue_after_hash
+                {
                     line.push_str(&ident_text);
                 } else {
                     push_fragment(line, &ident_text, *last_was_command || gap_space);
