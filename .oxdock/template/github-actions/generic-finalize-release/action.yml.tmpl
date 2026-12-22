@@ -11,24 +11,25 @@
     into `oxdock --call DO_PUBLISH`, so custom scripts map their
     secrets with zero pipeline changes. Callers scope
     secrets to that step only, never to the whole job. Two
-    jobs run this action: `release` for real publishes only (token
-    loaded, `dry_run: "false"`) and `release-dry-run` for trials
+    jobs run this action: `release` (`if: ${{ !inputs.dry_run }}`)
+    for real publishes only (token loaded, `dry_run: "false"`) and
+    `release-dry-run` (`if: ${{ inputs.dry_run }}`) for trials
     (read-only, no environment, no token, `dry_run: "true"`), so dry
     runs exercise it end to end without ever loading a credential.
     The pipeline names no registry here.
+
+    Location marks the shared boundary at every call site:
+    `DO_PUBLISH` is the downstream entry (shared contract);
+    scripts under `.github/scripts/internal/` are
+    pipeline-internal glue no caller invokes.
+
+    The caller checks out their repo first, then calls this action:
+    Both jobs set cache-mode: none. Finalize uses no cache, and
+    checked-out pipeline code must not reach the cache service.
     """,
     "#",
     $template_dir)
 }}
-#
-# Location marks the shared boundary at every call site:
-# `DO_PUBLISH` is the downstream entry (shared contract);
-# scripts under `.github/scripts/internal/` are
-# pipeline-internal glue no caller invokes.
-#
-# The caller checks out their repo first, then calls this action:
-# Both jobs set cache-mode: none. Finalize uses no cache, and
-# checked-out pipeline code must not reach the cache service.
 #
 # ```yaml
 # concurrency:
