@@ -879,6 +879,7 @@ fn emit_expr(expr: &Expr, interp: &[(proc_macro2::Ident, usize)]) -> proc_macro2
                 oxdock_parser::ast::ArithOp::Sub => quote! { oxdock_parser::ast::ArithOp::Sub },
                 oxdock_parser::ast::ArithOp::Mul => quote! { oxdock_parser::ast::ArithOp::Mul },
                 oxdock_parser::ast::ArithOp::Div => quote! { oxdock_parser::ast::ArithOp::Div },
+                oxdock_parser::ast::ArithOp::Mod => quote! { oxdock_parser::ast::ArithOp::Mod },
             };
             let left_tokens = emit_expr(left, interp);
             let right_tokens = emit_expr(right, interp);
@@ -954,6 +955,9 @@ fn emit_math_op(op: &oxdock_parser::ast::MathOp) -> proc_macro2::TokenStream {
                 oxdock_parser::NumericContext::Ordering => {
                     quote! { oxdock_parser::NumericContext::Ordering }
                 }
+                oxdock_parser::NumericContext::Mod => {
+                    quote! { oxdock_parser::NumericContext::Mod }
+                }
             };
             quote! { oxdock_parser::ast::MathOp::ExpectNumeric { ctx: #ctx_token } }
         }
@@ -966,6 +970,9 @@ fn emit_math_op(op: &oxdock_parser::ast::MathOp) -> proc_macro2::TokenStream {
                 oxdock_parser::NumericContext::Ordering => {
                     quote! { oxdock_parser::NumericContext::Ordering }
                 }
+                oxdock_parser::NumericContext::Mod => {
+                    quote! { oxdock_parser::NumericContext::Mod }
+                }
             };
             quote! { oxdock_parser::ast::MathOp::ExpectNumericPair { ctx: #ctx_token } }
         }
@@ -974,6 +981,7 @@ fn emit_math_op(op: &oxdock_parser::ast::MathOp) -> proc_macro2::TokenStream {
         M::Sub => quote! { oxdock_parser::ast::MathOp::Sub },
         M::Mul => quote! { oxdock_parser::ast::MathOp::Mul },
         M::Div => quote! { oxdock_parser::ast::MathOp::Div },
+        M::Mod => quote! { oxdock_parser::ast::MathOp::Mod },
         M::Lt => quote! { oxdock_parser::ast::MathOp::Lt },
         M::Le => quote! { oxdock_parser::ast::MathOp::Le },
         M::Gt => quote! { oxdock_parser::ast::MathOp::Gt },

@@ -57,20 +57,14 @@ FUNC GET_CHANGELOG_VERSION_NOTES($version: STRING): STRING {
       FAIL "CHANGELOG [{{ $version }}] date has no February 31: {{ $note_head }}"
     }
     IF $day == "29" {
-      LET $q4: INT = $year / 4
-      LET $r4: INT = $year - $q4 * 4
-      LET $q100: INT = $year / 100
-      LET $r100: INT = $year - $q100 * 100
-      LET $q400: INT = $year / 400
-      LET $r400: INT = $year - $q400 * 400
       LET $leap: BOOL = false
-      IF $r4 == 0 {
+      IF $year % 4 == 0 {
         $leap = true
       }
-      IF $r100 == 0 {
+      IF $year % 100 == 0 {
         $leap = false
       }
-      IF $r400 == 0 {
+      IF $year % 400 == 0 {
         $leap = true
       }
       IF !$leap {

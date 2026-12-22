@@ -5,7 +5,7 @@ use oxdock_fs::to_forward_slashes;
 use oxdock_parser::{ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
-use oxdock_types::{NumericContext, OperandDomain, TruthinessContext, parse_bool_str, truthiness};
+use oxdock_types::{NumericContext, TruthinessContext, parse_bool_str, truthiness};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -655,16 +655,17 @@ pub(crate) fn guaranteed_truthy(val: &Value) -> bool {
 }
 
 /// The numeric guard behind `ExpectNumeric` nodes and compiled-math
-/// guard ops: one membership query (`OperandDomain::Numeric`)
+/// guard ops: one membership query against the context domain
 /// shared by every numeric context, wording dispatched by `ctx`.
 fn expect_numeric_value(ctx: NumericContext, val: &Value) -> DiagnosticResult<()> {
-    if OperandDomain::Numeric.admits_value(val) {
+    if ctx.domain().admits_value(val) {
         Ok(())
     } else {
         Err(match ctx {
             NumericContext::Neg => args_diag::eval_neg_needs_numeric(val),
             NumericContext::Arith => args_diag::eval_arith_operand_needs_numeric(val),
             NumericContext::Ordering => args_diag::eval_ordering_operand_needs_numeric(val),
+            NumericContext::Mod => args_diag::eval_mod_operand_needs_int(val),
         })
     }
 }
@@ -1010,17 +1011,30 @@ fn as_f64_value(val: &Value) -> Option<f64> {
 /// (checked, integer division, div-by-zero and overflow bail); any
 /// `Float` operand promotes (`Int as f64`) to `Float`; float
 /// div-by-zero bails; non-finite results bail rather than storing.
-/// Operand admissibility is not decided here: binder-inserted
-/// numeric guards guarantee numeric operands, and the failures
-/// above are computation outcomes (overflow, division by zero),
-/// not domain decisions.
+/// Modulo is INT only: a `Float` operand never promotes into a
+/// float remainder. Operand admissibility is not decided here:
+/// binder-inserted numeric guards guarantee numeric operands
+/// (integer guards for modulo), and the failures above are
+/// computation outcomes (overflow, division by zero), not domain
+/// decisions.
 fn apply_arith(op: ArithOp, left: Value, right: Value) -> DiagnosticResult<Value> {
+    if matches!(op, ArithOp::Mod) {
+        let (a, b) = left
+            .as_i64()
+            .zip(right.as_i64())
+            .expect("binder integer guard guarantees INT operands");
+        return a
+            .checked_rem(b)
+            .map(Value::int)
+            .ok_or_else(args_diag::eval_arith_overflow_div_zero);
+    }
     if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
         let v = match op {
             ArithOp::Add => a.checked_add(b),
             ArithOp::Sub => a.checked_sub(b),
             ArithOp::Mul => a.checked_mul(b),
             ArithOp::Div => a.checked_div(b),
+            ArithOp::Mod => unreachable!("modulo handled above"),
         };
         return v
             .map(Value::int)
@@ -1037,6 +1051,7 @@ fn apply_arith(op: ArithOp, left: Value, right: Value) -> DiagnosticResult<Value
         ArithOp::Sub => a - b,
         ArithOp::Mul => a * b,
         ArithOp::Div => a / b,
+        ArithOp::Mod => unreachable!("modulo handled above"),
     };
     if v.is_finite() {
         Ok(Value::float(v))
@@ -1458,6 +1473,11 @@ fn evaluate_compiled_math<P: ProcessManager>(
                 let right = pop_stack(&mut stack)?;
                 let left = pop_stack(&mut stack)?;
                 stack.push(apply_arith(ArithOp::Div, left, right)?);
+            }
+            MathOp::Mod => {
+                let right = pop_stack(&mut stack)?;
+                let left = pop_stack(&mut stack)?;
+                stack.push(apply_arith(ArithOp::Mod, left, right)?);
             }
             MathOp::Lt => {
                 let right = pop_stack(&mut stack)?;
@@ -3427,6 +3447,23 @@ mod tests {
             Value::int(5)
         );
         assert!(apply_arith(ArithOp::Div, Value::int(1), Value::int(0)).is_err());
+        assert_eq!(
+            apply_arith(ArithOp::Mod, Value::int(2026), Value::int(4)).unwrap(),
+            Value::int(2)
+        );
+        assert_eq!(
+            apply_arith(ArithOp::Mod, Value::int(-7), Value::int(3)).unwrap(),
+            Value::int(-1),
+            "remainder keeps the dividend sign (truncated division)"
+        );
+        assert!(
+            apply_arith(ArithOp::Mod, Value::int(1), Value::int(0)).is_err(),
+            "modulo by zero must bail"
+        );
+        assert!(
+            apply_arith(ArithOp::Mod, Value::int(i64::MIN), Value::int(-1)).is_err(),
+            "MIN % -1 overflows and must bail"
+        );
         assert!(
             apply_arith(ArithOp::Add, Value::int(i64::MAX), Value::int(1)).is_err(),
             "int overflow must bail"
@@ -3444,6 +3481,10 @@ mod tests {
             Value::float(3.5)
         );
         assert!(apply_arith(ArithOp::Div, Value::float(1.0), Value::float(0.0)).is_err());
+        // Modulo never promotes. A FLOAT operand never reaches
+        // computation: the binder integer guard rejects it first
+        // (covered by the integration guard tests), so there is
+        // no float-remainder outcome to assert here.
     }
 
     #[test]

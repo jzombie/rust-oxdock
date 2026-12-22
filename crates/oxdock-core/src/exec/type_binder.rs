@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{Arg, ArgPart, CompareOp, GuardExpr, StepKind, TypeTag};
-use oxdock_types::{NumericContext, OperandDomain, TruthinessContext};
+use oxdock_types::{NumericContext, TruthinessContext};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -206,12 +206,19 @@ fn expect_truthy(ctx: TruthinessContext, expr: BoundExpr) -> BoundExpr {
 
 /// Wrap a numeric-context operand in its runtime guard. Same
 /// insertion rule as `expect_truthy`: operands already guaranteeing
-/// a numeric word (a numeric literal, an arithmetic node whose own
-/// operands are guarded, an existing guard) lower directly.
+/// a word in the context domain lower directly. Elision is
+/// domain-aware: an arithmetic node or existing guard elides
+/// only when its guaranteed domain satisfies the context domain
+/// (a FLOAT-capable `+` result never satisfies modulo's INT
+/// requirement), and a literal elides only when the domain
+/// admits it, so a FLOAT literal under modulo still takes the
+/// guard.
 fn expect_numeric(ctx: NumericContext, expr: BoundExpr) -> BoundExpr {
+    let required = ctx.domain();
     match &expr {
-        BoundExpr::Arithmetic { .. } | BoundExpr::ExpectNumeric { .. } => expr,
-        BoundExpr::Literal(value) if OperandDomain::Numeric.admits_value(value) => expr,
+        BoundExpr::Arithmetic { op, .. } if op.result_domain().satisfies(required) => expr,
+        BoundExpr::ExpectNumeric { ctx: inner, .. } if inner.domain().satisfies(required) => expr,
+        BoundExpr::Literal(value) if required.admits_value(value) => expr,
         _ => BoundExpr::ExpectNumeric {
             inner: Box::new(expr),
             ctx,
@@ -244,6 +251,12 @@ fn guard_math_ops(ops: Vec<oxdock_types::MathOp>) -> Vec<oxdock_types::MathOp> {
             MathOp::Add | MathOp::Sub | MathOp::Mul | MathOp::Div => {
                 out.push(MathOp::ExpectNumericPair {
                     ctx: NumericContext::Arith,
+                });
+                out.push(op);
+            }
+            MathOp::Mod => {
+                out.push(MathOp::ExpectNumericPair {
+                    ctx: NumericContext::Mod,
                 });
                 out.push(op);
             }
@@ -327,17 +340,26 @@ pub(crate) fn lower_bound_expr(
                 right: Box::new(lowered_right),
             }
         }
-        Raw::Arithmetic { op, left, right } => BoundExpr::Arithmetic {
-            op: *op,
-            left: Box::new(expect_numeric(
-                NumericContext::Arith,
-                lower_bound_expr(left, binds, cursor, dead),
-            )),
-            right: Box::new(expect_numeric(
-                NumericContext::Arith,
-                lower_bound_expr(right, binds, cursor, dead),
-            )),
-        },
+        Raw::Arithmetic { op, left, right } => {
+            // Modulo guards operands with the INT context; every
+            // other arithmetic op guards with the numeric context.
+            let ctx = if matches!(op, oxdock_types::ArithOp::Mod) {
+                NumericContext::Mod
+            } else {
+                NumericContext::Arith
+            };
+            BoundExpr::Arithmetic {
+                op: *op,
+                left: Box::new(expect_numeric(
+                    ctx,
+                    lower_bound_expr(left, binds, cursor, dead),
+                )),
+                right: Box::new(expect_numeric(
+                    ctx,
+                    lower_bound_expr(right, binds, cursor, dead),
+                )),
+            }
+        }
         Raw::CompiledMath(ops) => BoundExpr::CompiledMath(guard_math_ops(ops.clone())),
         Raw::FreshPipe => BoundExpr::FreshPipe,
         Raw::UnsignedIntBoundary(n) => BoundExpr::UnsignedIntBoundary(*n),

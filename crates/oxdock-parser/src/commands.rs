@@ -4239,8 +4239,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 walk, but their own LETs never leak out (see FUNC).
 
                 The right-hand side is always an expression — literals, lists, maps,
-                arithmetic (`+ - * /` with `*`/`/` binding tighter, unary `-`,
-                parentheses), comparisons (`< <= > >=` binding tighter than
+                arithmetic (`+ - * / %` with `*`, `/`, and `%` binding
+                tighter, unary `-`, parentheses), comparisons (`< <= > >=` binding tighter than
                 `== !=`), logical `&&` (tighter) and `||` with short-circuit,
                 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
                 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
@@ -4260,7 +4260,10 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
                 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
                 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-                Division by zero, overflow, and non-finite results are errors.
+                Remainder `%` (same tier as `*` and `/`) is INT only and
+                keeps the dividend sign, so `2026 % 4` is `2` and
+                `-7 % 3` is `-1`. Division or remainder by zero, overflow,
+                and non-finite results are errors.
                 Both numeric sides compare numerically (`1 == 1.0` is true);
                 otherwise `==`/`!=` are strict (cross-type words are unequal,
                 so `"true" == true` is false) and ordering on
@@ -4270,12 +4273,13 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 Truthiness operands (`!`, conditions, `&&`/`||`) read
                 through the one truthiness rule documented under
-                `BOOL`; arithmetic and ordering operands take only
-                `INT` or `FLOAT`, so a known non-numeric fails before
-                the first step runs. `ANY` operands defer to runtime
-                guards that name the found value, except that a
-                concrete non-numeric beside an `ANY` sibling still
-                fails statically.
+                `BOOL`; `+`, `-`, `*`, `/`, and ordering operands take
+                only `INT` or `FLOAT`, while `%` operands take only
+                `INT`, so a known operand outside its domain fails
+                before the first step runs. `ANY` operands defer to
+                runtime guards that name the found value, except that
+                a concrete operand outside the domain beside an `ANY`
+                sibling still fails statically.
 
                 Float equality is exact with no epsilon. Floats store decimals
                 in binary, so a value is exact only when its reduced fraction
@@ -7629,6 +7633,7 @@ fn fold_arith_values(op: ArithOp, left: &Value, right: &Value) -> Option<Value> 
                 ArithOp::Sub => a.checked_sub(b)?,
                 ArithOp::Mul => a.checked_mul(b)?,
                 ArithOp::Div => a.checked_div(b)?,
+                ArithOp::Mod => a.checked_rem(b)?,
             };
             Some(Value::int(v))
         }
@@ -7653,6 +7658,9 @@ fn fold_float(op: ArithOp, a: f64, b: f64) -> Option<Value> {
             }
             a / b
         }
+        // Modulo is INT only: never fold a float remainder. The
+        // unfolded RPN reaches the static INT rule, which rejects.
+        ArithOp::Mod => return None,
     };
     if v.is_finite() {
         Some(Value::float(v))
@@ -7728,6 +7736,7 @@ pub(crate) fn make_arith(
             ArithOp::Sub => MathOp::Sub,
             ArithOp::Mul => MathOp::Mul,
             ArithOp::Div => MathOp::Div,
+            ArithOp::Mod => MathOp::Mod,
         });
         return Ok(Expr::CompiledMath(lops));
     }
@@ -7808,6 +7817,7 @@ pub(crate) fn expr_to_rpn(expr: &Expr) -> Option<Vec<MathOp>> {
                 ArithOp::Sub => MathOp::Sub,
                 ArithOp::Mul => MathOp::Mul,
                 ArithOp::Div => MathOp::Div,
+                ArithOp::Mod => MathOp::Mod,
             });
             Some(ops)
         }

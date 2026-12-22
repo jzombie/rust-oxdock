@@ -7099,6 +7099,8 @@ fn parse_expr_mul(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError> 
             ArithOp::Mul
         } else if eat_op(cur, '/', None) {
             ArithOp::Div
+        } else if eat_op(cur, '%', None) {
+            ArithOp::Mod
         } else {
             break;
         };

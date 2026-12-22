@@ -107,9 +107,13 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
 /// runtime guard that names the found value, and a concrete
 /// non-numeric beside an `ANY` sibling still fails statically:
 /// it can never become numeric, whatever the sibling holds.
-/// Equality is separate: `==` and `!=` never error on type, and
-/// cross-type words are unequal. A nonzero `INT` is also truthy
-/// where a condition is expected (see `BOOL`).
+/// Remainder (`%`) is INT only, at the `*` and `/` tier: a
+/// `FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
+/// fails at the runtime guard, and the remainder keeps the
+/// dividend sign. Division or remainder by zero fails at
+/// runtime. Equality is separate: `==` and `!=` never error on
+/// type, and cross-type words are unequal. A nonzero `INT` is
+/// also truthy where a condition is expected (see `BOOL`).
 #[oxdock_type(crate_path = "::oxdock_types", name = "INT", inline)]
 #[example(
     name = "numeric ANY operands pass at runtime",
@@ -143,6 +147,41 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
     # A concrete STRING beside ANY never defers: it can never become numeric, so the check fails before any step runs.
     LET $a: ANY = 2
     LET $n: INT = $a + "s"
+    "###
+)]
+#[example(
+    name = "remainder at the multiplication tier",
+    code = r###"
+    # Remainder shares the * and / tier, so 2026 % 4 leaves 2.
+    LET $r: INT = 2026 % 4
+    ASSERT_EQ $r 2
+
+    # Precedence and left associativity match * and /.
+    LET $p: INT = 2 + 10 % 4 * 3
+    ASSERT_EQ $p 8
+
+    # The sign follows the dividend, like truncated division.
+    LET $n: INT = -7 % 3
+    LET $neg: INT = -1
+    ASSERT_EQ $n $neg
+    "###
+)]
+#[example(
+    name = "FLOAT remainder fails statically",
+    fence_meta = "expect_error:\"modulo requires Int\"",
+    code = r###"
+    # FLOAT never takes a remainder, even beside an INT.
+    LET $f: FLOAT = 5.5
+    LET $n: INT = $f % 2
+    "###
+)]
+#[example(
+    name = "remainder by zero fails at runtime",
+    fence_meta = "expect_error:\"arithmetic error: integer overflow or division by zero\"",
+    code = r###"
+    # Remainder by zero fails closed at runtime.
+    LET $z: INT = 0
+    LET $n: INT = 2026 % $z
     "###
 )]
 #[derive(Debug, Clone, Copy, PartialEq)]

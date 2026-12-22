@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- Modulo operator `%` for INT arithmetic (#381): same precedence and left associativity as `*` and `/`, INT only (a `FLOAT` operand fails statically with `dsl.check.mod_type`, an `ANY` holding a `FLOAT` fails at the runtime guard with `dsl.eval.mod_operand_needs_int`), remainder keeps the dividend sign, and remainder by zero fails closed with `dsl.eval.arith_overflow_div_zero`. The release-notes leap-year helper now uses `% 4`, `% 100`, and `% 400` directly.
+
 ### Fixed
 
 - [breaking] Scripts are affected: conditions use one truthiness rule instead of requiring `BOOL` (#408). Nonzero numbers are truthy; zero, `NaN`, empty lists/maps, zero durations/paths, and `null` are falsy. `"false"` is falsy; unspellable text fails at runtime. Handles and `VOID` still fail statically.

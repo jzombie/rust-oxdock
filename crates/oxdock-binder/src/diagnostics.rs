@@ -1652,6 +1652,18 @@ pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_MOD_TYPE: &str = "dsl.check.mod_type";
+
+/// Static non-INT modulo operand. Takes the location prefix.
+pub fn check_mod_type(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: modulo requires Int");
+    Diagnostic::new(
+        KEY_DSL_CHECK_MOD_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
+    )
+}
+
 pub const KEY_DSL_CHECK_VOID_TO_NEGATE: &str = "dsl.check.void_to_negate";
 
 /// Static `VOID` under unary negation. Takes the location prefix.
@@ -3008,6 +3020,12 @@ mod tests {
             diag.message(),
             "step 1: Type Error: arithmetic requires Int or Float"
         );
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert!(diag.source().is_none());
+
+        let diag = check_mod_type("step 1: ");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_MOD_TYPE);
+        assert_eq!(diag.message(), "step 1: Type Error: modulo requires Int");
         assert_eq!(field(&diag, "prefix"), "step 1: ");
         assert!(diag.source().is_none());
 

@@ -901,6 +901,238 @@ fn numeric_guards_defer_for_any() {
 }
 
 #[test]
+fn modulo_remainder_precedence_and_leap_years() {
+    // `%` is INT remainder at the `*`/`/` tier: 2026 % 4 leaves 2,
+    // precedence and left associativity match `*` and `/`, and the
+    // sign follows the dividend (truncated division).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $r: INT = 2026 % 4
+                ASSERT_EQ $r 2
+                LET $p: INT = 2 + 10 % 4 * 3
+                ASSERT_EQ $p 8
+                LET $assoc: INT = 20 % 6 % 4
+                ASSERT_EQ $assoc 2
+                LET $neg: INT = -7 % 3
+                LET $neg_one: INT = -1
+                ASSERT_EQ $neg $neg_one
+                LET $year: INT = 2026
+                LET $step: INT = 4
+                LET $dyn: INT = $year % $step
+                ASSERT_EQ $dyn 2
+            "#},
+        )
+        .expect("modulo computes remainders");
+    // The leap-year rule that motivated `%`: divisible-by-4 years
+    // leap, century years do not, quadricentennial years leap again.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $year: INT = 2000
+                LET $leap: BOOL = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap true
+                $year = 1900
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+                $year = 2024
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap true
+                $year = 2023
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+                $year = 2100
+                $leap = false
+                IF $year % 4 == 0 {
+                    $leap = true
+                }
+                IF $year % 100 == 0 {
+                    $leap = false
+                }
+                IF $year % 400 == 0 {
+                    $leap = true
+                }
+                ASSERT_EQ $leap false
+            "#},
+        )
+        .expect("leap-year rule over % 4, % 100, and % 400");
+}
+
+#[test]
+fn modulo_rejects_float_and_bad_operands() {
+    // Modulo is INT only on both paths: concrete FLOAT (or any
+    // concrete non-INT) operands fail statically with the modulo
+    // key, `ANY` operands defer to the integer guard, and the
+    // guard names the found value. Remainder by zero fails closed
+    // at runtime with the shared overflow/divide-by-zero key.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key) in [
+        (
+            indoc! {r#"
+                LET $f: FLOAT = 5.5
+                LET $n: INT = $f % 2
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $n: INT = 5 % 2.0
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = "s"
+                LET $n: INT = $s % 2
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            // Reject precedes Defer: a concrete FLOAT beside an
+            // `ANY` sibling rejects statically, never deferring.
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a % 1.5
+            "#},
+            exec_diag::KEY_DSL_CHECK_MOD_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 5.5
+                LET $n: INT = $a % 2
+            "#},
+            exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a % { RETURN 1 }
+            "#},
+            exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
+        ),
+        (
+            indoc! {r#"
+                LET $z: INT = 0
+                LET $n: INT = 2026 % $z
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+        ),
+        (
+            indoc! {r#"
+                LET $n: INT = 5 % 0
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("bad modulo operand must fail closed");
+        assert_eq!(err.key(), key, "{script}: {err}");
+    }
+    // The adjacent legal shapes still pass: an `ANY` holding an
+    // INT passes through both the compiled-math and AST paths.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2026
+                LET $n: INT = $a % 4
+                ASSERT_EQ $n 2
+                LET $m: INT = $a % { RETURN 4 }
+                ASSERT_EQ $m 2
+            "#},
+        )
+        .expect("INT modulo passes");
+}
+
+#[test]
+fn modulo_guard_rejects_before_right_side_effects() {
+    // Guard elision is domain-aware: the left operand is an
+    // arithmetic node whose Numeric result does not satisfy the
+    // Mod context's Integer domain, so it keeps its Mod guard.
+    // On the AST path that guard rejects the FLOAT(2.5) sum
+    // before the right operand's block ever runs: no leaked
+    // write, and the failure names the modulo key.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 1.5
+                LET $n: INT = ($a + { RETURN 1 }) % { WRITE leaked.txt "ran"; RETURN 2 }
+            "#},
+        )
+        .expect_err("FLOAT arithmetic result must fail the modulo guard");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT);
+    assert!(
+        err.to_string()
+            .contains("modulo requires Int, found FLOAT(2.5)"),
+        "{err}"
+    );
+    assert!(
+        !root.join("leaked.txt").unwrap().exists(),
+        "right operand must not run after the left guard rejects"
+    );
+    // The adjacent legal shapes pass the same guard: an INT sum
+    // through the AST path, and a modulo result (Integer domain)
+    // nested under modulo, which elides soundly.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2026
+                LET $n: INT = ($a + { RETURN 1 }) % { RETURN 4 }
+                ASSERT_EQ $n 3
+                LET $m: INT = ($a % 100) % 4
+                ASSERT_EQ $m 2
+            "#},
+        )
+        .expect("INT modulo operands pass");
+}
+
+#[test]
 fn inspect_equality_through_rpn() {
     // `INSPECT($p)` inside a comparison lowers to name-preserving RPN ops.
     let temp = GuardedPath::tempdir().unwrap();

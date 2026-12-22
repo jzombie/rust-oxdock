@@ -636,8 +636,8 @@ names. Function bodies read outer variables through the same
 walk, but their own LETs never leak out (see FUNC).
 
 The right-hand side is always an expression — literals, lists, maps,
-arithmetic (`+ - * /` with `*`/`/` binding tighter, unary `-`,
-parentheses), comparisons (`< <= > >=` binding tighter than
+arithmetic (`+ - * / %` with `*`, `/`, and `%` binding
+tighter, unary `-`, parentheses), comparisons (`< <= > >=` binding tighter than
 `== !=`), logical `&&` (tighter) and `||` with short-circuit,
 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
@@ -657,7 +657,10 @@ never share a channel.
 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-Division by zero, overflow, and non-finite results are errors.
+Remainder `%` (same tier as `*` and `/`) is INT only and
+keeps the dividend sign, so `2026 % 4` is `2` and
+`-7 % 3` is `-1`. Division or remainder by zero, overflow,
+and non-finite results are errors.
 Both numeric sides compare numerically (`1 == 1.0` is true);
 otherwise `==`/`!=` are strict (cross-type words are unequal,
 so `"true" == true` is false) and ordering on
@@ -667,12 +670,13 @@ identical semantics.
 
 Truthiness operands (`!`, conditions, `&&`/`||`) read
 through the one truthiness rule documented under
-`BOOL`; arithmetic and ordering operands take only
-`INT` or `FLOAT`, so a known non-numeric fails before
-the first step runs. `ANY` operands defer to runtime
-guards that name the found value, except that a
-concrete non-numeric beside an `ANY` sibling still
-fails statically.
+`BOOL`; `+`, `-`, `*`, `/`, and ordering operands take
+only `INT` or `FLOAT`, while `%` operands take only
+`INT`, so a known operand outside its domain fails
+before the first step runs. `ANY` operands defer to
+runtime guards that name the found value, except that
+a concrete operand outside the domain beside an `ANY`
+sibling still fails statically.
 
 Float equality is exact with no epsilon. Floats store decimals
 in binary, so a value is exact only when its reduced fraction
