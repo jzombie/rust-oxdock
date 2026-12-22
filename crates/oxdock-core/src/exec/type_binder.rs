@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{Arg, ArgPart, CompareOp, GuardExpr, StepKind, TypeTag};
-use oxdock_types::{BoolContext, NumericContext, OperandDomain};
+use oxdock_types::{NumericContext, OperandDomain, TruthinessContext};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -158,19 +158,24 @@ pub enum BoundExpr {
         left: Box<BoundExpr>,
         right: Box<BoundExpr>,
     },
-    /// Binder-inserted `BOOL` guard: the sole runtime admissibility
-    /// gate for bool contexts (conditions, `&&`/`||` operands, the
-    /// unary `!` operand). The static checker owns concrete-type
-    /// rejection; this guard decides only values whose static type
-    /// deferred (`ANY`), dispatching its diagnostic by `ctx`.
-    /// Consumers of a guaranteed-bool operand never re-decide.
-    ExpectBool {
+    /// Binder-inserted truthiness guard: the sole runtime
+    /// admissibility gate for truthiness contexts (conditions,
+    /// `&&`/`||` operands, the unary `!` operand), converting
+    /// through the one `truthiness` rule into a `BOOL` word. It
+    /// converts every non-`BOOL` truthy value (`INT`, `FLOAT`,
+    /// `LIST`, `MAP`, `NULL`, `DURATION`, `PATH`, `STRING`) and
+    /// rejects values with no truthiness: deferred `ANY` values
+    /// and concrete `STRING` values with no boolean spelling.
+    /// The static checker owns handle and `VOID` rejection.
+    /// Dispatches its diagnostic by `ctx`. Consumers of a
+    /// guaranteed-bool operand never re-decide.
+    ExpectTruthy {
         inner: Box<BoundExpr>,
-        ctx: BoolContext,
+        ctx: TruthinessContext,
     },
     /// Binder-inserted numeric guard: the sole runtime
     /// admissibility gate for arithmetic, ordering, and unary-neg
-    /// operands. Same ownership split as `ExpectBool`; computation
+    /// operands. Same ownership split as `ExpectTruthy`; computation
     /// operators downstream trust the guard and never re-decide.
     ExpectNumeric {
         inner: Box<BoundExpr>,
@@ -178,18 +183,21 @@ pub enum BoundExpr {
     },
 }
 
-/// Wrap a bool-context operand in its runtime guard. Insertion is
-/// syntactic and unconditional for operands whose shape does not
-/// already guarantee a `BOOL` word (a bool literal, a comparison,
-/// `!`, `&&`/`||`, or an existing guard): lowering is type-free,
-/// the checker rejects known-bad concrete types before execution,
-/// so the guard decides only deferred (`ANY`) values at runtime.
-fn expect_bool(ctx: BoolContext, expr: BoundExpr) -> BoundExpr {
+/// Wrap a truthiness-context operand in its runtime guard.
+/// Insertion is syntactic and unconditional for operands whose
+/// shape does not already guarantee a `BOOL` word (a bool
+/// literal, a comparison, `!`, `&&`/`||`, or an existing guard):
+/// lowering is type-free, the checker rejects handles and
+/// `VOID` before execution, and the guard converts every
+/// non-`BOOL` truthy value at runtime, rejecting deferred
+/// `ANY` values and concrete `STRING` values with no boolean
+/// spelling.
+fn expect_truthy(ctx: TruthinessContext, expr: BoundExpr) -> BoundExpr {
     match &expr {
         BoundExpr::Compare { .. } | BoundExpr::Not(_) | BoundExpr::Logical { .. } => expr,
-        BoundExpr::Literal(value) if OperandDomain::Bool.admits_value(value) => expr,
-        BoundExpr::ExpectBool { .. } => expr,
-        _ => BoundExpr::ExpectBool {
+        BoundExpr::Literal(value) if oxdock_types::is_bool_word(value) => expr,
+        BoundExpr::ExpectTruthy { .. } => expr,
+        _ => BoundExpr::ExpectTruthy {
             inner: Box::new(expr),
             ctx,
         },
@@ -197,7 +205,7 @@ fn expect_bool(ctx: BoolContext, expr: BoundExpr) -> BoundExpr {
 }
 
 /// Wrap a numeric-context operand in its runtime guard. Same
-/// insertion rule as `expect_bool`: operands already guaranteeing
+/// insertion rule as `expect_truthy`: operands already guaranteeing
 /// a numeric word (a numeric literal, an arithmetic node whose own
 /// operands are guarded, an existing guard) lower directly.
 fn expect_numeric(ctx: NumericContext, expr: BoundExpr) -> BoundExpr {
@@ -333,18 +341,18 @@ pub(crate) fn lower_bound_expr(
         Raw::CompiledMath(ops) => BoundExpr::CompiledMath(guard_math_ops(ops.clone())),
         Raw::FreshPipe => BoundExpr::FreshPipe,
         Raw::UnsignedIntBoundary(n) => BoundExpr::UnsignedIntBoundary(*n),
-        Raw::Not(inner) => BoundExpr::Not(Box::new(expect_bool(
-            BoolContext::UnaryNot,
+        Raw::Not(inner) => BoundExpr::Not(Box::new(expect_truthy(
+            TruthinessContext::UnaryNot,
             lower_bound_expr(inner, binds, cursor, dead),
         ))),
         Raw::Logical { op, left, right } => BoundExpr::Logical {
             op: *op,
-            left: Box::new(expect_bool(
-                BoolContext::Condition,
+            left: Box::new(expect_truthy(
+                TruthinessContext::Condition,
                 lower_bound_expr(left, binds, cursor, dead),
             )),
-            right: Box::new(expect_bool(
-                BoolContext::Condition,
+            right: Box::new(expect_truthy(
+                TruthinessContext::Condition,
                 lower_bound_expr(right, binds, cursor, dead),
             )),
         },
@@ -1899,8 +1907,8 @@ pub(crate) fn lower_bound_kind(
         // through the same owner, so bound and raw stay 1:1 at
         // every depth.
         StepKind::While { cond, body } => BoundStepKind::While {
-            cond: expect_bool(
-                BoolContext::Condition,
+            cond: expect_truthy(
+                TruthinessContext::Condition,
                 lower_bound_expr(cond, binds, cursor, dead),
             ),
             body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
@@ -1919,15 +1927,15 @@ pub(crate) fn lower_bound_kind(
             else_ifs,
             else_body,
         } => {
-            let lowered_cond = expect_bool(
-                BoolContext::Condition,
+            let lowered_cond = expect_truthy(
+                TruthinessContext::Condition,
                 lower_bound_expr(cond, binds, cursor, dead),
             );
             let lowered_else_conds: Vec<BoundExpr> = else_ifs
                 .iter()
                 .map(|(guard, _)| {
-                    expect_bool(
-                        BoolContext::Condition,
+                    expect_truthy(
+                        TruthinessContext::Condition,
                         lower_bound_expr(guard, binds, cursor, dead),
                     )
                 })
@@ -2051,7 +2059,7 @@ pub(crate) fn lower_bound_kind(
                         .map(|e| {
                             let lowered = lower_bound_expr(e, binds, cursor, dead);
                             if bare_guard {
-                                expect_bool(BoolContext::Condition, lowered)
+                                expect_truthy(TruthinessContext::Condition, lowered)
                             } else {
                                 lowered
                             }

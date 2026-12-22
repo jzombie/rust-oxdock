@@ -130,7 +130,7 @@ use oxdock_parser::{
     Value, base_name, qualify, sigil_var, split_qualified, strip_sigil,
 };
 use oxdock_process::ProcessManager;
-use oxdock_types::{BoolContext, DomainVerdict, OperandDomain};
+use oxdock_types::{DomainVerdict, OperandDomain, TruthinessContext};
 
 use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
@@ -6098,10 +6098,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 else_body,
             } => {
                 let cond_ty = self.infer_expr(cond, env, scope, idx, depth + 1)?;
-                bool_rule(
+                truthy_rule(
                     cond_ty,
                     Some(&format!("step {}", idx + 1)),
-                    BoolContext::Condition,
+                    TruthinessContext::Condition,
                 )?;
                 let mut arms_terminal = true;
                 let mut out = live;
@@ -6126,10 +6126,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     }
                     let else_cond_ty =
                         self.infer_expr(else_cond, &mut cond_env, scope, idx, depth + 1)?;
-                    bool_rule(
+                    truthy_rule(
                         else_cond_ty,
                         Some(&format!("step {}", idx + 1)),
-                        BoolContext::Condition,
+                        TruthinessContext::Condition,
                     )?;
                     conds.push(else_cond);
                     arms.push(arm);
@@ -6251,10 +6251,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         // Bare case values are conditions; with a
                         // discriminant they are equality operands.
                         if discriminant.is_none() {
-                            bool_rule(
+                            truthy_rule(
                                 value_ty,
                                 Some(&format!("step {}", idx + 1)),
-                                BoolContext::Condition,
+                                TruthinessContext::Condition,
                             )?;
                         }
                     }
@@ -6353,10 +6353,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     env.invalidate_narrowing(key, scope.site.as_ref());
                 }
                 let cond_ty = self.infer_expr(cond, env, scope, idx, depth + 1)?;
-                bool_rule(
+                truthy_rule(
                     cond_ty,
                     Some(&format!("step {}", idx + 1)),
-                    BoolContext::Condition,
+                    TruthinessContext::Condition,
                 )?;
                 let mut fork = env.fork();
                 let mut inner_scope = scope.clone();
@@ -7789,21 +7789,28 @@ fn neg_rule(top: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     }
 }
 
-/// Bool-operand rule for every `BOOL` context (`!`, conditions,
-/// `&&`/`||` left operands): the shared `OperandDomain::Bool`
-/// verdict, with rejection wording dispatched by `ctx` exactly as
-/// the runtime guard dispatches. `ANY` defers to that guard.
-fn bool_rule(top: StaticTy, at: Option<&str>, ctx: BoolContext) -> DiagnosticResult<StaticTy> {
+/// Truthiness-operand rule for every truthiness context (`!`,
+/// conditions, both `&&`/`||` operands): the shared
+/// `OperandDomain::Truthy` verdict, with rejection wording
+/// dispatched by `ctx` exactly as the runtime guard dispatches.
+/// `ANY` defers to that guard.
+fn truthy_rule(
+    top: StaticTy,
+    at: Option<&str>,
+    ctx: TruthinessContext,
+) -> DiagnosticResult<StaticTy> {
     match top {
         StaticTy::Void => Err(match ctx {
-            BoolContext::UnaryNot => check_diag::check_void_to_not(&loc(at)),
-            BoolContext::Condition => check_diag::check_void_to_condition(&loc(at)),
+            TruthinessContext::UnaryNot => check_diag::check_void_to_not(&loc(at)),
+            TruthinessContext::Condition => check_diag::check_void_to_condition(&loc(at)),
         }),
-        StaticTy::Ty(tag) => match OperandDomain::Bool.verdict_for_tag(&tag) {
+        StaticTy::Ty(tag) => match OperandDomain::Truthy.verdict_for_tag(&tag) {
             DomainVerdict::Accept | DomainVerdict::Defer => Ok(StaticTy::Ty(TypeTag::Bool)),
             DomainVerdict::Reject => Err(match ctx {
-                BoolContext::UnaryNot => check_diag::check_not_type(&loc(at), tag.name()),
-                BoolContext::Condition => check_diag::check_condition_type(&loc(at), tag.name()),
+                TruthinessContext::UnaryNot => check_diag::check_not_truthy(&loc(at), tag.name()),
+                TruthinessContext::Condition => {
+                    check_diag::check_condition_truthy(&loc(at), tag.name())
+                }
             }),
         },
     }
@@ -8067,16 +8074,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             Expr::UnsignedIntBoundary(_) => Ok(StaticTy::Ty(TypeTag::Int)),
             Expr::Not(inner) => {
                 let operand_ty = self.infer_expr(inner, env, scope, idx, depth + 1)?;
-                bool_rule(operand_ty, Some(&at()), BoolContext::UnaryNot)
+                truthy_rule(operand_ty, Some(&at()), TruthinessContext::UnaryNot)
             }
-            Expr::Logical { left, .. } => {
-                // The left operand always evaluates, so it takes the
-                // bool rule here. Short-circuit: the right side may
-                // never execute at runtime, so it is never checked
-                // statically; the binder's guard gates it when (and
-                // only when) execution reaches it.
+            Expr::Logical { left, right, .. } => {
+                // Both operands take the truthiness rule here:
+                // short-circuiting is a runtime evaluation rule,
+                // never a checking rule, so an undefined name or a
+                // handle on the right fails statically exactly as
+                // it would on the left.
                 let left_ty = self.infer_expr(left, env, scope, idx, depth + 1)?;
-                bool_rule(left_ty, Some(&at()), BoolContext::Condition)?;
+                truthy_rule(left_ty, Some(&at()), TruthinessContext::Condition)?;
+                let right_ty = self.infer_expr(right, env, scope, idx, depth + 1)?;
+                truthy_rule(right_ty, Some(&at()), TruthinessContext::Condition)?;
                 Ok(StaticTy::Ty(TypeTag::Bool))
             }
         }

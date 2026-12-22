@@ -85,7 +85,7 @@ pub use oxdock_binder::diagnostics::{
     check_await_void_payload, check_await_yield_mismatch, check_bare_sigil,
     check_block_fallthrough, check_break_outside_switch, check_call_arg_allowed,
     check_call_arity_exact, check_call_arity_range, check_cannot_traverse, check_cannot_unify,
-    check_capture_mismatch, check_condition_type, check_const_hinted_at, check_const_is_let_at,
+    check_capture_mismatch, check_condition_truthy, check_const_hinted_at, check_const_is_let_at,
     check_const_no_alias_at, check_ctx_wrap, check_depth_function, check_depth_scope,
     check_duplicate_func, check_duplicate_map_key, check_empty_placeholder_arg,
     check_empty_placeholder_var, check_exact_mismatch, check_flow_crosses_async,
@@ -94,7 +94,7 @@ pub use oxdock_binder::diagnostics::{
     check_func_no_value_return, check_func_tag, check_invalid_array_index, check_invalid_map_entry,
     check_invalid_placeholder_arg, check_isolated_allowlist, check_list_not_list,
     check_list_void_push, check_missing_field, check_mutate_const, check_negate_type,
-    check_not_type, check_option_value, check_ordering_type, check_pipe_mismatch,
+    check_not_truthy, check_option_value, check_ordering_type, check_pipe_mismatch,
     check_placeholder_unknown, check_record_unknown_field, check_redeclare_const,
     check_redeclare_let, check_remote_undeclared_env, check_remote_unknown_var, check_render_null,
     check_return_crosses_async, check_return_outside, check_rpn_leftover, check_rpn_underflow,
@@ -298,7 +298,7 @@ pub use oxdock_exec::diagnostics::{
     eval_call_flow_crosses_func, eval_call_missing_param, eval_call_recursion_limit,
     eval_call_unknown, eval_call_unknown_rpn, eval_call_zero_value_failed, eval_cancel_already,
     eval_cancel_gone, eval_capture_flow_outside_loop, eval_capture_not_utf8,
-    eval_capture_return_outside_function, eval_capture_with_io_stdout, eval_condition_needs_bool,
+    eval_capture_return_outside_function, eval_capture_with_io_stdout, eval_condition_needs_truthy,
     eval_const_mutation, eval_continue_outside_loop, eval_copy_destination_escapes,
     eval_copy_failed, eval_copy_git_failed, eval_copy_no_file_name, eval_dispatch_failed,
     eval_dispatch_fallback, eval_ensure_parent_failed, eval_exit_requested,
@@ -312,7 +312,7 @@ pub use oxdock_exec::diagnostics::{
     eval_list_value_not_list, eval_ls_read_failed, eval_ls_resolve_failed, eval_math_stack_len,
     eval_math_stack_underflow, eval_mkdir_create_failed, eval_mkdir_resolve_failed,
     eval_neg_needs_numeric, eval_neg_overflow, eval_no_var_scope, eval_non_finite_result,
-    eval_not_needs_bool, eval_ordering_operand_needs_numeric, eval_path_resolve_failed,
+    eval_not_needs_truthy, eval_ordering_operand_needs_numeric, eval_path_resolve_failed,
     eval_path_type_needs_arg, eval_path_type_needs_string, eval_path_writable_needs_arg,
     eval_path_writable_needs_string, eval_pipe_assertion_read_failed, eval_pipe_handle_mismatch,
     eval_pipe_not_utf8, eval_placeholder_miss_text, eval_prompt_bind_failed, eval_prompt_eof,
@@ -1146,9 +1146,9 @@ mod tests {
             check_void_to_negate("").key(),
             check_negate_type("", "STRING").key(),
             check_void_to_not("").key(),
-            check_not_type("", "INT").key(),
+            check_not_truthy("", "INT").key(),
             check_void_to_condition("").key(),
-            check_condition_type("", "INT").key(),
+            check_condition_truthy("", "INT").key(),
             check_void_to_compare("").key(),
             check_ordering_type("").key(),
             check_rpn_underflow().key(),
@@ -1240,8 +1240,8 @@ mod tests {
             eval_non_finite_result().key(),
             eval_neg_overflow().key(),
             eval_neg_needs_numeric(&crate::Value::string("x".to_string())).key(),
-            eval_condition_needs_bool(&crate::Value::string("x".to_string())).key(),
-            eval_not_needs_bool(&crate::Value::int(0)).key(),
+            eval_condition_needs_truthy(&crate::Value::string("x".to_string())).key(),
+            eval_not_needs_truthy(&crate::Value::int(0)).key(),
             eval_expected_int("x").key(),
             eval_int_arg_resolve(&reason_sample("x")).key(),
             eval_dispatch_failed(&reason_sample("x")).key(),
@@ -1867,12 +1867,12 @@ mod tests {
             "Type Error: unary '-' requires Int or Float, found STRING(\"x\")"
         );
         assert_eq!(
-            eval_condition_needs_bool(&crate::Value::string("x".to_string())).message(),
-            "Type Error: condition must be a Bool, found STRING(\"x\")"
+            eval_condition_needs_truthy(&crate::Value::string("x".to_string())).message(),
+            "Type Error: condition requires a truthy value, found STRING(\"x\")"
         );
         assert_eq!(
-            eval_not_needs_bool(&crate::Value::int(0)).message(),
-            "Type Error: unary '!' requires Bool, found INT(0)"
+            eval_not_needs_truthy(&crate::Value::string("x".to_string())).message(),
+            "Type Error: unary '!' requires a truthy value, found STRING(\"x\")"
         );
         assert_eq!(
             eval_expected_int("12x").message(),

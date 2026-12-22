@@ -3575,10 +3575,10 @@ pub fn eval_neg_needs_numeric(got: &Value) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_CONDITION_NEEDS_BOOL: &str = "dsl.eval.condition_needs_bool";
 
-/// Non-`BOOL` condition value. Takes the value; `Debug` rendering
-/// lives here.
-pub fn eval_condition_needs_bool(got: &Value) -> Diagnostic {
-    let message = format!("Type Error: condition must be a Bool, found {got:?}");
+/// Condition value with no truthiness. Takes the value; `Debug`
+/// rendering lives here.
+pub fn eval_condition_needs_truthy(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: condition requires a truthy value, found {got:?}");
     Diagnostic::new(
         KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
         message,
@@ -3588,10 +3588,10 @@ pub fn eval_condition_needs_bool(got: &Value) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_NOT_NEEDS_BOOL: &str = "dsl.eval.not_needs_bool";
 
-/// Non-`BOOL` operand to unary `!`. Takes the value; `Debug`
-/// rendering lives here.
-pub fn eval_not_needs_bool(got: &Value) -> Diagnostic {
-    let message = format!("Type Error: unary '!' requires Bool, found {got:?}");
+/// Operand with no truthiness to unary `!`. Takes the value;
+/// `Debug` rendering lives here.
+pub fn eval_not_needs_truthy(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: unary '!' requires a truthy value, found {got:?}");
     Diagnostic::new(
         KEY_DSL_EVAL_NOT_NEEDS_BOOL,
         message,
@@ -8333,20 +8333,20 @@ mod tests {
         assert_eq!(field(&diag, "got"), format!("{right:?}"));
         assert!(diag.source().is_none());
 
-        let diag = eval_condition_needs_bool(&right);
+        let diag = eval_condition_needs_truthy(&right);
         assert_eq!(diag.key(), KEY_DSL_EVAL_CONDITION_NEEDS_BOOL);
         assert_eq!(
             diag.message(),
-            format!("Type Error: condition must be a Bool, found {right:?}")
+            format!("Type Error: condition requires a truthy value, found {right:?}")
         );
         assert_eq!(field(&diag, "got"), format!("{right:?}"));
         assert!(diag.source().is_none());
 
-        let diag = eval_not_needs_bool(&right);
+        let diag = eval_not_needs_truthy(&right);
         assert_eq!(diag.key(), KEY_DSL_EVAL_NOT_NEEDS_BOOL);
         assert_eq!(
             diag.message(),
-            format!("Type Error: unary '!' requires Bool, found {right:?}")
+            format!("Type Error: unary '!' requires a truthy value, found {right:?}")
         );
         assert_eq!(field(&diag, "got"), format!("{right:?}"));
         assert!(diag.source().is_none());

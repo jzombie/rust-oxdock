@@ -1594,25 +1594,31 @@ fn declared_bool_vs_string_treatment_differs() {
         "BOOL false must skip the IF branch"
     );
 
-    // A STRING variable is not a valid condition: the static owner
-    // rejects it at compile time, before any step executes.
+    // A STRING condition reads through the same BOOL spellings as
+    // BOOL binding coercion: "false" is falsy and "true" is truthy.
     let steps = crate::parse_script(indoc! {r#"
-        LET $s: STRING = "!true"
-        IF $s {
-            WRITE x.txt "hi"
+        LET $no: STRING = "false"
+        IF $no {
+            WRITE wrong.txt "string false was truthy"
+        }
+        LET $yes: STRING = "true"
+        IF $yes {
+            WRITE right.txt "string true ran"
         }
     "#})
     .expect("parse");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    let err = super::closure::compile_closure(&mut state, &steps)
-        .expect_err("STRING condition must fail statically");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_CONDITION_TYPE);
+    let (_cwd, files) = run_with_mock_fs(&steps);
+    let content = |name: &str| {
+        files
+            .iter()
+            .find(|(k, _)| k.ends_with(name))
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+    };
     assert!(
-        err.to_string()
-            .contains("condition requires Bool, got STRING"),
-        "unexpected error: {err}"
+        content("wrong.txt").is_none(),
+        "STRING \"false\" must skip the IF branch"
     );
+    assert_eq!(content("right.txt"), Some("string true ran".to_string()));
 }
 
 #[test]

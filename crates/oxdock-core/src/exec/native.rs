@@ -4065,7 +4065,7 @@ fn coerce_cli_flag(target: CliType, flag: &str, raw: Value) -> DiagnosticResult<
                 return Ok(Value::bool(b));
             }
             if let Some(s) = raw.as_str() {
-                match super::args::parse_bool_str(s) {
+                match oxdock_types::parse_bool_str(s) {
                     Some(b) => return Ok(Value::bool(b)),
                     None => {
                         return Err(std_diag::std_parse_args_bool_flag(flag, s));
@@ -5978,7 +5978,7 @@ fn bool_convert(
     let Some(s) = val.as_str() else {
         return Err(std_diag::std_bool_needs_bool_or_string(&val));
     };
-    match super::args::parse_bool_str(s) {
+    match oxdock_types::parse_bool_str(s) {
         Some(b) => Ok(Value::bool(b)),
         None => Err(std_diag::std_bool_cannot_coerce(FUNC_BOOL, s)),
     }
@@ -6017,7 +6017,7 @@ fn bool_or(
     if text.trim().is_empty() {
         return Ok(Value::bool(default));
     }
-    match super::args::parse_bool_str(&text) {
+    match oxdock_types::parse_bool_str(&text) {
         Some(b) => Ok(Value::bool(b)),
         None => Err(std_diag::std_bool_cannot_coerce(FUNC_BOOL_OR, &text)),
     }

@@ -922,7 +922,7 @@ impl RetainedClosure {
                     find_in_expr(left, name, site).or_else(|| find_in_expr(right, name, site))
                 }
                 BoundExpr::Not(inner)
-                | BoundExpr::ExpectBool { inner, .. }
+                | BoundExpr::ExpectTruthy { inner, .. }
                 | BoundExpr::ExpectNumeric { inner, .. } => find_in_expr(inner, name, site),
                 BoundExpr::Literal(_)
                 | BoundExpr::Var { .. }

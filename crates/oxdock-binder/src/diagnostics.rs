@@ -1679,10 +1679,10 @@ pub fn check_negate_type(prefix: &str, actual: &str) -> Diagnostic {
 
 pub const KEY_DSL_CHECK_NOT_TYPE: &str = "dsl.check.not_type";
 
-/// Static non-`BOOL` operand to unary `!`. Takes the location prefix
-/// and the actual type name.
-pub fn check_not_type(prefix: &str, actual: &str) -> Diagnostic {
-    let message = format!("{prefix}Type Error: unary '!' requires Bool, got {actual}");
+/// Static operand with no truthiness to unary `!` (a handle).
+/// Takes the location prefix and the actual type name.
+pub fn check_not_truthy(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: unary '!' requires a truthy value, got {actual}");
     Diagnostic::new(
         KEY_DSL_CHECK_NOT_TYPE,
         message,
@@ -1704,10 +1704,10 @@ pub fn check_void_to_not(prefix: &str) -> Diagnostic {
 
 pub const KEY_DSL_CHECK_CONDITION_TYPE: &str = "dsl.check.condition_type";
 
-/// Static non-`BOOL` condition. Takes the location prefix and the
-/// actual type name.
-pub fn check_condition_type(prefix: &str, actual: &str) -> Diagnostic {
-    let message = format!("{prefix}Type Error: condition requires Bool, got {actual}");
+/// Static condition with no truthiness (a handle). Takes the
+/// location prefix and the actual type name.
+pub fn check_condition_truthy(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: condition requires a truthy value, got {actual}");
     Diagnostic::new(
         KEY_DSL_CHECK_CONDITION_TYPE,
         message,
@@ -3027,14 +3027,14 @@ mod tests {
         assert_eq!(field(&diag, "actual"), "STRING");
         assert!(diag.source().is_none());
 
-        let diag = check_not_type("step 1: ", "INT");
+        let diag = check_not_truthy("step 1: ", "PIPE");
         assert_eq!(diag.key(), KEY_DSL_CHECK_NOT_TYPE);
         assert_eq!(
             diag.message(),
-            "step 1: Type Error: unary '!' requires Bool, got INT"
+            "step 1: Type Error: unary '!' requires a truthy value, got PIPE"
         );
         assert_eq!(field(&diag, "prefix"), "step 1: ");
-        assert_eq!(field(&diag, "actual"), "INT");
+        assert_eq!(field(&diag, "actual"), "PIPE");
         assert!(diag.source().is_none());
 
         let diag = check_void_to_not("");
@@ -3043,14 +3043,14 @@ mod tests {
         assert_eq!(field(&diag, "prefix"), "");
         assert!(diag.source().is_none());
 
-        let diag = check_condition_type("step 1: ", "INT");
+        let diag = check_condition_truthy("step 1: ", "PIPE");
         assert_eq!(diag.key(), KEY_DSL_CHECK_CONDITION_TYPE);
         assert_eq!(
             diag.message(),
-            "step 1: Type Error: condition requires Bool, got INT"
+            "step 1: Type Error: condition requires a truthy value, got PIPE"
         );
         assert_eq!(field(&diag, "prefix"), "step 1: ");
-        assert_eq!(field(&diag, "actual"), "INT");
+        assert_eq!(field(&diag, "actual"), "PIPE");
         assert!(diag.source().is_none());
 
         let diag = check_void_to_condition("");

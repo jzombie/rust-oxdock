@@ -30,7 +30,6 @@ use oxdock_pty::{PtyInput, PtyOutcome, PtyRequest, WatchSize, run_pty_session};
 use oxdock_utils::sha256_hex;
 use oxdock_utils::tar::{StreamedEntry, sanitize_rel, unpack_auto_from};
 
-use super::args::parse_bool_str;
 use super::diagnostics as diag;
 use super::fs_ops::copy_entry;
 use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
@@ -41,6 +40,7 @@ use super::type_binder::{
     BoundElseIf, BoundExpr, BoundStep, BoundStepKind, BoundSwitchCase, DefSite,
 };
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
+use oxdock_types::parse_bool_str;
 
 pub(super) fn inherit_env<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -3431,7 +3431,7 @@ pub(crate) fn handle_return<P: ProcessManager>(
 }
 
 /// Run `WHILE <bool-expr> { ... }`: re-evaluate the condition in the
-/// current scope each iteration (the binder `ExpectBool` guard
+/// current scope each iteration (the binder `ExpectTruthy` guard
 /// admits it, same as `IF`),
 /// execute the body in a fresh per-iteration scope, and honor
 /// `BREAK`/`CONTINUE`. A `RETURN` inside propagates to the enclosing
@@ -3458,7 +3458,7 @@ where
             return Err(diag::eval_async_cancelled());
         }
         let val = super::args::evaluate_expr(cond, cx)?;
-        if !super::args::guaranteed_bool(&val) {
+        if !super::args::guaranteed_truthy(&val) {
             return Ok(Flow::Done);
         }
         match run_body(cx)? {
@@ -3778,11 +3778,11 @@ fn select_if_branch<P: ProcessManager>(
     cond: &BoundExpr,
     else_conds: &[&BoundExpr],
 ) -> DiagnosticResult<Option<usize>> {
-    if super::args::guaranteed_bool(&super::args::evaluate_expr(cond, cx)?) {
+    if super::args::guaranteed_truthy(&super::args::evaluate_expr(cond, cx)?) {
         return Ok(Some(0));
     }
     for (idx, else_cond) in else_conds.iter().enumerate() {
-        if super::args::guaranteed_bool(&super::args::evaluate_expr(else_cond, cx)?) {
+        if super::args::guaranteed_truthy(&super::args::evaluate_expr(else_cond, cx)?) {
             return Ok(Some(idx + 1));
         }
     }
@@ -3864,7 +3864,7 @@ fn select_switch_branch<P: ProcessManager>(
         for (idx, conds) in cases.iter().enumerate() {
             for cond in conds.iter() {
                 let val = super::args::evaluate_expr(cond, cx)?;
-                if super::args::guaranteed_bool(&val) {
+                if super::args::guaranteed_truthy(&val) {
                     return Ok(Some(idx));
                 }
             }

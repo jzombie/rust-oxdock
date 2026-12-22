@@ -3753,9 +3753,15 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 The condition is evaluated as a boolean expression.
 
                 Prefix `!` negates (`IF !false`); `&&` binds tighter than
-                `||`, and both short-circuit, so `IF true || $missing`
-                never evaluates the right side. Only Bool values are
-                accepted as conditions. A long condition may wrap
+                `||`. Both operands are checked before the first step
+                runs, undefined names included, while evaluation
+                short-circuits at runtime, so `IF true || $missing` is
+                a static error while a guarded right side such as
+                `$x != 0 && 10 / $x > 2` never divides by zero.
+                Conditions read through the one truthiness rule (see
+                `BOOL`): numbers are falsy only at zero, strings read
+                through the `BOOL` spellings, and handles and `VOID`
+                fail statically. A long condition may wrap
                 across lines after a binary operator (`&&`, `||`, a
                 comparison, arithmetic) or before a leading one: the
                 continuation line belongs to the same `IF`.
@@ -3838,6 +3844,39 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 ASSERT_EQ $t2 "absent"
             "#},
                 },
+                Example {
+                    name: "truthy conditions",
+                    fence_meta: None,
+                    code: indoc! {r#"
+                # A nonzero INT condition runs its branch.
+                LET $n: INT = 2
+                IF $n {
+                  WRITE n.txt yes
+                }
+                LET $n_body: STRING = READ n.txt
+                ASSERT_EQ $n_body "yes"
+
+                # Both logical operands read through truthiness and return BOOL.
+                LET $b: BOOL = $n && true
+                ASSERT_EQ $b true
+                LET $z: INT = 0
+                LET $c: BOOL = $z || false
+                ASSERT_EQ $c false
+            "#},
+                },
+                Example {
+                    name: "handle condition fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A known PIPE fails before any step runs: handles have no truthiness.
+                LET $p: PIPE
+                IF $p {
+                  ECHO hi
+                }
+            "#},
+                },
             ],
         },
         CommandMeta {
@@ -3855,10 +3894,14 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 (`CASE "help", "h"`) instead of stacking bodies.
 
                 With no discriminant (`SWITCH { ... }`), each `CASE`
-                carries its own boolean condition (a call counts: any
-                expression evaluating to `BOOL`), and the first true arm
-                runs. Conditions evaluate in order and stop at the first
-                match, so later calls never run. A final `DEFAULT` arm
+                carries its own truthiness condition (a call counts: any
+                truthy expression), and the first true arm
+                runs. Bare cases follow the `IF` truthiness rule: a
+                known handle or `VOID` case fails before the first
+                step runs, and an `ANY` case defers to the runtime
+                guard. Conditions evaluate
+                in order and stop at the first match, so later calls
+                never run. A final `DEFAULT` arm
                 runs when nothing matched; without one, no match is a
                 no-op.
 
@@ -3915,6 +3958,21 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 LET $band: STRING = READ band.txt
                 ASSERT_EQ $band "mid"
+            "#},
+                },
+                Example {
+                    name: "bare CASE with handle fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A bare CASE is a condition: a known PIPE fails before any step runs.
+                LET $p: PIPE
+                SWITCH {
+                  CASE $p {
+                    ECHO hi
+                  }
+                }
             "#},
                 },
                 Example {
@@ -4209,6 +4267,15 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 non-numerics is a Type Error. Constant subtrees fold at parse
                 time and dynamic arithmetic compiles to flat RPN with
                 identical semantics.
+
+                Truthiness operands (`!`, conditions, `&&`/`||`) read
+                through the one truthiness rule documented under
+                `BOOL`; arithmetic and ordering operands take only
+                `INT` or `FLOAT`, so a known non-numeric fails before
+                the first step runs. `ANY` operands defer to runtime
+                guards that name the found value, except that a
+                concrete non-numeric beside an `ANY` sibling still
+                fails statically.
 
                 Float equality is exact with no epsilon. Floats store decimals
                 in binary, so a value is exact only when its reduced fraction
@@ -5588,8 +5655,10 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             syntax: "WHILE <bool-expr> { <commands> }",
             summary: "Loop while a condition holds.",
             description: indoc! {r#"
-                Re-evaluates a Bool condition each iteration (same BOOL-only
-                condition rule as IF; non-Bool is a type error).
+                Re-evaluates a Bool condition each iteration (the IF
+                truthiness rule: a known handle or `VOID` fails before
+                the first step runs, and an `ANY` condition defers to
+                a runtime guard that names the found value).
 
                 Each iteration runs in a fresh scope; mutate outer state with $var = ...
                 so the next check observes it. BREAK exits the loop; CONTINUE skips to
@@ -5598,10 +5667,11 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             args: &[],
             flags: &[],
             default_output: None,
-            examples: &[Example {
-                name: "while loop",
-                fence_meta: None,
-                code: indoc! {r#"
+            examples: &[
+                Example {
+                    name: "while loop",
+                    fence_meta: None,
+                    code: indoc! {r#"
                 # The condition re-evaluates every iteration: three passes, then stop.
                 LET $n: INT = 0
                 WHILE $n < 3 {
@@ -5613,7 +5683,21 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 LET $tick: STRING = READ tick.txt
                 ASSERT_EQ $tick "2"
             "#},
-            }],
+                },
+                Example {
+                    name: "handle condition fails statically",
+                    fence_meta: Some(
+                        "expect_error:\"condition requires a truthy value, got PIPE\"",
+                    ),
+                    code: indoc! {r#"
+                # A known PIPE fails before any step runs: handles have no truthiness.
+                LET $p: PIPE
+                WHILE $p {
+                  ECHO hi
+                }
+            "#},
+                },
+            ],
         },
         CommandMeta {
             in_index: true,

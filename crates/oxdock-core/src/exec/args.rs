@@ -5,7 +5,7 @@ use oxdock_fs::to_forward_slashes;
 use oxdock_parser::{ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
-use oxdock_types::{BoolContext, NumericContext, OperandDomain};
+use oxdock_types::{NumericContext, OperandDomain, TruthinessContext, parse_bool_str, truthiness};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,37 +14,6 @@ use super::state::ExecState;
 use super::steps::StepCtx;
 use super::type_binder::BoundExpr;
 use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
-
-/// Single mismatch constructor for the coercion path: names the
-/// expected tag structurally and the word the value holds. All
-/// Single BOOL spelling for the whole runtime: trim, case-insensitive
-/// `true`/`false`, plus `1`/`0`, plus `yes`/`no`/`on`/`off`. Empty is
-/// `None`: an empty string is not a boolean, so declared-but-absent
-/// names (which read empty) fail here instead of silently picking a
-/// polarity. Flag sites state their own absent-default explicitly
-/// through `STD::BOOL_OR`. Anything else is `None` too. One rule,
-/// no piecemeal.
-pub(crate) fn parse_bool_str(s: &str) -> Option<bool> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.eq_ignore_ascii_case("true")
-        || t.eq_ignore_ascii_case("yes")
-        || t.eq_ignore_ascii_case("on")
-        || t == "1"
-    {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("false")
-        || t.eq_ignore_ascii_case("no")
-        || t.eq_ignore_ascii_case("off")
-        || t == "0"
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
 
 /// Strict return-slot check for host functions: the value a host body
 /// hands back must satisfy its declared `returns` tag exactly. Shape
@@ -629,39 +598,42 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
         }
         BoundExpr::Logical { op, left, right } => {
             let left_val = evaluate_expr(left, cx)?;
-            let left_truthy = guaranteed_bool(&left_val);
+            let left_truthy = guaranteed_truthy(&left_val);
             match op {
                 LogicalOp::Or => {
                     if left_truthy {
                         Ok(Value::bool(true))
                     } else {
-                        Ok(Value::bool(guaranteed_bool(&evaluate_expr(right, cx)?)))
+                        Ok(Value::bool(guaranteed_truthy(&evaluate_expr(right, cx)?)))
                     }
                 }
                 LogicalOp::And => {
                     if !left_truthy {
                         Ok(Value::bool(false))
                     } else {
-                        Ok(Value::bool(guaranteed_bool(&evaluate_expr(right, cx)?)))
+                        Ok(Value::bool(guaranteed_truthy(&evaluate_expr(right, cx)?)))
                     }
                 }
             }
         }
-        BoundExpr::Not(inner) => Ok(Value::bool(!guaranteed_bool(&evaluate_expr(inner, cx)?))),
+        BoundExpr::Not(inner) => Ok(Value::bool(!guaranteed_truthy(&evaluate_expr(inner, cx)?))),
         // The sole runtime admissibility gates. The binder inserts
-        // these nodes at every bool/numeric operand; the static
-        // checker owns concrete-type rejection, so a guard decides
-        // only deferred (`ANY`) values. Wording dispatches on the
-        // context the binder stamped at insertion.
-        BoundExpr::ExpectBool { inner, ctx } => {
+        // these nodes at every truthiness/numeric operand. The
+        // truthiness guard converts every non-`BOOL` truthy value
+        // through the one `truthiness` rule into a `BOOL` word
+        // consumers trust, and rejects deferred `ANY` values plus
+        // concrete `STRING` values with no boolean spelling. The
+        // static checker owns handle/`VOID` (truthiness) and
+        // concrete non-numeric (numeric) rejection. Wording
+        // dispatches on the context the binder stamped at insertion.
+        BoundExpr::ExpectTruthy { inner, ctx } => {
             let value = evaluate_expr(inner, cx)?;
-            if OperandDomain::Bool.admits_value(&value) {
-                Ok(value)
-            } else {
-                Err(match ctx {
-                    BoolContext::Condition => args_diag::eval_condition_needs_bool(&value),
-                    BoolContext::UnaryNot => args_diag::eval_not_needs_bool(&value),
-                })
+            match truthiness(&value) {
+                Some(b) => Ok(Value::bool(b)),
+                None => Err(match ctx {
+                    TruthinessContext::Condition => args_diag::eval_condition_needs_truthy(&value),
+                    TruthinessContext::UnaryNot => args_diag::eval_not_needs_truthy(&value),
+                }),
             }
         }
         BoundExpr::ExpectNumeric { inner, ctx } => {
@@ -672,14 +644,14 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
     }
 }
 
-/// Read a word the binder's `ExpectBool` guard has already
-/// admitted. Consumers never re-decide admissibility: a non-`BOOL`
-/// word here means the guard insertion contract was bypassed (a
-/// hand-built bound program), which is an internal invariant
-/// failure, not a user Type Error.
-pub(crate) fn guaranteed_bool(val: &Value) -> bool {
+/// Read a word the binder's `ExpectTruthy` guard has already
+/// converted to `BOOL`. Consumers never re-decide admissibility:
+/// a non-`BOOL` word here means the guard insertion contract was
+/// bypassed (a hand-built bound program), which is an internal
+/// invariant failure, not a user Type Error.
+pub(crate) fn guaranteed_truthy(val: &Value) -> bool {
     val.as_bool()
-        .expect("binder ExpectBool guard guarantees a BOOL word")
+        .expect("binder ExpectTruthy guard guarantees a BOOL word")
 }
 
 /// The numeric guard behind `ExpectNumeric` nodes and compiled-math
@@ -1096,7 +1068,7 @@ fn apply_neg(val: Value) -> DiagnosticResult<Value> {
 /// equality here. Numerics compare across `INT` and `FLOAT`;
 /// every other cross-type pair is unequal.
 pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
-    guaranteed_bool(
+    guaranteed_truthy(
         &apply_compare(CompareOp::Eq, left, right).expect("equality computation cannot fail"),
     )
 }

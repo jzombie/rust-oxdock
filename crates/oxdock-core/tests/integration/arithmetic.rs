@@ -37,19 +37,37 @@ fn arithmetic_over_captured_strings() {
 
 #[test]
 fn logical_operators_short_circuit() {
-    // `||`/`&&` never evaluate the skipped side: `$missing` is undefined,
-    // yet neither errors.
+    // Short-circuiting is a runtime evaluation rule only: the
+    // static checker walks both operands, so an undefined name on
+    // the right fails before execution even when the left side
+    // would skip it. A declared right side still never evaluates
+    // when skipped (no side effect, no division by zero).
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
+    for script in [
+        "LET $a: BOOL = true || $missing\n",
+        "LET $b: BOOL = false && $missing\n",
+    ] {
+        let err =
+            run_script(&root, script).expect_err("undefined right operand must fail statically");
+        assert!(err.to_string().contains("undefined variable"), "{err}");
+    }
     let script = indoc! {r#"
-        LET $a: BOOL = true || $missing
-        LET $b: BOOL = false && $missing
-        LET $c: BOOL = $a && $b == false
+        FUNC TOUCH(): BOOL {
+            WRITE touched.txt yes
+            RETURN true
+        }
+        LET $a: BOOL = true || TOUCH()
+        LET $b: BOOL = false && TOUCH()
         ASSERT_EQ $a true
         ASSERT_EQ $b false
-        ASSERT_EQ $c true
+        LET $t: STRING = PATH_TYPE("touched.txt")
+        ASSERT_EQ $t "absent"
+        LET $x: INT = 0
+        LET $c: BOOL = $x != 0 && 10 / $x > 2
+        ASSERT_EQ $c false
     "#};
-    run_script(&root, script).expect("short-circuit");
+    run_script(&root, script).expect("short-circuit skips evaluation");
 }
 
 #[test]
@@ -73,7 +91,7 @@ fn wrapped_conditions_evaluate() {
             WRITE fallback.txt yes
         }
         IF false &&
-            $missing {
+            $a {
             WRITE bad.txt no
         } ELSE {
             WRITE sc.txt yes
@@ -387,51 +405,53 @@ fn ordering_on_non_numerics_fails() {
 }
 
 #[test]
-fn not_operand_requires_bool_statically() {
-    // #408: `!` accepts only `BOOL` on both layers. Concrete
-    // non-`BOOL` operands fail the static pass naming `!` (never
-    // "condition"), before any step executes, so the
-    // `LEN($bins) == 0` spelling stays the way to test emptiness.
+fn not_operand_uses_truthiness() {
+    // `!` reads every operand through the one truthiness rule:
+    // zero numbers and empty collections negate to true, nonzero
+    // to false, and `STRING` operands read through the `BOOL`
+    // spellings. Handles and `VOID` have no truthiness and fail
+    // statically naming `!`, before any step executes.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
-    for (script, actual) in [
-        ("LET $b: BOOL = !0\n", "INT"),
-        ("LET $b: BOOL = !0.0\n", "FLOAT"),
-        ("LET $b: BOOL = !\"x\"\n", "STRING"),
-        ("LET $b: BOOL = !LEN(\"\")\n", "INT"),
-        (
+    Engine::new()
+        .run_script(
+            &root,
             indoc! {r#"
-                IF !LEN("") {
-                    ECHO hi
-                }
+                IMPORT [STD]
+                LET $a: BOOL = !0
+                ASSERT_EQ $a true
+                LET $b: BOOL = !5
+                ASSERT_EQ $b false
+                LET $c: BOOL = !0.0
+                ASSERT_EQ $c true
+                LET $d: BOOL = !LEN("")
+                ASSERT_EQ $d true
+                LET $e: BOOL = !LEN("x")
+                ASSERT_EQ $e false
+                LET $f: BOOL = !"false"
+                ASSERT_EQ $f true
+                LET $g: BOOL = !"true"
+                ASSERT_EQ $g false
+                LET $h: BOOL = ![]
+                ASSERT_EQ $h true
             "#},
-            "INT",
-        ),
-    ] {
-        let err = Engine::new()
-            .run_script(&root, &format!("IMPORT [STD]\n{script}"))
-            .expect_err("non-BOOL `!` operand must fail statically");
-        assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_NOT_TYPE, "{script}");
-        assert!(
-            err.to_string()
-                .contains(&format!("unary '!' requires Bool, got {actual}")),
-            "{err}"
-        );
-        assert!(
-            !err.to_string().contains("condition must be a Bool"),
-            "{err}"
-        );
-    }
+        )
+        .expect("truthy and falsy `!` operands pass");
     // Static means before execution: the leading `WRITE` never runs.
     let script = indoc! {r#"
-        IMPORT [STD]
         WRITE marker.txt "ran"
-        LET $b: BOOL = !0
+        LET $p: PIPE
+        LET $b: BOOL = !$p
     "#};
     let err = Engine::new()
         .run_script(&root, script)
-        .expect_err("non-BOOL `!` operand must fail statically");
+        .expect_err("handle `!` operand must fail statically");
     assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_NOT_TYPE);
+    assert!(
+        err.to_string()
+            .contains("unary '!' requires a truthy value, got PIPE"),
+        "{err}"
+    );
     assert!(!root.join("marker.txt").unwrap().exists());
     // A `VOID` operand is rejected on the void path, not as a type miss.
     let err = Engine::new()
@@ -454,34 +474,52 @@ fn not_operand_requires_bool_statically() {
 
 #[test]
 fn not_operand_any_defers_to_runtime() {
-    // #408: an `ANY` operand defers the `!` check to runtime, which
-    // rejects a non-`BOOL` word naming `!`, not a condition.
+    // An `ANY` operand defers truthiness to the runtime guard:
+    // `0` is falsy so `!$x` passes, while text with no boolean
+    // spelling fails naming `!`, not a condition.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
-    let err = Engine::new()
+    Engine::new()
         .run_script(
             &root,
             indoc! {r#"
                 LET $x: ANY = 0
                 LET $b: BOOL = !$x
+                ASSERT_EQ $b true
+                LET $y: ANY = "false"
+                LET $c: BOOL = !$y
+                ASSERT_EQ $c true
+                LET $z: ANY = 2
+                LET $d: BOOL = !$z
+                ASSERT_EQ $d false
             "#},
         )
-        .expect_err("runtime `!` on INT must fail");
+        .expect("ANY truthiness passes the guard");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $x: ANY = "hello"
+                LET $b: BOOL = !$x
+            "#},
+        )
+        .expect_err("runtime `!` on unparseable STRING must fail");
     assert_eq!(err.key(), exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL);
     assert!(
         err.to_string()
-            .contains("unary '!' requires Bool, found INT(0)"),
+            .contains("unary '!' requires a truthy value, found STRING(\"hello\")"),
         "{err}"
     );
     assert!(
-        !err.to_string().contains("condition must be a Bool"),
+        !err.to_string()
+            .contains("condition requires a truthy value"),
         "{err}"
     );
 }
 
 #[test]
 fn not_operand_bool_passes_both_layers() {
-    // The adjacent legal shapes (#408): `$flag: BOOL` negates
+    // The adjacent legal shapes: `$flag: BOOL` negates
     // statically and at runtime, double negation round-trips, and
     // `LEN("") == 0` remains available for emptiness.
     let temp = GuardedPath::tempdir().unwrap();
@@ -510,41 +548,101 @@ fn not_operand_bool_passes_both_layers() {
 }
 
 #[test]
-fn condition_operands_require_bool_statically() {
-    // Every bool context shares the static owner: `IF`, `ELSE IF`,
-    // `WHILE`, bare `SWITCH` cases, and `&&`/`||` left operands
-    // reject concrete non-`BOOL` types at compile time.
+fn condition_operands_use_truthiness() {
+    // Every truthiness context shares the one rule and the static
+    // owner: `INT` conditions pass in `IF`, `ELSE IF`, `WHILE`,
+    // bare `SWITCH` cases, and both `&&`/`||` operands, while
+    // handles reject statically in each of them.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $n: INT = 2
+                IF $n {
+                    WRITE if.txt yes
+                }
+                IF false {
+                    WRITE bad1.txt no
+                } ELSE IF $n {
+                    WRITE elseif.txt yes
+                }
+                LET $m: INT = 0
+                WHILE $m {
+                    WRITE bad2.txt no
+                }
+                SWITCH {
+                    CASE $n {
+                        WRITE switch.txt yes
+                    }
+                    DEFAULT {
+                        WRITE bad3.txt no
+                    }
+                }
+                LET $b: BOOL = $n && true
+                ASSERT_EQ $b true
+                LET $c: BOOL = true && $n
+                ASSERT_EQ $c true
+                LET $z: INT = 0
+                LET $d: BOOL = $z || false
+                ASSERT_EQ $d false
+                LET $s: STRING = "false"
+                IF $s {
+                    WRITE bad4.txt no
+                } ELSE {
+                    WRITE str.txt falsy
+                }
+                LET $t: STRING = "true"
+                IF $t {
+                    WRITE strue.txt yes
+                }
+                LET $if_body: STRING = READ if.txt
+                ASSERT_EQ $if_body "yes"
+                LET $elseif_body: STRING = READ elseif.txt
+                ASSERT_EQ $elseif_body "yes"
+                LET $switch_body: STRING = READ switch.txt
+                ASSERT_EQ $switch_body "yes"
+                LET $str_body: STRING = READ str.txt
+                ASSERT_EQ $str_body "falsy"
+                LET $strue_body: STRING = READ strue.txt
+                ASSERT_EQ $strue_body "yes"
+            "#},
+        )
+        .expect("INT and BOOL-spelled STRING conditions pass");
     for script in [
         indoc! {r#"
-            LET $n: INT = 2
-            IF $n {
+            LET $p: PIPE
+            IF $p {
                 ECHO hi
             }
         "#},
         indoc! {r#"
-            LET $n: INT = 2
+            LET $p: PIPE
             IF false {
                 ECHO hi
-            } ELSE IF $n {
+            } ELSE IF $p {
                 ECHO hi
             }
         "#},
         indoc! {r#"
-            LET $n: INT = 2
-            WHILE $n {
+            LET $p: PIPE
+            WHILE $p {
                 ECHO hi
             }
         "#},
         indoc! {r#"
-            LET $n: INT = 2
-            LET $b: BOOL = $n && true
+            LET $p: PIPE
+            LET $b: BOOL = $p && true
         "#},
         indoc! {r#"
-            LET $n: INT = 2
+            LET $p: PIPE
+            LET $b: BOOL = true && $p
+        "#},
+        indoc! {r#"
+            LET $p: PIPE
             SWITCH {
-                CASE $n {
+                CASE $p {
                     ECHO hi
                 }
             }
@@ -552,14 +650,15 @@ fn condition_operands_require_bool_statically() {
     ] {
         let err = Engine::new()
             .run_script(&root, script)
-            .expect_err("non-BOOL condition must fail statically");
+            .expect_err("handle condition must fail statically");
         assert_eq!(
             err.key(),
             exec_diag::KEY_DSL_CHECK_CONDITION_TYPE,
             "{script}"
         );
         assert!(
-            err.to_string().contains("condition requires Bool, got INT"),
+            err.to_string()
+                .contains("condition requires a truthy value, got PIPE"),
             "{err}"
         );
     }
@@ -587,25 +686,27 @@ fn condition_operands_require_bool_statically() {
 #[test]
 fn condition_any_defers_to_runtime_guard() {
     // `ANY` conditions defer to the binder-inserted runtime guard:
-    // reached operands fail naming the condition, short-circuited
-    // operands never evaluate and stay sound.
+    // reached operands convert through truthiness (text with no
+    // boolean spelling fails naming the condition), while
+    // short-circuited operands never evaluate and stay sound
+    // even when their value has no truthiness.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     for script in [
         indoc! {r#"
-            LET $x: ANY = 0
+            LET $x: ANY = "hello"
             IF $x {
                 ECHO hi
             }
         "#},
         indoc! {r#"
-            LET $x: ANY = 0
+            LET $x: ANY = "hello"
             LET $b: BOOL = true && $x
         "#},
     ] {
         let err = Engine::new()
             .run_script(&root, script)
-            .expect_err("runtime condition guard must reject INT");
+            .expect_err("runtime condition guard must reject unparseable STRING");
         assert_eq!(
             err.key(),
             exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
@@ -613,7 +714,7 @@ fn condition_any_defers_to_runtime_guard() {
         );
         assert!(
             err.to_string()
-                .contains("condition must be a Bool, found INT(0)"),
+                .contains("condition requires a truthy value, found STRING(\"hello\")"),
             "{err}"
         );
     }
@@ -621,14 +722,78 @@ fn condition_any_defers_to_runtime_guard() {
         .run_script(
             &root,
             indoc! {r#"
+                IMPORT [STD]
                 LET $x: ANY = 0
-                LET $b: BOOL = false && $x
+                IF $x {
+                    WRITE bad.txt no
+                }
+                LET $t: STRING = PATH_TYPE("bad.txt")
+                ASSERT_EQ $t "absent"
+                LET $b: BOOL = true && $x
                 ASSERT_EQ $b false
-                LET $c: BOOL = true || $x
-                ASSERT_EQ $c true
+                LET $y: ANY = "hello"
+                LET $c: BOOL = false && $y
+                ASSERT_EQ $c false
+                LET $d: BOOL = true || $y
+                ASSERT_EQ $d true
             "#},
         )
-        .expect("short-circuited operands never reach the guard");
+        .expect("falsy ANY passes; short-circuited operands never reach the guard");
+}
+
+#[test]
+fn concrete_string_without_boolean_spelling_fails_at_runtime() {
+    // A concrete `STRING` is statically truthy-typed, so text with
+    // no boolean spelling (empty string included) passes the
+    // static pass and fails at the runtime guard in both `IF` and
+    // `!`. The adjacent legal spellings (`"false"`/`"true"`) pass
+    // in `condition_operands_use_truthiness`.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key, needle) in [
+        (
+            indoc! {r#"
+                LET $s: STRING = "hello"
+                IF $s {
+                    ECHO hi
+                }
+            "#},
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "condition requires a truthy value, found STRING(\"hello\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = ""
+                IF $s {
+                    ECHO hi
+                }
+            "#},
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "condition requires a truthy value, found STRING(\"\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = "hello"
+                LET $b: BOOL = !$s
+            "#},
+            exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL,
+            "unary '!' requires a truthy value, found STRING(\"hello\")",
+        ),
+        (
+            indoc! {r#"
+                LET $s: STRING = ""
+                LET $b: BOOL = !$s
+            "#},
+            exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL,
+            "unary '!' requires a truthy value, found STRING(\"\")",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("concrete unspellable STRING must fail at runtime");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(needle), "{err}");
+    }
 }
 
 #[test]

@@ -129,13 +129,14 @@ pub enum MathOp {
     Ne,
 }
 
-/// Which diagnostic context a `BOOL` guard reports: a condition
-/// (`IF`, `WHILE`, bare `SWITCH` case, `&&`/`||` operand) or the
-/// unary `!` operand, which is not a condition. The binder stamps
-/// the context at guard insertion; the static rule and the runtime
-/// guard both dispatch on it, so the context is defined once here.
+/// Which diagnostic context a truthiness guard reports: a
+/// condition (`IF`, `WHILE`, bare `SWITCH` case, `&&`/`||`
+/// operand) or the unary `!` operand, which is not a condition.
+/// The binder stamps the context at guard insertion; the static
+/// rule and the runtime guard both dispatch on it, so the
+/// context is defined once here.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum BoolContext {
+pub enum TruthinessContext {
     Condition,
     UnaryNot,
 }
@@ -150,6 +151,87 @@ pub enum NumericContext {
     Ordering,
 }
 
+/// Single `STRING` to `BOOL` spelling rule for the whole runtime:
+/// trim, case-insensitive `true`/`false`, plus `1`/`0`, plus
+/// `yes`/`no`/`on`/`off`. Empty is `None`: an empty string is not
+/// a boolean, so declared-but-absent names (which read empty)
+/// fail here instead of silently picking a polarity. Flag sites
+/// state their own absent-default explicitly through
+/// `STD::BOOL_OR`. Anything else is `None` too. One rule, no
+/// piecemeal. `BOOL` binding coercion and [`truthiness`] share
+/// this owner, so the two never disagree about a spelling.
+pub fn parse_bool_str(s: &str) -> Option<bool> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+        || t.eq_ignore_ascii_case("on")
+        || t == "1"
+    {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("off")
+        || t == "0"
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The single truthiness rule for every condition position
+/// (`!`, `IF`/`ELSE IF`, `WHILE`, bare `SWITCH` cases, `&&`/`||`
+/// operands): `BOOL` is itself; `INT`/`FLOAT` are falsy only at
+/// zero (`NaN` is falsy, any other number truthy); `STRING` reads
+/// through [`parse_bool_str`], the same spellings as `BOOL`
+/// binding coercion, so `IF $flag` and `LET $b: BOOL = $flag`
+/// never disagree; `LIST`/`MAP` are falsy only when empty;
+/// `NULL` is falsy; `DURATION`/`PATH` are falsy only when zero or
+/// empty. `None` means no truthiness is defined: handles and
+/// custom words, and strings with no boolean spelling (empty
+/// string included). Callers fail closed on `None`.
+pub fn truthiness(value: &Value) -> Option<bool> {
+    if let Some(b) = value.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = value.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(f) = value.as_f64() {
+        return Some(f != 0.0 && !f.is_nan());
+    }
+    if let Some(s) = value.as_str() {
+        return parse_bool_str(s);
+    }
+    if let Some(l) = value.as_list() {
+        return Some(!l.is_empty());
+    }
+    if let Some(m) = value.as_map() {
+        return Some(!m.is_empty());
+    }
+    if value.is_null() {
+        return Some(false);
+    }
+    if let Some(d) = value.as_duration() {
+        return Some(!d.is_zero());
+    }
+    if let Some(p) = value.as_path() {
+        return Some(!p.as_os_str().is_empty());
+    }
+    None
+}
+
+/// Whether a word already is a `BOOL` word, so a truthiness
+/// guard returns it unchanged and the binder may elide the
+/// guard. Distinct from domain membership: an `INT` word is in
+/// the truthiness domain but still needs the guard conversion.
+pub fn is_bool_word(value: &Value) -> bool {
+    value.as_bool().is_some()
+}
+
 /// One operator operand domain: the single definition of which tags
 /// (static side) and which words (runtime side) an operator accepts.
 /// The static checker queries `verdict_for_tag` to accept, defer
@@ -157,7 +239,7 @@ pub enum NumericContext {
 /// query `admits_value` at runtime. No layer restates membership.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum OperandDomain {
-    Bool,
+    Truthy,
     Numeric,
 }
 
@@ -172,12 +254,37 @@ pub enum DomainVerdict {
     Reject,
 }
 
+/// Tag membership for the truthiness domain: every value tag
+/// except handles (`PIPE`, `HANDLE` and payload, `SEMAPHORE`,
+/// `PERMIT`, custom host handles) and `VOID`. A union is a member
+/// only when every member is, so `STRING|PIPE` rejects statically
+/// instead of half-accepting.
+fn truthy_tag_accepted(tag: &TypeTag) -> bool {
+    match tag {
+        TypeTag::Bool
+        | TypeTag::Int
+        | TypeTag::Float
+        | TypeTag::String
+        | TypeTag::Null
+        | TypeTag::List
+        | TypeTag::Map
+        | TypeTag::Duration
+        | TypeTag::Path
+        | TypeTag::ListOf(_)
+        | TypeTag::Record(_)
+        | TypeTag::MapOf(_) => true,
+        TypeTag::Union(_, members) => members.iter().all(truthy_tag_accepted),
+        _ => false,
+    }
+}
+
 impl OperandDomain {
-    /// Tag membership: `BOOL` for the bool domain, `INT`/`FLOAT` for
-    /// the numeric domain, `ANY` defers, everything else rejects.
+    /// Tag membership: the truthiness set for the truthy domain,
+    /// `INT`/`FLOAT` for the numeric domain, `ANY` defers,
+    /// everything else rejects.
     pub fn verdict_for_tag(&self, tag: &TypeTag) -> DomainVerdict {
         let member = match self {
-            OperandDomain::Bool => matches!(tag, TypeTag::Bool),
+            OperandDomain::Truthy => truthy_tag_accepted(tag),
             OperandDomain::Numeric => matches!(tag, TypeTag::Int | TypeTag::Float),
         };
         if member {
@@ -190,12 +297,13 @@ impl OperandDomain {
     }
 
     /// Word membership, the runtime twin of `verdict_for_tag` for
-    /// concrete values: exactly the words whose tags the domain
-    /// accepts (a finite `FLOAT` counts as numeric; a non-finite
-    /// float word is in no domain).
+    /// concrete values: for the truthy domain, exactly the words
+    /// [`truthiness`] decides; for the numeric domain, exactly
+    /// the words whose tags it accepts (a finite `FLOAT` counts
+    /// as numeric; a non-finite float word is in no domain).
     pub fn admits_value(&self, value: &Value) -> bool {
         match self {
-            OperandDomain::Bool => value.as_bool().is_some(),
+            OperandDomain::Truthy => truthiness(value).is_some(),
             OperandDomain::Numeric => {
                 value.as_i64().is_some() || matches!(value.as_f64(), Some(f) if f.is_finite())
             }
@@ -324,15 +432,27 @@ mod tests {
         // Static verdicts and runtime admission agree by construction:
         // both query this one definition.
         assert_eq!(
-            OperandDomain::Bool.verdict_for_tag(&TypeTag::Bool),
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::Bool),
             DomainVerdict::Accept
         );
         assert_eq!(
-            OperandDomain::Bool.verdict_for_tag(&TypeTag::Any),
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::Int),
+            DomainVerdict::Accept
+        );
+        assert_eq!(
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::String),
+            DomainVerdict::Accept
+        );
+        assert_eq!(
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::Any),
             DomainVerdict::Defer
         );
         assert_eq!(
-            OperandDomain::Bool.verdict_for_tag(&TypeTag::Int),
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::Pipe),
+            DomainVerdict::Reject
+        );
+        assert_eq!(
+            OperandDomain::Truthy.verdict_for_tag(&TypeTag::Void),
             DomainVerdict::Reject
         );
         assert_eq!(
@@ -343,11 +463,42 @@ mod tests {
             OperandDomain::Numeric.verdict_for_tag(&TypeTag::String),
             DomainVerdict::Reject
         );
-        assert!(OperandDomain::Bool.admits_value(&Value::bool(true)));
-        assert!(!OperandDomain::Bool.admits_value(&Value::int(0)));
+        assert!(OperandDomain::Truthy.admits_value(&Value::bool(true)));
+        assert!(OperandDomain::Truthy.admits_value(&Value::int(0)));
+        assert!(!OperandDomain::Truthy.admits_value(&Value::string("hello".to_string())));
         assert!(OperandDomain::Numeric.admits_value(&Value::int(0)));
         assert!(OperandDomain::Numeric.admits_value(&Value::float(0.5)));
         assert!(!OperandDomain::Numeric.admits_value(&Value::float(f64::INFINITY)));
         assert!(!OperandDomain::Numeric.admits_value(&Value::string("1".to_string())));
+        // The one truthiness rule: zero and NaN falsy, any other
+        // number truthy, strings read through the BOOL spellings,
+        // empty collections falsy, null falsy.
+        assert_eq!(truthiness(&Value::bool(true)), Some(true));
+        assert_eq!(truthiness(&Value::int(0)), Some(false));
+        assert_eq!(truthiness(&Value::int(-3)), Some(true));
+        assert_eq!(truthiness(&Value::float(0.0)), Some(false));
+        assert_eq!(truthiness(&Value::float(f64::NAN)), Some(false));
+        assert_eq!(truthiness(&Value::float(f64::INFINITY)), Some(true));
+        assert_eq!(truthiness(&Value::string("false".to_string())), Some(false));
+        assert_eq!(truthiness(&Value::string("yes".to_string())), Some(true));
+        assert_eq!(truthiness(&Value::string("hello".to_string())), None);
+        assert_eq!(truthiness(&Value::string(String::new())), None);
+        assert_eq!(truthiness(&Value::list(vec![])), Some(false));
+        assert_eq!(truthiness(&Value::list(vec![Value::int(1)])), Some(true));
+        assert_eq!(
+            truthiness(&Value::map(std::collections::BTreeMap::new())),
+            Some(false)
+        );
+        assert_eq!(truthiness(&Value::null()), Some(false));
+        assert_eq!(
+            truthiness(&Value::duration(std::time::Duration::ZERO)),
+            Some(false)
+        );
+        assert_eq!(
+            truthiness(&Value::duration(std::time::Duration::from_secs(5))),
+            Some(true)
+        );
+        assert!(is_bool_word(&Value::bool(false)));
+        assert!(!is_bool_word(&Value::int(1)));
     }
 }
