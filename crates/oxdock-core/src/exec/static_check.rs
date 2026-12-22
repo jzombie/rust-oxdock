@@ -7739,6 +7739,41 @@ fn literal_tag(value: &Value) -> TypeTag {
     TypeTag::builtin(value.type_name()).unwrap_or(TypeTag::Any)
 }
 
+/// Shared binary-operand verdict: the single owner of the
+/// `VOID`/reject/defer/accept dispatch every pair rule applies.
+/// Reject precedes Defer: a concrete operand outside the domain
+/// can never enter it, whatever an `ANY` sibling turns out to
+/// hold.
+enum PairVerdict {
+    Void,
+    Reject,
+    Defer,
+    Accept(TypeTag, TypeTag),
+}
+
+fn pair_verdict(left: StaticTy, right: StaticTy, domain: OperandDomain) -> PairVerdict {
+    let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
+        return PairVerdict::Void;
+    };
+    let verdicts = (
+        domain.verdict_for_tag(&left),
+        domain.verdict_for_tag(&right),
+    );
+    if matches!(
+        verdicts,
+        (DomainVerdict::Reject, _) | (_, DomainVerdict::Reject)
+    ) {
+        PairVerdict::Reject
+    } else if matches!(
+        verdicts,
+        (DomainVerdict::Defer, _) | (_, DomainVerdict::Defer)
+    ) {
+        PairVerdict::Defer
+    } else {
+        PairVerdict::Accept(left, right)
+    }
+}
+
 /// Binary arithmetic rule. Operand admissibility is the shared
 /// `OperandDomain::Numeric` verdict: `INT op INT` is `INT`, any
 /// `FLOAT` among numerics promotes, `ANY` defers to the binder's
@@ -7746,34 +7781,31 @@ fn literal_tag(value: &Value) -> TypeTag {
 /// Error here (the sole static owner; runtime computation trusts
 /// the guard and never re-decides membership).
 fn numeric_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
-    let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
-        return Err(check_diag::check_void_in_arithmetic(&loc(at)));
-    };
-    let verdicts = (
-        OperandDomain::Numeric.verdict_for_tag(&left),
-        OperandDomain::Numeric.verdict_for_tag(&right),
-    );
-    // Reject precedes Defer: a concrete non-numeric operand can
-    // never be numeric, whatever an `ANY` sibling turns out to hold.
-    if matches!(
-        verdicts,
-        (DomainVerdict::Reject, _) | (_, DomainVerdict::Reject)
-    ) {
-        return Err(check_diag::check_arithmetic_type(&loc(at)));
+    match pair_verdict(left, right, OperandDomain::Numeric) {
+        PairVerdict::Void => Err(check_diag::check_void_in_arithmetic(&loc(at))),
+        PairVerdict::Reject => Err(check_diag::check_arithmetic_type(&loc(at))),
+        PairVerdict::Defer => Ok(StaticTy::Ty(TypeTag::Any)),
+        PairVerdict::Accept(left, right) => Ok(StaticTy::Ty(
+            if matches!(left, TypeTag::Int) && matches!(right, TypeTag::Int) {
+                TypeTag::Int
+            } else {
+                TypeTag::Float
+            },
+        )),
     }
-    if matches!(
-        verdicts,
-        (DomainVerdict::Defer, _) | (_, DomainVerdict::Defer)
-    ) {
-        return Ok(StaticTy::Ty(TypeTag::Any));
+}
+
+/// Modulo rule: the shared `OperandDomain::Integer` verdict.
+/// `INT % INT` is `INT`, `ANY` defers to the binder's integer
+/// guard, and every concrete non-INT operand (FLOAT included)
+/// is a static Type Error here.
+fn int_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
+    match pair_verdict(left, right, OperandDomain::Integer) {
+        PairVerdict::Void => Err(check_diag::check_void_in_arithmetic(&loc(at))),
+        PairVerdict::Reject => Err(check_diag::check_mod_type(&loc(at))),
+        PairVerdict::Defer => Ok(StaticTy::Ty(TypeTag::Any)),
+        PairVerdict::Accept(..) => Ok(StaticTy::Ty(TypeTag::Int)),
     }
-    Ok(StaticTy::Ty(
-        if matches!(left, TypeTag::Int) && matches!(right, TypeTag::Int) {
-            TypeTag::Int
-        } else {
-            TypeTag::Float
-        },
-    ))
 }
 
 /// Unary negation rule, querying the shared numeric domain.
@@ -7816,30 +7848,14 @@ fn truthy_rule(
     }
 }
 
-/// Ordering comparison rule, querying the shared numeric domain.
+/// Ordering comparison rule, querying the shared numeric domain
+/// through the one pair verdict.
 fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<()> {
-    let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
-        return Err(check_diag::check_void_to_compare(&loc(at)));
-    };
-    let verdicts = (
-        OperandDomain::Numeric.verdict_for_tag(&left),
-        OperandDomain::Numeric.verdict_for_tag(&right),
-    );
-    // Reject precedes Defer: a concrete non-numeric operand can
-    // never be numeric, whatever an `ANY` sibling turns out to hold.
-    if matches!(
-        verdicts,
-        (DomainVerdict::Reject, _) | (_, DomainVerdict::Reject)
-    ) {
-        return Err(check_diag::check_ordering_type(&loc(at)));
+    match pair_verdict(left, right, OperandDomain::Numeric) {
+        PairVerdict::Void => Err(check_diag::check_void_to_compare(&loc(at))),
+        PairVerdict::Reject => Err(check_diag::check_ordering_type(&loc(at))),
+        PairVerdict::Defer | PairVerdict::Accept(..) => Ok(()),
     }
-    if matches!(
-        verdicts,
-        (DomainVerdict::Defer, _) | (_, DomainVerdict::Defer)
-    ) {
-        return Ok(());
-    }
-    Ok(())
 }
 
 impl<'a, P: ProcessManager> Checker<'a, P> {
@@ -8062,12 +8078,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 Ok(StaticTy::Ty(TypeTag::Bool))
             }
-            Expr::Arithmetic { left, right, .. } => {
+            Expr::Arithmetic { op, left, right } => {
                 let left_ty = self.infer_expr(left, env, scope, idx, depth + 1)?;
                 let right_ty = self.infer_expr(right, env, scope, idx, depth + 1)?;
-                // All four operators share one typing rule in
-                // `apply_arith`; only operand shapes matter.
-                numeric_pair(left_ty, right_ty, Some(&at()))
+                // `+`, `-`, `*`, `/` share the numeric pair rule in
+                // `apply_arith`; modulo takes the INT pair rule.
+                if matches!(op, oxdock_types::ArithOp::Mod) {
+                    int_pair(left_ty, right_ty, Some(&at()))
+                } else {
+                    numeric_pair(left_ty, right_ty, Some(&at()))
+                }
             }
             Expr::CompiledMath(ops) => self.infer_rpn(ops, env, scope, depth),
             Expr::FreshPipe => Ok(StaticTy::Ty(TypeTag::Pipe)),
@@ -8189,6 +8209,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         return Err(check_diag::check_rpn_underflow());
                     };
                     stack.push(numeric_pair(left, right, None)?);
+                }
+                MathOp::Mod => {
+                    let (Some(right), Some(left)) = (stack.pop(), stack.pop()) else {
+                        return Err(check_diag::check_rpn_underflow());
+                    };
+                    stack.push(int_pair(left, right, None)?);
                 }
                 MathOp::Lt | MathOp::Le | MathOp::Gt | MathOp::Ge => {
                     let (Some(right), Some(left)) = (stack.pop(), stack.pop()) else {

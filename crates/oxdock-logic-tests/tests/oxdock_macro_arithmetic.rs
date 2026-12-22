@@ -27,6 +27,29 @@ fn macro_nested_arithmetic_folds_and_runs() {
 }
 
 #[test]
+fn macro_modulo_matches_parsed_runtime() {
+    // Modulo through `emit_math_op`: a dynamic remainder emits
+    // `MathOp::Mod` and runs exactly like the parsed spelling.
+    let via_macro = oxdock! {
+        LET $year: INT = 2026
+        LET $r: INT = $year % 4
+        WRITE rem.txt "{{ $r }}"
+    };
+    let via_parse = oxdock_core::parse_script(indoc! {r#"
+        LET $year: INT = 2026
+        LET $r: INT = $year % 4
+        WRITE rem.txt "{{ $r }}"
+    "#})
+    .unwrap();
+    assert_eq!(via_macro, via_parse);
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &via_macro);
+    assert_eq!(read_file(&root, "rem.txt"), "2");
+}
+
+#[test]
 fn macro_dynamic_rpn_matches_runtime() {
     // RPN path through `emit_math_op`: vars, call, ordering, Inspect op.
     let steps = oxdock! {

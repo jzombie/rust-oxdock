@@ -71,6 +71,20 @@ pub enum ArithOp {
     Sub,
     Mul,
     Div,
+    Mod,
+}
+
+impl ArithOp {
+    /// The operand domain a successful operation's result always
+    /// inhabits: modulo yields INT, the other operators yield
+    /// INT or FLOAT. Binder guard elision queries this so a
+    /// FLOAT-capable result is never treated as INT-guaranteed.
+    pub fn result_domain(&self) -> OperandDomain {
+        match self {
+            ArithOp::Mod => OperandDomain::Integer,
+            ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div => OperandDomain::Numeric,
+        }
+    }
 }
 
 /// Flat stack-machine op for expression-local arithmetic/comparison.
@@ -121,6 +135,7 @@ pub enum MathOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Lt,
     Le,
     Gt,
@@ -142,13 +157,30 @@ pub enum TruthinessContext {
 }
 
 /// Which diagnostic context a numeric guard reports: unary `-`, a
-/// binary arithmetic operand, or an ordering-comparison operand.
-/// Equality (`==`/`!=`) admits every word shape and has no context.
+/// binary arithmetic operand, an ordering-comparison operand, or a
+/// modulo operand. Equality (`==`/`!=`) admits every word shape and
+/// has no context.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum NumericContext {
     Neg,
     Arith,
     Ordering,
+    Mod,
+}
+
+impl NumericContext {
+    /// The operand domain this context guards: the single owner
+    /// mapping a context to its membership rule, so binder elision
+    /// and the runtime guard query the same definition. Modulo is
+    /// INT only; every other numeric context admits INT and FLOAT.
+    pub fn domain(&self) -> OperandDomain {
+        match self {
+            NumericContext::Mod => OperandDomain::Integer,
+            NumericContext::Neg | NumericContext::Arith | NumericContext::Ordering => {
+                OperandDomain::Numeric
+            }
+        }
+    }
 }
 
 /// Single `STRING` to `BOOL` spelling rule for the whole runtime:
@@ -241,6 +273,7 @@ pub fn is_bool_word(value: &Value) -> bool {
 pub enum OperandDomain {
     Truthy,
     Numeric,
+    Integer,
 }
 
 /// Static verdict for one operand against its `OperandDomain`.
@@ -279,13 +312,26 @@ fn truthy_tag_accepted(tag: &TypeTag) -> bool {
 }
 
 impl OperandDomain {
+    /// Whether every word in this domain is also a member of
+    /// `required`: equality, plus the integer domain inside the
+    /// numeric one. The sole containment rule, so elision sites
+    /// never restate which domains imply which.
+    pub fn satisfies(&self, required: OperandDomain) -> bool {
+        *self == required
+            || matches!(
+                (self, required),
+                (OperandDomain::Integer, OperandDomain::Numeric)
+            )
+    }
+
     /// Tag membership: the truthiness set for the truthy domain,
-    /// `INT`/`FLOAT` for the numeric domain, `ANY` defers,
-    /// everything else rejects.
+    /// `INT`/`FLOAT` for the numeric domain, `INT` alone for the
+    /// integer domain, `ANY` defers, everything else rejects.
     pub fn verdict_for_tag(&self, tag: &TypeTag) -> DomainVerdict {
         let member = match self {
             OperandDomain::Truthy => truthy_tag_accepted(tag),
             OperandDomain::Numeric => matches!(tag, TypeTag::Int | TypeTag::Float),
+            OperandDomain::Integer => matches!(tag, TypeTag::Int),
         };
         if member {
             DomainVerdict::Accept
@@ -300,13 +346,15 @@ impl OperandDomain {
     /// concrete values: for the truthy domain, exactly the words
     /// [`truthiness`] decides; for the numeric domain, exactly
     /// the words whose tags it accepts (a finite `FLOAT` counts
-    /// as numeric; a non-finite float word is in no domain).
+    /// as numeric; a non-finite float word is in no domain); for
+    /// the integer domain, exactly the `INT` words.
     pub fn admits_value(&self, value: &Value) -> bool {
         match self {
             OperandDomain::Truthy => truthiness(value).is_some(),
             OperandDomain::Numeric => {
                 value.as_i64().is_some() || matches!(value.as_f64(), Some(f) if f.is_finite())
             }
+            OperandDomain::Integer => value.as_i64().is_some(),
         }
     }
 }
@@ -337,6 +385,7 @@ impl fmt::Display for ArithOp {
             ArithOp::Sub => write!(f, "-"),
             ArithOp::Mul => write!(f, "*"),
             ArithOp::Div => write!(f, "/"),
+            ArithOp::Mod => write!(f, "%"),
         }
     }
 }
@@ -392,6 +441,7 @@ pub fn format_compiled_math(ops: &[MathOp]) -> String {
             MathOp::Sub => push_bin(&mut stack, "-"),
             MathOp::Mul => push_bin(&mut stack, "*"),
             MathOp::Div => push_bin(&mut stack, "/"),
+            MathOp::Mod => push_bin(&mut stack, "%"),
             MathOp::Lt => push_bin(&mut stack, "<"),
             MathOp::Le => push_bin(&mut stack, "<="),
             MathOp::Gt => push_bin(&mut stack, ">"),
@@ -470,6 +520,44 @@ mod tests {
         assert!(OperandDomain::Numeric.admits_value(&Value::float(0.5)));
         assert!(!OperandDomain::Numeric.admits_value(&Value::float(f64::INFINITY)));
         assert!(!OperandDomain::Numeric.admits_value(&Value::string("1".to_string())));
+        // The integer domain (modulo) accepts INT alone: FLOAT
+        // rejects statically instead of deferring, ANY defers to
+        // the runtime guard, and nothing else is a member.
+        assert_eq!(
+            OperandDomain::Integer.verdict_for_tag(&TypeTag::Int),
+            DomainVerdict::Accept
+        );
+        assert_eq!(
+            OperandDomain::Integer.verdict_for_tag(&TypeTag::Float),
+            DomainVerdict::Reject
+        );
+        assert_eq!(
+            OperandDomain::Integer.verdict_for_tag(&TypeTag::Any),
+            DomainVerdict::Defer
+        );
+        assert_eq!(
+            OperandDomain::Integer.verdict_for_tag(&TypeTag::String),
+            DomainVerdict::Reject
+        );
+        assert!(OperandDomain::Integer.admits_value(&Value::int(-3)));
+        assert!(!OperandDomain::Integer.admits_value(&Value::float(3.0)));
+        assert!(!OperandDomain::Integer.admits_value(&Value::bool(true)));
+        assert_eq!(NumericContext::Mod.domain(), OperandDomain::Integer);
+        assert_eq!(NumericContext::Arith.domain(), OperandDomain::Numeric);
+        assert_eq!(NumericContext::Neg.domain(), OperandDomain::Numeric);
+        assert_eq!(NumericContext::Ordering.domain(), OperandDomain::Numeric);
+        // Containment is the elision rule: INT guarantees satisfy a
+        // numeric requirement, numeric guarantees never satisfy an
+        // integer one, and truthiness implies neither.
+        assert!(OperandDomain::Integer.satisfies(OperandDomain::Integer));
+        assert!(OperandDomain::Integer.satisfies(OperandDomain::Numeric));
+        assert!(OperandDomain::Numeric.satisfies(OperandDomain::Numeric));
+        assert!(!OperandDomain::Numeric.satisfies(OperandDomain::Integer));
+        assert!(!OperandDomain::Truthy.satisfies(OperandDomain::Numeric));
+        assert!(!OperandDomain::Numeric.satisfies(OperandDomain::Truthy));
+        assert_eq!(ArithOp::Mod.result_domain(), OperandDomain::Integer);
+        assert_eq!(ArithOp::Add.result_domain(), OperandDomain::Numeric);
+        assert_eq!(ArithOp::Div.result_domain(), OperandDomain::Numeric);
         // The one truthiness rule: zero and NaN falsy, any other
         // number truthy, strings read through the BOOL spellings,
         // empty collections falsy, null falsy.
@@ -500,5 +588,18 @@ mod tests {
         );
         assert!(is_bool_word(&Value::bool(false)));
         assert!(!is_bool_word(&Value::int(1)));
+    }
+
+    #[test]
+    fn modulo_renders_through_both_op_vocabularies() {
+        assert_eq!(format!("{}", ArithOp::Mod), "%");
+        let ops = vec![
+            MathOp::Load {
+                name: "year".to_string(),
+            },
+            MathOp::PushConst(Value::int(4)),
+            MathOp::Mod,
+        ];
+        assert_eq!(format_compiled_math(&ops), "($year % 4)");
     }
 }

@@ -693,8 +693,8 @@ names. Function bodies read outer variables through the same
 walk, but their own LETs never leak out (see FUNC).
 
 The right-hand side is always an expression — literals, lists, maps,
-arithmetic (`+ - * /` with `*`/`/` binding tighter, unary `-`,
-parentheses), comparisons (`< <= > >=` binding tighter than
+arithmetic (`+ - * / %` with `*`, `/`, and `%` binding
+tighter, unary `-`, parentheses), comparisons (`< <= > >=` binding tighter than
 `== !=`), logical `&&` (tighter) and `||` with short-circuit,
 `!` negation, `env:KEY` reads, `INSPECT($var)` snapshots,
 `GLOB("*.md")`, `INT(x)` / `FLOAT(x)` conversions — never a
@@ -714,7 +714,10 @@ never share a channel.
 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-Division by zero, overflow, and non-finite results are errors.
+Remainder `%` (same tier as `*` and `/`) is INT only and
+keeps the dividend sign, so `2026 % 4` is `2` and
+`-7 % 3` is `-1`. Division or remainder by zero, overflow,
+and non-finite results are errors.
 Both numeric sides compare numerically (`1 == 1.0` is true);
 otherwise `==`/`!=` are strict (cross-type words are unequal,
 so `"true" == true` is false) and ordering on
@@ -724,12 +727,13 @@ identical semantics.
 
 Truthiness operands (`!`, conditions, `&&`/`||`) read
 through the one truthiness rule documented under
-`BOOL`; arithmetic and ordering operands take only
-`INT` or `FLOAT`, so a known non-numeric fails before
-the first step runs. `ANY` operands defer to runtime
-guards that name the found value, except that a
-concrete non-numeric beside an `ANY` sibling still
-fails statically.
+`BOOL`; `+`, `-`, `*`, `/`, and ordering operands take
+only `INT` or `FLOAT`, while `%` operands take only
+`INT`, so a known operand outside its domain fails
+before the first step runs. `ANY` operands defer to
+runtime guards that name the found value, except that
+a concrete operand outside the domain beside an `ANY`
+sibling still fails statically.
 
 Float equality is exact with no epsilon. Floats store decimals
 in binary, so a value is exact only when its reduced fraction
@@ -4196,9 +4200,13 @@ before the first step runs. An `ANY` operand defers to a
 runtime guard that names the found value, and a concrete
 non-numeric beside an `ANY` sibling still fails statically:
 it can never become numeric, whatever the sibling holds.
-Equality is separate: `==` and `!=` never error on type, and
-cross-type words are unequal. A nonzero `INT` is also truthy
-where a condition is expected (see `BOOL`).
+Remainder (`%`) is INT only, at the `*` and `/` tier: a
+`FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
+fails at the runtime guard, and the remainder keeps the
+dividend sign. Division or remainder by zero fails at
+runtime. Equality is separate: `==` and `!=` never error on
+type, and cross-type words are unequal. A nonzero `INT` is
+also truthy where a condition is expected (see `BOOL`).
 
 **Example: numeric ANY operands pass at runtime**
 
@@ -4235,6 +4243,43 @@ LET $n: INT = $a + "s"
 ```
 
 **Expected error:** `arithmetic requires Int or Float`
+
+**Example: remainder at the multiplication tier**
+
+```oxdock
+# Remainder shares the * and / tier, so 2026 % 4 leaves 2.
+LET $r: INT = 2026 % 4
+ASSERT_EQ $r 2
+
+# Precedence and left associativity match * and /.
+LET $p: INT = 2 + 10 % 4 * 3
+ASSERT_EQ $p 8
+
+# The sign follows the dividend, like truncated division.
+LET $n: INT = -7 % 3
+LET $neg: INT = -1
+ASSERT_EQ $n $neg
+```
+
+**Example: FLOAT remainder fails statically**
+
+```oxdock expect_error:"modulo requires Int"
+# FLOAT never takes a remainder, even beside an INT.
+LET $f: FLOAT = 5.5
+LET $n: INT = $f % 2
+```
+
+**Expected error:** `modulo requires Int`
+
+**Example: remainder by zero fails at runtime**
+
+```oxdock expect_error:"arithmetic error: integer overflow or division by zero"
+# Remainder by zero fails closed at runtime.
+LET $z: INT = 0
+LET $n: INT = 2026 % $z
+```
+
+**Expected error:** `arithmetic error: integer overflow or division by zero`
 
 ### Value type: FLOAT
 

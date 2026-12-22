@@ -3500,8 +3500,9 @@ pub fn eval_math_stack_len(len: usize) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO: &str = "dsl.eval.arith_overflow_div_zero";
 
-/// Integer arithmetic overflow or division by zero. Parameterless:
-/// the operands ride the enclosing expression, so no value is attached.
+/// Integer arithmetic overflow or division by zero (including
+/// remainder by zero). Parameterless: the operands ride the
+/// enclosing expression, so no value is attached.
 pub fn eval_arith_overflow_div_zero() -> Diagnostic {
     Diagnostic::new(
         KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
@@ -3519,6 +3520,19 @@ pub fn eval_arith_operand_needs_numeric(got: &Value) -> Diagnostic {
     let message = format!("Type Error: arithmetic requires Int or Float, found {got:?}");
     Diagnostic::new(
         KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT: &str = "dsl.eval.mod_operand_needs_int";
+
+/// Non-INT operand to modulo, reported by the binder-inserted
+/// integer guard. Takes the operand; `Debug` rendering lives here.
+pub fn eval_mod_operand_needs_int(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: modulo requires Int, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
         message,
         Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
@@ -6041,6 +6055,7 @@ mod tests {
             KEY_DSL_EVAL_MATH_STACK_LEN,
             KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
             KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT,
             KEY_DSL_EVAL_FLOAT_DIV_ZERO,
             KEY_DSL_EVAL_NON_FINITE_RESULT,
             KEY_DSL_EVAL_NEG_OVERFLOW,
@@ -6198,8 +6213,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            368,
-            "all three hundred sixty-eight owned keys are listed"
+            369,
+            "all three hundred sixty-nine owned keys are listed"
         );
     }
 
@@ -8304,6 +8319,15 @@ mod tests {
             format!("Type Error: arithmetic requires Int or Float, found {right:?}")
         );
         assert_eq!(field(&diag, "got"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_mod_operand_needs_int(&Value::float(1.5));
+        assert_eq!(diag.key(), KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT);
+        assert_eq!(
+            diag.message(),
+            "Type Error: modulo requires Int, found FLOAT(1.5)"
+        );
+        assert_eq!(field(&diag, "got"), "FLOAT(1.5)");
         assert!(diag.source().is_none());
 
         let diag = eval_float_div_zero();
