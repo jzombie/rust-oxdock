@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{Arg, ArgPart, GuardExpr, StepKind, TypeTag};
+use oxdock_parser::{Arg, ArgPart, CompareOp, GuardExpr, StepKind, TypeTag};
+use oxdock_types::{NumericContext, OperandDomain, TruthinessContext};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -157,6 +158,105 @@ pub enum BoundExpr {
         left: Box<BoundExpr>,
         right: Box<BoundExpr>,
     },
+    /// Binder-inserted truthiness guard: the sole runtime
+    /// admissibility gate for truthiness contexts (conditions,
+    /// `&&`/`||` operands, the unary `!` operand), converting
+    /// through the one `truthiness` rule into a `BOOL` word. It
+    /// converts every non-`BOOL` truthy value (`INT`, `FLOAT`,
+    /// `LIST`, `MAP`, `NULL`, `DURATION`, `PATH`, `STRING`) and
+    /// rejects values with no truthiness: deferred `ANY` values
+    /// and concrete `STRING` values with no boolean spelling.
+    /// The static checker owns handle and `VOID` rejection.
+    /// Dispatches its diagnostic by `ctx`. Consumers of a
+    /// guaranteed-bool operand never re-decide.
+    ExpectTruthy {
+        inner: Box<BoundExpr>,
+        ctx: TruthinessContext,
+    },
+    /// Binder-inserted numeric guard: the sole runtime
+    /// admissibility gate for arithmetic, ordering, and unary-neg
+    /// operands. Same ownership split as `ExpectTruthy`; computation
+    /// operators downstream trust the guard and never re-decide.
+    ExpectNumeric {
+        inner: Box<BoundExpr>,
+        ctx: NumericContext,
+    },
+}
+
+/// Wrap a truthiness-context operand in its runtime guard.
+/// Insertion is syntactic and unconditional for operands whose
+/// shape does not already guarantee a `BOOL` word (a bool
+/// literal, a comparison, `!`, `&&`/`||`, or an existing guard):
+/// lowering is type-free, the checker rejects handles and
+/// `VOID` before execution, and the guard converts every
+/// non-`BOOL` truthy value at runtime, rejecting deferred
+/// `ANY` values and concrete `STRING` values with no boolean
+/// spelling.
+fn expect_truthy(ctx: TruthinessContext, expr: BoundExpr) -> BoundExpr {
+    match &expr {
+        BoundExpr::Compare { .. } | BoundExpr::Not(_) | BoundExpr::Logical { .. } => expr,
+        BoundExpr::Literal(value) if oxdock_types::is_bool_word(value) => expr,
+        BoundExpr::ExpectTruthy { .. } => expr,
+        _ => BoundExpr::ExpectTruthy {
+            inner: Box::new(expr),
+            ctx,
+        },
+    }
+}
+
+/// Wrap a numeric-context operand in its runtime guard. Same
+/// insertion rule as `expect_truthy`: operands already guaranteeing
+/// a numeric word (a numeric literal, an arithmetic node whose own
+/// operands are guarded, an existing guard) lower directly.
+fn expect_numeric(ctx: NumericContext, expr: BoundExpr) -> BoundExpr {
+    match &expr {
+        BoundExpr::Arithmetic { .. } | BoundExpr::ExpectNumeric { .. } => expr,
+        BoundExpr::Literal(value) if OperandDomain::Numeric.admits_value(value) => expr,
+        _ => BoundExpr::ExpectNumeric {
+            inner: Box::new(expr),
+            ctx,
+        },
+    }
+}
+
+/// Insert numeric guards into a compiled-math stream: one peek
+/// guard per consuming op (unary neg, binary arithmetic, ordering),
+/// inserted immediately before it so computation ops downstream
+/// trust their operands. Equality ops admit every shape and take
+/// no guard. Timing differs from the AST path by construction:
+/// on the AST path each operand guard wraps its operand, so a bad
+/// left operand rejects before the right evaluates; in a flat
+/// postfix stream both operands are already pushed (and their
+/// sub-expressions already evaluated) when the pair guard runs,
+/// and it checks left first. The verdict is identical; only
+/// which side effects precede a rejection differs.
+fn guard_math_ops(ops: Vec<oxdock_types::MathOp>) -> Vec<oxdock_types::MathOp> {
+    use oxdock_types::MathOp;
+    let mut out = Vec::with_capacity(ops.len() * 2);
+    for op in ops {
+        match op {
+            MathOp::Neg => {
+                out.push(MathOp::ExpectNumeric {
+                    ctx: NumericContext::Neg,
+                });
+                out.push(op);
+            }
+            MathOp::Add | MathOp::Sub | MathOp::Mul | MathOp::Div => {
+                out.push(MathOp::ExpectNumericPair {
+                    ctx: NumericContext::Arith,
+                });
+                out.push(op);
+            }
+            MathOp::Lt | MathOp::Le | MathOp::Gt | MathOp::Ge => {
+                out.push(MathOp::ExpectNumericPair {
+                    ctx: NumericContext::Ordering,
+                });
+                out.push(op);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Single lowering owner for one value expression: verbatim for
@@ -209,24 +309,52 @@ pub(crate) fn lower_bound_expr(
                 .collect(),
         },
         Raw::Inspect { name } => BoundExpr::Inspect { name: name.clone() },
-        Raw::Compare { op, left, right } => BoundExpr::Compare {
-            op: *op,
-            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
-            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
-        },
+        Raw::Compare { op, left, right } => {
+            let lowered_left = lower_bound_expr(left, binds, cursor, dead);
+            let lowered_right = lower_bound_expr(right, binds, cursor, dead);
+            // Ordering operands take the numeric guard; equality
+            // admits every shape and lowers unguarded.
+            let (lowered_left, lowered_right) = match op {
+                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => (
+                    expect_numeric(NumericContext::Ordering, lowered_left),
+                    expect_numeric(NumericContext::Ordering, lowered_right),
+                ),
+                CompareOp::Eq | CompareOp::Ne => (lowered_left, lowered_right),
+            };
+            BoundExpr::Compare {
+                op: *op,
+                left: Box::new(lowered_left),
+                right: Box::new(lowered_right),
+            }
+        }
         Raw::Arithmetic { op, left, right } => BoundExpr::Arithmetic {
             op: *op,
-            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
-            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
+            left: Box::new(expect_numeric(
+                NumericContext::Arith,
+                lower_bound_expr(left, binds, cursor, dead),
+            )),
+            right: Box::new(expect_numeric(
+                NumericContext::Arith,
+                lower_bound_expr(right, binds, cursor, dead),
+            )),
         },
-        Raw::CompiledMath(ops) => BoundExpr::CompiledMath(ops.clone()),
+        Raw::CompiledMath(ops) => BoundExpr::CompiledMath(guard_math_ops(ops.clone())),
         Raw::FreshPipe => BoundExpr::FreshPipe,
         Raw::UnsignedIntBoundary(n) => BoundExpr::UnsignedIntBoundary(*n),
-        Raw::Not(inner) => BoundExpr::Not(Box::new(lower_bound_expr(inner, binds, cursor, dead))),
+        Raw::Not(inner) => BoundExpr::Not(Box::new(expect_truthy(
+            TruthinessContext::UnaryNot,
+            lower_bound_expr(inner, binds, cursor, dead),
+        ))),
         Raw::Logical { op, left, right } => BoundExpr::Logical {
             op: *op,
-            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
-            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
+            left: Box::new(expect_truthy(
+                TruthinessContext::Condition,
+                lower_bound_expr(left, binds, cursor, dead),
+            )),
+            right: Box::new(expect_truthy(
+                TruthinessContext::Condition,
+                lower_bound_expr(right, binds, cursor, dead),
+            )),
         },
     }
 }
@@ -1779,7 +1907,10 @@ pub(crate) fn lower_bound_kind(
         // through the same owner, so bound and raw stay 1:1 at
         // every depth.
         StepKind::While { cond, body } => BoundStepKind::While {
-            cond: lower_bound_expr(cond, binds, cursor, dead),
+            cond: expect_truthy(
+                TruthinessContext::Condition,
+                lower_bound_expr(cond, binds, cursor, dead),
+            ),
             body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Third recursive body: the head guard clones once and
@@ -1796,10 +1927,18 @@ pub(crate) fn lower_bound_kind(
             else_ifs,
             else_body,
         } => {
-            let lowered_cond = lower_bound_expr(cond, binds, cursor, dead);
+            let lowered_cond = expect_truthy(
+                TruthinessContext::Condition,
+                lower_bound_expr(cond, binds, cursor, dead),
+            );
             let lowered_else_conds: Vec<BoundExpr> = else_ifs
                 .iter()
-                .map(|(guard, _)| lower_bound_expr(guard, binds, cursor, dead))
+                .map(|(guard, _)| {
+                    expect_truthy(
+                        TruthinessContext::Condition,
+                        lower_bound_expr(guard, binds, cursor, dead),
+                    )
+                })
                 .collect();
             let lowered_then = lower_bound_steps_with_cursor(then_body, binds, cursor, dead);
             let lowered_branches: Vec<BoundElseIf> = else_ifs
@@ -1908,12 +2047,23 @@ pub(crate) fn lower_bound_kind(
             let lowered_disc = discriminant
                 .as_deref()
                 .map(|e| lower_bound_expr(e, binds, cursor, dead));
+            // Bare case values are conditions and take the bool
+            // guard; with a discriminant they are equality operands
+            // and lower unguarded.
+            let bare_guard = discriminant.is_none();
             let lowered_case_values: Vec<Vec<BoundExpr>> = cases
                 .iter()
                 .map(|(values, _)| {
                     values
                         .iter()
-                        .map(|e| lower_bound_expr(e, binds, cursor, dead))
+                        .map(|e| {
+                            let lowered = lower_bound_expr(e, binds, cursor, dead);
+                            if bare_guard {
+                                expect_truthy(TruthinessContext::Condition, lowered)
+                            } else {
+                                lowered
+                            }
+                        })
                         .collect()
                 })
                 .collect();

@@ -1459,7 +1459,7 @@ fn if_nested_inside_for() {
 }
 
 // ============================================================================
-// Strict boolean: TypeError for non-bool conditions
+// Truthiness: TypeError for condition values with no truthiness
 // ============================================================================
 
 #[test]

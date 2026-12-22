@@ -9,9 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Fixed
 
-- `oxdock!` triple-quoted blocks (`"""..."""`) no longer corrupt plain values inside them (#285): `width="14"` stays `width="14"` instead of becoming `width=" 14 "`. Braced macros now match file and CLI scripts.
-- Adjacent blocks touching other strings or groups, wrapped lines losing their indentation, and glued prefixes such as `--svg="""..."""` are fixed too.
-- Note: `//` inside inner quotes (for example a URL) is stripped as a Rust comment before the macro runs. Use a file or CLI script, or escape the quotes, for such payloads.
+- [breaking] Scripts are affected: conditions now use one truthiness rule instead of requiring `BOOL` (#408). `!0` is `true`, `IF LEN($items)` works, and nonzero numbers are truthy in `IF`, `ELSE IF`, `WHILE`, bare `SWITCH` cases, `!`, `&&`, and `||` (which still return `BOOL`). Zero numbers, `NaN`, empty lists and maps, zero durations, empty paths, and `null` are falsy. `STRING` conditions read through the same spellings as `BOOL` coercion, so `"false"` is falsy and text with no boolean spelling (empty string included) fails at runtime naming the found value. Handles and `VOID` still fail statically.
+- [breaking] Scripts are affected: both operands of `&&` and `||` are now checked statically, undefined names included. `IF true || $missing` fails before any step runs instead of silently succeeding. Short-circuiting remains a runtime evaluation rule only, so guarded right sides such as `$x != 0 && 10 / $x > 2` still never divide by zero.
+- Operator operand admissibility stays unified behind `OperandDomain` in `oxdock-types`: the static checker owns concrete type rejection, the binder inserts `ExpectTruthy` and `ExpectNumeric` guards at operand sites (including compiled math streams), and the runtime guards convert through the one `truthiness` rule. Numeric rules are unchanged: a concrete non-numeric beside an `ANY` sibling still rejects statically (`$a + "s"` fails with `dsl.check.arithmetic_type`), because rejection precedes deferral and the concrete operand can never become numeric.
+- `oxdock!` triple-quoted blocks (`"""..."""`) no longer corrupt plain values inside them (#285): `width="14"` stays `width="14"` instead of becoming `width=" 14 "`, so braced macros now match file and CLI scripts. Adjacent blocks touching other strings or groups, wrapped lines losing their indentation, and glued prefixes such as `--svg="""..."""` are fixed alongside them. One limitation remains: `//` inside inner quotes (for example a URL) is stripped as a Rust comment before the macro runs, so use a file or CLI script, or escape the quotes, for such payloads.
 
 ## [0.55.1-alpha] - 2026-12-21
 

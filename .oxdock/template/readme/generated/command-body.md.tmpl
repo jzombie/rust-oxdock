@@ -169,9 +169,15 @@ Conditional execution.
 The condition is evaluated as a boolean expression.
 
 Prefix `!` negates (`IF !false`); `&&` binds tighter than
-`||`, and both short-circuit, so `IF true || $missing`
-never evaluates the right side. Only Bool values are
-accepted as conditions. A long condition may wrap
+`||`. Both operands are checked before the first step
+runs, undefined names included, while evaluation
+short-circuits at runtime, so `IF true || $missing` is
+a static error while a guarded right side such as
+`$x != 0 && 10 / $x > 2` never divides by zero.
+Conditions read through the one truthiness rule (see
+`BOOL`): numbers are falsy only at zero, strings read
+through the `BOOL` spellings, and handles and `VOID`
+fail statically. A long condition may wrap
 across lines after a binary operator (`&&`, `||`, a
 comparison, arithmetic) or before a leading one: the
 continuation line belongs to the same `IF`.
@@ -251,6 +257,37 @@ LET $t2: STRING = PATH_TYPE("unexpected-too.txt")
 ASSERT_EQ $t2 "absent"
 ```
 
+**Example: truthy conditions**
+
+```oxdock
+# A nonzero INT condition runs its branch.
+LET $n: INT = 2
+IF $n {
+  WRITE n.txt yes
+}
+LET $n_body: STRING = READ n.txt
+ASSERT_EQ $n_body "yes"
+
+# Both logical operands read through truthiness and return BOOL.
+LET $b: BOOL = $n && true
+ASSERT_EQ $b true
+LET $z: INT = 0
+LET $c: BOOL = $z || false
+ASSERT_EQ $c false
+```
+
+**Example: handle condition fails statically**
+
+```oxdock expect_error:"condition requires a truthy value, got PIPE"
+# A known PIPE fails before any step runs: handles have no truthiness.
+LET $p: PIPE
+IF $p {
+  ECHO hi
+}
+```
+
+**Expected error:** `condition requires a truthy value, got PIPE`
+
 
 ### SWITCH
 
@@ -267,10 +304,14 @@ fallthrough, so group values with commas
 (`CASE "help", "h"`) instead of stacking bodies.
 
 With no discriminant (`SWITCH { ... }`), each `CASE`
-carries its own boolean condition (a call counts: any
-expression evaluating to `BOOL`), and the first true arm
-runs. Conditions evaluate in order and stop at the first
-match, so later calls never run. A final `DEFAULT` arm
+carries its own truthiness condition (a call counts: any
+truthy expression), and the first true arm
+runs. Bare cases follow the `IF` truthiness rule: a
+known handle or `VOID` case fails before the first
+step runs, and an `ANY` case defers to the runtime
+guard. Conditions evaluate
+in order and stop at the first match, so later calls
+never run. A final `DEFAULT` arm
 runs when nothing matched; without one, no match is a
 no-op.
 
@@ -325,6 +366,20 @@ SWITCH {
 LET $band: STRING = READ band.txt
 ASSERT_EQ $band "mid"
 ```
+
+**Example: bare CASE with handle fails statically**
+
+```oxdock expect_error:"condition requires a truthy value, got PIPE"
+# A bare CASE is a condition: a known PIPE fails before any step runs.
+LET $p: PIPE
+SWITCH {
+  CASE $p {
+    ECHO hi
+  }
+}
+```
+
+**Expected error:** `condition requires a truthy value, got PIPE`
 
 **Example: break and continue inside switch**
 
@@ -609,6 +664,15 @@ so `"true" == true` is false) and ordering on
 non-numerics is a Type Error. Constant subtrees fold at parse
 time and dynamic arithmetic compiles to flat RPN with
 identical semantics.
+
+Truthiness operands (`!`, conditions, `&&`/`||`) read
+through the one truthiness rule documented under
+`BOOL`; arithmetic and ordering operands take only
+`INT` or `FLOAT`, so a known non-numeric fails before
+the first step runs. `ANY` operands defer to runtime
+guards that name the found value, except that a
+concrete non-numeric beside an `ANY` sibling still
+fails statically.
 
 Float equality is exact with no epsilon. Floats store decimals
 in binary, so a value is exact only when its reduced fraction
@@ -1942,8 +2006,10 @@ Loop while a condition holds.
 
 **Syntax:** `WHILE <bool-expr> { <commands> }`
 
-Re-evaluates a Bool condition each iteration (same is_truthy rule as IF;
-non-Bool is a type error).
+Re-evaluates a Bool condition each iteration (the IF
+truthiness rule: a known handle or `VOID` fails before
+the first step runs, and an `ANY` condition defers to
+a runtime guard that names the found value).
 
 Each iteration runs in a fresh scope; mutate outer state with $var = ...
 so the next check observes it. BREAK exits the loop; CONTINUE skips to
@@ -1966,6 +2032,18 @@ ASSERT_EQ $n 3
 LET $tick: STRING = READ tick.txt
 ASSERT_EQ $tick "2"
 ```
+
+**Example: handle condition fails statically**
+
+```oxdock expect_error:"condition requires a truthy value, got PIPE"
+# A known PIPE fails before any step runs: handles have no truthiness.
+LET $p: PIPE
+WHILE $p {
+  ECHO hi
+}
+```
+
+**Expected error:** `condition requires a truthy value, got PIPE`
 
 
 ### BREAK
