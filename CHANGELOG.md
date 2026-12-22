@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Operator operand admissibility stays unified behind `OperandDomain`: static rejection for concrete types, binder-inserted guards at operand sites. Numeric rules unchanged (`$a + "s"` still fails with `dsl.check.arithmetic_type`).
 - `oxdock!`: triple-quoted blocks (`"""..."""`) no longer corrupt plain values inside them (#285). Limitation: `//` inside inner quotes is stripped by rustc; use a file or CLI script, or escape the quotes.
 - `oxdock!`: `#` comments containing URLs or punctuation no longer leak tokens as commands (#326). Glued `#` (`a#b`, `--color=#fff`) stays payload. Limitation: `//` in a comment URL is stripped by rustc before the macro runs.
+- `COMMENT::BANNER` bodies can now contain `${{ ... }}` expressions (#392). Placeholders over 64 KiB with no closer fail with `proc.expand.placeholder_too_large` instead of flushing as literal text.
 
 ## [0.55.1-alpha] - 2026-12-21
 
