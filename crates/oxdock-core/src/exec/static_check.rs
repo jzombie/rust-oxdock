@@ -130,6 +130,7 @@ use oxdock_parser::{
     Value, base_name, qualify, sigil_var, split_qualified, strip_sigil,
 };
 use oxdock_process::ProcessManager;
+use oxdock_types::{BoolContext, DomainVerdict, OperandDomain};
 
 use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
@@ -6096,7 +6097,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 else_ifs,
                 else_body,
             } => {
-                self.infer_expr(cond, env, scope, idx, depth + 1)?;
+                let cond_ty = self.infer_expr(cond, env, scope, idx, depth + 1)?;
+                bool_rule(
+                    cond_ty,
+                    Some(&format!("step {}", idx + 1)),
+                    BoolContext::Condition,
+                )?;
                 let mut arms_terminal = true;
                 let mut out = live;
                 let bare_typeof_is_builtin = self.bare_typeof_is_builtin(env, scope);
@@ -6118,7 +6124,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             bare_typeof_is_builtin,
                         });
                     }
-                    self.infer_expr(else_cond, &mut cond_env, scope, idx, depth + 1)?;
+                    let else_cond_ty =
+                        self.infer_expr(else_cond, &mut cond_env, scope, idx, depth + 1)?;
+                    bool_rule(
+                        else_cond_ty,
+                        Some(&format!("step {}", idx + 1)),
+                        BoolContext::Condition,
+                    )?;
                     conds.push(else_cond);
                     arms.push(arm);
                 }
@@ -6235,7 +6247,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 let mut default_falls = false;
                 for (values, arm) in cases {
                     for value in values {
-                        self.infer_expr(value, env, scope, idx, depth + 1)?;
+                        let value_ty = self.infer_expr(value, env, scope, idx, depth + 1)?;
+                        // Bare case values are conditions; with a
+                        // discriminant they are equality operands.
+                        if discriminant.is_none() {
+                            bool_rule(
+                                value_ty,
+                                Some(&format!("step {}", idx + 1)),
+                                BoolContext::Condition,
+                            )?;
+                        }
                     }
                     let mut fork = env.fork();
                     let mut inner_scope = scope.clone();
@@ -6331,7 +6352,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for key in &assigned {
                     env.invalidate_narrowing(key, scope.site.as_ref());
                 }
-                self.infer_expr(cond, env, scope, idx, depth + 1)?;
+                let cond_ty = self.infer_expr(cond, env, scope, idx, depth + 1)?;
+                bool_rule(
+                    cond_ty,
+                    Some(&format!("step {}", idx + 1)),
+                    BoolContext::Condition,
+                )?;
                 let mut fork = env.fork();
                 let mut inner_scope = scope.clone();
                 inner_scope.loops += 1;
@@ -7713,70 +7739,100 @@ fn literal_tag(value: &Value) -> TypeTag {
     TypeTag::builtin(value.type_name()).unwrap_or(TypeTag::Any)
 }
 
-/// Binary arithmetic rule, mirroring `apply_arith`: `INT op INT` is
-/// `INT`, any `FLOAT` among numerics promotes, `ANY` defers, and
-/// concrete non-numerics are a static Type Error (the evaluator
-/// bails identically).
+/// Binary arithmetic rule. Operand admissibility is the shared
+/// `OperandDomain::Numeric` verdict: `INT op INT` is `INT`, any
+/// `FLOAT` among numerics promotes, `ANY` defers to the binder's
+/// runtime guard, and concrete non-numerics are a static Type
+/// Error here (the sole static owner; runtime computation trusts
+/// the guard and never re-decides membership).
 fn numeric_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
         return Err(check_diag::check_void_in_arithmetic(&loc(at)));
     };
-    if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
-        return Ok(StaticTy::Ty(TypeTag::Any));
+    let verdicts = (
+        OperandDomain::Numeric.verdict_for_tag(&left),
+        OperandDomain::Numeric.verdict_for_tag(&right),
+    );
+    // Reject precedes Defer: a concrete non-numeric operand can
+    // never be numeric, whatever an `ANY` sibling turns out to hold.
+    if matches!(
+        verdicts,
+        (DomainVerdict::Reject, _) | (_, DomainVerdict::Reject)
+    ) {
+        return Err(check_diag::check_arithmetic_type(&loc(at)));
     }
     if matches!(
-        (&left, &right),
-        (TypeTag::Int, TypeTag::Int)
-            | (TypeTag::Int, TypeTag::Float)
-            | (TypeTag::Float, TypeTag::Int)
-            | (TypeTag::Float, TypeTag::Float)
+        verdicts,
+        (DomainVerdict::Defer, _) | (_, DomainVerdict::Defer)
     ) {
-        return Ok(StaticTy::Ty(
-            if matches!(left, TypeTag::Int) && matches!(right, TypeTag::Int) {
-                TypeTag::Int
-            } else {
-                TypeTag::Float
-            },
-        ));
+        return Ok(StaticTy::Ty(TypeTag::Any));
     }
-    Err(check_diag::check_arithmetic_type(&loc(at)))
+    Ok(StaticTy::Ty(
+        if matches!(left, TypeTag::Int) && matches!(right, TypeTag::Int) {
+            TypeTag::Int
+        } else {
+            TypeTag::Float
+        },
+    ))
 }
 
-/// Unary negation rule, mirroring `apply_neg`.
+/// Unary negation rule, querying the shared numeric domain.
 fn neg_rule(top: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     match top {
-        StaticTy::Ty(TypeTag::Int) => Ok(StaticTy::Ty(TypeTag::Int)),
-        StaticTy::Ty(TypeTag::Float) => Ok(StaticTy::Ty(TypeTag::Float)),
-        StaticTy::Ty(TypeTag::Any) => Ok(StaticTy::Ty(TypeTag::Any)),
         StaticTy::Void => Err(check_diag::check_void_to_negate(&loc(at))),
-        StaticTy::Ty(other) => Err(check_diag::check_negate_type(&loc(at), other.name())),
+        StaticTy::Ty(tag) => match (OperandDomain::Numeric.verdict_for_tag(&tag), &tag) {
+            (DomainVerdict::Accept, TypeTag::Int) => Ok(StaticTy::Ty(TypeTag::Int)),
+            (DomainVerdict::Accept, TypeTag::Float) => Ok(StaticTy::Ty(TypeTag::Float)),
+            (DomainVerdict::Defer, _) => Ok(StaticTy::Ty(TypeTag::Any)),
+            _ => Err(check_diag::check_negate_type(&loc(at), tag.name())),
+        },
     }
 }
 
-/// Unary `!` rule, mirroring the runtime `Not` operand gate: only
-/// `BOOL` passes, `ANY` defers to that gate, everything else is a
-/// static Type Error naming `!`.
-fn not_rule(top: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
+/// Bool-operand rule for every `BOOL` context (`!`, conditions,
+/// `&&`/`||` left operands): the shared `OperandDomain::Bool`
+/// verdict, with rejection wording dispatched by `ctx` exactly as
+/// the runtime guard dispatches. `ANY` defers to that guard.
+fn bool_rule(top: StaticTy, at: Option<&str>, ctx: BoolContext) -> DiagnosticResult<StaticTy> {
     match top {
-        StaticTy::Ty(TypeTag::Bool) | StaticTy::Ty(TypeTag::Any) => Ok(StaticTy::Ty(TypeTag::Bool)),
-        StaticTy::Void => Err(check_diag::check_void_to_not(&loc(at))),
-        StaticTy::Ty(other) => Err(check_diag::check_not_type(&loc(at), other.name())),
+        StaticTy::Void => Err(match ctx {
+            BoolContext::UnaryNot => check_diag::check_void_to_not(&loc(at)),
+            BoolContext::Condition => check_diag::check_void_to_condition(&loc(at)),
+        }),
+        StaticTy::Ty(tag) => match OperandDomain::Bool.verdict_for_tag(&tag) {
+            DomainVerdict::Accept | DomainVerdict::Defer => Ok(StaticTy::Ty(TypeTag::Bool)),
+            DomainVerdict::Reject => Err(match ctx {
+                BoolContext::UnaryNot => check_diag::check_not_type(&loc(at), tag.name()),
+                BoolContext::Condition => check_diag::check_condition_type(&loc(at), tag.name()),
+            }),
+        },
     }
 }
 
-/// Ordering comparison rule, mirroring `apply_compare`.
+/// Ordering comparison rule, querying the shared numeric domain.
 fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<()> {
     let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
         return Err(check_diag::check_void_to_compare(&loc(at)));
     };
-    if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
+    let verdicts = (
+        OperandDomain::Numeric.verdict_for_tag(&left),
+        OperandDomain::Numeric.verdict_for_tag(&right),
+    );
+    // Reject precedes Defer: a concrete non-numeric operand can
+    // never be numeric, whatever an `ANY` sibling turns out to hold.
+    if matches!(
+        verdicts,
+        (DomainVerdict::Reject, _) | (_, DomainVerdict::Reject)
+    ) {
+        return Err(check_diag::check_ordering_type(&loc(at)));
+    }
+    if matches!(
+        verdicts,
+        (DomainVerdict::Defer, _) | (_, DomainVerdict::Defer)
+    ) {
         return Ok(());
     }
-    let numeric = |tag: &TypeTag| matches!(tag, TypeTag::Int | TypeTag::Float);
-    if numeric(&left) && numeric(&right) {
-        return Ok(());
-    }
-    Err(check_diag::check_ordering_type(&loc(at)))
+    Ok(())
 }
 
 impl<'a, P: ProcessManager> Checker<'a, P> {
@@ -8011,13 +8067,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             Expr::UnsignedIntBoundary(_) => Ok(StaticTy::Ty(TypeTag::Int)),
             Expr::Not(inner) => {
                 let operand_ty = self.infer_expr(inner, env, scope, idx, depth + 1)?;
-                not_rule(operand_ty, Some(&at()))
+                bool_rule(operand_ty, Some(&at()), BoolContext::UnaryNot)
             }
             Expr::Logical { left, .. } => {
-                // Short-circuit: the right side may never execute at
-                // runtime, so it is never checked here. Whatever runs
-                // is still gated at execution.
-                self.infer_expr(left, env, scope, idx, depth + 1)?;
+                // The left operand always evaluates, so it takes the
+                // bool rule here. Short-circuit: the right side may
+                // never execute at runtime, so it is never checked
+                // statically; the binder's guard gates it when (and
+                // only when) execution reaches it.
+                let left_ty = self.infer_expr(left, env, scope, idx, depth + 1)?;
+                bool_rule(left_ty, Some(&at()), BoolContext::Condition)?;
                 Ok(StaticTy::Ty(TypeTag::Bool))
             }
         }
@@ -8030,12 +8089,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         params.len() - params.iter().rev().take_while(|entry| entry.2).count()
     }
 
-    /// Ordering (`<`, `<=`, `>`, `>=`) operand rule: numerics pass,
-    /// Type Error mirroring `apply_compare`.
     /// RPN stack simulation over inferred operand tags. Operators
-    /// apply the same rules as their AST twins; stack underflow or a
-    /// trailing stack depth other than one is an internal error (the
-    /// lowering never emits those shapes).
+    /// apply the same domain rules as their AST twins; stack
+    /// underflow or a trailing stack depth other than one is an
+    /// internal error (the lowering never emits those shapes).
     fn infer_rpn(
         &mut self,
         ops: &[MathOp],
@@ -8098,6 +8155,19 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let key = clean_var(name);
                     check_var_binding_access(env, &key, scope.site.as_ref(), "")?;
                     stack.push(StaticTy::Ty(TypeTag::Any));
+                }
+                // Binder-inserted guards peek without consuming:
+                // inference passes the operand types through and
+                // the consuming op applies the domain verdict.
+                MathOp::ExpectNumeric { .. } => {
+                    if stack.is_empty() {
+                        return Err(check_diag::check_rpn_underflow());
+                    }
+                }
+                MathOp::ExpectNumericPair { .. } => {
+                    if stack.len() < 2 {
+                        return Err(check_diag::check_rpn_underflow());
+                    }
                 }
                 MathOp::Neg => {
                     let Some(top) = stack.pop() else {

@@ -7,6 +7,7 @@
 use std::fmt;
 
 use crate::constants::{KEY_PATH_SEPARATOR_CHAR, KEYWORD_INSPECT, VAR_SIGIL, sigil_qualified};
+use crate::tag::TypeTag;
 use crate::value::Value;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -103,6 +104,18 @@ pub enum MathOp {
     Inspect {
         name: String,
     },
+    /// Binder-inserted guard: the stack top must be numeric.
+    /// Peeks without consuming; the following consuming op is
+    /// computation-only and trusts the guard.
+    ExpectNumeric {
+        ctx: NumericContext,
+    },
+    /// Binder-inserted guard: the top two stack words (left below
+    /// right) must both be numeric, checked left first. Peeks
+    /// without consuming.
+    ExpectNumericPair {
+        ctx: NumericContext,
+    },
     Neg,
     Add,
     Sub,
@@ -114,6 +127,80 @@ pub enum MathOp {
     Ge,
     Eq,
     Ne,
+}
+
+/// Which diagnostic context a `BOOL` guard reports: a condition
+/// (`IF`, `WHILE`, bare `SWITCH` case, `&&`/`||` operand) or the
+/// unary `!` operand, which is not a condition. The binder stamps
+/// the context at guard insertion; the static rule and the runtime
+/// guard both dispatch on it, so the context is defined once here.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BoolContext {
+    Condition,
+    UnaryNot,
+}
+
+/// Which diagnostic context a numeric guard reports: unary `-`, a
+/// binary arithmetic operand, or an ordering-comparison operand.
+/// Equality (`==`/`!=`) admits every word shape and has no context.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum NumericContext {
+    Neg,
+    Arith,
+    Ordering,
+}
+
+/// One operator operand domain: the single definition of which tags
+/// (static side) and which words (runtime side) an operator accepts.
+/// The static checker queries `verdict_for_tag` to accept, defer
+/// (`ANY` to the runtime guard), or reject; binder-inserted guards
+/// query `admits_value` at runtime. No layer restates membership.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum OperandDomain {
+    Bool,
+    Numeric,
+}
+
+/// Static verdict for one operand against its `OperandDomain`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DomainVerdict {
+    /// The tag is in the domain: the operand is statically sound.
+    Accept,
+    /// The tag is `ANY`: soundness is deferred to the runtime guard.
+    Defer,
+    /// The tag is concrete and outside the domain: reject statically.
+    Reject,
+}
+
+impl OperandDomain {
+    /// Tag membership: `BOOL` for the bool domain, `INT`/`FLOAT` for
+    /// the numeric domain, `ANY` defers, everything else rejects.
+    pub fn verdict_for_tag(&self, tag: &TypeTag) -> DomainVerdict {
+        let member = match self {
+            OperandDomain::Bool => matches!(tag, TypeTag::Bool),
+            OperandDomain::Numeric => matches!(tag, TypeTag::Int | TypeTag::Float),
+        };
+        if member {
+            DomainVerdict::Accept
+        } else if matches!(tag, TypeTag::Any) {
+            DomainVerdict::Defer
+        } else {
+            DomainVerdict::Reject
+        }
+    }
+
+    /// Word membership, the runtime twin of `verdict_for_tag` for
+    /// concrete values: exactly the words whose tags the domain
+    /// accepts (a finite `FLOAT` counts as numeric; a non-finite
+    /// float word is in no domain).
+    pub fn admits_value(&self, value: &Value) -> bool {
+        match self {
+            OperandDomain::Bool => value.as_bool().is_some(),
+            OperandDomain::Numeric => {
+                value.as_i64().is_some() || matches!(value.as_f64(), Some(f) if f.is_finite())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -186,6 +273,9 @@ pub fn format_compiled_math(ops: &[MathOp]) -> String {
             MathOp::Inspect { name } => {
                 stack.push(format!("{KEYWORD_INSPECT}({VAR_SIGIL}{})", name));
             }
+            // Guards peek without consuming: rendering is the
+            // identity on the stack they inspect.
+            MathOp::ExpectNumeric { .. } | MathOp::ExpectNumericPair { .. } => {}
             MathOp::Neg => {
                 let inner = stack.pop().unwrap_or_else(|| "<underflow>".to_string());
                 stack.push(format!("(-{})", inner));
@@ -222,5 +312,42 @@ impl fmt::Display for LogicalOp {
             LogicalOp::And => write!(f, "&&"),
             LogicalOp::Or => write!(f, "||"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operand_domain_is_the_single_membership_definition() {
+        // Static verdicts and runtime admission agree by construction:
+        // both query this one definition.
+        assert_eq!(
+            OperandDomain::Bool.verdict_for_tag(&TypeTag::Bool),
+            DomainVerdict::Accept
+        );
+        assert_eq!(
+            OperandDomain::Bool.verdict_for_tag(&TypeTag::Any),
+            DomainVerdict::Defer
+        );
+        assert_eq!(
+            OperandDomain::Bool.verdict_for_tag(&TypeTag::Int),
+            DomainVerdict::Reject
+        );
+        assert_eq!(
+            OperandDomain::Numeric.verdict_for_tag(&TypeTag::Float),
+            DomainVerdict::Accept
+        );
+        assert_eq!(
+            OperandDomain::Numeric.verdict_for_tag(&TypeTag::String),
+            DomainVerdict::Reject
+        );
+        assert!(OperandDomain::Bool.admits_value(&Value::bool(true)));
+        assert!(!OperandDomain::Bool.admits_value(&Value::int(0)));
+        assert!(OperandDomain::Numeric.admits_value(&Value::int(0)));
+        assert!(OperandDomain::Numeric.admits_value(&Value::float(0.5)));
+        assert!(!OperandDomain::Numeric.admits_value(&Value::float(f64::INFINITY)));
+        assert!(!OperandDomain::Numeric.admits_value(&Value::string("1".to_string())));
     }
 }

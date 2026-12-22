@@ -510,6 +510,232 @@ fn not_operand_bool_passes_both_layers() {
 }
 
 #[test]
+fn condition_operands_require_bool_statically() {
+    // Every bool context shares the static owner: `IF`, `ELSE IF`,
+    // `WHILE`, bare `SWITCH` cases, and `&&`/`||` left operands
+    // reject concrete non-`BOOL` types at compile time.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for script in [
+        indoc! {r#"
+            LET $n: INT = 2
+            IF $n {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $n: INT = 2
+            IF false {
+                ECHO hi
+            } ELSE IF $n {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $n: INT = 2
+            WHILE $n {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $n: INT = 2
+            LET $b: BOOL = $n && true
+        "#},
+        indoc! {r#"
+            LET $n: INT = 2
+            SWITCH {
+                CASE $n {
+                    ECHO hi
+                }
+            }
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("non-BOOL condition must fail statically");
+        assert_eq!(
+            err.key(),
+            exec_diag::KEY_DSL_CHECK_CONDITION_TYPE,
+            "{script}"
+        );
+        assert!(
+            err.to_string().contains("condition requires Bool, got INT"),
+            "{err}"
+        );
+    }
+    // A `VOID` condition is rejected on the void path.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                FUNC PING(): VOID {
+                    ECHO hi
+                }
+                IF PING() {
+                    ECHO hi
+                }
+            "#},
+        )
+        .expect_err("VOID condition must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_VOID_TO_CONDITION);
+    assert!(
+        err.to_string().contains("VOID has no value in a condition"),
+        "{err}"
+    );
+}
+
+#[test]
+fn condition_any_defers_to_runtime_guard() {
+    // `ANY` conditions defer to the binder-inserted runtime guard:
+    // reached operands fail naming the condition, short-circuited
+    // operands never evaluate and stay sound.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for script in [
+        indoc! {r#"
+            LET $x: ANY = 0
+            IF $x {
+                ECHO hi
+            }
+        "#},
+        indoc! {r#"
+            LET $x: ANY = 0
+            LET $b: BOOL = true && $x
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("runtime condition guard must reject INT");
+        assert_eq!(
+            err.key(),
+            exec_diag::KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            "{script}"
+        );
+        assert!(
+            err.to_string()
+                .contains("condition must be a Bool, found INT(0)"),
+            "{err}"
+        );
+    }
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $x: ANY = 0
+                LET $b: BOOL = false && $x
+                ASSERT_EQ $b false
+                LET $c: BOOL = true || $x
+                ASSERT_EQ $c true
+            "#},
+        )
+        .expect("short-circuited operands never reach the guard");
+}
+
+#[test]
+fn numeric_guards_defer_for_any() {
+    // Numeric contexts share the same ownership split: concrete
+    // non-numerics fail statically (covered by the arithmetic
+    // suite), `ANY` operands defer to the binder-inserted guards
+    // on both the AST and compiled-math paths, and numeric `ANY`
+    // values pass.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = -$a
+            "#},
+            exec_diag::KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
+            "unary '-' requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a + 1
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+            "arithmetic requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $n: INT = $a + { RETURN 1 }
+            "#},
+            exec_diag::KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
+            "arithmetic requires Int or Float, found STRING(\"s\")",
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = "s"
+                LET $b: BOOL = $a < 1
+            "#},
+            exec_diag::KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC,
+            "ordering comparison requires Int or Float, found STRING(\"s\")",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("runtime numeric guard must reject STRING");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+    // A concrete non-numeric operand rejects statically even when
+    // its sibling is `ANY`: `Reject` precedes `Defer`, so `$a + "s"`
+    // can never defer in the hope that `$a` holds a number.
+    for (script, key) in [
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a + "s"
+            "#},
+            exec_diag::KEY_DSL_CHECK_ARITHMETIC_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = "s" + $a
+            "#},
+            exec_diag::KEY_DSL_CHECK_ARITHMETIC_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $b: BOOL = $a < "s"
+            "#},
+            exec_diag::KEY_DSL_CHECK_ORDERING_TYPE,
+        ),
+        (
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $b: BOOL = "s" < $a
+            "#},
+            exec_diag::KEY_DSL_CHECK_ORDERING_TYPE,
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("concrete non-numeric beside ANY must fail statically");
+        assert_eq!(err.key(), key, "{script}: {err}");
+    }
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $a: ANY = 2
+                LET $n: INT = $a + 1
+                ASSERT_EQ $n 3
+                LET $m: INT = -$a
+                LET $neg: INT = -2
+                ASSERT_EQ $m $neg
+                LET $b: BOOL = $a < 3
+                ASSERT_EQ $b true
+            "#},
+        )
+        .expect("numeric ANY values pass the guards");
+}
+
+#[test]
 fn inspect_equality_through_rpn() {
     // `INSPECT($p)` inside a comparison lowers to name-preserving RPN ops.
     let temp = GuardedPath::tempdir().unwrap();

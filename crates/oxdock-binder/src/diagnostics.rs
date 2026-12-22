@@ -1702,6 +1702,31 @@ pub fn check_void_to_not(prefix: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_CONDITION_TYPE: &str = "dsl.check.condition_type";
+
+/// Static non-`BOOL` condition. Takes the location prefix and the
+/// actual type name.
+pub fn check_condition_type(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: condition requires Bool, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_CHECK_CONDITION_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_VOID_TO_CONDITION: &str = "dsl.check.void_to_condition";
+
+/// Static `VOID` in a condition. Takes the location prefix.
+pub fn check_void_to_condition(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}{VOID_TYPE_NAME} has no value in a condition");
+    Diagnostic::new(
+        KEY_DSL_CHECK_VOID_TO_CONDITION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
+    )
+}
+
 pub const KEY_DSL_CHECK_VOID_TO_COMPARE: &str = "dsl.check.void_to_compare";
 
 /// Static `VOID` in an ordering comparison. Takes the location
@@ -3015,6 +3040,22 @@ mod tests {
         let diag = check_void_to_not("");
         assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_NOT);
         assert_eq!(diag.message(), "VOID has no value to negate");
+        assert_eq!(field(&diag, "prefix"), "");
+        assert!(diag.source().is_none());
+
+        let diag = check_condition_type("step 1: ", "INT");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_CONDITION_TYPE);
+        assert_eq!(
+            diag.message(),
+            "step 1: Type Error: condition requires Bool, got INT"
+        );
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert_eq!(field(&diag, "actual"), "INT");
+        assert!(diag.source().is_none());
+
+        let diag = check_void_to_condition("");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_CONDITION);
+        assert_eq!(diag.message(), "VOID has no value in a condition");
         assert_eq!(field(&diag, "prefix"), "");
         assert!(diag.source().is_none());
 

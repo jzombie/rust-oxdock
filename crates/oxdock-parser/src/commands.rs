@@ -5588,8 +5588,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             syntax: "WHILE <bool-expr> { <commands> }",
             summary: "Loop while a condition holds.",
             description: indoc! {r#"
-                Re-evaluates a Bool condition each iteration (same is_truthy rule as IF;
-                non-Bool is a type error).
+                Re-evaluates a Bool condition each iteration (same BOOL-only
+                condition rule as IF; non-Bool is a type error).
 
                 Each iteration runs in a fresh scope; mutate outer state with $var = ...
                 so the next check observes it. BREAK exits the loop; CONTINUE skips to

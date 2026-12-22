@@ -1594,7 +1594,8 @@ fn declared_bool_vs_string_treatment_differs() {
         "BOOL false must skip the IF branch"
     );
 
-    // A STRING variable is not a valid condition.
+    // A STRING variable is not a valid condition: the static owner
+    // rejects it at compile time, before any step executes.
     let steps = crate::parse_script(indoc! {r#"
         LET $s: STRING = "!true"
         IF $s {
@@ -1604,30 +1605,13 @@ fn declared_bool_vs_string_treatment_differs() {
     .expect("parse");
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("STRING condition must fail");
+    let err = super::closure::compile_closure(&mut state, &steps)
+        .expect_err("STRING condition must fail statically");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_CONDITION_TYPE);
     assert!(
-        format!("{err:#}").contains("must be a Bool"),
-        "unexpected error: {err:#}"
+        err.to_string()
+            .contains("condition requires Bool, got STRING"),
+        "unexpected error: {err}"
     );
 }
 

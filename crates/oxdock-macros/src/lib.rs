@@ -945,6 +945,30 @@ fn emit_math_op(op: &oxdock_parser::ast::MathOp) -> proc_macro2::TokenStream {
         M::Inspect { name } => {
             quote! { oxdock_parser::ast::MathOp::Inspect { name: #name.to_string() } }
         }
+        M::ExpectNumeric { ctx } => {
+            let ctx_token = match ctx {
+                oxdock_parser::NumericContext::Neg => quote! { oxdock_parser::NumericContext::Neg },
+                oxdock_parser::NumericContext::Arith => {
+                    quote! { oxdock_parser::NumericContext::Arith }
+                }
+                oxdock_parser::NumericContext::Ordering => {
+                    quote! { oxdock_parser::NumericContext::Ordering }
+                }
+            };
+            quote! { oxdock_parser::ast::MathOp::ExpectNumeric { ctx: #ctx_token } }
+        }
+        M::ExpectNumericPair { ctx } => {
+            let ctx_token = match ctx {
+                oxdock_parser::NumericContext::Neg => quote! { oxdock_parser::NumericContext::Neg },
+                oxdock_parser::NumericContext::Arith => {
+                    quote! { oxdock_parser::NumericContext::Arith }
+                }
+                oxdock_parser::NumericContext::Ordering => {
+                    quote! { oxdock_parser::NumericContext::Ordering }
+                }
+            };
+            quote! { oxdock_parser::ast::MathOp::ExpectNumericPair { ctx: #ctx_token } }
+        }
         M::Neg => quote! { oxdock_parser::ast::MathOp::Neg },
         M::Add => quote! { oxdock_parser::ast::MathOp::Add },
         M::Sub => quote! { oxdock_parser::ast::MathOp::Sub },

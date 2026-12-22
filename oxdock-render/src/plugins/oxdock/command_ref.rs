@@ -79,6 +79,8 @@ fn render_math_op(op: &MathOp) -> String {
         MathOp::Inspect { name } => {
             format!("Inspect(${name})")
         }
+        MathOp::ExpectNumeric { ctx } => format!("ExpectNumeric({ctx:?})"),
+        MathOp::ExpectNumericPair { ctx } => format!("ExpectNumericPair({ctx:?})"),
         MathOp::Neg => "Neg".to_string(),
         MathOp::Add => "Add".to_string(),
         MathOp::Sub => "Sub".to_string(),

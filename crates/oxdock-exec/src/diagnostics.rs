@@ -80,7 +80,6 @@ const FIELD_KEYWORD: &str = "keyword";
 const FIELD_KIND: &str = "kind";
 const FIELD_KNOWN: &str = "known";
 const FIELD_LABEL: &str = "label";
-const FIELD_LEFT: &str = "left";
 const FIELD_LOCK: &str = "lock";
 const FIELD_MAX: &str = "max";
 const FIELD_MESSAGE: &str = "message";
@@ -98,7 +97,6 @@ const FIELD_RAW: &str = "raw";
 const FIELD_REASON: &str = "reason";
 const FIELD_REL: &str = "rel";
 const FIELD_REV: &str = "rev";
-const FIELD_RIGHT: &str = "right";
 const FIELD_SHA: &str = "sha";
 const FIELD_SNAPSHOT: &str = "snapshot";
 const FIELD_SPELLING: &str = "spelling";
@@ -2711,33 +2709,18 @@ pub fn std_pipe_write_failed(func: &str, reason: &std::io::Error) -> Diagnostic 
     )
 }
 
-pub const KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE: &str = "dsl.eval.compare_equality_shape";
+pub const KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC: &str =
+    "dsl.eval.ordering_operand_needs_numeric";
 
-/// Unreachable `==`/`!=` shape in the strict-equality fallback.
-/// Parameterless: the operands ride the enclosing expression.
-pub fn eval_compare_equality_shape() -> Diagnostic {
+/// Non-numeric operand to an ordering comparison, reported by the
+/// binder-inserted numeric guard. Takes the operand; `Debug`
+/// rendering lives here.
+pub fn eval_ordering_operand_needs_numeric(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: ordering comparison requires Int or Float, found {got:?}");
     Diagnostic::new(
-        KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE,
-        "internal error: equality shape".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC: &str = "dsl.eval.ordering_needs_numeric";
-
-/// Ordering comparison on non-numeric operands. Takes both operands;
-/// `Debug` rendering lives here.
-pub fn eval_ordering_needs_numeric(left: &Value, right: &Value) -> Diagnostic {
-    let message = format!(
-        "Type Error: ordering comparison requires Int or Float, found {left:?} and {right:?}"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC,
+        KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC,
         message,
-        Diagnostic::make_fields(&[
-            (FIELD_LEFT, &format!("{left:?}")),
-            (FIELD_RIGHT, &format!("{right:?}")),
-        ]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
 
@@ -3527,20 +3510,17 @@ pub fn eval_arith_overflow_div_zero() -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC: &str = "dsl.eval.arith_needs_numeric";
+pub const KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC: &str = "dsl.eval.arith_operand_needs_numeric";
 
-/// Non-numeric operands to a binary arithmetic operator. Takes both
-/// operands; `Debug` rendering lives here.
-pub fn eval_arith_needs_numeric(left: &Value, right: &Value) -> Diagnostic {
-    let message =
-        format!("Type Error: arithmetic requires Int or Float, found {left:?} and {right:?}");
+/// Non-numeric operand to a binary arithmetic operator, reported by
+/// the binder-inserted numeric guard. Takes the operand; `Debug`
+/// rendering lives here.
+pub fn eval_arith_operand_needs_numeric(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: arithmetic requires Int or Float, found {got:?}");
     Diagnostic::new(
-        KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC,
+        KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
         message,
-        Diagnostic::make_fields(&[
-            (FIELD_LEFT, &format!("{left:?}")),
-            (FIELD_RIGHT, &format!("{right:?}")),
-        ]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
 
@@ -6005,8 +5985,7 @@ mod tests {
             KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
             KEY_DSL_STD_PIPE_SPILL_FAILED,
             KEY_DSL_STD_PIPE_WRITE_FAILED,
-            KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE,
-            KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC,
             KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY,
             KEY_DSL_EVAL_UNDEFINED_VAR,
             KEY_DSL_EVAL_KEY_NOT_FOUND,
@@ -6061,12 +6040,13 @@ mod tests {
             KEY_DSL_EVAL_MATH_STACK_UNDERFLOW,
             KEY_DSL_EVAL_MATH_STACK_LEN,
             KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
-            KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC,
             KEY_DSL_EVAL_FLOAT_DIV_ZERO,
             KEY_DSL_EVAL_NON_FINITE_RESULT,
             KEY_DSL_EVAL_NEG_OVERFLOW,
             KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
             KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            KEY_DSL_EVAL_NOT_NEEDS_BOOL,
             KEY_DSL_EVAL_EXPECTED_INT,
             KEY_DSL_EVAL_DISPATCH_FAILED,
             KEY_DSL_EVAL_STREAM_WRITE_FAILED,
@@ -7842,24 +7822,14 @@ mod tests {
         let inner = eval_run_exec_requires_arg();
         let reason_text = "RUN exec form requires at least one argument";
 
-        let diag = eval_compare_equality_shape();
-        assert_eq!(diag.key(), KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE);
-        assert_eq!(diag.message(), "internal error: equality shape");
-        assert!(diag.fields().is_empty());
-        assert!(diag.source().is_none());
-
         let left = Value::int(0);
-        let right = Value::int(1);
-        let diag = eval_ordering_needs_numeric(&left, &right);
-        assert_eq!(diag.key(), KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC);
+        let diag = eval_ordering_operand_needs_numeric(&left);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ORDERING_OPERAND_NEEDS_NUMERIC);
         assert_eq!(
             diag.message(),
-            format!(
-                "Type Error: ordering comparison requires Int or Float, found {left:?} and {right:?}"
-            )
+            format!("Type Error: ordering comparison requires Int or Float, found {left:?}")
         );
-        assert_eq!(field(&diag, "left"), format!("{left:?}"));
-        assert_eq!(field(&diag, "right"), format!("{right:?}"));
+        assert_eq!(field(&diag, "got"), format!("{left:?}"));
         assert!(diag.source().is_none());
 
         let diag = eval_unstaged_int_boundary(5);
@@ -8304,7 +8274,6 @@ mod tests {
         let inner = eval_run_exec_requires_arg();
         let reason_text = "RUN exec form requires at least one argument";
         let io_err = std::io::Error::other("boom");
-        let left = Value::int(0);
         let right = Value::int(1);
 
         let diag = eval_math_stack_underflow();
@@ -8328,14 +8297,13 @@ mod tests {
         assert!(diag.fields().is_empty());
         assert!(diag.source().is_none());
 
-        let diag = eval_arith_needs_numeric(&left, &right);
-        assert_eq!(diag.key(), KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC);
+        let diag = eval_arith_operand_needs_numeric(&right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ARITH_OPERAND_NEEDS_NUMERIC);
         assert_eq!(
             diag.message(),
-            format!("Type Error: arithmetic requires Int or Float, found {left:?} and {right:?}")
+            format!("Type Error: arithmetic requires Int or Float, found {right:?}")
         );
-        assert_eq!(field(&diag, "left"), format!("{left:?}"));
-        assert_eq!(field(&diag, "right"), format!("{right:?}"));
+        assert_eq!(field(&diag, "got"), format!("{right:?}"));
         assert!(diag.source().is_none());
 
         let diag = eval_float_div_zero();

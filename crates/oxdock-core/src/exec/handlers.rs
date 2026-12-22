@@ -3431,7 +3431,8 @@ pub(crate) fn handle_return<P: ProcessManager>(
 }
 
 /// Run `WHILE <bool-expr> { ... }`: re-evaluate the condition in the
-/// current scope each iteration (Bool-only, same `is_truthy` rule as `IF`),
+/// current scope each iteration (the binder `ExpectBool` guard
+/// admits it, same as `IF`),
 /// execute the body in a fresh per-iteration scope, and honor
 /// `BREAK`/`CONTINUE`. A `RETURN` inside propagates to the enclosing
 /// `call_func`; anything else yields Done.
@@ -3457,7 +3458,7 @@ where
             return Err(diag::eval_async_cancelled());
         }
         let val = super::args::evaluate_expr(cond, cx)?;
-        if !super::args::is_truthy(&val)? {
+        if !super::args::guaranteed_bool(&val) {
             return Ok(Flow::Done);
         }
         match run_body(cx)? {
@@ -3777,11 +3778,11 @@ fn select_if_branch<P: ProcessManager>(
     cond: &BoundExpr,
     else_conds: &[&BoundExpr],
 ) -> DiagnosticResult<Option<usize>> {
-    if super::args::is_truthy(&super::args::evaluate_expr(cond, cx)?)? {
+    if super::args::guaranteed_bool(&super::args::evaluate_expr(cond, cx)?) {
         return Ok(Some(0));
     }
     for (idx, else_cond) in else_conds.iter().enumerate() {
-        if super::args::is_truthy(&super::args::evaluate_expr(else_cond, cx)?)? {
+        if super::args::guaranteed_bool(&super::args::evaluate_expr(else_cond, cx)?) {
             return Ok(Some(idx + 1));
         }
     }
@@ -3863,7 +3864,7 @@ fn select_switch_branch<P: ProcessManager>(
         for (idx, conds) in cases.iter().enumerate() {
             for cond in conds.iter() {
                 let val = super::args::evaluate_expr(cond, cx)?;
-                if super::args::is_truthy(&val)? {
+                if super::args::guaranteed_bool(&val) {
                     return Ok(Some(idx));
                 }
             }
