@@ -10,9 +10,9 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.55.1-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.56.0-alpha/oxdock/)
 
-Add it to your Rust build with `cargo add oxdock@0.55.1-alpha`, or install the standalone runner with `cargo install oxdock@0.55.1-alpha`.
+Add it to your Rust build with `cargo add oxdock@0.56.0-alpha`, or install the standalone runner with `cargo install oxdock@0.56.0-alpha`.
 
 ### Run a script with the CLI
 
@@ -416,6 +416,40 @@ LET $out_body: STRING = READ outer.txt
 ASSERT_EQ $out_body "some_value-production"
 ```
 
+A guard by itself does not open a scope. `[env:STAGE_IT] ENV MODE=staging` is a conditional assignment in the enclosing scope, so the new value persists. The same predicate in front of `{` does both jobs: it gates the block and scopes every assignment inside it, so those values revert when the block closes, even though the guarded single assignment before it stuck.
+
+```oxdock
+# A guarded single assignment persists in the enclosing scope.
+ENV MODE=production
+ENV STAGE_IT=yes
+[env:STAGE_IT] ENV MODE=staging
+LET $staged: STRING = "{{ env:MODE }}"
+ASSERT_EQ $staged "staging"
+
+# The same guard on a block opens a scope instead, so the
+# assignment inside reverts when the block closes.
+[env:STAGE_IT] {
+    ENV MODE=temporary
+    WRITE inner.txt "{{ env:MODE }}"
+}
+
+# MODE is staging again after the block, and the file written
+# inside the block persists.
+LET $in_block: STRING = READ inner.txt
+ASSERT_EQ $in_block "temporary"
+LET $back: STRING = "{{ env:MODE }}"
+ASSERT_EQ $back "staging"
+
+# A false guard skips the whole block, so its assignment
+# never happens at all.
+[not(env:STAGE_IT)] {
+    ENV MODE=never
+    WRITE never.txt "{{ env:MODE }}"
+}
+LET $still: STRING = "{{ env:MODE }}"
+ASSERT_EQ $still "staging"
+```
+
 Pipes cross scope boundaries the same way files do: a handle bound
 inside stays usable after the block exits.
 
@@ -539,7 +573,7 @@ ASSERT_EQ $t "absent"
 Install the binary from the registry:
 
 ```sh
-cargo install oxdock@0.55.1-alpha
+cargo install oxdock@0.56.0-alpha
 ```
 
 Run a script file:
@@ -838,8 +872,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.55.1-alpha"
-    ASSERT_EQ $b "beta OxDock 0.55.1-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.56.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.56.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -851,7 +885,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.55.1-alpha"
+    "alpha OxDock 0.56.0-alpha"
 );
 ```
 
@@ -1362,7 +1396,7 @@ Or pin the version in `Cargo.toml`:
 
 ```toml
 [dependencies]
-oxdock = { version = "0.55.1-alpha", default-features = false }
+oxdock = { version = "0.56.0-alpha", default-features = false }
 ```
 
 ## Glossary
