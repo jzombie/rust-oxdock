@@ -3606,6 +3606,19 @@ pub fn eval_condition_needs_bool(got: &Value) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_NOT_NEEDS_BOOL: &str = "dsl.eval.not_needs_bool";
+
+/// Non-`BOOL` operand to unary `!`. Takes the value; `Debug`
+/// rendering lives here.
+pub fn eval_not_needs_bool(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: unary '!' requires Bool, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_NOT_NEEDS_BOOL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
 pub const KEY_DSL_EVAL_EXPECTED_INT: &str = "dsl.eval.expected_int";
 
 /// `int`-typed argument with a non-integer spelling. Takes the
@@ -8357,6 +8370,15 @@ mod tests {
         assert_eq!(
             diag.message(),
             format!("Type Error: condition must be a Bool, found {right:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_not_needs_bool(&right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_NOT_NEEDS_BOOL);
+        assert_eq!(
+            diag.message(),
+            format!("Type Error: unary '!' requires Bool, found {right:?}")
         );
         assert_eq!(field(&diag, "got"), format!("{right:?}"));
         assert!(diag.source().is_none());

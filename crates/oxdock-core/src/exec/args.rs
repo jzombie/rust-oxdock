@@ -1,4 +1,4 @@
-use oxdock_diagnostics::DiagnosticResult;
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
@@ -646,16 +646,31 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
                 }
             }
         }
-        BoundExpr::Not(inner) => Ok(Value::bool(!is_truthy(&evaluate_expr(inner, cx)?)?)),
+        BoundExpr::Not(inner) => Ok(Value::bool(!not_operand(&evaluate_expr(inner, cx)?)?)),
+    }
+}
+
+/// Shared `BOOL`-only gate: `val` passes only as a `BOOL` word, and
+/// rejection wording is the caller's (`needs_bool` names its context).
+/// Condition contexts (`IF`, `WHILE`, `SWITCH`, `&&`, `||`) share the
+/// condition diagnostic through [`is_truthy`]; the `!` operand is not
+/// a condition and reports through [`not_operand`].
+fn require_bool(val: &Value, needs_bool: fn(&Value) -> Diagnostic) -> DiagnosticResult<bool> {
+    match val.as_bool() {
+        Some(b) => Ok(b),
+        None => Err(needs_bool(val)),
     }
 }
 
 /// Check if a value is truthy. Only `BOOL` words are accepted; all other types produce a TypeError.
 pub(crate) fn is_truthy(val: &Value) -> DiagnosticResult<bool> {
-    match val.as_bool() {
-        Some(b) => Ok(b),
-        None => Err(args_diag::eval_condition_needs_bool(val)),
-    }
+    require_bool(val, args_diag::eval_condition_needs_bool)
+}
+
+/// Read a unary `!` operand. Only `BOOL` words are accepted; all
+/// other types produce a Type Error naming `!`, not a condition.
+fn not_operand(val: &Value) -> DiagnosticResult<bool> {
+    require_bool(val, args_diag::eval_not_needs_bool)
 }
 
 /// Evaluate an `INSPECT($var)` node to a MAP snapshot: declared type and

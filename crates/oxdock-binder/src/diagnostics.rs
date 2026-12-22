@@ -1677,6 +1677,31 @@ pub fn check_negate_type(prefix: &str, actual: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_NOT_TYPE: &str = "dsl.check.not_type";
+
+/// Static non-`BOOL` operand to unary `!`. Takes the location prefix
+/// and the actual type name.
+pub fn check_not_type(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{prefix}Type Error: unary '!' requires Bool, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_CHECK_NOT_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_VOID_TO_NOT: &str = "dsl.check.void_to_not";
+
+/// Static `VOID` under unary `!`. Takes the location prefix.
+pub fn check_void_to_not(prefix: &str) -> Diagnostic {
+    let message = format!("{prefix}{VOID_TYPE_NAME} has no value to negate");
+    Diagnostic::new(
+        KEY_DSL_CHECK_VOID_TO_NOT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
+    )
+}
+
 pub const KEY_DSL_CHECK_VOID_TO_COMPARE: &str = "dsl.check.void_to_compare";
 
 /// Static `VOID` in an ordering comparison. Takes the location
@@ -2975,6 +3000,22 @@ mod tests {
         );
         assert_eq!(field(&diag, "prefix"), "");
         assert_eq!(field(&diag, "actual"), "STRING");
+        assert!(diag.source().is_none());
+
+        let diag = check_not_type("step 1: ", "INT");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_NOT_TYPE);
+        assert_eq!(
+            diag.message(),
+            "step 1: Type Error: unary '!' requires Bool, got INT"
+        );
+        assert_eq!(field(&diag, "prefix"), "step 1: ");
+        assert_eq!(field(&diag, "actual"), "INT");
+        assert!(diag.source().is_none());
+
+        let diag = check_void_to_not("");
+        assert_eq!(diag.key(), KEY_DSL_CHECK_VOID_TO_NOT);
+        assert_eq!(diag.message(), "VOID has no value to negate");
+        assert_eq!(field(&diag, "prefix"), "");
         assert!(diag.source().is_none());
 
         let diag = check_void_to_compare("step 1: ");

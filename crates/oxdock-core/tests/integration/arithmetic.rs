@@ -2,7 +2,8 @@
 //! and `INT()`/`FLOAT()` conversions over `LET`-captured strings.
 
 use indoc::indoc;
-use oxdock_core::{ExecIo, run_steps_with_context_result_with_io};
+use oxdock_core::exec::diagnostics as exec_diag;
+use oxdock_core::{Engine, ExecIo, run_steps_with_context_result_with_io};
 use oxdock_fs::{GuardedPath, GuardedTempDir};
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
@@ -383,6 +384,129 @@ fn ordering_on_non_numerics_fails() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     run_script(&root, "LET $x: BOOL = \"a\" < \"b\"\n").expect_err("ordering strings must fail");
+}
+
+#[test]
+fn not_operand_requires_bool_statically() {
+    // #408: `!` accepts only `BOOL` on both layers. Concrete
+    // non-`BOOL` operands fail the static pass naming `!` (never
+    // "condition"), before any step executes, so the
+    // `LEN($bins) == 0` spelling stays the way to test emptiness.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for (script, actual) in [
+        ("LET $b: BOOL = !0\n", "INT"),
+        ("LET $b: BOOL = !0.0\n", "FLOAT"),
+        ("LET $b: BOOL = !\"x\"\n", "STRING"),
+        ("LET $b: BOOL = !LEN(\"\")\n", "INT"),
+        (
+            indoc! {r#"
+                IF !LEN("") {
+                    ECHO hi
+                }
+            "#},
+            "INT",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, &format!("IMPORT [STD]\n{script}"))
+            .expect_err("non-BOOL `!` operand must fail statically");
+        assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_NOT_TYPE, "{script}");
+        assert!(
+            err.to_string()
+                .contains(&format!("unary '!' requires Bool, got {actual}")),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("condition must be a Bool"),
+            "{err}"
+        );
+    }
+    // Static means before execution: the leading `WRITE` never runs.
+    let script = indoc! {r#"
+        IMPORT [STD]
+        WRITE marker.txt "ran"
+        LET $b: BOOL = !0
+    "#};
+    let err = Engine::new()
+        .run_script(&root, script)
+        .expect_err("non-BOOL `!` operand must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_NOT_TYPE);
+    assert!(!root.join("marker.txt").unwrap().exists());
+    // A `VOID` operand is rejected on the void path, not as a type miss.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                FUNC PING(): VOID {
+                    ECHO hi
+                }
+                LET $b: BOOL = !PING()
+            "#},
+        )
+        .expect_err("VOID `!` operand must fail statically");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_VOID_TO_NOT);
+    assert!(
+        err.to_string().contains("VOID has no value to negate"),
+        "{err}"
+    );
+}
+
+#[test]
+fn not_operand_any_defers_to_runtime() {
+    // #408: an `ANY` operand defers the `!` check to runtime, which
+    // rejects a non-`BOOL` word naming `!`, not a condition.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                LET $x: ANY = 0
+                LET $b: BOOL = !$x
+            "#},
+        )
+        .expect_err("runtime `!` on INT must fail");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_EVAL_NOT_NEEDS_BOOL);
+    assert!(
+        err.to_string()
+            .contains("unary '!' requires Bool, found INT(0)"),
+        "{err}"
+    );
+    assert!(
+        !err.to_string().contains("condition must be a Bool"),
+        "{err}"
+    );
+}
+
+#[test]
+fn not_operand_bool_passes_both_layers() {
+    // The adjacent legal shapes (#408): `$flag: BOOL` negates
+    // statically and at runtime, double negation round-trips, and
+    // `LEN("") == 0` remains available for emptiness.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $flag: BOOL = true
+                LET $b: BOOL = !$flag
+                ASSERT_EQ $b false
+                LET $dbl: BOOL = !!$flag
+                ASSERT_EQ $dbl true
+                LET $empty: BOOL = LEN("") == 0
+                ASSERT_EQ $empty true
+                LET $off: BOOL = false
+                IF !$off {
+                    WRITE negated.txt "yes"
+                }
+                LET $txt: STRING = READ negated.txt
+                ASSERT_EQ $txt "yes"
+            "#},
+        )
+        .expect("BOOL `!` operands pass both layers");
 }
 
 #[test]

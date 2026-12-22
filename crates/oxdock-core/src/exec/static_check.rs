@@ -7753,6 +7753,17 @@ fn neg_rule(top: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     }
 }
 
+/// Unary `!` rule, mirroring the runtime `Not` operand gate: only
+/// `BOOL` passes, `ANY` defers to that gate, everything else is a
+/// static Type Error naming `!`.
+fn not_rule(top: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
+    match top {
+        StaticTy::Ty(TypeTag::Bool) | StaticTy::Ty(TypeTag::Any) => Ok(StaticTy::Ty(TypeTag::Bool)),
+        StaticTy::Void => Err(check_diag::check_void_to_not(&loc(at))),
+        StaticTy::Ty(other) => Err(check_diag::check_not_type(&loc(at), other.name())),
+    }
+}
+
 /// Ordering comparison rule, mirroring `apply_compare`.
 fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<()> {
     let (StaticTy::Ty(left), StaticTy::Ty(right)) = (left, right) else {
@@ -7999,8 +8010,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             Expr::FreshPipe => Ok(StaticTy::Ty(TypeTag::Pipe)),
             Expr::UnsignedIntBoundary(_) => Ok(StaticTy::Ty(TypeTag::Int)),
             Expr::Not(inner) => {
-                self.infer_expr(inner, env, scope, idx, depth + 1)?;
-                Ok(StaticTy::Ty(TypeTag::Bool))
+                let operand_ty = self.infer_expr(inner, env, scope, idx, depth + 1)?;
+                not_rule(operand_ty, Some(&at()))
             }
             Expr::Logical { left, .. } => {
                 // Short-circuit: the right side may never execute at
