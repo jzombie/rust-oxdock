@@ -844,6 +844,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reads committed installers from the host filesystem")]
     fn committed_root_installers_match_the_oxdock_render() {
         // The committed entry copies are this crate's output with
         // the workspace identity baked in: any drift between the
