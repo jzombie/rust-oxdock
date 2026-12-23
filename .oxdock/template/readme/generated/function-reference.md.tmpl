@@ -2967,17 +2967,18 @@ ASSERT_EQ $msg "bare:archive.tar"
 Encode a script value as JSON with one trailing newline.
 
 Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, NULL, LIST, MAP) survive, anything else fails here instead
-of rendering as a silent empty.
+BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
+instead of rendering as a silent empty. PATH values encode as
+their stored text, including paths nested inside maps and lists.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
-- `$value` (`STRING|INT|FLOAT|BOOL|NULL|LIST|MAP`): Value to encode as JSON.
+- `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
 
 **Returns:** `STRING`
 
@@ -2989,6 +2990,10 @@ of rendering as a silent empty.
 IMPORT [STD]
 LET $json: STRING = TO_JSON({a: 1})
 ASSERT_EQ $json "{\"a\":1}\n"
+
+# PATH values encode as their stored text.
+LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
+ASSERT_EQ $path_json "\"some-dir/sub\"\n"
 ```
 
 ### STD::TYPES

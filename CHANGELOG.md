@@ -9,11 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- `STD::PATH_DIR(...) -> PATH` (#406): parent directory, pure lexical, forward-slash remainder, so parents compose typed through the next join, relativize, or consume step.
+- `STD::PATH_DIR(...) -> PATH` (#406): parent directory of a path, so a parent stays typed for the next join or consume step.
 
 ### Changed
 
-- [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` return `PATH` (#406), so computed paths stay typed through composition (join, then relativize, then consume) instead of demoting to `STRING`. `STRING` bindings still accept the results through the `PATH`-to-`STRING` coercion, which renders the stored text verbatim (native separators for `PATH_JOIN` and `CWD`, forward slashes for `PATH_REL` and `PATH_DIR` remainders); direct `PATH`-to-`STRING` equality now needs an explicit demotion because cross-type equality stays strict, and a `FUNC` declared `-> STRING` can no longer `RETURN` a producer result directly (declare `PATH`, or demote through a `LET` binding first). `PATH_JOIN` is pure and runs inside `{{ }}` placeholders like `PATH_REL`. Repo pipeline and installer scripts now bind the producers as `PATH`.
+- [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` now return `PATH` instead of `STRING`, so computed paths stay typed through composition (#406). `TO_JSON` now encodes `PATH` values as text, including inside maps and lists. Scripts that compare producer results against strings, or return them from `STRING` functions, need a small update: bind the result as `PATH`, or demote it to `STRING` first.
 
 ## [0.56.0-alpha] - 2026-12-22
 

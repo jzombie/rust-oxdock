@@ -3435,8 +3435,9 @@ fn base64_decode(
 /// Encode a script value as JSON with one trailing newline.
 ///
 /// Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-/// BOOL, NULL, LIST, MAP) survive, anything else fails here instead
-/// of rendering as a silent empty.
+/// BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
+/// instead of rendering as a silent empty. PATH values encode as
+/// their stored text, including paths nested inside maps and lists.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -3445,11 +3446,15 @@ fn base64_decode(
     IMPORT [STD]
     LET $json: STRING = TO_JSON({a: 1})
     ASSERT_EQ $json "{\"a\":1}\n"
+
+    # PATH values encode as their stored text.
+    LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
+    ASSERT_EQ $path_json "\"some-dir/sub\"\n"
     "###
 )]
 fn to_json(
     /// Value to encode as JSON.
-    #[union(String, Int, Float, Bool, Null, List, Map)]
+    #[union(String, Int, Float, Bool, Null, Path, List, Map)]
     value: Value,
 ) -> DiagnosticResult<Value> {
     super::args::to_json_from_value(value)

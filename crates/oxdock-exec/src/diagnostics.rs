@@ -38,8 +38,9 @@ use oxdock_types::{
     KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE,
     KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK,
     KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
-    KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME,
-    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value, render_structural,
+    KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, NULL_TYPE_NAME, PATH_TYPE_NAME,
+    PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value,
+    render_structural,
 };
 
 /// Structured field keys used by the constructors below.
@@ -4661,7 +4662,7 @@ pub const KEY_DSL_STD_TO_JSON_UNENCODABLE: &str = "dsl.std.to_json_unencodable";
 /// name; the admit list lives here.
 pub fn std_to_json_unencodable(actual: &str) -> Diagnostic {
     let message = format!(
-        "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
+        "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {NULL_TYPE_NAME}, {PATH_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
     );
     Diagnostic::new(
         KEY_DSL_STD_TO_JSON_UNENCODABLE,
@@ -9048,7 +9049,7 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_STD_TO_JSON_UNENCODABLE);
         assert_eq!(
             diag.message(),
-            "TO_JSON cannot encode ACT values; use STRING, INT, FLOAT, BOOL, LIST, or MAP"
+            "TO_JSON cannot encode ACT values; use STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, or MAP"
         );
         assert_eq!(field(&diag, "actual"), "ACT");
         assert!(diag.source().is_none());

@@ -2815,7 +2815,7 @@ mod tests {
         );
         assert_eq!(
             std_to_json_unencodable("VOID").message(),
-            "TO_JSON cannot encode VOID values; use STRING, INT, FLOAT, BOOL, LIST, or MAP"
+            "TO_JSON cannot encode VOID values; use STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, or MAP"
         );
         assert!(
             std_to_json_encode_failed(

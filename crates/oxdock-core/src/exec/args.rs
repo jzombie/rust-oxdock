@@ -1312,12 +1312,13 @@ pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
-/// only STRING, INT, FLOAT, BOOL, NULL, LIST, and MAP survive, plus HANDLE
-/// words, which project as `{"task_id": N}` so task handles cross
-/// JSON boundaries the same shape the typed helpers enforce.
-/// Anything else fails naming the type instead of rendering
-/// a silent empty. Shared by `TO_JSON` and any host bridging values
-/// across a JSON boundary (sentinel payloads, wire frames).
+/// only STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, and MAP survive, plus
+/// HANDLE words, which project as `{"task_id": N}` so task handles cross
+/// JSON boundaries the same shape the typed helpers enforce. PATH words
+/// project as their stored text, the same rendering the `PATH` to
+/// `STRING` coercion produces. Anything else fails naming the type
+/// instead of rendering a silent empty. Shared by `TO_JSON` and any host
+/// bridging values across a JSON boundary (sentinel payloads, wire frames).
 pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
     if let Some(id) = value.as_handle() {
         let mut map = serde_json::Map::new();
@@ -1344,8 +1345,8 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
             .collect::<DiagnosticResult<Vec<_>>>()
             .map(serde_json::Value::Array);
     }
-    if let Some(s) = value.as_str() {
-        return Ok(serde_json::Value::String(s.to_string()));
+    if value.as_str().is_some() || value.as_path().is_some() {
+        return Ok(serde_json::Value::String(string_or_path_text(value)?));
     }
     if let Some(i) = value.as_i64() {
         return Ok(serde_json::Value::Number(serde_json::Number::from(i)));
@@ -3308,6 +3309,39 @@ mod tests {
                 .as_str()
                 .expect("string"),
             "{\"task_id\":1}\n"
+        );
+    }
+
+    #[test]
+    fn to_json_encodes_paths_as_stored_text() {
+        use std::collections::BTreeMap;
+        let encode = |v: Value| -> String {
+            to_json_from_value(v)
+                .expect("encode")
+                .as_str()
+                .expect("string")
+                .to_string()
+        };
+        assert_eq!(
+            encode(path_value("some-dir/sub")),
+            "\"some-dir/sub\"\n",
+            "top level PATH encodes as its stored text"
+        );
+        let mut entries = BTreeMap::new();
+        entries.insert("out".to_string(), path_value("some-dir/sub"));
+        assert_eq!(
+            encode(Value::map(entries)),
+            "{\"out\":\"some-dir/sub\"}\n",
+            "nested PATH in a MAP encodes as stored text"
+        );
+        assert_eq!(
+            encode(Value::list(vec![path_value("some-dir/sub")])),
+            "[\"some-dir/sub\"]\n",
+            "nested PATH in a LIST encodes as stored text"
+        );
+        assert!(
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1))).is_err(),
+            "DURATION still refuses: no defined JSON projection"
         );
     }
 
