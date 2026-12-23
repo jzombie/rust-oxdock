@@ -201,7 +201,8 @@ pub fn reserve_cargo_scratch() -> DiagnosticResult<CargoScratch> {
 pub mod path;
 pub use path::{GuardedPath, GuardedTempDir, LazyGuardedTempDir};
 pub use path::{
-    command_path, embed_path, join_native, normalized_path, path_base, path_rel, to_forward_slashes,
+    command_path, embed_path, join_native, normalized_path, path_base, path_dir, path_rel,
+    to_forward_slashes,
 };
 pub(crate) mod cache;
 pub(crate) mod io;

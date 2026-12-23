@@ -6031,7 +6031,7 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
     assert_eq!(
         signature("STD::TO_JSON"),
-        "STRING|INT|FLOAT|BOOL|NULL|LIST|MAP"
+        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP"
     );
 }
 
@@ -15386,6 +15386,7 @@ fn function_names_match_registry() {
         FUNC_PARSE_POSITIONALS,
         FUNC_PARSE_TOML,
         FUNC_PATH_BASE,
+        FUNC_PATH_DIR,
         FUNC_PATH_REL,
         FUNC_PATH_TYPE,
         FUNC_PATH_WRITABLE,

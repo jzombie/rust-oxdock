@@ -26,7 +26,7 @@ LET $ws: STRING = "{{ env:GITHUB_WORKSPACE }}"
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 LET $trimmed: STRING = TEXT_TRIM($raw)
 IF $trimmed == "" {
-  LET $default: STRING = PATH_JOIN("{{ env:PIPELINE_DIR }}", ".github/scripts/release/oxdock-release.oxfile")
+  LET $default: PATH = PATH_JOIN("{{ env:PIPELINE_DIR }}", ".github/scripts/release/oxdock-release.oxfile")
   APPEND_LINE $gh_out "path={{ $default }}"
 } ELSE {
   IF CONTAINS($trimmed, "\\") {
@@ -38,7 +38,7 @@ IF $trimmed == "" {
   IF TEXT_MATCH($trimmed, "^/|:|\\.\\.") {
     FAIL "release_oxfile must be a workspace-relative path without '..': got '{{ $trimmed }}'"
   }
-  LET $candidate: STRING = PATH_JOIN($ws, $trimmed)
+  LET $candidate: PATH = PATH_JOIN($ws, $trimmed)
   LET $kind: STRING = PATH_TYPE($candidate)
   IF $kind != "file" {
     IF $kind == "symlink" {

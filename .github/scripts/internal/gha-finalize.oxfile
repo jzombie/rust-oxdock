@@ -29,12 +29,12 @@ WORKSPACE SYSTEM
 # list with no blanks or duplicates, every swept name present as a
 # file whose bytes match SHA256SUMS, exact two-way set parity
 # between the list and the checksums, and no extra files on disk.
-# Staging paths ride as STRING, never PATH: the bundle lives
-# under RUNNER_TEMP outside GITHUB_WORKSPACE.
+# The staging dir rides as STRING (env-sourced, under RUNNER_TEMP
+# outside GITHUB_WORKSPACE); derived bundle paths bind PATH.
 FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts: BOOL): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
-  LET $notes: STRING = PATH_JOIN($staging_dir, "release-notes.md")
+  LET $notes: PATH = PATH_JOIN($staging_dir, "release-notes.md")
   IF !IS_FILE($notes) {
     FAIL "release-notes.md missing from the bundle: refusing to publish"
   }
@@ -42,7 +42,7 @@ FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts:
   IF TEXT_TRIM($notes_text) == "" {
     FAIL "release-notes.md is empty in the bundle: refusing to publish"
   }
-  LET $digest_path: STRING = PATH_JOIN($staging_dir, "release-notes.sha256")
+  LET $digest_path: PATH = PATH_JOIN($staging_dir, "release-notes.sha256")
   IF !IS_FILE($digest_path) {
     FAIL "release-notes.sha256 missing from the bundle: refusing to publish"
   }
@@ -54,8 +54,8 @@ FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts:
   IF HASH_SHA256($notes) != $want_digest {
     FAIL "release-notes.md changed since the bundle was staged: refusing to publish"
   }
-  LET $list_path: STRING = PATH_JOIN($staging_dir, "swept-assets.txt")
-  LET $sums_path: STRING = PATH_JOIN($staging_dir, "SHA256SUMS")
+  LET $list_path: PATH = PATH_JOIN($staging_dir, "swept-assets.txt")
+  LET $sums_path: PATH = PATH_JOIN($staging_dir, "SHA256SUMS")
   LET $disk_files: LIST<STRING> = []
   IF IS_DIR($artifact_dir) {
     LET $dir_base: STRING = PATH_BASE($artifact_dir)
@@ -133,7 +133,7 @@ FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts:
         }
       }
       LIST_APPEND $hashed $fname
-      LET $disk: STRING = PATH_JOIN($artifact_dir, $fname)
+      LET $disk: PATH = PATH_JOIN($artifact_dir, $fname)
       IF !IS_FILE($disk) {
         FAIL "hashed asset '{{ $fname }}' missing on disk: refusing to publish"
       }
@@ -257,10 +257,10 @@ FUNC CONFIRM_TAG_IDENTITY($version: STRING): VOID {
 # every swept file attaches with SHA256SUMS first so verifiers
 # fetch it alongside. The attach set is re-validated here name by
 # name (no globbing, no duplicates): notes-only runs attach
-# nothing and artifact runs attach exactly the swept set. Staging
-# paths ride as STRING (RUNNER_TEMP lives outside
-# GITHUB_WORKSPACE). Tag, version, and staging dir ride to the
-# shells through ENV only, never through interpolation, so bundle
+# nothing and artifact runs attach exactly the swept set. The
+# staging dir rides as STRING (RUNNER_TEMP lives outside
+# GITHUB_WORKSPACE); derived paths bind PATH. Tag and version ride
+# to the shells through ENV only, never through interpolation, so bundle
 # bytes and paths with spaces stay exact; the attach loop reads
 # the validated list file instead of an interpolated argv list
 # (the DSL has no argv spread).
@@ -269,9 +269,9 @@ FUNC CREATE_RELEASE($version: STRING, $want_artifacts: BOOL, $staging_dir: STRIN
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   LET $tag: STRING = "v{{ $version }}"
-  LET $notes: STRING = PATH_JOIN($staging_dir, "release-notes.md")
+  LET $notes: PATH = PATH_JOIN($staging_dir, "release-notes.md")
   IF $want_artifacts {
-    LET $list: STRING = PATH_JOIN($staging_dir, "swept-assets.txt")
+    LET $list: PATH = PATH_JOIN($staging_dir, "swept-assets.txt")
     LET $list_read: STRING = READ $list
     LET $raw: STRING = TEXT_TRIM($list_read)
     IF $raw == "" {

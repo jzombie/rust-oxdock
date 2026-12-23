@@ -1140,7 +1140,7 @@ FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets:
   FOR $asset: STRING IN $assets {
     LET $base: STRING = PATH_BASE($asset)
     REL::ASSERT_ASSET_NAME($base)
-    LET $dst: STRING = PATH_JOIN($out_dir, $base)
+    LET $dst: PATH = PATH_JOIN($out_dir, $base)
     LET $dst_kind: STRING = PATH_TYPE($dst)
     IF $dst_kind != "absent" {
       FAIL "first-leg asset '{{ $base }}' collides with an existing staged file in leg '{{ $leg_name }}'"
@@ -1233,7 +1233,7 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
   LET $names: LIST<STRING> = INSTALLER_NAMES($variant)
   FOR $name: STRING IN $names {
     REL::ASSERT_ASSET_NAME($name)
-    LET $dst: STRING = PATH_JOIN($out_dir, $name)
+    LET $dst: PATH = PATH_JOIN($out_dir, $name)
     LET $dst_kind: STRING = PATH_TYPE($dst)
     IF $dst_kind != "absent" {
       FAIL "generated installer file '{{ $name }}' collides with an existing staged file in leg '{{ $leg_name }}'"

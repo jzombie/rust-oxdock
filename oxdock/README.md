@@ -545,7 +545,7 @@ WRITE "elsewhere/.keep" ""
 # Run the entry from the sibling directory. Imports resolve in
 # the entry tree, while its local write lands beside the launch.
 LET $exe: STRING = INTERPRETER()
-LET $entry: STRING = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
+LET $entry: PATH = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
 WORKDIR elsewhere
 LET $out: STRING = RUN [$exe, $entry]
 WORKDIR ..
