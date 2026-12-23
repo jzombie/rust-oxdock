@@ -28,11 +28,11 @@ curl -fsSL {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }
 powershell -c "(irm {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1) | iex"
 ```
 
+</details>
+
 > [!NOTE]
 > A script fetched from the latest directory installs the
 > release it was fetched with, even when saved and run later.
-
-</details>
 
 <details>
 <summary>Install from source (Cargo)</summary>

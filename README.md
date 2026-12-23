@@ -72,11 +72,11 @@ curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debu
 powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.ps1) | iex"
 ```
 
+</details>
+
 > [!NOTE]
 > A script fetched from the latest directory installs the
 > release it was fetched with, even when saved and run later.
-
-</details>
 
 <details>
 <summary>Install from source (Cargo)</summary>
