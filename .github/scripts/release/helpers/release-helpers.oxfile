@@ -83,22 +83,38 @@ FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
   }
   RETURN $DEFAULT_STAGING_BRANCH
 }
-# Single owner for release-notes writes.
-FUNC WRITE_RELEASE_NOTES($notes: STRING): VOID {
+# Single owner for release-notes creation. Joins the install
+# section (empty when no installer variant is configured)
+# onto the composed body: trailing newlines trimmed, one
+# blank line, then the section verbatim. Writes the notes
+# and pins the digest finalize verifies over exactly those
+# bytes. Returns the final text.
+FUNC CREATE_RELEASE_NOTES($notes_body: STRING, $install_section: STRING): STRING {
   WORKSPACE SYSTEM
-  IF TEXT_TRIM($notes) == "" {
+  IF TEXT_TRIM($notes_body) == "" {
     FAIL "refusing to write empty release notes"
   }
   LET $run_tmp: STRING = TEXT_TRIM("{{ env:RUNNER_TEMP }}")
   IF $run_tmp == "" {
     FAIL "RUNNER_TEMP is not set"
   }
+  LET $final: STRING = $notes_body
+  IF TEXT_TRIM($install_section) != "" {
+    LET $trimmed_body: STRING = $notes_body
+    WHILE TEXT_ENDS_WITH($trimmed_body, "\n") {
+      $trimmed_body = TEXT_TRIM_SUFFIX($trimmed_body, "\n")
+    }
+    $final = "{{ $trimmed_body }}\n\n{{ $install_section }}"
+  }
   LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
   LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
   IF $parent != $out {
     MKDIR $parent
   }
-  WRITE $out $notes
+  WRITE $out $final
+  LET $digest: STRING = HASH_SHA256($out)
+  WRITE "{{ $run_tmp }}/oxdock-release/release-notes.sha256" "{{ $digest }}\n"
+  RETURN $final
 }
 
 # Single owner for commit-message notes.
@@ -113,4 +129,4 @@ FUNC GET_GIT_COMMIT_NOTES(): STRING {
   RETURN $trimmed
 }
 
-EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC WRITE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]
+EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC CREATE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]

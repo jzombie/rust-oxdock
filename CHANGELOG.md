@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Changed
 
 - Documented Windows install commands now use a wrapped `powershell -c "..."` form that runs unchanged from Command Prompt, Bash, and PowerShell (#432).
+- [breaking] Downstream release scripts: `REL::WRITE_RELEASE_NOTES($notes)` is replaced by `REL::CREATE_RELEASE_NOTES($notes_body, $install_section)`. Pass `""` as the install section when no installer variant supplies one. The owner now writes `release-notes.sha256` beside the notes, so remove any separate digest step.
 - `STD::PATH_DIR(...) -> PATH` (#406): parent directory of a path, so a parent stays typed for the next join or consume step.
 - [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` now return `PATH` instead of `STRING`, so computed paths stay typed through composition (#406). `TO_JSON` now encodes `PATH` values as text, including inside maps and lists. Scripts that compare producer results against strings, or return them from `STRING` functions, need a small update: bind the result as `PATH`, or demote it to `STRING` first.
 

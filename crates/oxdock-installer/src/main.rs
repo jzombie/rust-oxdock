@@ -4,7 +4,7 @@ use oxdock_installer::{InstallerConfig, Variant, write_assets, write_install_ins
 const USAGE: &str = "usage: oxdock-installer --product SLUG \
     [--variant generic|oxdock] --latest-base URL --tag-base URL \
     [--pinned-version VERSION] [--cargo-installs PKG@VERSION,...] \
-    --out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...]";
+    (--out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...] | --print-instructions --targets TRIPLE,...)";
 
 const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a repository's releases.\n\
     \n\
@@ -24,18 +24,22 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     With --instructions-out-dir DIR and --targets TRIPLE,... the run also\n\
     writes the Markdown install instructions\n\
     (INSTALL.md) into DIR, gated to the named\n\
-    target triples. The release pipeline copies that file onto\n\
-    the release notes and attaches it as a release asset. With\n\
+    target triples. The release pipeline attaches that file as\n\
+    a release asset. With --print-instructions instead, the run\n\
+    writes nothing and prints the same instructions to stdout:\n\
+    the pipeline previews the section in the release notes at\n\
+    resolve time without a scratch file. With\n\
     --cargo-installs PKG@VERSION,... (comma-joined pairs)\n\
     the instructions gain one exact-version\n\
     `cargo install <pkg>@<version>` line per package: pass\n\
     only publishable packages, together with\n\
-    --instructions-out-dir.\n\
+    --instructions-out-dir or --print-instructions.\n\
     \n\
     usage: oxdock-installer --product SLUG [--variant generic|oxdock] \\\n\
     \x20 --latest-base URL --tag-base URL [--pinned-version VERSION] \\\n\
     \x20 [--cargo-installs PKG@VERSION,...] \\\n\
-    \x20 --out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...]";
+    \x20 (--out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...] \\\n\
+    \x20  | --print-instructions --targets TRIPLE,...)";
 
 #[derive(Default)]
 struct Options {
@@ -48,6 +52,7 @@ struct Options {
     out_dir: Option<String>,
     instructions_out_dir: Option<String>,
     targets: Option<String>,
+    print_instructions: bool,
     help: bool,
 }
 
@@ -56,6 +61,14 @@ fn parse_options(args: &[String]) -> Result<Options> {
     let mut idx = 0;
     while idx < args.len() {
         let arg = args[idx].as_str();
+        if arg == "--print-instructions" {
+            if options.print_instructions {
+                bail!("duplicate --print-instructions: pass it once ({USAGE})");
+            }
+            options.print_instructions = true;
+            idx += 1;
+            continue;
+        }
         let slot = match arg {
             "--help" | "-h" => {
                 options.help = true;
@@ -89,13 +102,20 @@ fn required(value: Option<String>, flag: &str) -> Result<String> {
     value.with_context(|| format!("missing required {flag} ({USAGE})"))
 }
 
+/// Instructions are requested by an out dir (written beside
+/// the scripts) or by `--print-instructions` (stdout preview):
+/// one requested-by predicate for every flag pairing below.
+fn instructions_requested(options: &Options) -> bool {
+    options.instructions_out_dir.is_some() || options.print_instructions
+}
+
 /// Resolve the gated triple list: `--targets` is meaningless
-/// without `--instructions-out-dir`, and an instructions dir
-/// with no named triple would render empty instructions, so
-/// both shapes fail closed instead of writing nothing.
+/// without an instructions request, and a request with no
+/// named triple would render empty instructions, so both
+/// shapes fail closed instead of writing nothing.
 fn resolve_triples(options: &Options) -> Result<Vec<String>> {
-    match (&options.instructions_out_dir, &options.targets) {
-        (Some(_), Some(targets)) => {
+    match (instructions_requested(options), &options.targets) {
+        (true, Some(targets)) => {
             let triples: Vec<String> = targets
                 .split(',')
                 .map(|t| t.trim().to_string())
@@ -106,18 +126,22 @@ fn resolve_triples(options: &Options) -> Result<Vec<String>> {
             }
             Ok(triples)
         }
-        (Some(_), None) => {
-            bail!("missing required --targets with --instructions-out-dir ({USAGE})")
+        (true, None) => {
+            bail!(
+                "missing required --targets with --instructions-out-dir or --print-instructions ({USAGE})"
+            )
         }
-        (None, Some(_)) => bail!("--targets requires --instructions-out-dir ({USAGE})"),
-        (None, None) => Ok(Vec::new()),
+        (false, Some(_)) => {
+            bail!("--targets requires --instructions-out-dir or --print-instructions ({USAGE})")
+        }
+        (false, None) => Ok(Vec::new()),
     }
 }
 
 /// Resolve the Cargo installs: comma-joined `PKG@VERSION`
-/// pairs under `--cargo-installs`, and only beside
-/// `--instructions-out-dir` (no instructions are rendered
-/// without it, so Cargo installs there would be silently
+/// pairs under `--cargo-installs`, and only beside an
+/// instructions request (no instructions are rendered
+/// without one, so Cargo installs there would be silently
 /// discarded, the same fail-closed rule as `--targets`). The
 /// release pipeline always passes the flag, using an empty
 /// string when no shipped package is publishable (resolving
@@ -130,8 +154,8 @@ fn resolve_cargo_installs(options: &Options) -> Result<Vec<(String, String)>> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    if options.instructions_out_dir.is_none() {
-        bail!("--cargo-installs requires --instructions-out-dir ({USAGE})");
+    if !instructions_requested(options) {
+        bail!("--cargo-installs requires --instructions-out-dir or --print-instructions ({USAGE})");
     }
     let mut installs = Vec::new();
     for entry in raw.split(',') {
@@ -153,6 +177,21 @@ fn resolve_cargo_installs(options: &Options) -> Result<Vec<(String, String)>> {
     Ok(installs)
 }
 
+/// Mode exclusivity: print mode writes nothing, so pairing it
+/// with either output dir would silently discard the caller's
+/// directory. Both pairings fail closed, like every other
+/// flag pairing here, instead of exiting 0 having written
+/// nowhere.
+fn validate_mode_flags(options: &Options) -> Result<()> {
+    if options.print_instructions && options.instructions_out_dir.is_some() {
+        bail!("--print-instructions cannot combine with --instructions-out-dir ({USAGE})");
+    }
+    if options.print_instructions && options.out_dir.is_some() {
+        bail!("--print-instructions cannot combine with --out-dir ({USAGE})");
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = parse_options(&args)?;
@@ -164,10 +203,10 @@ fn run() -> Result<()> {
     // the flag pairing fails closed before anything writes.
     let triples = resolve_triples(&options)?;
     let cargo_installs = resolve_cargo_installs(&options)?;
+    validate_mode_flags(&options)?;
     let product = required(options.product, "--product")?;
     let latest_base = required(options.latest_base, "--latest-base")?;
     let tag_base = required(options.tag_base, "--tag-base")?;
-    let out_dir = required(options.out_dir, "--out-dir")?;
     let variant = match options.variant {
         Some(value) => Variant::parse(&value).with_context(|| format!("--variant ({USAGE})"))?,
         None => Variant::Generic,
@@ -181,6 +220,17 @@ fn run() -> Result<()> {
         cargo_installs,
     };
     cfg.validate()?;
+    // Print mode renders the instructions to stdout and writes
+    // nothing: no script set, no out dir, no scratch file for
+    // the caller to manage. The rendered text is the whole
+    // stdout, so callers capture it verbatim.
+    if options.print_instructions {
+        let refs: Vec<&str> = triples.iter().map(String::as_str).collect();
+        let text = cfg.render_install_instructions(&refs)?;
+        print!("{text}");
+        return Ok(());
+    }
+    let out_dir = required(options.out_dir, "--out-dir")?;
     // Validate the instructions gate before anything writes,
     // so an unsupported target never leaves a partial script set.
     if options.instructions_out_dir.is_some() {
@@ -247,7 +297,8 @@ mod tests {
         };
         let err = resolve_triples(&options).expect_err("mispaired --targets must fail");
         assert!(
-            format!("{err:#}").contains("--targets requires --instructions-out-dir"),
+            format!("{err:#}")
+                .contains("--targets requires --instructions-out-dir or --print-instructions"),
             "{err:#}"
         );
     }
@@ -283,6 +334,76 @@ mod tests {
             resolve_triples(&Options::default()).expect("no flags resolve empty"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn print_instructions_requests_triples_and_cargo_like_the_file_mode() {
+        let printed = Options {
+            print_instructions: true,
+            targets: Some("x86_64-unknown-linux-musl".to_string()),
+            cargo_installs: Some("demo@1.2.3".to_string()),
+            ..Options::default()
+        };
+        assert_eq!(
+            resolve_triples(&printed).expect("print mode names triples"),
+            ["x86_64-unknown-linux-musl"]
+        );
+        assert_eq!(
+            resolve_cargo_installs(&printed).expect("print mode carries cargo installs"),
+            vec![("demo".to_string(), "1.2.3".to_string())]
+        );
+        let bare = Options {
+            print_instructions: true,
+            ..Options::default()
+        };
+        let err = resolve_triples(&bare).expect_err("print mode without triples must fail");
+        assert!(
+            format!("{err:#}").contains("missing required --targets"),
+            "{err:#}"
+        );
+        let parsed = parse_options(&["--print-instructions".to_string()])
+            .expect("print flag parses without a value");
+        assert!(parsed.print_instructions, "print flag records true");
+    }
+
+    #[test]
+    fn print_mode_rejects_either_output_dir() {
+        for (options, needle) in [
+            (
+                Options {
+                    print_instructions: true,
+                    out_dir: Some("dist".to_string()),
+                    ..Options::default()
+                },
+                "--print-instructions cannot combine with --out-dir",
+            ),
+            (
+                Options {
+                    print_instructions: true,
+                    instructions_out_dir: Some("dist".to_string()),
+                    ..Options::default()
+                },
+                "--print-instructions cannot combine with --instructions-out-dir",
+            ),
+        ] {
+            let err = validate_mode_flags(&options).expect_err("paired dirs must fail");
+            assert!(
+                format!("{err:#}").contains(needle),
+                "mode pairing must name the flag: {err:#}"
+            );
+        }
+        // Print mode alone and file mode with both dirs pass.
+        validate_mode_flags(&Options {
+            print_instructions: true,
+            ..Options::default()
+        })
+        .expect("print mode alone passes");
+        validate_mode_flags(&Options {
+            out_dir: Some("dist".to_string()),
+            instructions_out_dir: Some("dist".to_string()),
+            ..Options::default()
+        })
+        .expect("file mode with both dirs passes");
     }
 
     #[test]
@@ -324,7 +445,9 @@ mod tests {
         let err =
             resolve_cargo_installs(&orphan).expect_err("cargo installs without dir must fail");
         assert!(
-            format!("{err:#}").contains("--cargo-installs requires --instructions-out-dir"),
+            format!("{err:#}").contains(
+                "--cargo-installs requires --instructions-out-dir or --print-instructions"
+            ),
             "{err:#}"
         );
         for raw in [

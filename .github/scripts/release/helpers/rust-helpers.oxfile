@@ -1192,15 +1192,29 @@ FUNC INSTALLER_TARGET_DIR(): STRING {
   RETURN $target_dir
 }
 
+# Comma-joined pkg@version pairs for one installer config:
+# the single owner of that wire spelling, blank when the
+# config carries no Cargo installs. Both generation runs
+# (resolve preview and first-leg staging) format through here.
+FUNC INSTALLER_CARGO_ARG($config: INSTALLER_CONFIG): STRING {
+  LET $cargo_installs: LIST<CARGO_INSTALL> = []
+  IF HAS_KEY($config, "cargo_installs") {
+    LET $ci: LIST<CARGO_INSTALL> = $config.cargo_installs
+    $cargo_installs = $ci
+  }
+  RETURN INSTALLER_CARGO_PAIRS($cargo_installs)
+}
+
 # Generate the configured installer scripts (RESOLVE_INSTALLER_*)
 # on the first leg only, beside that leg's artifacts: the sweep
 # then hashes and attaches them like ordinary assets with zero
 # pipeline special cases. The same run writes
 # INSTALL.md into $out_dir beside the scripts:
-# staging copies it onto the release notes (and shows the
-# final notes in the stage summary), and because the copy
-# leaves the file in place, the sweep attaches it like the
-# scripts themselves. Callers should stage before building,
+# staging verifies it matches the install section composed
+# into the release notes at resolve, and because staging
+# copies (never moves) it out of the leg tree, the sweep
+# attaches the original like the scripts themselves. Callers
+# should stage before building,
 # so an unselectable target fails before release binaries
 # compile.
 # Generation is one cargo run of the pipeline checkout's
@@ -1215,18 +1229,8 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
   IF $variant == "" {
     RETURN
   }
-  IF $variant != "generic" && $variant != "oxdock" {
-    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
-  }
   IF $leg_name != $first_leg_name {
     RETURN
-  }
-  ASSERT_INSTALLER_BASE($config.latest_base, "installer latest base")
-  ASSERT_INSTALLER_BASE($config.tag_base, "installer tag base")
-  ASSERT_PRODUCT_SLUG($config.product, "installer product")
-  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
-  IF $pipeline == "" {
-    FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the leg so oxdock-installer can build from it"
   }
   WORKSPACE SYSTEM
   MKDIR $out_dir
@@ -1239,33 +1243,78 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
       FAIL "generated installer file '{{ $name }}' collides with an existing staged file in leg '{{ $leg_name }}'"
     }
   }
+  RUN_OXDOCK_INSTALLER($config, $specs, $out_dir, false)
+}
+
+# One oxdock-installer generation run, the single owner of the
+# invocation: validates the config (variant spelling, bases,
+# product slug, pipeline checkout), then runs the crate.
+# Callers guard the blank variant (this FAILs on it, like any
+# other unknown spelling). Both generation sites run through
+# here: first-leg staging ships the scripts and instructions
+# into $out_dir, and the resolve preview captures the printed
+# instructions from stdout (nothing written, $out_dir unused),
+# so the previewed and shipped texts are two runs of one
+# generation. Returns captured stdout in print mode, "" in
+# file mode.
+# Isolated generation build: run from the pipeline checkout
+# itself so the caller's cwd toolchain and .cargo/config
+# cannot contaminate the build (--manifest-path alone does not
+# stop rustup or cargo walking up from cwd), into the explicit
+# target dir. Caller cargo/rust overrides stay unset:
+# INHERIT_ENV excludes them, and ENV KEY= would pass an empty
+# value cargo and rustup reject outright, so the pipeline
+# lockfile governs the build. Env and cwd are function-scoped
+# and restore on return. The argv is a literal list, never a
+# built list variable: RUN $argv lowers through the shell
+# form and splits path elements that contain spaces, while
+# every element here is a known scalar. Cargo coordinates
+# ride as one always-present flag: the typed pairs formatted
+# by INSTALLER_CARGO_ARG as comma-joined pkg@version, blank
+# when none are publishable (the crate's sentinel for no
+# Cargo block), so the argv stays one literal list on every
+# path.
+FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING, $print_instructions: BOOL): STRING {
+  LET $variant: STRING = $config.variant
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
+  }
+  ASSERT_INSTALLER_BASE($config.latest_base, "installer latest base")
+  ASSERT_INSTALLER_BASE($config.tag_base, "installer tag base")
+  ASSERT_PRODUCT_SLUG($config.product, "installer product")
+  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
+  IF $pipeline == "" {
+    FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the job so oxdock-installer can build from it"
+  }
+  WORKSPACE SYSTEM
   LET $target_dir: STRING = INSTALLER_TARGET_DIR()
   LET $targets: STRING = INSTALLER_TRIPLES($specs)
-  # Isolated generation build: run from the pipeline checkout
-  # itself so the caller's cwd toolchain and .cargo/config
-  # cannot contaminate the build (--manifest-path alone does not
-  # stop rustup or cargo walking up from cwd), into the explicit
-  # target dir above. Caller cargo/rust overrides stay unset:
-  # INHERIT_ENV above excludes them, and ENV KEY= would pass an
-  # empty value cargo and rustup reject outright, so the
-  # pipeline lockfile governs the build. Env
-  # and cwd are function-scoped and restore on return. The argv
-  # is a literal list, never a built list variable: RUN $argv
-  # lowers through the shell form and splits path elements that
-  # contain spaces, while every element here is a known scalar.
-  # Cargo coordinates ride as one always-present flag: the
-  # typed pairs formatted here as comma-joined pkg@version
-  # (mirroring INSTALLER_TRIPLES), blank when none are
-  # publishable (the crate's sentinel for no Cargo block), so
-  # the argv stays one literal list on every path.
-  LET $cargo_installs: LIST<CARGO_INSTALL> = []
-  IF HAS_KEY($config, "cargo_installs") {
-    LET $ci: LIST<CARGO_INSTALL> = $config.cargo_installs
-    $cargo_installs = $ci
-  }
-  LET $cargo_arg: STRING = INSTALLER_CARGO_PAIRS($cargo_installs)
+  LET $cargo_arg: STRING = INSTALLER_CARGO_ARG($config)
   WORKDIR "{{ $pipeline }}"
+  IF $print_instructions {
+    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--print-instructions", "--targets", $targets]
+    RETURN $printed
+  }
   RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
+  RETURN ""
+}
+
+# Render the install section text for the resolve-time final
+# notes: the installer crate prints the section to stdout and
+# writes nothing, so the preview needs no scratch dir, no
+# file reads, and no cleanup. Blank variant renders "".
+# Staging fails closed if the shipped file later disagrees
+# with this preview.
+FUNC GENERATE_INSTALL_INSTRUCTIONS($config: INSTALLER_CONFIG, $specs: LIST<STRING>): STRING {
+  LET $variant: STRING = $config.variant
+  IF $variant == "" {
+    RETURN ""
+  }
+  LET $install_section: STRING = RUN_OXDOCK_INSTALLER($config, $specs, "", true)
+  IF TEXT_TRIM($install_section) == "" {
+    FAIL "generated installer instructions are empty: refusing to compose notes without an install section"
+  }
+  RETURN $install_section
 }
 
 # Registry convergence: one dry-run probe, then the 10-round
@@ -1337,5 +1386,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
 EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL]

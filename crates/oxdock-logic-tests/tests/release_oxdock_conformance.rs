@@ -356,6 +356,26 @@ impl OxdockRun {
         self.execute_call("DO_RESOLVE", Vec::new())
     }
 
+    /// Simulate the installer crate's print mode: the mocked
+    /// cargo run captures `text` as the stdout of any
+    /// `--print-instructions` invocation, exactly the bytes
+    /// the real crate prints there.
+    fn simulate_installer_stdout(&self, text: &str) {
+        let text = text.as_bytes().to_vec();
+        self.manager
+            .on_argv(std::sync::Arc::new(move |argv: &[String]| {
+                if argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer")
+                    && argv.iter().any(|arg| arg == "--print-instructions")
+                {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            }));
+    }
+
     fn pre(&self) -> oxdock_core::PreRun<RecordingManager> {
         let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
         oxdock_core::PreRun {
@@ -777,6 +797,19 @@ fn read_runner_notes(root: &GuardedPath) -> Result<String> {
             &root
                 .join("runner-tmp")?
                 .join("oxdock-release/release-notes.md")?,
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Runner-temp notes digest via the guarded fs: the sibling
+/// file the creation owner pins beside the notes.
+fn read_runner_digest(root: &GuardedPath) -> Result<String> {
+    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+    reader
+        .read_to_string(
+            &root
+                .join("runner-tmp")?
+                .join("oxdock-release/release-notes.sha256")?,
         )
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
@@ -1775,6 +1808,14 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
     let run = oxdock_harness(
         "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"git@git.example.com:/acme/demo.git\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_publish_crates_io = true\nrelease_installer_variant = \"generic\"\n",
     )?;
+    // Resolve composes the final notes now: it reads cargo
+    // metadata for the Cargo pairs and runs the installer
+    // crate for the previewed section, both before the build.
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    run.simulate_installer_stdout("## Install\n\nFixture install section.\n");
     let plan = run.execute()?;
     assert_eq!(
         plan.get("version"),
@@ -1786,10 +1827,6 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
     let bin_path = root.join("target/x86_64-unknown-linux-musl/release/demo")?;
     setup.create_dir_all(&bin_path.parent().context("parent")?)?;
     setup.write_file(&bin_path, b"bin-a")?;
-    run.manager.respond(
-        "cargo metadata",
-        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
-    );
     let out = root.join("target/artifacts generic")?;
     run.execute_call(
         "DO_BUILD",
@@ -1819,9 +1856,38 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
             _ => None,
         })
         .collect();
-    assert_eq!(generations.len(), 1, "one generation: {generations:?}");
-    let argv = &generations[0];
     let out_display = out.as_path().display().to_string();
+    // Two generations ran: the resolve preview in print mode,
+    // and this build leg into its out dir.
+    let preview_generations: Vec<&Vec<String>> = generations
+        .iter()
+        .filter(|argv| argv.iter().any(|arg| arg == "--print-instructions"))
+        .collect();
+    assert_eq!(
+        preview_generations.len(),
+        1,
+        "resolve previews exactly one install section: {generations:?}"
+    );
+    assert!(
+        preview_generations[0]
+            .windows(2)
+            .any(|pair| { pair[0] == "--cargo-installs" && pair[1] == "demo@9.9.9-t" }),
+        "resolve preview carries the publishable Cargo pairs: {:?}",
+        preview_generations[0]
+    );
+    let build_generations: Vec<&Vec<String>> = generations
+        .iter()
+        .filter(|argv| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "--out-dir" && pair[1] == out_display)
+        })
+        .collect();
+    assert_eq!(
+        build_generations.len(),
+        1,
+        "one build-leg generation besides the resolve preview: {generations:?}"
+    );
+    let argv = build_generations[0];
     let has_pair = |flag: &str, value: &str| {
         argv.windows(2)
             .any(|pair| pair[0] == flag && pair[1] == value)
@@ -2012,6 +2078,7 @@ fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
     setup.write_file(&run.root.join("NOTICE.txt")?, b"notice")?;
     setup.create_dir_all(&run.root.join("extras")?)?;
     setup.write_file(&run.root.join("extras/demo.bash")?, b"bash")?;
+    run.simulate_installer_stdout("## Install\n\nFixture install section.\n");
     let plan = run.execute()?;
     assert_eq!(
         plan,
@@ -2027,6 +2094,102 @@ fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
             "installer_latest_base": "https://example.com/acme/demo/releases/latest/download",
             "installer_tag_base": "https://example.com/acme/demo/releases/download",
         }),
+    );
+    Ok(())
+}
+
+/// Resolve composes the final notes end to end: the changelog
+/// body plus the installer crate's rendered section (its file
+/// output simulated by the harness hook), written by the
+/// single creation owner with the digest pinned beside the
+/// notes. The generation runs exactly once, in print mode,
+/// after the toolchain bootstrap. Stage later verifies the
+/// shipped INSTALL.md
+/// against this previewed tail, so what resolve shows is what
+/// ships or staging fails closed.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_composes_install_section_and_pins_digest() -> Result<()> {
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://github.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_publish_crates_io = true\nrelease_installer_variant = \"generic\"\n",
+    )?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let cfg = oxdock_installer::InstallerConfig {
+        latest_base: "https://github.com/acme/demo/releases/latest/download".to_string(),
+        tag_base: "https://github.com/acme/demo/releases/download".to_string(),
+        product: "demo".to_string(),
+        variant: oxdock_installer::Variant::Generic,
+        pinned_version: Some("9.9.9-t".to_string()),
+        cargo_installs: vec![("demo".to_string(), "9.9.9-t".to_string())],
+    };
+    let install_md =
+        cfg.render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])?;
+    run.simulate_installer_stdout(&install_md);
+    let plan = run.execute()?;
+    assert_eq!(
+        plan.get("version"),
+        Some(&serde_json::json!("9.9.9-t")),
+        "resolve returns the plan after composing notes"
+    );
+    let notes = read_runner_notes(&run.root)?;
+    assert!(
+        notes.contains("Thing.\n\n## Install"),
+        "notes join the changelog body to the install section with one blank line: {notes}"
+    );
+    assert!(
+        notes.ends_with(&install_md),
+        "notes end with the crate-rendered section verbatim: {notes}"
+    );
+    assert_eq!(
+        read_runner_digest(&run.root)?.trim(),
+        sha256_hex(notes.as_bytes()),
+        "owner pins the digest over exactly the composed bytes"
+    );
+    let calls = run.manager.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, Call::Shell(script) if script.contains("rustup"))),
+        "resolve bootstraps the toolchain before running cargo: {calls:?}"
+    );
+    let generations: Vec<Vec<String>> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        generations.len(),
+        1,
+        "resolve generates the install section exactly once: {generations:?}"
+    );
+    let argv = &generations[0];
+    for (flag, needle) in [
+        ("--variant", "generic"),
+        ("--cargo-installs", "demo@9.9.9-t"),
+        ("--pinned-version", "9.9.9-t"),
+    ] {
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == needle),
+            "resolve generation carries {flag} {needle}: {argv:?}"
+        );
+    }
+    assert!(
+        argv.iter().any(|arg| arg == "--print-instructions")
+            && !argv.iter().any(|arg| arg == "--out-dir"),
+        "resolve generation prints the section and writes no files: {argv:?}"
     );
     Ok(())
 }
@@ -3005,7 +3168,11 @@ fn notes_setter_rejects_empty_text() -> Result<()> {
     let mut io = run.io.clone();
     io.set_stderr(Some(buffer.clone()));
     let err = run
-        .invoke_rel("WRITE_RELEASE_NOTES", vec![str_value("  \n")], io)
+        .invoke_rel(
+            "CREATE_RELEASE_NOTES",
+            vec![str_value("  \n"), str_value("")],
+            io,
+        )
         .expect_err("empty text must fail");
     assert!(
         err.contains("EXIT requested"),
@@ -3545,30 +3712,53 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     Ok(())
 }
 
-/// Arbitrary notes write without path plumbing: one string in,
-/// fixed runner-temp file out. Interpolation composes freely.
+/// The creation owner writes body plus optional install
+/// section to the fixed runner-temp path and pins the digest
+/// finalize verifies: empty install writes the body verbatim,
+/// a section joins after trimmed trailing newlines and one
+/// blank line, and an empty body fails closed either way.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn rel_write_release_notes_writes_fixed_path() -> Result<()> {
+fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     let run = rel_lib_harness()?;
-    run.call("WRITE_RELEASE_NOTES", vec![str_value("Hello.\n")])?;
+    run.call(
+        "CREATE_RELEASE_NOTES",
+        vec![str_value("Hello.\n"), str_value("")],
+    )?;
     assert_eq!(
         read_runner_notes(&run.root)?,
         "Hello.\n",
-        "writer persists verbatim"
+        "empty install writes the body verbatim"
     );
-    let composed = format!("{}\n\n{}", "Changelog body.", "Extra note.");
-    run.call("WRITE_RELEASE_NOTES", vec![str_value(&composed)])?;
+    assert_eq!(
+        read_runner_digest(&run.root)?.trim(),
+        sha256_hex(b"Hello.\n"),
+        "owner pins the digest beside the notes"
+    );
+    run.call(
+        "CREATE_RELEASE_NOTES",
+        vec![str_value("Changelog body.\n\n"), str_value("Extra note.")],
+    )?;
     assert_eq!(
         read_runner_notes(&run.root)?,
-        composed,
-        "interpolation composes arbitrarily"
+        "Changelog body.\n\nExtra note.",
+        "install section joins after one blank line"
     );
-    let (_, stderr) = run.call_err("WRITE_RELEASE_NOTES", vec![str_value("  \n")]);
-    assert!(
-        stderr.contains("empty"),
-        "empty notes fail closed: {stderr}"
+    assert_eq!(
+        read_runner_digest(&run.root)?.trim(),
+        sha256_hex(b"Changelog body.\n\nExtra note."),
+        "digest covers the joined bytes"
     );
+    for body in ["  \n", ""] {
+        let (_, stderr) = run.call_err(
+            "CREATE_RELEASE_NOTES",
+            vec![str_value(body), str_value("Extra note.")],
+        );
+        assert!(
+            stderr.contains("empty"),
+            "empty body fails closed even with a section: {stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -3851,21 +4041,21 @@ impl NotesRun {
 
     fn call(&self, version: &str, _confirm: &str) -> Result<String> {
         let changelog = self.release_notes(version)?;
-        self.invoke_rel(
-            "WRITE_RELEASE_NOTES",
-            vec![str_value(&changelog)],
-            self.io.clone(),
-        )
-        .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
-        self.read_notes()
+        self.create(&changelog, "")
     }
 
     fn call_extra(&self, version: &str, _confirm: &str, extra: &str) -> Result<String> {
         let changelog = self.release_notes(version)?;
-        let composed = format!("{}\n\n{}", changelog.trim_end_matches('\n'), extra);
+        self.create(&changelog, extra)
+    }
+
+    /// Compose final notes through the single creation owner:
+    /// the harness supplies the two parts, the DSL func owns
+    /// the join, the write, and the digest.
+    fn create(&self, changelog: &str, install: &str) -> Result<String> {
         self.invoke_rel(
-            "WRITE_RELEASE_NOTES",
-            vec![str_value(&composed)],
+            "CREATE_RELEASE_NOTES",
+            vec![str_value(changelog), str_value(install)],
             self.io.clone(),
         )
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
@@ -3901,13 +4091,7 @@ impl NotesRun {
     }
 
     fn set(&self, notes: &str) -> Result<String> {
-        self.invoke_rel(
-            "WRITE_RELEASE_NOTES",
-            vec![str_value(notes)],
-            self.io.clone(),
-        )
-        .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
-        self.read_notes()
+        self.create(notes, "")
     }
 }
 
@@ -3953,12 +4137,11 @@ fn notes_gate_accepts_leap_feb29() -> Result<()> {
 /// changelog half comes from the real extractor
 /// (`GET_CHANGELOG_VERSION_NOTES` over the fixture, stopping
 /// before the older section), the install half from the real
-/// crate renderer, and the join is the append step's rule
-/// (trim trailing newlines, one blank line, then `INSTALL.md`
-/// verbatim; the digest step re-pins over exactly these
-/// bytes). Any wording, ordering, fence, or separator change
-/// on either surface fails here until this golden is re-read
-/// and updated deliberately.
+/// crate renderer, and the join, write, and digest come
+/// from the single creation owner (`CREATE_RELEASE_NOTES`)
+/// invoked over the two parts. Any wording, ordering, fence,
+/// or separator change on either surface fails here until
+/// this golden is re-read and updated deliberately.
 #[test]
 #[cfg(feature = "markdown")]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -4002,11 +4185,7 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
         "x86_64-pc-windows-msvc",
     ])?;
 
-    let final_notes = format!(
-        "{}\n\n{}",
-        changelog_notes.trim_end_matches('\n'),
-        install_md
-    );
+    let final_notes = run.create(&changelog_notes, &install_md)?;
     let want = indoc::indoc! {r#"
         ## [9.9.9-t] - 2026-12-15
 
@@ -4476,9 +4655,28 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
         format!("# Changelog\n\n## [{manifest_version}] - 2026-12-15\n\n### Added\n\n- Thing.\n")
             .as_bytes(),
     )?;
-    // No installer stubs are staged beside the fixture manifest:
-    // the real manifest generates them in DO_BUILD, and resolve
-    // only validates the derivation.
+    // Resolve runs cargo now: metadata for the Cargo pairs and
+    // the installer crate in print mode for the previewed
+    // section. Script both before executing.
+    run.manager.respond(
+        "cargo metadata",
+        &serde_json::json!({
+            "packages": [
+                {
+                    "name": "oxdock",
+                    "version": manifest_version,
+                    "targets": [{"name": "oxdock", "kind": ["bin"]}],
+                },
+                {
+                    "name": "oxdock-render",
+                    "version": manifest_version,
+                    "targets": [{"name": "oxdock-render", "kind": ["bin"]}],
+                },
+            ],
+        })
+        .to_string(),
+    );
+    run.simulate_installer_stdout("## Install\n\nFixture install section.\n");
     let plan = run.execute()?;
     let version = plan
         .get("version")

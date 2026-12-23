@@ -24,12 +24,6 @@ EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 
-FUNC COMPOSE_RELEASE_NOTES(): STRING {
-  LET $version: STRING = CARGO::MANIFEST_VERSION()
-  LET $changelog: STRING = CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version)
-  RETURN $changelog
-}
-
 # Resolve: declare WHAT ships. The whole manifest surface
 # validates here, before any matrix leg spins up: build args,
 # first-leg assets (names and on-disk regular files), and both
@@ -65,6 +59,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $installer_product: STRING = ""
   LET $installer_latest: STRING = ""
   LET $installer_tag: STRING = ""
+  LET $cargos: LIST<CARGO_INSTALL> = []
   IF $installer_variant != "" {
     IF !$want_bins {
       FAIL "release_installer_variant requires non-empty release_bins: no build leg exists to generate installer scripts"
@@ -75,9 +70,24 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
     $installer_latest = RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest)
     $installer_tag = RUST::RESOLVE_INSTALLER_TAG_BASE($manifest)
     $installer_product = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
+    # Resolve now runs cargo (metadata plus the installer
+    # crate build below), so the toolchain guarantee DO_BUILD
+    # already had applies here too. Bootstrap is a no-op when
+    # a usable toolchain is already active.
+    RUST::ENSURE_TOOLCHAIN()
+    # Cargo pairs resolve here, with the publish gate, so the
+    # resolve job composes the final notes (install section
+    # included) before any leg runs. The build legs resolve the
+    # same pairs for the shipped instructions asset; stage fails
+    # closed if the two generations ever disagree.
+    IF $publish_crates_io {
+      LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+      $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
+    }
     # Target selectability is the installer crate's gate: it
-    # fails generation on the first leg for any triple its
-    # scripts cannot select, for either variant.
+    # fails generation at resolve (and again on the first leg)
+    # for any triple its scripts cannot select, for either
+    # variant.
     # Generated names own their basenames: a declared first-leg
     # asset colliding with one fails at resolve, not mid-build
     # after the first leg already compiled.
@@ -85,14 +95,21 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   }
   RUST::ASSERT_RAW_COMPATIBLE($bins, $formats, $want_bins)
   LET $version: STRING = CARGO::MANIFEST_VERSION()
-  LET $release_notes: STRING = COMPOSE_RELEASE_NOTES()
+  # Final notes compose here, in the one creation owner: the
+  # changelog body plus the generated install section (blank
+  # with no variant). The owner writes the file and pins the
+  # digest; this phase only supplies the two parts.
+  LET $install_section: STRING = ""
+  IF $installer_variant != "" {
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos}
+    $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
+  }
+  LET $release_notes: STRING = REL::CREATE_RELEASE_NOTES(CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version), $install_section)
   ECHO_STDERR """
     Release notes
     =============
     {{ $release_notes }}
     """
-
-  REL::WRITE_RELEASE_NOTES($release_notes)
 
   # The resolved extras ride the plan so the contract echoes
   # them into the preview: reviewers see the declared first-leg

@@ -81,10 +81,11 @@ in separate blocks only for built platforms, and an
 unselectable triple fails generation. In a release that
 publishes to crates.io, each publishable binary package also
 gets an exact-version `cargo install <pkg>@<version>` line
-(pass --cargo-installs PKG@VERSION,... with --instructions-out-dir, or populate cargo_installs on InstallerConfig); other
+(pass --cargo-installs PKG@VERSION,... with --instructions-out-dir or --print-instructions, or populate cargo_installs on InstallerConfig); other
 packages get none. The release pipeline
-copies that file onto the release notes (the stage job
-summary shows the final notes) and the release sweep
+prints that section at resolve to compose the release notes (the
+resolve job summary previews the final notes), ships the file beside the scripts from the first build leg, verifies
+the shipped file matches the preview at staging, and the release sweep
 attaches it like any other asset, so downloaders get the
 exact install lines as a shipped file and in the release
 body.

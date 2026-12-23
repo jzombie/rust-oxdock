@@ -65,8 +65,9 @@ publish = true
 #     (default none; requires the tarball format and bins).
 #     The crate also emits INSTALL.md beside
 #     the scripts, gated to built platforms it can select;
-#     staging copies it onto the notes (shown in the stage
-#     summary) and the sweep attaches it like the scripts
+#     resolve composes it into the final notes (previewed in
+#     the resolve summary), staging verifies the leg file
+#     matches, and the sweep attaches it like the scripts
 #   release_installer_latest_base / release_installer_tag_base:
 #     download directory URLs on any host (defaults derived from
 #     the [workspace.package] repository URL as

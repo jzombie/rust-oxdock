@@ -101,15 +101,18 @@
 #     powershell -c "(irm <latest-base>/install.ps1) | iex"
 #   The same generation run also writes
 #   INSTALL.md (the gated install commands as
-#   Markdown) beside the scripts. Staging copies it out of
-#   the leg artifacts, concatenates it onto the release
-#   notes, and writes the final notes to the stage job
-#   summary; the copy leaves the file in the leg tree, so the
-#   sweep also attaches it as a downloadable release asset.
+#   Markdown) beside the scripts. DO_RESOLVE runs the same
+#   generation earlier and composes the final notes (install
+#   section included, digest pinned), so the resolve summary
+#   previews exactly what ships. Staging copies the leg file
+#   out of the artifacts and fails if it differs from the
+#   previewed section; the copy leaves the file in the leg
+#   tree, so the sweep also attaches it as a downloadable
+#   release asset.
 #   Gating follows the supported platforms the release
 #   actually builds (the Windows block rides only when a
 #   Windows target is in the matrix, and an unselectable
-#   target fails generation on the first leg).
+#   target fails generation at resolve and on the first leg).
 # - CHANGELOG section: body text only (--notes-file), never a
 #   download. Also printed to the step summary and uploaded as the
 #   release-notes run artifact.
@@ -557,7 +560,10 @@ jobs:
             echo "DO_RESOLVE did not write non-empty release notes" >&2
             exit 1
           fi
-          (cd "$RUNNER_TEMP/oxdock-release" && sha256sum release-notes.md | cut -d' ' -f1 > release-notes.sha256)
+          if [ ! -s "$RUNNER_TEMP/oxdock-release/release-notes.sha256" ]; then
+            echo "DO_RESOLVE did not write a non-empty release-notes digest" >&2
+            exit 1
+          fi
           cat "$RUNNER_TEMP/oxdock-release/release-notes.md"
           {
             echo "## Release notes"
@@ -873,11 +879,12 @@ jobs:
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
-      # The release notes arrived from resolve with changelog
-      # text only. The installer crate also writes INSTALL.md
-      # on the first leg. Copy INSTALL.md to a throwaway file
-      # under runner temp before the sweep. The append step
-      # below adds that copy to the notes, then deletes it.
+      # The release notes arrived from resolve with the install
+      # section already composed and digested there. The
+      # installer crate also writes INSTALL.md on the first leg.
+      # Copy INSTALL.md to a throwaway file under runner temp
+      # before the sweep. The verify step below compares that
+      # copy with the previewed section, then deletes it.
       # Copy, do not move. The original stays in the leg tree,
       # and the sweep attaches it as a downloadable asset.
       # When an installer variant is set, exactly one INSTALL.md
@@ -975,13 +982,13 @@ jobs:
           name: release-notes
           path: ${{ runner.temp }}/oxdock-release
 
-      # Add INSTALL.md to the end of the release notes. Write
-      # the new digest over the final notes. Show the final
-      # notes in the stage job summary.
+      # Verify the leg INSTALL.md matches the install section
+      # composed at resolve. The notes end with that section.
+      # Compare the file with the notes tail. A mismatch fails
+      # staging. Show the final notes in the stage summary.
       # With no installer variant there is no throwaway file.
-      # Leave the notes as resolve wrote them in that case.
-      # Resolve already showed those notes in its summary.
-      - name: Append the installer section to the release notes
+      # Resolve already showed the final notes in that case.
+      - name: Verify the installer section matches the preview
         shell: bash
         env:
           INSTRUCTIONS_PULL: ${{ runner.temp }}/oxdock-install.throwaway.md
@@ -990,12 +997,11 @@ jobs:
           set -euo pipefail
           if [ -s "$INSTRUCTIONS_PULL" ]; then
             notes="$NOTES_DIR/release-notes.md"
-            while [ -s "$notes" ] && [ "$(tail -c 1 "$notes" | wc -l)" -eq 1 ]; do
-              truncate -s -1 "$notes"
-            done
-            printf '\n\n' >> "$notes"
-            cat "$INSTRUCTIONS_PULL" >> "$notes"
-            (cd "$NOTES_DIR" && sha256sum release-notes.md | cut -d' ' -f1 > release-notes.sha256)
+            size="$(wc -c < "$INSTRUCTIONS_PULL" | tr -d ' ')"
+            if ! tail -c "$size" "$notes" | cmp -s - "$INSTRUCTIONS_PULL"; then
+              echo "the leg INSTALL.md differs from the install section composed at resolve: refusing to ship unpreviewed notes" >&2
+              exit 1
+            fi
             {
               echo "## Release notes"
               echo ""

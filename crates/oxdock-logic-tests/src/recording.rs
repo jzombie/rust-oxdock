@@ -28,6 +28,14 @@ struct Responder {
     repeat: bool,
 }
 
+/// Side effect run after an argv invocation is recorded, with the
+/// argv itself: lets a test simulate a tool that writes files
+/// (the installer crate rendering its outputs) or prints to
+/// stdout (the crate's print mode) instead of only scripting
+/// shell stdout. Returning `Some(bytes)` scripts the captured
+/// stdout for that invocation; the first hook to answer wins.
+pub type ArgvHook = Arc<dyn Fn(&[String]) -> Option<Vec<u8>> + Send + Sync>;
+
 /// Process manager that records instead of spawning. Clones share one
 /// log, so engine-internal clones stay visible to the test.
 #[derive(Clone)]
@@ -35,6 +43,7 @@ pub struct RecordingManager {
     log: Arc<Mutex<Vec<Call>>>,
     env_log: Arc<Mutex<Vec<HashMap<String, String>>>>,
     responders: Arc<Mutex<Vec<Responder>>>,
+    argv_hooks: Arc<Mutex<Vec<ArgvHook>>>,
 }
 
 impl RecordingManager {
@@ -43,6 +52,7 @@ impl RecordingManager {
             log: Arc::new(Mutex::new(Vec::new())),
             env_log: Arc::new(Mutex::new(Vec::new())),
             responders: Arc::new(Mutex::new(Vec::new())),
+            argv_hooks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -63,6 +73,14 @@ impl RecordingManager {
             stdout: stdout.as_bytes().to_vec(),
             repeat: false,
         });
+    }
+
+    /// Run `hook` after every future argv invocation is recorded.
+    /// Hooks run in registration order and share the manager log,
+    /// so a hook simulating file output stays visible to
+    /// `calls()` assertions exactly like the real invocation.
+    pub fn on_argv(&self, hook: ArgvHook) {
+        self.argv_hooks.lock().expect("argv_hooks").push(hook);
     }
 
     /// First registered stdout whose needle matches `script`, consuming
@@ -172,10 +190,25 @@ impl oxdock_process::ProcessManager for RecordingManager {
         options: oxdock_process::CommandOptions,
     ) -> DiagnosticResult<oxdock_process::CommandResult<Self::Handle>> {
         self.record(Call::Argv(argv.to_vec()), ctx);
+        let hooks: Vec<ArgvHook> = self.argv_hooks.lock().expect("argv_hooks").clone();
+        let mut scripted: Option<Vec<u8>> = None;
+        for hook in &hooks {
+            if scripted.is_none() {
+                scripted = hook(argv);
+            }
+        }
         match options.stdout {
             oxdock_process::CommandStdout::Capture => Ok(oxdock_process::CommandResult::Captured(
-                b"deadbeef\n".to_vec(),
+                scripted.unwrap_or_else(|| b"deadbeef\n".to_vec()),
             )),
+            oxdock_process::CommandStdout::Stream(writer) => {
+                if let Some(stdout) = scripted
+                    && let Ok(mut guard) = writer.lock()
+                {
+                    let _ = std::io::Write::write_all(&mut *guard, &stdout);
+                }
+                Ok(oxdock_process::CommandResult::Completed)
+            }
             _ => Ok(oxdock_process::CommandResult::Completed),
         }
     }

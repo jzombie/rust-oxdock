@@ -344,7 +344,7 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "pipeline must not chain composition through bash (interpolation owns it)"
     );
     assert!(
-        !text.contains("oxdock --call WRITE_RELEASE_NOTES"),
+        !text.contains("oxdock --call CREATE_RELEASE_NOTES"),
         "pipeline must not write notes via --call (DO_RESOLVE owns the file)"
     );
     assert!(
@@ -1325,6 +1325,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     }
     for needle in [
         "--instructions-out-dir",
+        "--print-instructions",
         "--targets",
         "--cargo-installs",
         "INSTALL.md",
@@ -1334,21 +1335,45 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
             "staging must ask the crate for its install instructions: {needle}"
         );
     }
-    // Staging copies the crate's instructions out of the leg
-    // tree before the sweep, concatenates them onto the
-    // notes, re-pins the digest finalize verifies, and shows
-    // the final notes in the stage job summary.
+    // Resolve composes the final notes through the single
+    // creation owner (notes plus digest, install section
+    // included); staging only verifies the shipped leg file
+    // against that previewed tail and shows the final notes.
+    let rel_helpers = read_repo(".github/scripts/release/helpers/release-helpers.oxfile")?;
+    assert!(
+        rel_helpers.contains("FUNC CREATE_RELEASE_NOTES")
+            && rel_helpers.contains("release-notes.sha256"),
+        "the single creation owner must write the notes and pin their digest"
+    );
+    assert!(
+        own.contains("RUST::GENERATE_INSTALL_INSTRUCTIONS")
+            && own.contains("REL::CREATE_RELEASE_NOTES"),
+        "DO_RESOLVE must generate the install section and compose notes through the owner"
+    );
+    assert!(
+        helpers.contains("FUNC RUN_OXDOCK_INSTALLER")
+            && helpers.contains("FUNC GENERATE_INSTALL_INSTRUCTIONS"),
+        "both generation sites must share the one installer invocation owner"
+    );
+    assert!(
+        !prepare.contains("sha256sum release-notes.md"),
+        "staging must not re-pin a digest the creation owner already wrote"
+    );
+    assert!(
+        !prepare.contains("- name: Append the installer section to the release notes"),
+        "no bash step appends to notes the creation owner already composed"
+    );
     for needle in [
         "Copy the installer instructions out of the leg artifacts",
-        "Append the installer section to the release notes",
+        "Verify the installer section matches the preview",
         "INSTALL.md",
         "oxdock-install.throwaway.md",
-        "[ ! -s \"$INSTRUCTIONS_PULL\" ]",
-        "sha256sum release-notes.md",
+        "tail -c \"$size\" \"$notes\" | cmp -s - \"$INSTRUCTIONS_PULL\"",
+        "[ ! -s \"$RUNNER_TEMP/oxdock-release/release-notes.sha256\" ]",
     ] {
         assert!(
             prepare.contains(needle),
-            "prepare staging must concatenate the crate instructions onto the notes: {needle}"
+            "prepare staging must verify the leg instructions against the previewed notes: {needle}"
         );
     }
     let installer_lib = read_repo("crates/oxdock-installer/src/lib.rs")?;
@@ -1379,7 +1404,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "the single instructions file replaces the notes scratch file"
     );
     // Copy, never move: the shipped file must stay in the leg
-    // tree for the sweep while its copy feeds the notes.
+    // tree for the sweep while its copy feeds the verify step.
     assert!(
         prepare.contains("cp \"$f\" \"$INSTRUCTIONS_PULL\""),
         "staging must copy the instructions file, leaving the shipped original for the sweep"
@@ -1388,17 +1413,25 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         !prepare.contains("mv \"$f\""),
         "staging must never move the instructions file out of the sweep"
     );
-    let append_at = prepare
-        .find("- name: Append the installer section to the release notes")
-        .context("append step")?;
-    let append_section = &prepare[append_at..];
-    let append_end = append_section[1..]
+    let verify_at = prepare
+        .find("- name: Verify the installer section matches the preview")
+        .context("verify step")?;
+    let verify_section = &prepare[verify_at..];
+    let verify_end = verify_section[1..]
         .find("- name:")
         .map(|i| i + 1)
-        .unwrap_or(append_section.len());
+        .unwrap_or(verify_section.len());
     assert!(
-        append_section[..append_end].contains("GITHUB_STEP_SUMMARY"),
-        "the append step must show the final notes in the stage job summary"
+        verify_section[..verify_end].contains("cmp -s - \"$INSTRUCTIONS_PULL\""),
+        "the verify step must compare the leg file against the notes tail"
+    );
+    assert!(
+        verify_section[..verify_end].contains("GITHUB_STEP_SUMMARY"),
+        "the verify step must show the final notes in the stage job summary"
+    );
+    assert!(
+        !verify_section[..verify_end].contains("sha256sum"),
+        "staging verifies bytes, never re-pins the digest the owner wrote"
     );
     // The variant reaches the stage job only through declared
     // outputs: the contract step writes it, jobs.resolve
