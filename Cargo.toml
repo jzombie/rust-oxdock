@@ -122,12 +122,12 @@ lexopt = "0.3.2"
 libc = "0.2.189"
 libtest-mimic = "0.8.2"
 line-ending = "1.6.0"
-muxio-core = "0.17.5-alpha"
-muxio-rpc-service = "0.17.5-alpha"
-muxio-rpc-service-caller = "0.17.5-alpha"
-muxio-rpc-service-endpoint = "0.17.5-alpha"
-muxio-sync-rpc-client = "0.17.5-alpha"
-muxio-sync-rpc-server = "0.17.5-alpha"
+muxio-core = "0.18.0-alpha"
+muxio-rpc-service = "0.18.0-alpha"
+muxio-rpc-service-caller = "0.18.0-alpha"
+muxio-rpc-service-endpoint = "0.18.0-alpha"
+muxio-sync-rpc-client = "0.18.0-alpha"
+muxio-sync-rpc-server = "0.18.0-alpha"
 oxdock = { path = "oxdock", version = "0.56.0-alpha" }
 oxdock-binder = { path = "crates/oxdock-binder", version = "0.56.0-alpha" }
 oxdock-build = { path = "crates/oxdock-build", version = "0.56.0-alpha" }

@@ -139,7 +139,7 @@ jobs:
           # unless told otherwise; pin it to the workspace so the
           # staged paths below resolve. Safe here: no concurrent outer
           # cargo shares this runner job.
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
           RUN ["cargo", "build", "--release", "-p", "oxdock", "--all-features"]
@@ -155,9 +155,9 @@ jobs:
           ECHO "manifest: {{ $manifest.workspace.package.version }}"
 
           LET $p2: PIPE
-          LET $reldir: STRING = PATH_JOIN($targetdir, "release")
-          [family:unix] LET $cargo_bin: STRING = PATH_JOIN($reldir, "oxdock")
-          [family:windows] LET $cargo_bin: STRING = PATH_JOIN($reldir, "oxdock.exe")
+          LET $reldir: PATH = PATH_JOIN($targetdir, "release")
+          [family:unix] LET $cargo_bin: PATH = PATH_JOIN($reldir, "oxdock")
+          [family:windows] LET $cargo_bin: PATH = PATH_JOIN($reldir, "oxdock.exe")
           WITH_IO [stdout=$p2] RUN ["{{ $cargo_bin }}", "--version"]
           WITH_IO [stdin=$p2] READ_LINE $reported
           ASSERT_EQ $reported "oxdock {{ $manifest.workspace.package.version }}"
@@ -181,9 +181,9 @@ jobs:
           [family:windows] LET $assetbin: STRING = "oxdock.exe"
 
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           MKDIR {{ $stage }}
-          LET $stagebin: STRING = PATH_JOIN($stage, $assetbin)
+          LET $stagebin: PATH = PATH_JOIN($stage, $assetbin)
           COPY target/release/{{ $assetbin }} {{ $stagebin }}
 
           # The piped-delivery legs fetch the stubs themselves over
@@ -201,9 +201,9 @@ jobs:
           [family:unix] LET $cbin: STRING = "oxdock-render"
           [family:windows] LET $cbin: STRING = "oxdock-render.exe"
           LET $casset: STRING = "oxdock-render-{{ $target }}.tar.gz"
-          LET $cpkg: STRING = PATH_JOIN($stage, "render-pkg")
+          LET $cpkg: PATH = PATH_JOIN($stage, "render-pkg")
           MKDIR {{ $cpkg }}
-          LET $cb1: STRING = PATH_JOIN($cpkg, $cbin)
+          LET $cb1: PATH = PATH_JOIN($cpkg, $cbin)
           COPY target/release/{{ $cbin }} {{ $cb1 }}
 
           WORKDIR {{ $stage }}
@@ -266,7 +266,7 @@ jobs:
           IMPORT [STD]
           INHERIT_ENV [GITHUB_TOKEN, RUNNER_TEMP, OXDOCK_PINNED_ENGINE, OXDOCK_EXPECTED_VERSION]
           WORKSPACE SYSTEM
-          LET $sb: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "self-bootstrap")
+          LET $sb: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "self-bootstrap")
           MKDIR {{ $sb }}
           WORKDIR {{ $sb }}
 
@@ -294,9 +294,9 @@ jobs:
           # and runs under it. `$prev_engine` is the extracted file
           # itself, executed by absolute path, so junk bytes fail at
           # spawn instead of passing silently.
-          LET $prevdir: STRING = PATH_JOIN($sb, "prev")
-          [family:unix] LET $prev_engine: STRING = PATH_JOIN($prevdir, "oxdock")
-          [family:windows] LET $prev_engine: STRING = PATH_JOIN($prevdir, "oxdock.exe")
+          LET $prevdir: PATH = PATH_JOIN($sb, "prev")
+          [family:unix] LET $prev_engine: PATH = PATH_JOIN($prevdir, "oxdock")
+          [family:windows] LET $prev_engine: PATH = PATH_JOIN($prevdir, "oxdock.exe")
 
           # Previous-release artifact as test data (the engine running
           # this script stays local): the tarball below must be a real
@@ -410,7 +410,7 @@ jobs:
           # Own loopback port per leg, bound to IPv4 explicitly: a server
           # lingering from an earlier leg must never fail this bind.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -510,7 +510,7 @@ jobs:
           [family:windows] ENV INSTALL_DIR="{{ env:INSTALL_DIR_WIN }}"
           ENV OXDOCK_PRODUCT="oxdock-render"
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -600,7 +600,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
           # Own loopback port for this leg; shared binds flake across legs.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -716,7 +716,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -810,7 +810,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -898,14 +898,14 @@ jobs:
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
           [family:windows] ENV INSTALL_DIR="{{ env:INSTALL_DIR_WIN }}"
-          LET $ephtmp: STRING = PATH_JOIN(PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target"), "ephemeral-tmp")
+          LET $ephtmp: PATH = PATH_JOIN(PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target"), "ephemeral-tmp")
           [family:unix] ENV TMPDIR="{{ $ephtmp }}"
           [family:windows] ENV TMP="{{ $ephtmp }}"
           MKDIR {{ $ephtmp }}
 
           # Own loopback port for this leg; shared binds flake across legs.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -1106,7 +1106,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -1227,7 +1227,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           [family:unix] RUN ["sh", "-c", "for i in $(seq 1 30); do curl -fs http://127.0.0.1:{{ env:SMOKE_PORT }}/ >/dev/null && exit 0; sleep 1; done; lsof -iTCP:{{ env:SMOKE_PORT }} -sTCP:LISTEN || true; exit 1"]
@@ -1319,7 +1319,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -1358,10 +1358,10 @@ jobs:
 
           # The product still installed and verifies directly; only the
           # publish stayed silent.
-          [family:unix] LET $destdir: STRING = PATH_JOIN(PATH_JOIN("{{ env:HOME }}", ".local"), "bin")
-          [family:windows] LET $destdir: STRING = PATH_JOIN(PATH_JOIN("{{ env:LOCALAPPDATA }}", "Microsoft"), "WindowsApps")
-          [family:unix] LET $dest: STRING = PATH_JOIN($destdir, "oxdock")
-          [family:windows] LET $dest: STRING = PATH_JOIN($destdir, "oxdock.exe")
+          [family:unix] LET $destdir: PATH = PATH_JOIN(PATH_JOIN("{{ env:HOME }}", ".local"), "bin")
+          [family:windows] LET $destdir: PATH = PATH_JOIN(PATH_JOIN("{{ env:LOCALAPPDATA }}", "Microsoft"), "WindowsApps")
+          [family:unix] LET $dest: PATH = PATH_JOIN($destdir, "oxdock")
+          [family:windows] LET $dest: PATH = PATH_JOIN($destdir, "oxdock.exe")
           LET $p: PIPE
           WITH_IO [stdout=$p] RUN ["{{ $dest }}", "--version"]
           WITH_IO [stdin=$p] READ_LINE $got
@@ -1376,13 +1376,13 @@ jobs:
           # answer needs no per-platform shaping. The TIMEOUT bounds
           # each prompt run so a stuck console fails loudly instead
           # of hanging the leg.
-          LET $promptdir: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxprompt-fresh")
+          LET $promptdir: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxprompt-fresh")
           LET $answer: PIPE
           WITH_IO [stdout=$answer] ECHO "{{ $promptdir }}"
           [family:unix] TIMEOUT 300s WITH_IO [tty, stdin=$answer] RUN ["bash", "./install.sh"]
           [family:windows] TIMEOUT 300s WITH_IO [tty, stdin=$answer] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          [family:unix] LET $promptbin: STRING = PATH_JOIN($promptdir, "oxdock")
-          [family:windows] LET $promptbin: STRING = PATH_JOIN($promptdir, "oxdock.exe")
+          [family:unix] LET $promptbin: PATH = PATH_JOIN($promptdir, "oxdock")
+          [family:windows] LET $promptbin: PATH = PATH_JOIN($promptdir, "oxdock.exe")
           LET $pkind: STRING = PATH_TYPE($promptbin)
           ASSERT_EQ $pkind "file"
           LET $pp: PIPE
@@ -1452,27 +1452,27 @@ jobs:
           [os:windows, arch:x86_64] $target = "x86_64-pc-windows-msvc"
           [os:windows, arch:aarch64] $target = "aarch64-pc-windows-msvc"
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
-          LET $work: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $work: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt")
           MKDIR {{ $work }}
-          LET $stageasset: STRING = PATH_JOIN($stage, $asset)
+          LET $stageasset: PATH = PATH_JOIN($stage, $asset)
           UNARCHIVE {{ $stageasset }} {{ $work }}
 
-          [family:unix] LET $srcbin: STRING = PATH_JOIN($work, "oxdock")
-          [family:windows] LET $srcbin: STRING = PATH_JOIN($work, "oxdock.exe")
+          [family:unix] LET $srcbin: PATH = PATH_JOIN($work, "oxdock")
+          [family:windows] LET $srcbin: PATH = PATH_JOIN($work, "oxdock.exe")
           ENV OXDOCK_BIN="{{ $srcbin }}"
-          LET $prebuiltbindir: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt-bin")
+          LET $prebuiltbindir: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt-bin")
           ENV OXDOCK_PRODUCT="oxdock"
           ENV OXDOCK_DIR="{{ $prebuiltbindir }}"
           ENV OXDOCK_VERSION="local-test"
           ENV OXDOCK_BINARY_NAME="oxdock-prebuilt"
           ENV OXDOCK_SKIP_DOWNLOAD="1"
-          LET $oxfile: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "install.oxfile")
+          LET $oxfile: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "install.oxfile")
           RUN ["oxdock-engine", "{{ $oxfile }}"]
 
           # Placed under the derived name and published on PATH.
-          [family:unix] LET $dest: STRING = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt")
-          [family:windows] LET $dest: STRING = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt.exe")
+          [family:unix] LET $dest: PATH = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt")
+          [family:windows] LET $dest: PATH = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt.exe")
           LET $kind: STRING = PATH_TYPE($dest)
           ASSERT_EQ $kind "file"
 

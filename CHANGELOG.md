@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Changed
 
 - Documented Windows install commands now use a wrapped `powershell -c "..."` form that runs unchanged from Command Prompt, Bash, and PowerShell (#432).
+- `STD::PATH_DIR(...) -> PATH` (#406): parent directory of a path, so a parent stays typed for the next join or consume step.
+- [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` now return `PATH` instead of `STRING`, so computed paths stay typed through composition (#406). `TO_JSON` now encodes `PATH` values as text, including inside maps and lists. Scripts that compare producer results against strings, or return them from `STRING` functions, need a small update: bind the result as `PATH`, or demote it to `STRING` first.
 
 ## [0.56.0-alpha] - 2026-12-22
 
