@@ -132,7 +132,7 @@ RUN ["cargo", "run", "--quiet", "--locked", "--manifest-path", "\{{ $root }}/Car
 # The Unix script carries the baked bases and product.
 LET $sh: STRING = READ out/install.sh
 ASSERT_CONTAINS $sh "LATEST_BASE='https://example.com/demo/releases/latest/download'"
-ASSERT_CONTAINS $sh "PRODUCT='demo'"
+ASSERT_CONTAINS $sh "PRODUCT=\"${OXDOCK_PRODUCT:-demo}\""
 
 # The generic variant ships no OxDock logic file.
 LET $kind: STRING = PATH_TYPE("out/install.oxfile")
