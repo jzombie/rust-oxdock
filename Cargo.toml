@@ -74,6 +74,10 @@ publish = true
 #     <repo>/releases/latest/download and <repo>/releases/download)
 #   release_installer_product: product override (default first
 #     release_bins entry)
+#   release_notes_addendum: markdown composed above the
+#     changelog body in the release notes (below the install
+#     section when one ships; default none, present-but-blank
+#     fails at resolve)
 #   release_publish_crates_io: cargo publish in finalize
 #     (default false; opt-in so repos never publish by accident)
 #   release_github_release: tag and GitHub Release in finalize

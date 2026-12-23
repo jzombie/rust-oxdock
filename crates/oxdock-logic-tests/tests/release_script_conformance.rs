@@ -773,7 +773,15 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
     let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
     setup.write_file(
         &fixture.join("Cargo.toml")?,
-        b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n",
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.0.0-t"
+
+            [workspace.metadata.release]
+            release_bins = ["oxdock", "oxdock-render"]
+        "#}
+        .as_bytes(),
     )?;
     setup.write_file(
         &fixture.join("CHANGELOG.md")?,
@@ -811,6 +819,15 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
         &fixture.join(".github/scripts/helpers/cargo-helpers.oxfile")?,
         cargo_source.as_bytes(),
     )?;
+    let credit_source = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/release/helpers/release-notes-credit.txt")?,
+    )?;
+    setup.write_file(
+        &fixture.join(".github/scripts/release/helpers/release-notes-credit.txt")?,
+        credit_source.as_bytes(),
+    )?;
     let entry = fixture.join(".github/scripts/release/oxdock-release.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = oxdock_core::ExecIo::new();
@@ -820,6 +837,7 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
         "RUNNER_TEMP",
         fixture.join("runner-tmp")?.as_path().display().to_string(),
     );
+    io.insert_inherit_env("PIPELINE_DIR", fixture.as_path().display().to_string());
     let manager = oxdock_logic_tests::recording::RecordingManager::new();
     manager.respond("log", "test commit\n");
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =

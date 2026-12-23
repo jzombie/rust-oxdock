@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Added
 
 - Releases that ship shell script installers now include installation instructions at the top of the release notes, above the changelog body, and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, show one labelled install command per product for multi-product releases, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version `cargo install --locked` command in the same instructions, which install this release (the version is in the section heading) rather than the latest release.
+- Downstream Rust releases can declare `release_notes_addendum` in `[workspace.metadata.release]` to compose project markdown (for example an upgrade warning) above the changelog body in the release notes, below the install section when one ships. The key is optional and absent keys ship the changelog body alone; a present-but-blank value fails at resolve.
+- Release notes composed through `REL::CREATE_RELEASE_NOTES` now close with an OxDock credit line read from the pinned pipeline checkout (`release-notes-credit.txt`); a missing checkout or empty snippet fails resolve closed instead of shipping uncredited notes.
 
 ### Changed
 

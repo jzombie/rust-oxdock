@@ -6,7 +6,7 @@
 # `release_build_args`, `release_first_leg_assets`,
 # `release_installer_variant` (with `release_installer_product`
 # and `release_installer_latest_base` / `release_installer_tag_base`
-# overrides),
+# overrides), `release_notes_addendum`,
 # `release_publish_crates_io`, `release_github_release`, and
 # `cargo publish --workspace` convergence. Any other Rust repo
 # copies this shape with its own bins, targets, and flags (or
@@ -39,6 +39,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $assets: LIST<STRING> = RUST::RESOLVE_FIRST_LEG_ASSETS($manifest)
   LET $publish_crates_io: BOOL = RUST::RESOLVE_PUBLISH_CRATES_IO($manifest)
   LET $github_release: BOOL = RUST::RESOLVE_GITHUB_RELEASE($manifest)
+  LET $addendum: STRING = RUST::RESOLVE_RELEASE_NOTES_ADDENDUM($manifest)
   IF !$github_release {
     IF !$publish_crates_io {
       FAIL "release_github_release and release_publish_crates_io cannot both be false: nothing would publish or release"
@@ -96,15 +97,15 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   RUST::ASSERT_RAW_COMPATIBLE($bins, $formats, $want_bins)
   LET $version: STRING = CARGO::MANIFEST_VERSION()
   # Final notes compose here, in the one creation owner: the
-  # generated install section above the changelog body (blank
-  # with no variant). The owner writes the file and pins the
-  # digest; this phase only supplies the two parts.
+  # install section above the body (changelog plus any manifest
+  # release_notes_addendum). The owner writes file and digest.
   LET $install_section: STRING = ""
   IF $installer_variant != "" {
     LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
     $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
   }
-  LET $release_notes: STRING = REL::CREATE_RELEASE_NOTES(CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version), $install_section)
+  LET $notes_body: STRING = REL::PREPEND_RELEASE_NOTES_ADDENDUM($addendum, CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version))
+  LET $release_notes: STRING = REL::CREATE_RELEASE_NOTES($notes_body, $install_section)
   ECHO_STDERR """
     Release notes
     =============
