@@ -631,6 +631,108 @@ fn typeof_null_word_narrows_in_branches() {
 }
 
 #[test]
+fn path_producers_compose_without_string_demotion() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $joined: PATH = PATH_JOIN("some-dir", "sub")
+            LET $deep: PATH = PATH_JOIN($joined, "file.txt")
+            LET $rel: PATH = PATH_REL("some-dir", $deep)
+            LET $expect_rel: PATH = "sub/file.txt"
+            ASSERT_EQ $rel $expect_rel
+            LET $parent: PATH = PATH_DIR($deep)
+            LET $expect_parent: PATH = "some-dir/sub"
+            ASSERT_EQ $parent $expect_parent
+            LET $rebuilt: PATH = PATH_JOIN($parent, "file.txt")
+            ASSERT_EQ $rebuilt $deep
+            LET $parent_rel: PATH = PATH_REL("some-dir", $parent)
+            LET $expect_parent_rel: PATH = "sub"
+            ASSERT_EQ $parent_rel $expect_parent_rel
+            LET $parent_rendered: STRING = 'parent:{{ PATH_DIR($deep) }}'
+            ASSERT_EQ $parent_rendered "parent:some-dir/sub"
+            WRITE $deep "payload"
+            LET $body: STRING = READ $deep
+            ASSERT_EQ $body "payload"
+            LET $cwd: PATH = CWD()
+            LET $abs: PATH = PATH_JOIN($cwd, "marker.txt")
+            LET $back: PATH = PATH_REL($cwd, $abs)
+            LET $expect_back: PATH = "marker.txt"
+            ASSERT_EQ $back $expect_back
+            LET $cwd_parent: PATH = PATH_DIR($cwd)
+            LET $cwd_rel: PATH = PATH_REL($cwd_parent, $cwd)
+            LET $cwd_rebuilt: PATH = PATH_JOIN($cwd_parent, $cwd_rel)
+            ASSERT_EQ $cwd_rebuilt $cwd
+            WRITE $abs "here"
+            ASSERT_EQ PATH_TYPE($abs) "file"
+            LET $joined_text: STRING = $joined
+            [family:unix] ASSERT_EQ $joined_text "some-dir/sub"
+            [family:windows] ASSERT_EQ $joined_text "some-dir\\sub"
+            LET $rendered: STRING = 'deep:{{ $deep }}'
+            [family:unix] ASSERT_EQ $rendered "deep:some-dir/sub/file.txt"
+            [family:windows] ASSERT_EQ $rendered "deep:some-dir\\sub\\file.txt"
+        "#},
+    )
+    .expect("typed PATH composition must run end to end");
+}
+
+#[test]
+fn path_producers_reject_cross_type_equality_and_int_binding() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $p: PATH = PATH_JOIN("some-dir", "file")
+            [family:unix] ASSERT_EQ $p "some-dir/file"
+            [family:windows] ASSERT_EQ $p "some-dir\\file"
+        "#},
+    )
+    .expect_err("PATH against STRING literal must mismatch");
+    assert!(
+        format!("{err}").contains("ASSERT_EQ mismatch"),
+        "cross-type equality names the mismatch: {err}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $n: INT = PATH_JOIN("some-dir", "file")
+        "#},
+    )
+    .expect_err("binding a PATH word as INT must fail");
+    assert!(
+        format!("{err}").contains("expected `INT`, got `PATH`"),
+        "int binding names the PATH tag: {err}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $d: PATH = PATH_DIR("")
+        "#},
+    )
+    .expect_err("empty PATH_DIR input must fail closed");
+    assert!(
+        format!("{err}").contains("PATH_DIR needs a non-empty path"),
+        "empty parent names the PATH_DIR failure: {err}"
+    );
+    run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $p: STRING = PATH_JOIN("some-dir", "file")
+            [family:unix] ASSERT_EQ $p "some-dir/file"
+            [family:windows] ASSERT_EQ $p "some-dir\\file"
+        "#},
+    )
+    .expect("STRING binding keeps working through PATH demotion");
+}
+
+#[test]
 fn expand_multi_assignment_overrides_resolve() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = temp.as_guarded_path().clone();

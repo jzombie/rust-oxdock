@@ -69,6 +69,8 @@ pub const FUNC_PARSE_JSON: &str = "PARSE_JSON";
 pub const FUNC_PARSE_POSITIONALS: &str = "PARSE_POSITIONALS";
 /// `PATH_BASE`: file-name extraction.
 pub const FUNC_PATH_BASE: &str = "PATH_BASE";
+/// `PATH_DIR`: parent-directory extraction.
+pub const FUNC_PATH_DIR: &str = "PATH_DIR";
 /// `PATH_REL`: relative-path computation.
 pub const FUNC_PATH_REL: &str = "PATH_REL";
 /// `PATH_TYPE`: filesystem entry description.

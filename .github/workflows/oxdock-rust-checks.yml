@@ -67,7 +67,7 @@ jobs:
           # Nested cargo builds run isolated in a temp target dir
           # unless told otherwise. Pin it to the workspace so the
           # restored cache below actually applies.
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
           LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
@@ -103,7 +103,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["rustup", "component", "add", "rustfmt", "clippy"]
 
@@ -125,7 +125,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "sort", "--workspace", "--check"]
 
@@ -136,7 +136,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "fmt", "--all", "--", "--check"]
 
@@ -147,7 +147,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
 
@@ -158,7 +158,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           ENV RUSTDOCFLAGS="-D warnings"
           RUN ["cargo", "doc", "--workspace", "--no-deps", "--document-private-items"]
@@ -170,7 +170,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "deny", "check"]
 
@@ -181,7 +181,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "audit"]
 
@@ -214,7 +214,7 @@ jobs:
           IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
@@ -253,7 +253,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           LET $has_udeps: BOOL = IS_EXEC("cargo-udeps")
           IF !$has_udeps {
@@ -271,7 +271,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           ENV RUSTFLAGS="--cfg miri"
           RUN ["cargo", "+nightly", "clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
@@ -314,7 +314,7 @@ jobs:
           IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
@@ -354,7 +354,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "test", "--workspace", "${{ matrix.flags }}", "--lib", "--bins", "--tests", "--examples", "--", "--include-ignored"]
 
@@ -365,7 +365,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["cargo", "test", "-p", "oxdock-doc-tests", "--doc", "${{ matrix.flags }}"]
 
@@ -408,7 +408,7 @@ jobs:
           IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
@@ -447,7 +447,7 @@ jobs:
           INHERIT_ENV [GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
           # Fresh profdata only: stale counters from the restored cache
@@ -475,7 +475,7 @@ jobs:
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, GITHUB_WORKSPACE]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           LET $summary: STRING = READ "coverage-summary.txt"
           LET $found: BOOL = TEXT_MATCH($summary, "(?m)^TOTAL")

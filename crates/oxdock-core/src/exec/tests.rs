@@ -15386,6 +15386,7 @@ fn function_names_match_registry() {
         FUNC_PARSE_POSITIONALS,
         FUNC_PARSE_TOML,
         FUNC_PATH_BASE,
+        FUNC_PATH_DIR,
         FUNC_PATH_REL,
         FUNC_PATH_TYPE,
         FUNC_PATH_WRITABLE,

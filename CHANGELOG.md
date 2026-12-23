@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` return `PATH` (#406), so computed paths stay typed through composition (join, then relativize, then consume) instead of demoting to `STRING`. Adds `STD::PATH_DIR(...) -> PATH` (parent directory, pure lexical, forward-slash remainder) so parents compose the same way. `STRING` bindings still accept the results through the `PATH`-to-`STRING` coercion, which renders the stored native text; direct `PATH`-to-`STRING` equality now needs an explicit demotion because cross-type equality stays strict. `PATH_JOIN` is pure and runs inside `{{ }}` placeholders like `PATH_REL`. Repo pipeline and installer scripts now bind the producers as `PATH`.
+
 ## [0.56.0-alpha] - 2026-12-22
 
 ### Added

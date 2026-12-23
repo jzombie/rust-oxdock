@@ -55,6 +55,16 @@ pub(crate) fn string_or_path_text(value: &Value) -> DiagnosticResult<String> {
     ))
 }
 
+/// Mint a `PATH` word from path text: the single owner for
+/// text-to-`PATH` materialization. Stored text renders verbatim
+/// (native separators as constructed) at every boundary. Guard
+/// checks still run at use time through `oxdock-fs`.
+pub(crate) fn path_value(text: &str) -> Value {
+    #[allow(clippy::disallowed_types)]
+    let path = std::path::PathBuf::from(text);
+    Value::path(path)
+}
+
 /// Fill absent defaulted record fields before verification: the
 /// single owner for shape defaults, so LET, mutation, script params,
 /// host returns, and PARSE_ARGS all observe the same filled shape
@@ -163,13 +173,7 @@ pub(crate) fn apply_coercion(input: &CoercionApplyInput<'_>) -> DiagnosticResult
             None => Err(mismatch()),
         },
         CoercionOp::StringToPath => match input.value.as_str() {
-            Some(s) => {
-                // Narrow exception: materializing the PATH payload. Guard checks
-                // still run through oxdock-fs at use time.
-                #[allow(clippy::disallowed_types)]
-                let path = std::path::PathBuf::from(s.trim());
-                Ok(Value::path(path))
-            }
+            Some(s) => Ok(path_value(s.trim())),
             None => Err(mismatch()),
         },
         CoercionOp::IntToString => match input.value.as_i64() {
@@ -3054,11 +3058,7 @@ mod tests {
                 NULL_TYPE_NAME => Some(Value::null()),
                 LIST_TYPE_NAME => Some(Value::list(vec![])),
                 MAP_TYPE_NAME => Some(Value::map(BTreeMap::new())),
-                PATH_TYPE_NAME => {
-                    #[allow(clippy::disallowed_types)]
-                    let path = std::path::PathBuf::from("x");
-                    Some(Value::path(path))
-                }
+                PATH_TYPE_NAME => Some(path_value("x")),
                 DURATION_TYPE_NAME => Some(Value::duration(std::time::Duration::from_secs(1))),
                 PIPE_TYPE_NAME => Some(Value::pipe_fresh()),
                 HANDLE_TYPE_NAME => Some(Value::handle(1)),

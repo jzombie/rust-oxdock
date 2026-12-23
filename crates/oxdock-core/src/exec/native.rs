@@ -1881,6 +1881,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             TextTrimSuffix::registration(),
             PathJoin::registration(),
             PathBase::registration(),
+            PathDir::registration(),
             PathRel::registration(),
             TextToUpper::registration(),
             TextToLower::registration(),
@@ -2986,33 +2987,33 @@ fn hash_sha256<P: ProcessManager>(
     Ok(Value::string(oxdock_utils::hex_encode(bytes)))
 }
 
-/// Current working directory as a workspace-absolute path.
+/// Current working directory as an absolute `PATH`.
 ///
-/// Returns `STRING` because the result is already resolved: a `PATH`
-/// value is workspace-relative text awaiting guard checks at use time,
-/// while this directory is already checked and concrete, or absent
-/// entirely under a pending snapshot. Compare or display it as text.
+/// The directory is already resolved and concrete, so the word is
+/// ready to consume: guard checks still run at the consuming step,
+/// and `STRING` demotion renders the stored text verbatim. Under a
+/// pending snapshot the word carries the snapshot-pending sentinel
+/// text, so snapshot scripts keep working unchanged.
 ///
-/// Reports the snapshot-pending sentinel when no concrete directory
-/// exists yet, so snapshot scripts keep working unchanged.
-///
-#[oxdock_func(rpn, returns = TypeTag::String)]
+#[oxdock_func(rpn, returns = TypeTag::Path)]
 #[example(
     name = "cwd",
     code = r###"
+    # CWD binds PATH; demoting to STRING renders the resolved text.
     IMPORT [STD]
     WORKDIR sub
-    LET $c: STRING = CWD()
-    ASSERT_CONTAINS $c "sub"
+    LET $c: PATH = CWD()
+    LET $text: STRING = $c
+    ASSERT_CONTAINS $text "sub"
     "###
 )]
 fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     if cx.state.fs.is_snapshot_pending() {
-        return Ok(Value::string(super::SNAPSHOT_PENDING_DISPLAY.to_string()));
+        return Ok(super::args::path_value(super::SNAPSHOT_PENDING_DISPLAY));
     }
     let concrete = cx.state.fs.concretize_cwd(&cx.state.cwd);
     let real = super::fs_ops::canonical_cwd(cx.state.fs.as_ref(), &concrete)?;
-    Ok(Value::string(real))
+    Ok(super::args::path_value(&real))
 }
 
 /// Parse TOML text already held in memory.
@@ -5305,15 +5306,14 @@ fn text_trim_suffix_string(text: Value, suffix: String) -> DiagnosticResult<Valu
 
 /// Join a directory and a file name with the host-native separator.
 ///
-/// Both inputs accept `STRING` or workspace `PATH` words; the result
-/// is a `STRING` joined with the platform separator, so installers
-/// never hand-roll separators in templates. No filesystem access:
-/// missing parents fail later at the consumer. Stays `STRING` (not
-/// `PATH`) on purpose: the joined value is a not-yet-validated
-/// destination string like `$dir` itself, and `PATH` words
-/// re-canonicalize to forward slashes on template expansion, which
-/// would undo the native join.
-#[oxdock_func(returns = TypeTag::String)]
+/// Both inputs accept `STRING` or `PATH` words; the result is a
+/// `PATH` word carrying the native join, so typed paths stay typed
+/// through composition and installers never hand-roll separators.
+/// No filesystem access: missing parents fail later at the
+/// consumer. The word renders its stored text verbatim at every
+/// boundary (templates, `RUN` args, `ENV`): `PATH` words never
+/// re-canonicalize on expansion.
+#[oxdock_func(pure, returns = TypeTag::Path)]
 #[example(
     name = "join path",
     code = r###"
@@ -5321,13 +5321,18 @@ fn text_trim_suffix_string(text: Value, suffix: String) -> DiagnosticResult<Valu
     # Source `\\` is one backslash at runtime; `/` works on Windows
     # too, native just reads better there.
     IMPORT [STD]
-    LET $p: STRING = PATH_JOIN("some-dir", "some-file")
-    [family:unix] ASSERT_EQ $p "some-dir/some-file"
-    [family:windows] ASSERT_EQ $p "some-dir\\some-file"
+    LET $p: PATH = PATH_JOIN("some-dir", "some-file")
+    LET $text: STRING = $p
+    [family:unix] ASSERT_EQ $text "some-dir/some-file"
+    [family:windows] ASSERT_EQ $text "some-dir\\some-file"
+
+    # Pure joins run inside placeholders and render native text.
+    LET $msg: STRING = 'path:{{ PATH_JOIN("some-dir", "some-file") }}'
+    [family:unix] ASSERT_EQ $msg "path:some-dir/some-file"
+    [family:windows] ASSERT_EQ $msg "path:some-dir\\some-file"
     "###
 )]
-fn path_join<P: ProcessManager>(
-    _cx: &mut StepCtx<P>,
+fn path_join(
     /// Directory half of the destination.
     #[union(String, Path)]
     dir: Value,
@@ -5337,15 +5342,16 @@ fn path_join<P: ProcessManager>(
 ) -> DiagnosticResult<Value> {
     let d = super::args::string_or_path_text(&dir)?;
     let n = super::args::string_or_path_text(&name)?;
-    Ok(Value::string(oxdock_fs::join_native(&d, &n)))
+    Ok(super::args::path_value(&oxdock_fs::join_native(&d, &n)))
 }
 
 /// Final segment of a path (`PATH_BASE`).
 ///
 /// Pure lexical surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`), then the text
-/// after the last slash binds. Empty input fails closed. Runs in
-/// templates like every pure builtin.
+/// after the last slash binds. Empty input fails closed. Binds
+/// `STRING`: a final segment is a name compared as text, not a path
+/// to consume. Runs in templates like every pure builtin.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -5371,27 +5377,73 @@ fn path_base(
     Ok(Value::string(base))
 }
 
+/// Parent directory of a path (`PATH_DIR`).
+///
+/// Pure lexical surgery with no filesystem access: backslashes normalize
+/// to slashes, trailing slashes trim (root stays `/`, or `C:/` on
+/// drive-prefixed paths), then the text before the last slash binds. A
+/// single segment binds `.`; the root binds itself. Empty input fails
+/// closed. Binds `PATH` (segments joined with forward slashes), so a
+/// parent stays typed for the next join, relativize, or consume step.
+/// Runs in templates like every pure builtin.
+///
+#[oxdock_func(pure, returns = TypeTag::Path)]
+#[example(
+    name = "parent directory",
+    code = r###"
+    # Parent directories bind as PATH without filesystem access.
+    IMPORT [STD]
+    LET $d: PATH = PATH_DIR("some-dir/sub/some-file")
+    LET $expect: PATH = "some-dir/sub"
+    ASSERT_EQ $d $expect
+
+    # Trailing slashes trim first; a single segment binds dot.
+    LET $dot: PATH = PATH_DIR("some-dir/")
+    LET $dot_expect: PATH = "."
+    ASSERT_EQ $dot $dot_expect
+
+    # Parents compose: joining back rebuilds the deep path.
+    LET $rejoined: PATH = PATH_JOIN($d, "some-file")
+    LET $rejoined_text: STRING = $rejoined
+    [family:unix] ASSERT_EQ $rejoined_text "some-dir/sub/some-file"
+    [family:windows] ASSERT_EQ $rejoined_text "some-dir\\sub\\some-file"
+    "###
+)]
+fn path_dir(
+    /// Path whose parent directory to bind.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    let dir = oxdock_fs::path_dir(&text).map_err(|e| std_diag::std_path_dir_failed(&e))?;
+    Ok(super::args::path_value(&dir))
+}
+
 /// Lexical relativization (`PATH_REL`): remainder of a path below a base.
 ///
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes and trim trailing slashes, then `base`
 /// segments must prefix `path` segments on a segment boundary. Equal
 /// paths bind `.`; non-prefix inputs fail closed naming both sides.
-/// Absolute and relative shapes never mix. Runs in templates like
-/// every pure builtin.
+/// Absolute and relative shapes never mix. The remainder binds as
+/// `PATH` (segments joined with forward slashes), so relativized
+/// paths stay typed for the next join or consume step. Runs in
+/// templates like every pure builtin.
 ///
-#[oxdock_func(pure, returns = TypeTag::String)]
+#[oxdock_func(pure, returns = TypeTag::Path)]
 #[example(
     name = "relativize",
     code = r###"
     # Prefix bases strip to their remainder.
     IMPORT [STD]
-    LET $r: STRING = PATH_REL("some-dir", "some-dir/some-file")
-    ASSERT_EQ $r "some-file"
+    LET $r: PATH = PATH_REL("some-dir", "some-dir/some-file")
+    LET $expect: PATH = "some-file"
+    ASSERT_EQ $r $expect
 
     # Equal paths bind dot.
-    LET $dot: STRING = PATH_REL("some-dir", "some-dir")
-    ASSERT_EQ $dot "."
+    LET $dot: PATH = PATH_REL("some-dir", "some-dir")
+    LET $dot_expect: PATH = "."
+    ASSERT_EQ $dot $dot_expect
     "###
 )]
 fn path_rel(
@@ -5405,7 +5457,7 @@ fn path_rel(
     let b = super::args::string_or_path_text(&base)?;
     let p = super::args::string_or_path_text(&path)?;
     let rel = oxdock_fs::path_rel(&b, &p).map_err(|e| std_diag::std_path_rel_failed(&e))?;
-    Ok(Value::string(rel))
+    Ok(super::args::path_value(&rel))
 }
 
 /// Uppercase text with full Unicode mapping.

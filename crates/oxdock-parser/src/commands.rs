@@ -1899,7 +1899,7 @@ declare_commands! {
         "#} },             Example { name: "workdir in a scoped block", fence_meta: None, code: indoc! {r#"
             # The block reverts to the starting directory on exit.
             IMPORT [STD]
-            LET $outside: STRING = CWD()
+            LET $outside: PATH = CWD()
             MKDIR project
 
             [bool:true] {
@@ -1907,7 +1907,7 @@ declare_commands! {
                 WRITE inner.txt inner
             }
 
-            LET $back: STRING = CWD()
+            LET $back: PATH = CWD()
             ASSERT_EQ $back $outside
             LET $body: STRING = READ project/inner.txt
             ASSERT_EQ $body "inner"
@@ -6041,8 +6041,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                     MKDIR modsub
                     WORKDIR modsub
                     EXPORT [FUNC WHERE]
-                    FUNC WHERE(): STRING {
-                        LET $c: STRING = CWD()
+                    FUNC WHERE(): PATH {
+                        LET $c: PATH = CWD()
                         RETURN $c
                     }
                     """
@@ -6050,8 +6050,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                     IMPORT [STD, "lib.oxfile" AS LIB]
                     MKDIR entry-sub
                     WORKDIR entry-sub
-                    LET $caller: STRING = CWD()
-                    LET $callee: STRING = LIB::WHERE()
+                    LET $caller: PATH = CWD()
+                    LET $callee: PATH = LIB::WHERE()
                     ASSERT_NE $caller $callee
                     LET $base: STRING = STD::PATH_BASE($callee)
                     ECHO "base \{{ $base }}"
@@ -6071,22 +6071,22 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 # scope, so a guard-gated step persists.
                 IMPORT [STD]
                 WORKSPACE LOCAL
-                LET $root: STRING = CWD()
+                LET $root: PATH = CWD()
                 LET $go: BOOL = true
                 IF $go {
                     MKDIR inner
                     WORKDIR inner
                 }
-                LET $after_if: STRING = CWD()
+                LET $after_if: PATH = CWD()
                 ASSERT_EQ $root $after_if
                 [bool:true] WORKDIR inner
-                LET $after_guard: STRING = CWD()
+                LET $after_guard: PATH = CWD()
                 ASSERT_NE $root $after_guard
                 MKDIR bare
                 [bool:true] {
                     WORKDIR bare
                 }
-                LET $after_bare: STRING = CWD()
+                LET $after_bare: PATH = CWD()
                 ASSERT_EQ $after_guard $after_bare
             "#},
                 },
