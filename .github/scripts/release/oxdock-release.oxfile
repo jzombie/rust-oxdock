@@ -141,15 +141,16 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
   LET $installer_variant: STRING = RUST::RESOLVE_INSTALLER_VARIANT($manifest)
   IF $installer_variant != "" {
     LET $installer_product: STRING = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
-    # The Cargo block advertises a crates.io install, so it
+    # The Cargo block advertises crates.io installs, so it
     # rides only when this release actually publishes there:
     # a GitHub-only release must not name a version that will
-    # never exist on the registry.
-    LET $cargo: CARGO_INSTALL = {package: "", version: ""}
+    # never exist on the registry. Every publishable release
+    # bin gets its own exact-version line.
+    LET $cargos: LIST<CARGO_INSTALL> = []
     IF RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
-      $cargo = RUST::RESOLVE_INSTALLER_CARGO($packages, $installer_product)
+      $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
     }
-    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_package: $cargo.package, cargo_version: $cargo.version}
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos}
     RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_config, $specs, $out_dir)
   }
   RUST::CARGO_BUILD($leg.bin, $leg.target, $build_args)

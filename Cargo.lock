@@ -1589,6 +1589,7 @@ dependencies = [
  "oxdock-diagnostics",
  "oxdock-fixture",
  "oxdock-fs",
+ "oxdock-installer",
  "oxdock-macros",
  "oxdock-markdown-plugin",
  "oxdock-net-plugin",

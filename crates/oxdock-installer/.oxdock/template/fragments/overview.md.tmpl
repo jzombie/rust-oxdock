@@ -73,9 +73,9 @@ scripts from the same command formatting, gated to the
 target triples it is handed: Unix and Windows commands ride
 in separate blocks only for built platforms, and an
 unselectable triple fails generation. In a release that
-publishes to crates.io, a publishable package also gets an
-exact-version `cargo install` block (pass `cargo_package` and
-`cargo_version` together, with `--instructions-out-dir`); other
+publishes to crates.io, each publishable binary package also
+gets an exact-version `cargo install <pkg>@<version>` line
+(pass --cargo-installs PKG@VERSION,... with --instructions-out-dir, or populate cargo_installs on InstallerConfig); other
 packages get none. The release pipeline
 copies that file onto the release notes (the stage job
 summary shows the final notes) and the release sweep
@@ -106,8 +106,7 @@ let cfg = InstallerConfig {
     product: "demo".to_string(),
     variant: Variant::Generic,
     pinned_version: None,
-    cargo_package: None,
-    cargo_version: None,
+    cargo_installs: Vec::new(),
 };
 let sh = cfg.render_sh().expect("generic config renders");
 assert!(sh.contains("PRODUCT='demo'"));

@@ -1067,6 +1067,62 @@ fn rust_lib_resolve_installer_cargo_gates_on_publish() -> Result<()> {
         stderr.contains("multiple packages"),
         "ambiguous product must fail closed: {stderr}"
     );
+    // The plural resolver names every publishable release bin
+    // in bin order and skips the rest: two publishable bins
+    // ride, the unpublished one does not.
+    let got = run.call(
+        "RESOLVE_INSTALLER_CARGOS",
+        vec![
+            oxdock_core::Value::list(vec![
+                metadata_package_value(
+                    "demo",
+                    "1.2.3",
+                    Some(oxdock_core::Value::null()),
+                    &["demo"],
+                ),
+                metadata_package_value(
+                    "demo-render",
+                    "1.2.3",
+                    Some(oxdock_core::Value::null()),
+                    &["demo-render"],
+                ),
+                metadata_package_value(
+                    "demo-secret",
+                    "1.2.3",
+                    Some(oxdock_core::Value::list(vec![])),
+                    &["demo-secret"],
+                ),
+            ]),
+            list_value(&["demo", "demo-render", "demo-secret"]),
+        ],
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!([
+            {"package": "demo", "version": "1.2.3"},
+            {"package": "demo-render", "version": "1.2.3"}
+        ]),
+        "every publishable release bin gets its own cargo line, in bin order"
+    );
+    // Two bins backed by one multi-binary package resolve to
+    // that package once, in first-seen order.
+    let got = run.call(
+        "RESOLVE_INSTALLER_CARGOS",
+        vec![
+            oxdock_core::Value::list(vec![metadata_package_value(
+                "demo",
+                "1.2.3",
+                Some(oxdock_core::Value::null()),
+                &["demo", "demo-helper"],
+            )]),
+            list_value(&["demo", "demo-helper"]),
+        ],
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!([{"package": "demo", "version": "1.2.3"}]),
+        "a multi-binary package named by two bins rides once"
+    );
     Ok(())
 }
 
@@ -1638,10 +1694,8 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "https://github.com/acme/demo/releases/download".to_string(),
         "--pinned-version".to_string(),
         "9.9.9-t".to_string(),
-        "--cargo-package".to_string(),
-        "oxdock".to_string(),
-        "--cargo-version".to_string(),
-        "9.9.9-t".to_string(),
+        "--cargo-installs".to_string(),
+        "oxdock@9.9.9-t,oxdock-render@9.9.9-t".to_string(),
         "--out-dir".to_string(),
         first_out.as_path().display().to_string(),
         "--instructions-out-dir".to_string(),
@@ -1784,8 +1838,7 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
         ("--product", "demo"),
         ("--variant", "generic"),
         ("--pinned-version", "9.9.9-t"),
-        ("--cargo-package", "demo"),
-        ("--cargo-version", "9.9.9-t"),
+        ("--cargo-installs", "demo@9.9.9-t"),
         ("--out-dir", out_display.as_str()),
         ("--instructions-out-dir", out_display.as_str()),
         (
@@ -1810,7 +1863,7 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
 }
 
 /// A GitHub-only release (`release_publish_crates_io = false`)
-/// never publishes, so generation receives the blank Cargo pair
+/// never publishes, so generation receives the blank Cargo installs flag
 /// even when the package itself is publishable: the instructions
 /// must not advertise an install version that will not exist.
 #[test]
@@ -1862,15 +1915,11 @@ fn oxdock_build_skips_cargo_block_when_crates_io_publish_is_off() -> Result<()> 
             .any(|pair| pair[0] == flag && pair[1] == value)
     };
     assert!(
-        has_pair("--cargo-package", ""),
-        "publish off must pass the blank cargo package: {argv:?}"
+        has_pair("--cargo-installs", ""),
+        "publish off must pass the blank cargo installs flag: {argv:?}"
     );
     assert!(
-        has_pair("--cargo-version", ""),
-        "publish off must pass the blank cargo version: {argv:?}"
-    );
-    assert!(
-        !has_pair("--cargo-package", "demo"),
+        !has_pair("--cargo-installs", "demo@9.9.9-t"),
         "publish off must not advertise a crates.io install: {argv:?}"
     );
     Ok(())
@@ -3895,6 +3944,120 @@ fn notes_gate_accepts_leap_feb29() -> Result<()> {
         run_notes_gate("# Changelog\n\n## [9.9.9-t] - 2028-02-29\n\n### Added\n\n- Thing.\n")?;
     let notes = outcome.expect("2028-02-29 must pass the gate");
     assert!(notes.contains("Thing."), "notes carry the section: {notes}");
+    Ok(())
+}
+
+/// Golden composition: for one fixed variable set (changelog
+/// fixture, installer coordinates, triples, Cargo installs),
+/// the final release notes are pinned byte for byte. The
+/// changelog half comes from the real extractor
+/// (`GET_CHANGELOG_VERSION_NOTES` over the fixture, stopping
+/// before the older section), the install half from the real
+/// crate renderer, and the join is the append step's rule
+/// (trim trailing newlines, one blank line, then `INSTALL.md`
+/// verbatim; the digest step re-pins over exactly these
+/// bytes). Any wording, ordering, fence, or separator change
+/// on either surface fails here until this golden is re-read
+/// and updated deliberately.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
+    let changelog = indoc::indoc! {r#"
+        # Changelog
+
+        ## [9.9.9-t] - 2026-12-15
+
+        ### Added
+
+        - Thing one.
+
+        ### Fixed
+
+        - Thing two.
+
+        ## [9.9.8-t] - 2026-12-01
+
+        ### Added
+
+        - Older thing.
+    "#};
+    let run = notes_lib_harness(changelog)?;
+    let changelog_notes = run.release_notes(NOTES_VERSION)?;
+
+    let cfg = oxdock_installer::InstallerConfig {
+        latest_base: "https://github.com/acme/demo/releases/latest/download".to_string(),
+        tag_base: "https://github.com/acme/demo/releases/download".to_string(),
+        product: "oxdock".to_string(),
+        variant: oxdock_installer::Variant::Oxdock,
+        pinned_version: Some(NOTES_VERSION.to_string()),
+        cargo_installs: vec![
+            ("oxdock".to_string(), NOTES_VERSION.to_string()),
+            ("oxdock-render".to_string(), NOTES_VERSION.to_string()),
+        ],
+    };
+    let install_md = cfg.render_install_instructions(&[
+        "x86_64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ])?;
+
+    let final_notes = format!(
+        "{}\n\n{}",
+        changelog_notes.trim_end_matches('\n'),
+        install_md
+    );
+    let want = indoc::indoc! {r#"
+        ## [9.9.9-t] - 2026-12-15
+
+        ### Added
+
+        - Thing one.
+
+        ### Fixed
+
+        - Thing two.
+
+        ## Install
+
+        Install oxdock with the shell script installer. Supported platforms: Linux (x86_64), macOS (ARM64), Windows (x86_64).
+
+        Latest release:
+
+        ```sh
+        curl -fsSL https://github.com/acme/demo/releases/latest/download/install.sh | bash
+        ```
+
+        Windows:
+
+        ```sh
+        powershell -c "(irm https://github.com/acme/demo/releases/latest/download/install.ps1) | iex"
+        ```
+
+        Pin this release (v9.9.9-t):
+
+        ```sh
+        (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
+        ```
+
+        Windows:
+
+        ```sh
+        powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
+        ```
+
+        Install with Cargo:
+
+        ```sh
+        cargo install oxdock@9.9.9-t
+        cargo install oxdock-render@9.9.9-t
+        ```
+    "#};
+    assert_eq!(final_notes, want);
+    // The composed bytes also round-trip through the real
+    // notes writer unchanged (the digest finalize verifies is
+    // taken over exactly these bytes downstream).
+    assert_eq!(run.set(&final_notes)?, want);
     Ok(())
 }
 

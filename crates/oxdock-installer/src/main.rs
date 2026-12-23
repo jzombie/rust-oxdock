@@ -3,7 +3,7 @@ use oxdock_installer::{InstallerConfig, Variant, write_assets, write_install_ins
 
 const USAGE: &str = "usage: oxdock-installer --product SLUG \
     [--variant generic|oxdock] --latest-base URL --tag-base URL \
-    [--pinned-version VERSION] [--cargo-package PKG --cargo-version VERSION] \
+    [--pinned-version VERSION] [--cargo-installs PKG@VERSION,...] \
     --out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...]";
 
 const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a repository's releases.\n\
@@ -26,14 +26,15 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     (INSTALL.md) into DIR, gated to the named\n\
     target triples. The release pipeline copies that file onto\n\
     the release notes and attaches it as a release asset. With\n\
-    --cargo-package PKG and --cargo-version VERSION (both or\n\
-    neither) the instructions gain a Cargo block pinned to that\n\
-    exact version: pass them only for a publishable package,\n\
-    together with --instructions-out-dir.\n\
+    --cargo-installs PKG@VERSION,... (comma-joined pairs)\n\
+    the instructions gain one exact-version\n\
+    `cargo install <pkg>@<version>` line per package: pass\n\
+    only publishable packages, together with\n\
+    --instructions-out-dir.\n\
     \n\
     usage: oxdock-installer --product SLUG [--variant generic|oxdock] \\\n\
     \x20 --latest-base URL --tag-base URL [--pinned-version VERSION] \\\n\
-    \x20 [--cargo-package PKG --cargo-version VERSION] \\\n\
+    \x20 [--cargo-installs PKG@VERSION,...] \\\n\
     \x20 --out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...]";
 
 #[derive(Default)]
@@ -43,8 +44,7 @@ struct Options {
     latest_base: Option<String>,
     tag_base: Option<String>,
     pinned_version: Option<String>,
-    cargo_package: Option<String>,
-    cargo_version: Option<String>,
+    cargo_installs: Option<String>,
     out_dir: Option<String>,
     instructions_out_dir: Option<String>,
     targets: Option<String>,
@@ -67,8 +67,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--latest-base" => &mut options.latest_base,
             "--tag-base" => &mut options.tag_base,
             "--pinned-version" => &mut options.pinned_version,
-            "--cargo-package" => &mut options.cargo_package,
-            "--cargo-version" => &mut options.cargo_version,
+            "--cargo-installs" => &mut options.cargo_installs,
             "--out-dir" => &mut options.out_dir,
             "--instructions-out-dir" => &mut options.instructions_out_dir,
             "--targets" => &mut options.targets,
@@ -115,32 +114,43 @@ fn resolve_triples(options: &Options) -> Result<Vec<String>> {
     }
 }
 
-/// Resolve the Cargo coordinates: both flags or neither, and
-/// only beside `--instructions-out-dir` (no instructions are
-/// rendered without it, so a Cargo pair there would be silently
+/// Resolve the Cargo installs: comma-joined `PKG@VERSION`
+/// pairs under `--cargo-installs`, and only beside
+/// `--instructions-out-dir` (no instructions are rendered
+/// without it, so Cargo installs there would be silently
 /// discarded, the same fail-closed rule as `--targets`). The
-/// release pipeline always passes the pair, using empty strings
-/// for a package that is not publishable (validating an empty
-/// pair into no Cargo block); any half-present or half-empty
-/// pairing fails closed.
-fn resolve_cargo_pair(options: &Options) -> Result<(Option<String>, Option<String>)> {
-    match (&options.cargo_package, &options.cargo_version) {
-        (None, None) => Ok((None, None)),
-        (Some(package), Some(version)) if package.is_empty() && version.is_empty() => {
-            Ok((None, None))
-        }
-        (Some(package), Some(version)) if !package.is_empty() && !version.is_empty() => {
-            if options.instructions_out_dir.is_none() {
-                bail!(
-                    "--cargo-package and --cargo-version require --instructions-out-dir ({USAGE})"
-                );
-            }
-            Ok((Some(package.clone()), Some(version.clone())))
-        }
-        _ => bail!(
-            "--cargo-package and --cargo-version pass together (--cargo-package PKG --cargo-version VERSION, or neither) ({USAGE})"
-        ),
+/// release pipeline always passes the flag, using an empty
+/// string when no shipped package is publishable (resolving
+/// to no Cargo block); any entry without a non-empty
+/// `PKG@VERSION` pair fails closed.
+fn resolve_cargo_installs(options: &Options) -> Result<Vec<(String, String)>> {
+    let Some(raw) = &options.cargo_installs else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
     }
+    if options.instructions_out_dir.is_none() {
+        bail!("--cargo-installs requires --instructions-out-dir ({USAGE})");
+    }
+    let mut installs = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        let Some((package, version)) = entry.split_once('@') else {
+            bail!(
+                "invalid --cargo-installs entry '{entry}' (want PKG@VERSION pairs, comma-joined: --cargo-installs PKG@VERSION,...) ({USAGE})"
+            );
+        };
+        let package = package.trim();
+        let version = version.trim();
+        if package.is_empty() || version.is_empty() || version.contains('@') {
+            bail!(
+                "invalid --cargo-installs entry '{entry}' (want PKG@VERSION pairs, comma-joined: --cargo-installs PKG@VERSION,...) ({USAGE})"
+            );
+        }
+        installs.push((package.to_string(), version.to_string()));
+    }
+    Ok(installs)
 }
 
 fn run() -> Result<()> {
@@ -153,7 +163,7 @@ fn run() -> Result<()> {
     // Resolve the gated triples while options is still whole:
     // the flag pairing fails closed before anything writes.
     let triples = resolve_triples(&options)?;
-    let (cargo_package, cargo_version) = resolve_cargo_pair(&options)?;
+    let cargo_installs = resolve_cargo_installs(&options)?;
     let product = required(options.product, "--product")?;
     let latest_base = required(options.latest_base, "--latest-base")?;
     let tag_base = required(options.tag_base, "--tag-base")?;
@@ -168,8 +178,7 @@ fn run() -> Result<()> {
         product,
         variant,
         pinned_version: options.pinned_version,
-        cargo_package,
-        cargo_version,
+        cargo_installs,
     };
     cfg.validate()?;
     // Validate the instructions gate before anything writes,
@@ -277,72 +286,74 @@ mod tests {
     }
 
     #[test]
-    fn cargo_flags_pass_together_or_not_at_all() {
+    fn cargo_installs_resolve_as_pkg_at_version_pairs() {
         let paired = Options {
             instructions_out_dir: Some("out".to_string()),
-            cargo_package: Some("demo".to_string()),
-            cargo_version: Some("1.2.3".to_string()),
+            cargo_installs: Some("demo@1.2.3, demo-render@2.0.0".to_string()),
             ..Options::default()
         };
         assert_eq!(
-            resolve_cargo_pair(&paired).expect("paired cargo flags resolve"),
-            (Some("demo".to_string()), Some("1.2.3".to_string()))
+            resolve_cargo_installs(&paired).expect("pkg@version pairs resolve"),
+            vec![
+                ("demo".to_string(), "1.2.3".to_string()),
+                ("demo-render".to_string(), "2.0.0".to_string()),
+            ]
         );
-        // The pipeline sentinel for a non-publishable package:
-        // both flags present but empty resolves to no Cargo block.
+        // The pipeline sentinel when no shipped package is
+        // publishable: the flag present but empty resolves to
+        // no Cargo block.
         let sentinel = Options {
-            cargo_package: Some(String::new()),
-            cargo_version: Some(String::new()),
+            cargo_installs: Some(String::new()),
             ..Options::default()
         };
         assert_eq!(
-            resolve_cargo_pair(&sentinel).expect("empty pair resolves none"),
-            (None, None)
+            resolve_cargo_installs(&sentinel).expect("empty flag resolves none"),
+            Vec::<(String, String)>::new()
         );
         assert_eq!(
-            resolve_cargo_pair(&Options::default()).expect("no flags resolve none"),
-            (None, None)
+            resolve_cargo_installs(&Options::default()).expect("no flag resolves none"),
+            Vec::<(String, String)>::new()
         );
-        // A non-empty pair without --instructions-out-dir would
-        // be silently discarded (no instructions render), so it
-        // fails closed like a mispaired --targets.
+        // Non-empty pairs without --instructions-out-dir would
+        // be silently discarded (no instructions render), so
+        // they fail closed like a mispaired --targets.
         let orphan = Options {
-            cargo_package: Some("demo".to_string()),
-            cargo_version: Some("1.2.3".to_string()),
+            cargo_installs: Some("demo@1.2.3".to_string()),
             ..Options::default()
         };
         let err =
-            resolve_cargo_pair(&orphan).expect_err("cargo pair without instructions dir must fail");
+            resolve_cargo_installs(&orphan).expect_err("cargo installs without dir must fail");
         assert!(
-            format!("{err:#}")
-                .contains("--cargo-package and --cargo-version require --instructions-out-dir"),
+            format!("{err:#}").contains("--cargo-installs requires --instructions-out-dir"),
             "{err:#}"
         );
-        for half in [
-            Options {
-                cargo_package: Some("demo".to_string()),
-                ..Options::default()
-            },
-            Options {
-                cargo_version: Some("1.2.3".to_string()),
-                ..Options::default()
-            },
-            Options {
-                cargo_package: Some("demo".to_string()),
-                cargo_version: Some(String::new()),
-                ..Options::default()
-            },
-            Options {
-                cargo_package: Some(String::new()),
-                cargo_version: Some("1.2.3".to_string()),
-                ..Options::default()
-            },
+        for raw in [
+            "demo",
+            "demo@",
+            "@1.2.3",
+            "demo@1.2.3,",
+            "demo@1.2.3,,demo-render@2.0.0",
+            "demo@1.2.3@extra",
         ] {
-            let err = resolve_cargo_pair(&half).expect_err("half cargo pairing must fail");
+            let bad = Options {
+                instructions_out_dir: Some("out".to_string()),
+                cargo_installs: Some(raw.to_string()),
+                ..Options::default()
+            };
+            let err = resolve_cargo_installs(&bad).expect_err("malformed cargo installs must fail");
             assert!(
-                format!("{err:#}").contains("--cargo-package and --cargo-version pass together"),
-                "{err:#}"
+                format!("{err:#}").contains("invalid --cargo-installs entry"),
+                "{raw}: {err:#}"
             );
         }
+        // Duplicate packages split across entries fail closed
+        // at config validation, the single owner of that rule.
+        let dup = resolve_cargo_installs(&Options {
+            instructions_out_dir: Some("out".to_string()),
+            cargo_installs: Some("demo@1.2.3,demo@2.0.0".to_string()),
+            ..Options::default()
+        })
+        .expect("duplicate entries parse");
+        assert_eq!(dup.len(), 2);
     }
 }

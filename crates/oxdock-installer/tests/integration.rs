@@ -40,8 +40,7 @@ fn generic_config() -> InstallerConfig {
         product: "demo".to_string(),
         variant: Variant::Generic,
         pinned_version: None,
-        cargo_package: None,
-        cargo_version: None,
+        cargo_installs: Vec::new(),
     }
 }
 
@@ -52,8 +51,7 @@ fn oxdock_config() -> InstallerConfig {
         product: "oxdock".to_string(),
         variant: Variant::Oxdock,
         pinned_version: Some("0.0.0-test".to_string()),
-        cargo_package: None,
-        cargo_version: None,
+        cargo_installs: Vec::new(),
     }
 }
 

@@ -384,8 +384,7 @@ fn oxdock_test_config() -> InstallerConfig {
         product: "oxdock".to_string(),
         variant: Variant::Oxdock,
         pinned_version: Some("9.9.9-test".to_string()),
-        cargo_package: None,
-        cargo_version: None,
+        cargo_installs: Vec::new(),
     }
 }
 
@@ -396,8 +395,7 @@ fn generic_test_config() -> InstallerConfig {
         product: "demo".to_string(),
         variant: Variant::Generic,
         pinned_version: None,
-        cargo_package: None,
-        cargo_version: None,
+        cargo_installs: Vec::new(),
     }
 }
 
@@ -1634,8 +1632,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     product: p.to_string(),
                     variant: Variant::Generic,
                     pinned_version: None,
-                    cargo_package: None,
-                    cargo_version: None,
+                    cargo_installs: Vec::new(),
                 },
                 true,
             )
@@ -1651,8 +1648,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     product: "oxdock".to_string(),
                     variant: Variant::Oxdock,
                     pinned_version: Some(v.to_string()),
-                    cargo_package: None,
-                    cargo_version: None,
+                    cargo_installs: Vec::new(),
                 },
                 true,
             )
@@ -1665,8 +1661,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 product: p.to_string(),
                 variant: Variant::Generic,
                 pinned_version: None,
-                cargo_package: None,
-                cargo_version: None,
+                cargo_installs: Vec::new(),
             },
             false,
         )
@@ -1684,8 +1679,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 product: "demo".to_string(),
                 variant: Variant::Generic,
                 pinned_version: None,
-                cargo_package: None,
-                cargo_version: None,
+                cargo_installs: Vec::new(),
             },
             false,
         )

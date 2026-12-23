@@ -1326,8 +1326,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     for needle in [
         "--instructions-out-dir",
         "--targets",
-        "--cargo-package",
-        "--cargo-version",
+        "--cargo-installs",
         "INSTALL.md",
     ] {
         assert!(

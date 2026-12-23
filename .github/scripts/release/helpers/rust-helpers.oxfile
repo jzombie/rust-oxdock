@@ -76,16 +76,19 @@ CONST $KNOWN_TARGET_OS: LIST<TRIPLE_OS> = [
   {triple: "aarch64-pc-windows-msvc", os: "windows-11-arm"}
 ]
 
-# Resolved installer coordinates plus the release version: the
-# one record STAGE_INSTALLER_SCRIPTS reads. The installer crate
-# owns what these coordinates render (scripts and the notes
-# install section); this file only passes them through.
-TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_package?: STRING, cargo_version?: STRING>
-
 # Publishable Cargo coordinates for the install instructions:
 # blank package (and version) when the product's package is not
 # publishable to the default registry, so no Cargo block renders.
 TYPE CARGO_INSTALL = MAP<package: STRING, version: STRING>
+
+# Resolved installer coordinates plus the release version: the
+# one record STAGE_INSTALLER_SCRIPTS reads. The installer crate
+# owns what these coordinates render (scripts and the notes
+# install section); this file only passes them through. Cargo
+# installs ride as typed pairs; STAGE_INSTALLER_SCRIPTS formats
+# them as comma-joined pkg@version pairs for the crate, blank
+# when no shipped package is publishable.
+TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>>
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -659,6 +662,45 @@ FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<MAP<ANY>>, $product: STRING): CARGO
   RETURN {package: $found, version: $version}
 }
 
+# Publishable Cargo coordinates for every release bin, in bin
+# order: the singular resolver per bin (same publish and bin
+# gates), skipping bins with no publishable package and
+# packages already recorded (a multi-binary package named by
+# several bins rides once, in first-seen order). A release
+# shipping several binary packages names each one, so readers
+# get a Cargo install line per shipped binary instead of
+# only the first.
+FUNC RESOLVE_INSTALLER_CARGOS($packages: LIST<MAP<ANY>>, $bins: LIST<STRING>): LIST<CARGO_INSTALL> {
+  LET $out: LIST<CARGO_INSTALL> = []
+  FOR $bin: STRING IN $bins {
+    LET $one: CARGO_INSTALL = RESOLVE_INSTALLER_CARGO($packages, $bin)
+    IF $one.package != "" {
+      LET $seen: BOOL = false
+      FOR $have: CARGO_INSTALL IN $out {
+        IF $have.package == $one.package {
+          $seen = true
+        }
+      }
+      IF !$seen {
+        LIST_APPEND $out $one
+      }
+    }
+  }
+  RETURN $out
+}
+
+# Comma-joined pkg@version pairs for the installer crate: the
+# single owner of that wire spelling, called by
+# STAGE_INSTALLER_SCRIPTS beside INSTALLER_TRIPLES. Empty
+# renders blank, the crate's sentinel for no Cargo block.
+FUNC INSTALLER_CARGO_PAIRS($installs: LIST<CARGO_INSTALL>): STRING {
+  LET $parts: LIST<STRING> = []
+  FOR $one: CARGO_INSTALL IN $installs {
+    LIST_APPEND $parts "{{ $one.package }}@{{ $one.version }}"
+  }
+  RETURN TEXT_JOIN($parts, ",")
+}
+
 # Whether bins ship at all: false when release_bins is absent from
 # the metadata (library-only and notes-only repos), else whether
 # the declared list is non-empty. A present non-list fails closed
@@ -1211,22 +1253,19 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
   # is a literal list, never a built list variable: RUN $argv
   # lowers through the shell form and splits path elements that
   # contain spaces, while every element here is a known scalar.
-  # Cargo coordinates ride as an always-present pair: blank
-  # strings are the crate's sentinel for a package that is not
-  # publishable (no Cargo block), so the argv stays one literal
-  # list on every path.
-  LET $cargo_package: STRING = ""
-  IF HAS_KEY($config, "cargo_package") {
-    LET $cp: STRING = $config.cargo_package
-    $cargo_package = $cp
+  # Cargo coordinates ride as one always-present flag: the
+  # typed pairs formatted here as comma-joined pkg@version
+  # (mirroring INSTALLER_TRIPLES), blank when none are
+  # publishable (the crate's sentinel for no Cargo block), so
+  # the argv stays one literal list on every path.
+  LET $cargo_installs: LIST<CARGO_INSTALL> = []
+  IF HAS_KEY($config, "cargo_installs") {
+    LET $ci: LIST<CARGO_INSTALL> = $config.cargo_installs
+    $cargo_installs = $ci
   }
-  LET $cargo_version: STRING = ""
-  IF HAS_KEY($config, "cargo_version") {
-    LET $cv: STRING = $config.cargo_version
-    $cargo_version = $cv
-  }
+  LET $cargo_arg: STRING = INSTALLER_CARGO_PAIRS($cargo_installs)
   WORKDIR "{{ $pipeline }}"
-  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-package", $cargo_package, "--cargo-version", $cargo_version, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
 }
 
 # Registry convergence: one dry-run probe, then the 10-round
@@ -1298,5 +1337,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS]
 EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL]

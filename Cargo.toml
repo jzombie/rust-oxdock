@@ -139,6 +139,7 @@ oxdock-exec = { path = "crates/oxdock-exec", version = "0.56.0-alpha" }
 oxdock-fixture = { path = "crates/oxdock-fixture", version = "0.56.0-alpha" }
 oxdock-fs = { path = "crates/sys/oxdock-fs", version = "0.56.0-alpha" }
 oxdock-func-macro = { path = "crates/oxdock-func-macro", version = "0.56.0-alpha" }
+oxdock-installer = { path = "crates/oxdock-installer", version = "0.56.0-alpha" }
 oxdock-logic-tests = { path = "crates/oxdock-logic-tests", version = "0.56.0-alpha" }
 oxdock-macros = { path = "crates/oxdock-macros", version = "0.56.0-alpha" }
 oxdock-markdown-plugin = { path = "crates/plugins/oxdock-markdown-plugin", version = "0.56.0-alpha" }

@@ -114,13 +114,10 @@ pub struct InstallerConfig {
     /// the release version): when absent, the header example
     /// falls back to the placeholder `1.2.3`.
     pub pinned_version: Option<String>,
-    /// Cargo package for the `cargo install` block in the
-    /// instructions: set only when the package is publishable,
-    /// always paired with `cargo_version`.
-    pub cargo_package: Option<String>,
-    /// Exact publishable version for the `cargo install` block
-    /// (the package's own version, never a placeholder).
-    pub cargo_version: Option<String>,
+    /// Publishable Cargo installs for the instructions block:
+    /// `(package, exact version)` pairs, one per shipped
+    /// binary package. Empty renders no Cargo block.
+    pub cargo_installs: Vec<(String, String)>,
 }
 
 fn is_owner_slug(value: &str) -> bool {
@@ -248,25 +245,22 @@ impl InstallerConfig {
                 "invalid pinned version '{version}' (want a bare version like '0.54.0-alpha', without a leading v)"
             );
         }
-        match (&self.cargo_package, &self.cargo_version) {
-            (Some(package), Some(version)) => {
-                if !is_cargo_package_name(package) {
-                    bail!(
-                        "invalid cargo package '{package}' (want a leading letter, then letters, digits, '-' or '_')"
-                    );
-                }
-                if !is_version_example(version) || has_leading_v(version) {
-                    bail!(
-                        "invalid cargo version '{version}' (want the exact bare publishable version like '0.54.0-alpha', without a leading v)"
-                    );
-                }
-            }
-            (Some(_), None) | (None, Some(_)) => {
+        let mut seen_packages: Vec<&str> = Vec::new();
+        for (package, version) in &self.cargo_installs {
+            if !is_cargo_package_name(package) {
                 bail!(
-                    "cargo package and cargo version pass together (pass --cargo-package PKG --cargo-version VERSION, or neither)"
+                    "invalid cargo package '{package}' (want a leading letter, then letters, digits, '-' or '_')"
                 );
             }
-            (None, None) => {}
+            if !is_version_example(version) || has_leading_v(version) {
+                bail!(
+                    "invalid cargo version '{version}' (want the exact bare publishable version like '0.54.0-alpha', without a leading v)"
+                );
+            }
+            if seen_packages.contains(&package.as_str()) {
+                bail!("duplicate cargo package '{package}' in cargo_installs");
+            }
+            seen_packages.push(package.as_str());
         }
         if self.variant == Variant::Oxdock && self.pinned_version.is_none() {
             bail!(
@@ -358,10 +352,10 @@ impl InstallerConfig {
                 cmd_ps_pinned(self)
             ));
         }
-        if self.cargo_package.is_some() {
+        if !self.cargo_installs.is_empty() {
             out.push_str(&format!(
                 "\nInstall with Cargo:\n\n```sh\n{}\n```\n",
-                cmd_cargo_install(self)
+                cmd_cargo_installs(self)
             ));
         }
         Ok(out)
@@ -578,16 +572,16 @@ fn cmd_ps_pinned(cfg: &InstallerConfig) -> String {
     )
 }
 
-/// The exact-version `cargo install` line. Callers gate on the
-/// paired fields (validation proves both present together);
-/// the placeholders here only keep this total for the
-/// unconfigured shape, which never renders.
-fn cmd_cargo_install(cfg: &InstallerConfig) -> String {
-    format!(
-        "cargo install {} --version {}",
-        cfg.cargo_package.as_deref().unwrap_or("demo"),
-        cfg.cargo_version.as_deref().unwrap_or("1.2.3")
-    )
+/// The exact-version `cargo install` lines, one per configured
+/// package, in the `@` shorthand the README install block
+/// already uses. Empty renders nothing (the caller gates on
+/// non-emptiness, validation proves every pair well-shaped).
+fn cmd_cargo_installs(cfg: &InstallerConfig) -> String {
+    cfg.cargo_installs
+        .iter()
+        .map(|(package, version)| format!("cargo install {package}@{version}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
@@ -686,8 +680,7 @@ mod tests {
             product: "demo".to_string(),
             variant: Variant::Generic,
             pinned_version: None,
-            cargo_package: None,
-            cargo_version: None,
+            cargo_installs: Vec::new(),
         }
     }
 
@@ -699,8 +692,7 @@ mod tests {
             product: "oxdock".to_string(),
             variant: Variant::Oxdock,
             pinned_version: Some("9.9.9-test".to_string()),
-            cargo_package: None,
-            cargo_version: None,
+            cargo_installs: Vec::new(),
         }
     }
 
@@ -1155,8 +1147,7 @@ mod tests {
             product: "oxdock".to_string(),
             variant: Variant::Oxdock,
             pinned_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            cargo_package: None,
-            cargo_version: None,
+            cargo_installs: Vec::new(),
         };
         for (name, rendered, _) in cfg.assets().expect("assets") {
             let committed = resolver
@@ -1358,22 +1349,24 @@ mod tests {
             .expect("plain instructions render");
         assert!(!plain.contains("cargo install"), "{plain}");
 
-        // Configured: one exact-version block after the pinned
-        // script blocks.
+        // Configured: one exact-version `@` line per package
+        // in a single block after the pinned script blocks.
         let mut cfg = generic();
-        cfg.cargo_package = Some("demo".to_string());
-        cfg.cargo_version = Some("1.2.3".to_string());
+        cfg.cargo_installs = vec![
+            ("demo".to_string(), "1.2.3".to_string()),
+            ("demo-render".to_string(), "1.2.3".to_string()),
+        ];
         let with_cargo = cfg
             .render_install_instructions(&triples)
             .expect("cargo instructions render");
         assert_eq!(
             with_cargo.matches("cargo install ").count(),
-            1,
+            2,
             "{with_cargo}"
         );
         assert!(
             with_cargo.contains(
-                "Install with Cargo:\n\n```sh\ncargo install demo --version 1.2.3\n```\n"
+                "Install with Cargo:\n\n```sh\ncargo install demo@1.2.3\ncargo install demo-render@1.2.3\n```\n"
             ),
             "{with_cargo}"
         );
@@ -1385,33 +1378,41 @@ mod tests {
             "cargo block follows the pinned blocks: {with_cargo}"
         );
 
-        // Pairing and shapes fail closed at validation.
-        let mut half = generic();
-        half.cargo_package = Some("demo".to_string());
-        let err = half.validate().expect_err("package without version fails");
-        assert!(
-            format!("{err:#}").contains("cargo package and cargo version pass together"),
-            "{err:#}"
-        );
-        let mut half = generic();
-        half.cargo_version = Some("1.2.3".to_string());
-        assert!(half.validate().is_err(), "version without package fails");
+        // Shapes fail closed at validation, per entry.
         let mut bad = generic();
-        bad.cargo_package = Some("1demo".to_string());
-        bad.cargo_version = Some("1.2.3".to_string());
+        bad.cargo_installs = vec![("1demo".to_string(), "1.2.3".to_string())];
         let err = bad.validate().expect_err("bad cargo name fails");
         assert!(
             format!("{err:#}").contains("invalid cargo package"),
             "{err:#}"
         );
         let mut bad = generic();
-        bad.cargo_package = Some("demo".to_string());
-        bad.cargo_version = Some("v1.2.3".to_string());
+        bad.cargo_installs = vec![("demo".to_string(), "v1.2.3".to_string())];
         let err = bad.validate().expect_err("leading-v cargo version fails");
         assert!(
             format!("{err:#}").contains("invalid cargo version"),
             "{err:#}"
         );
+        // Duplicate packages fail closed, whether the version
+        // repeats or contradicts the first entry.
+        for installs in [
+            vec![
+                ("demo".to_string(), "1.2.3".to_string()),
+                ("demo".to_string(), "1.2.3".to_string()),
+            ],
+            vec![
+                ("demo".to_string(), "1.2.3".to_string()),
+                ("demo".to_string(), "2.0.0".to_string()),
+            ],
+        ] {
+            let mut bad = generic();
+            bad.cargo_installs = installs;
+            let err = bad.validate().expect_err("duplicate cargo package fails");
+            assert!(
+                format!("{err:#}").contains("duplicate cargo package 'demo'"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]
