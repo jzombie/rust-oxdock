@@ -2474,9 +2474,10 @@ fn run_generated_pwsh_capturing_stderr(
     for (key, value) in envs {
         io.insert_inherit_env(key.to_string(), value.clone());
     }
-    oxdock_core::run_steps_with_context_result_with_io(root, root, &steps, io)
-        .map_err(|err| anyhow::anyhow!("{err:#}"))?;
-    Ok(String::from_utf8_lossy(&buffer.lock().expect("stderr buffer lock")).into_owned())
+    let outcome = oxdock_core::run_steps_with_context_result_with_io(root, root, &steps, io);
+    let stderr = String::from_utf8_lossy(&buffer.lock().expect("stderr buffer lock")).into_owned();
+    outcome.map_err(|err| anyhow::anyhow!("{err:#}\n--- captured pwsh stderr ---\n{stderr}"))?;
+    Ok(stderr)
 }
 
 /// Unpinned-to-pinned handoff (pwsh twin of
@@ -2508,8 +2509,9 @@ fn pwsh_engine_unpinned_stub_hands_off_before_downloading_the_payload() -> Resul
     let outer_ps1 = outer_dir.join("install.ps1")?;
 
     // Stage a fake engine bundle: the tarball's `oxdock.exe` is never
-    // executed (OXDOCK_ENGINE below swaps execution to a batch stub
-    // that exits 0), so its bytes need not be a real binary.
+    // executed (OXDOCK_ENGINE below swaps execution to attrib.exe,
+    // which accepts the oxfile path argument, prints its attributes,
+    // and exits 0), so its bytes need not be a real binary.
     let bundle = root.join("bundle-pwsh-handoff")?;
     let stage = bundle.join("stage")?;
     resolver.create_dir_all(&stage)?;
@@ -2527,8 +2529,16 @@ fn pwsh_engine_unpinned_stub_hands_off_before_downloading_the_payload() -> Resul
     .replace("__STAGE__", &escape_dsl_string(&stage.display()));
     parse_and_run(&root, &tar_script, &[]).context("tar the pwsh fixture bundle")?;
 
-    let engine_bat = root.join("fake-engine.bat")?;
-    resolver.write_file(&engine_bat, b"@echo off\r\nexit /b 0\r\n")?;
+    // A real PE that ignores extra arguments successfully: pwsh 7
+    // (via .NET CreateProcess) cannot start a .bat file directly.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let engine_exe = format!(r"{system_root}\System32\attrib.exe");
+    let engine_path =
+        GuardedPath::new_root_from_str(&engine_exe).context("resolve fake engine path")?;
+    assert!(
+        engine_path.exists(),
+        "fake engine {engine_exe} must exist on Windows"
+    );
 
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     files.insert(asset.to_string(), resolver.read_file(&tar_path)?);
@@ -2554,7 +2564,7 @@ fn pwsh_engine_unpinned_stub_hands_off_before_downloading_the_payload() -> Resul
     let envs = [
         ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
         ("OXDOCK_RELEASE_BASE", record.addr.clone()),
-        ("OXDOCK_ENGINE", engine_bat.as_path().display().to_string()),
+        ("OXDOCK_ENGINE", engine_exe),
     ];
     let inherit = "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, OXDOCK_ENGINE";
     let cold_stderr = run_generated_pwsh_capturing_stderr(&root, &outer_ps1, &envs, inherit)
