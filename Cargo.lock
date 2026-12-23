@@ -719,7 +719,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1213,19 +1213,20 @@ dependencies = [
 
 [[package]]
 name = "muxio-core"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b7252223acff5c01fe65f39d38930baf9167f88352a5e8c7c9582846d381fd4"
+checksum = "1a3fe7b29a8b34b7f531cf8864bcaeaddf3fb751f5694c9e202fee1142e91e2d"
 dependencies = [
  "once_cell",
  "tracing",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "muxio-rpc-service"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e635752d689f6cf9526f5cc9dd4cd5ea19c53f54e2f2e25a9a65b80519141c3"
+checksum = "b03d1157a8aa0a9f2107988e9c56ac7ffae8bc317b0ac4deac3c7c1b9f30308d"
 dependencies = [
  "bitcode",
  "num_enum",
@@ -1234,9 +1235,9 @@ dependencies = [
 
 [[package]]
 name = "muxio-rpc-service-caller"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "406ffc0e7003a14e3f9e9475c17c52ca5412191ee14889e9246ddc22b4f4b6b7"
+checksum = "e110f65881255838c30c640ebbf9e247334633377c301e6cda2730671f7da3e0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1248,9 +1249,9 @@ dependencies = [
 
 [[package]]
 name = "muxio-rpc-service-endpoint"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b55fa2f501a909b3e5885dd8e865c0aea295093c16b893576e319f7b81dcb99c"
+checksum = "ee82604713da88cc1b0b9d94f3394349aa1697697770712c2557973bcbe4fd65"
 dependencies = [
  "async-trait",
  "bitcode",
@@ -1262,9 +1263,9 @@ dependencies = [
 
 [[package]]
 name = "muxio-sync-rpc-client"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ca35d6a44a3aa829cf97ff6ef2ebad2597d1adc67426488316e00f845afef9b"
+checksum = "d7813e403ef80a93d10aace3ea26a91d15666ec942e8b0a91b3edc0e74977ba7"
 dependencies = [
  "async-trait",
  "futures-executor",
@@ -1278,9 +1279,9 @@ dependencies = [
 
 [[package]]
 name = "muxio-sync-rpc-server"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e39b254cca5072190b12f81b907b4c7ef16cd24491e67dc5d880d5e0590b157"
+checksum = "4b3b840a29d9776c5225eea59df37a71bbe17a2b7a7490c7c835f7ee5591733e"
 dependencies = [
  "async-trait",
  "futures-executor",
@@ -2234,7 +2235,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2630,7 +2631,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
