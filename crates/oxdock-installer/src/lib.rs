@@ -312,8 +312,12 @@ impl InstallerConfig {
     /// `cmd_*` lines the script headers carry and gated to
     /// `triples`: Unix commands ride only with a non-Windows
     /// triple, Windows commands only with a Windows triple.
-    /// One `## Install` section with a fenced block per command
-    /// family, so the file reads as-is in any editor and the
+    /// One `## Install` section whose latest, pinned, and Cargo
+    /// parts are `###` subheadings, with platform variants as
+    /// `####` subheadings when both families are selected (so a
+    /// Windows block never reads as a peer of the pinned
+    /// section), and a fenced block per command family, so the
+    /// file reads as-is in any editor and the
     /// pipeline can copy it verbatim onto the Markdown release
     /// notes (and the run summary), where GitHub renders the
     /// heading hierarchy and per-block copy buttons and never
@@ -326,35 +330,57 @@ impl InstallerConfig {
             return Ok(String::new());
         }
         let mut out = format!(
-            "## Install\n\nInstall {} with the shell script installer. Supported platforms: {}.\n\nLatest release:\n",
+            "## Install\n\nInstall {} with the shell script installer. Supported platforms: {}.\n\n### Latest release\n",
             self.product,
             selection.labels.join(", ")
         );
+        // Platform variants are `####` subheadings only when
+        // both families are selected: a lone family's blocks
+        // sit directly under their `###` section heading, while
+        // a mixed selection labels each variant so the Windows
+        // blocks read as variants of Latest/Pin, never as peers
+        // of Pin itself.
+        let both_families = selection.has_unix && selection.has_windows;
+        let unix_heading = both_families.then(|| family_heading(&selection.unix_families));
         if selection.has_unix {
+            if let Some(heading) = &unix_heading {
+                out.push_str(&format!("\n#### {heading}\n"));
+            }
             out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_latest(self)));
         }
         if selection.has_windows {
-            out.push_str(&format!(
-                "\nWindows:\n\n```sh\n{}\n```\n",
-                cmd_ps_latest(self)
-            ));
+            if both_families {
+                out.push_str(&format!(
+                    "\n#### Windows\n\n```sh\n{}\n```\n",
+                    cmd_ps_latest(self)
+                ));
+            } else {
+                out.push_str(&format!("\n```sh\n{}\n```\n", cmd_ps_latest(self)));
+            }
         }
         out.push_str(&format!(
-            "\nPin this release (v{}):\n",
+            "\n### Pin this release (v{})\n",
             version_example(self)
         ));
         if selection.has_unix {
+            if let Some(heading) = &unix_heading {
+                out.push_str(&format!("\n#### {heading}\n"));
+            }
             out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_pinned(self)));
         }
         if selection.has_windows {
-            out.push_str(&format!(
-                "\nWindows:\n\n```sh\n{}\n```\n",
-                cmd_ps_pinned(self)
-            ));
+            if both_families {
+                out.push_str(&format!(
+                    "\n#### Windows\n\n```sh\n{}\n```\n",
+                    cmd_ps_pinned(self)
+                ));
+            } else {
+                out.push_str(&format!("\n```sh\n{}\n```\n", cmd_ps_pinned(self)));
+            }
         }
         if !self.cargo_installs.is_empty() {
             out.push_str(&format!(
-                "\nInstall with Cargo:\n\n```sh\n{}\n```\n",
+                "\n### Install with Cargo\n\n```sh\n{}\n```\n",
                 cmd_cargo_installs(self)
             ));
         }
@@ -363,11 +389,14 @@ impl InstallerConfig {
 
     /// The one platform gate behind the install instructions:
     /// every triple must be selectable, labels dedupe in
-    /// first-seen order, and the Unix/Windows flags record
-    /// which command families the selection carries.
+    /// first-seen order, the non-Windows families dedupe the
+    /// same way for their subheading, and the Unix/Windows
+    /// flags record which command families the selection
+    /// carries.
     fn platform_selection(&self, triples: &[&str]) -> Result<PlatformSelection> {
         self.validate()?;
         let mut labels: Vec<&'static str> = Vec::new();
+        let mut unix_families: Vec<&'static str> = Vec::new();
         let mut has_unix = false;
         let mut has_windows = false;
         for triple in triples {
@@ -389,10 +418,18 @@ impl InstallerConfig {
                 has_windows = true;
             } else {
                 has_unix = true;
+                // Labels are `Family (arch)`; the family half
+                // names the variant subheading without the
+                // per-arch detail the platforms sentence carries.
+                let family = label.split(" (").next().unwrap_or(label);
+                if !unix_families.contains(&family) {
+                    unix_families.push(family);
+                }
             }
         }
         Ok(PlatformSelection {
             labels,
+            unix_families,
             has_unix,
             has_windows,
         })
@@ -403,8 +440,21 @@ impl InstallerConfig {
 /// `InstallerConfig::platform_selection`).
 struct PlatformSelection {
     labels: Vec<&'static str>,
+    unix_families: Vec<&'static str>,
     has_unix: bool,
     has_windows: bool,
+}
+
+/// The non-Windows variant subheading text for a selection:
+/// the families in first-seen order (`Linux`, `macOS`, or
+/// `Linux and macOS`).
+fn family_heading(unix_families: &[&str]) -> String {
+    match unix_families {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        many => many.join(", "),
+    }
 }
 
 /// Label for a selectable triple, `None` outside
@@ -1262,25 +1312,29 @@ mod tests {
 
             Install demo with the shell script installer. Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), Windows (x86_64), Windows (ARM64).
 
-            Latest release:
+            ### Latest release
+
+            #### Linux and macOS
 
             ```sh
             curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash
             ```
 
-            Windows:
+            #### Windows
 
             ```sh
             powershell -c "(irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
             ```
 
-            Pin this release (v1.2.3):
+            ### Pin this release (v1.2.3)
+
+            #### Linux and macOS
 
             ```sh
             (export VERSION=v1.2.3; curl -fsSL https://example.com/demo/releases/download/v1.2.3/install.sh | bash)
             ```
 
-            Windows:
+            #### Windows
 
             ```sh
             powershell -c "Set-Item Env:VERSION v1.2.3; (irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex"
@@ -1319,6 +1373,26 @@ mod tests {
         assert!(
             !windows.contains("curl") && !windows.contains("install.sh"),
             "windows-only instructions must not advertise Unix: {windows}"
+        );
+        // Single-family selections carry no platform
+        // subheadings; a mixed selection labels every variant
+        // under its section subheading, Windows included.
+        assert!(!unix.contains("####"), "unix-only has no variants: {unix}");
+        assert!(
+            !windows.contains("####"),
+            "windows-only has no variants: {windows}"
+        );
+        let both = generic()
+            .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            .expect("mixed instructions render");
+        assert_eq!(both.matches("#### ").count(), 4, "{both}");
+        assert!(
+            both.contains("### Pin this release (v1.2.3)\n\n#### Linux\n\n```sh\n(export VERSION="),
+            "pinned Windows must nest under Pin, not peer it: {both}"
+        );
+        assert!(
+            both.contains("### Latest release\n\n#### Linux\n\n```sh\ncurl"),
+            "latest variants carry family subheadings: {both}"
         );
 
         assert_eq!(
@@ -1366,7 +1440,7 @@ mod tests {
         );
         assert!(
             with_cargo.contains(
-                "Install with Cargo:\n\n```sh\ncargo install demo@1.2.3\ncargo install demo-render@1.2.3\n```\n"
+                "### Install with Cargo\n\n```sh\ncargo install demo@1.2.3\ncargo install demo-render@1.2.3\n```\n"
             ),
             "{with_cargo}"
         );

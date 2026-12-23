@@ -4022,31 +4022,35 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
 
         Install oxdock with the shell script installer. Supported platforms: Linux (x86_64), macOS (ARM64), Windows (x86_64).
 
-        Latest release:
+        ### Latest release
+
+        #### Linux and macOS
 
         ```sh
         curl -fsSL https://github.com/acme/demo/releases/latest/download/install.sh | bash
         ```
 
-        Windows:
+        #### Windows
 
         ```sh
         powershell -c "(irm https://github.com/acme/demo/releases/latest/download/install.ps1) | iex"
         ```
 
-        Pin this release (v9.9.9-t):
+        ### Pin this release (v9.9.9-t)
+
+        #### Linux and macOS
 
         ```sh
         (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
         ```
 
-        Windows:
+        #### Windows
 
         ```sh
         powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
         ```
 
-        Install with Cargo:
+        ### Install with Cargo
 
         ```sh
         cargo install oxdock@9.9.9-t
