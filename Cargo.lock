@@ -1367,7 +1367,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxdock"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-binder"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-diagnostics",
  "oxdock-fs",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-build"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "oxdock-core",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-cli"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-core"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "base64",
@@ -1473,14 +1473,14 @@ dependencies = [
 
 [[package]]
 name = "oxdock-diagnostics"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "oxdock-doc-tests"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-embed"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-diagnostics",
  "oxdock-fs",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-exec"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "base64",
  "lexopt",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-fixture"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-fs"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "cache-manager",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-func-macro"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-installer"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-logic-tests"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-macros"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-build",
  "oxdock-core",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-markdown-plugin"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "indoc",
  "oxdock-core",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-mcp"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-net-plugin"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-parser"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-pipe"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-diagnostics",
  "oxdock-fs",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-process"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "indoc",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-pty"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "libc",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-remote-proto"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "muxio-rpc-service",
  "oxdock-utils",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-render"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "base64",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-ssh-plugin"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1798,11 +1798,11 @@ dependencies = [
 
 [[package]]
 name = "oxdock-sys-test-utils"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 
 [[package]]
 name = "oxdock-types"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-diagnostics",
  "oxdock-func-macro",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "oxdock-utils"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.56.0-alpha"
+version = "0.56.0-debug"
 dependencies = [
  "oxdock-core",
  "oxdock-fs",

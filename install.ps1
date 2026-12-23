@@ -18,7 +18,7 @@
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   powershell -c "Set-Item Env:VERSION v0.56.0-alpha; (irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1) | iex"
+#   powershell -c "Set-Item Env:VERSION v0.56.0-debug; (irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.ps1) | iex"
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
