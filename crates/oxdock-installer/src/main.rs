@@ -17,9 +17,13 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     \n\
     The latest base serves the newest release directly. Per-tag\n\
     releases live at <tag-base>/<tag>/. The oxdock variant renders\n\
-    OxDock's installer trio instead. Both variants take\n\
-    --pinned-version for the header pin example; without it the\n\
-    generic example falls back to a placeholder version.\n\
+    OxDock's installer trio instead. --pinned-version VERSION (a\n\
+    bare version like 0.54.0-alpha) generates the script for that\n\
+    release: the script bakes that tag's directory as its single\n\
+    release base, and the header example and instructions show\n\
+    its pin commands. Without it the script bakes the latest\n\
+    base and the header example falls back to a placeholder\n\
+    version. Release generation should always pass it.\n\
     \n\
     With --instructions-out-dir DIR and --targets TRIPLE,... the run also\n\
     writes the Markdown install instructions\n\

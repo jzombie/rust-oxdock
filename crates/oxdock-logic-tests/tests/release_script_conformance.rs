@@ -215,8 +215,6 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
         "https://example.com/acme/widget/releases/latest/download",
         "--tag-base",
         "https://example.com/acme/widget/releases/download",
-        "--pinned-version",
-        "1.2.3",
         "--out-dir",
         ".",
     ]

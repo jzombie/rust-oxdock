@@ -190,8 +190,12 @@ jobs:
           # loopback, and every leg fetches the oxfile plus the executing
           # stub from the same base: the stage mirrors a real release
           # asset dir, bundled files included, since the fallbacks are gone.
-          COPY install.sh {{ $stage }}/install.sh
-          COPY install.ps1 {{ $stage }}/install.ps1
+          # Staged installers are generated pinned, matching
+          # DO_BUILD: each staged copy bakes the manifest
+          # release, so loopback legs exercise the release shape
+          # (the committed root pair stays unpinned/latest).
+          RUN ["cargo", "run", "--quiet", "--locked", "--manifest-path", "{{ env:GITHUB_WORKSPACE }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", "oxdock", "--variant", "oxdock", "--latest-base", "https://github.com/jzombie/rust-oxdock/releases/latest/download", "--tag-base", "https://github.com/jzombie/rust-oxdock/releases/download", "--pinned-version", "{{ $manifest.workspace.package.version }}", "--out-dir", "{{ $stage }}"]
+
           COPY install.oxfile {{ $stage }}/install.oxfile
 
           # Renderer product, staged like the release: the package
@@ -386,13 +390,13 @@ jobs:
           binary-name: oxdock-engine
 
       # Every leg below fetches the staged branch build through the
-      # stub from loopback: VERSION stays pinned so no release API is
-      # involved, and the stub populates a cold cache from the server.
+      # stub from loopback: the explicit release base keeps the
+      # release API out, and the stub populates a cold cache from
+      # the server.
       - name: Install and run
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18731
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -400,7 +404,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -424,7 +428,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -493,7 +497,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18736
           INSTALL_DIR_NIX: ${{ runner.temp }}/oxbin-render
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-render
@@ -503,9 +506,12 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
+          # Source truth for version identity: the handed-off pinned
+          # stub announces the manifest version it was baked with.
+          LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
           [family:windows] ENV INSTALL_DIR="{{ env:INSTALL_DIR_WIN }}"
           ENV OXDOCK_PRODUCT="oxdock-render"
@@ -522,7 +528,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock-render local-test to "
+          ASSERT_CONTAINS $o "installed oxdock-render v{{ $manifest.workspace.package.version }} to "
 
           # Placement proof: the renderer lands, and the
           # ephemeral interpreter does not. Suffix rides the platform
@@ -583,7 +589,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18734
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -591,7 +596,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -615,8 +620,8 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o, stderr=$e] RUN ["sh", "-c", "curl -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
           [family:windows] WITH_IO [stdout=$o, stderr=$e] RUN ["pwsh", "-NoProfile", "-Command", "curl.exe -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
-          ASSERT_CONTAINS $e "downloading oxdock local-test"
-          ASSERT_CONTAINS $o "installed oxdock local-test to "
+          ASSERT_CONTAINS $e "downloading oxdock v{{ $manifest.workspace.package.version }}"
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -640,7 +645,7 @@ jobs:
           [family:windows] LET $o2: PIPE
           [family:windows] WITH_IO [stdout=$o2, stderr=$e2] RUN ["pwsh", "-NoProfile", "-Command", "(irm http://127.0.0.1:{{ env:SMOKE_PORT }}/install.ps1) | iex"]
           [family:windows] ASSERT_CONTAINS $e2 "using cached"
-          [family:windows] ASSERT_CONTAINS $o2 "installed oxdock local-test to "
+          [family:windows] ASSERT_CONTAINS $o2 "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:windows] ASSERT_CONTAINS $o2 "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:windows] ASSERT_CONTAINS $o2 "ensure {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps is on PATH"
 
@@ -654,7 +659,7 @@ jobs:
           [family:windows] LET $o3: PIPE
           [family:windows] WITH_IO [stdout=$o3, stderr=$e3] RUN ["pwsh", "-NoProfile", "-Command", "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Restricted -Force; (irm http://127.0.0.1:{{ env:SMOKE_PORT }}/install.ps1) | iex"]
           [family:windows] ASSERT_CONTAINS $e3 "using cached"
-          [family:windows] ASSERT_CONTAINS $o3 "installed oxdock local-test to "
+          [family:windows] ASSERT_CONTAINS $o3 "installed oxdock v{{ $manifest.workspace.package.version }} to "
 
           CANCEL $srv
 
@@ -699,7 +704,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18737
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -707,7 +711,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -731,8 +735,8 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o, stderr=$e] RUN ["sh", "-c", "curl -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
           [family:windows] WITH_IO [stdout=$o, stderr=$e] RUN ["pwsh", "-NoProfile", "-Command", "curl.exe -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
-          ASSERT_CONTAINS $e "downloading oxdock local-test"
-          ASSERT_CONTAINS $o "installed oxdock local-test to "
+          ASSERT_CONTAINS $e "downloading oxdock v{{ $manifest.workspace.package.version }}"
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -792,7 +796,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           # Loopback port for this leg; server, probe, and release base derive from it.
           SMOKE_PORT: 18735
           # Legs exercise the branch's own installer logic, not whatever
@@ -801,7 +804,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -824,7 +827,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -882,7 +885,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           INSTALL_DIR_NIX: ${{ runner.temp }}/oxbin-ephemeral
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-ephemeral
           # Loopback port for this leg; server, probe, and release base derive from it.
@@ -893,7 +895,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
@@ -984,13 +986,8 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-      # TODO: consolidate on exact `--version` once the newest published
-      # release supports the flag, and tighten the installed announcement
-      # assert below to the single `latest` spelling once the first
-      # release carrying the #383 bundled installers is published (until
-      # then the handed-off pre-#383 stub announces `v<version>` instead).
-      # This leg leaves VERSION unset so the
-      # stub's latest-base path executes for real; the payload is
+      # The committed root stub is the unpinned generation, so
+      # its latest-base path executes for real; the payload is
       # whatever is newest, checked via its `--help` menu against the
       # independently resolved tag above. Published everything (no
       # engine or oxfile overrides), installed to stub defaults on a
@@ -1089,7 +1086,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18733
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1097,7 +1093,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1150,7 +1146,7 @@ jobs:
               [family:unix] $cacheroot = "{{ env:HOME }}/.cache/oxdock"
               [family:windows] $cacheroot = "{{ env:USERPROFILE }}/.cache/oxdock"
           }
-          WRITE {{ $cacheroot }}/local-test/{{ $asset }} "corrupt"
+          WRITE {{ $cacheroot }}/v{{ $manifest.workspace.package.version }}/{{ $asset }} "corrupt"
 
           LET $e2: PIPE
           [family:unix] WITH_IO [stderr=$e2] RUN ["bash", "./install.sh"]
@@ -1197,8 +1193,8 @@ jobs:
           source: ${{ env.OXDOCK_ENGINE_SOURCE }}
           binary-name: oxdock-engine
 
-      # Blackholed egress: with a warm cache and pinned resolution,
-      # nothing may leave the machine. The cache warms over loopback
+      # Blackholed egress: with a warm cache and the pinned staged
+      # copy, nothing may leave the machine. The cache warms over loopback
       # first; then the proxies blackhole the run and the reinstall
       # must still succeed offline. Lowercase proxy vars only: GitHub
       # treats env keys case-insensitively, so carrying both cases is
@@ -1210,7 +1206,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18738
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1218,7 +1213,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1234,8 +1229,8 @@ jobs:
           [family:windows] RUN ["pwsh", "-NoProfile", "-Command", "for ($i=0; $i -lt 30; $i++) { curl.exe -fs http://127.0.0.1:{{ env:SMOKE_PORT }}/ | Out-Null; if ($LASTEXITCODE -eq 0) { exit 0 }; Start-Sleep -Seconds 1 }; Get-NetTCPConnection -LocalPort {{ env:SMOKE_PORT }} -ErrorAction SilentlyContinue; exit 1"]
 
           LET $p1: PIPE
-          [family:unix] WITH_IO [stderr=$p1] RUN ["bash", "./install.sh"]
-          [family:windows] WITH_IO [stderr=$p1] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
+          [family:unix] WITH_IO [stderr=$p1] RUN ["bash", "{{ $stage }}/install.sh"]
+          [family:windows] WITH_IO [stderr=$p1] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{{ $stage }}/install.ps1"]
           ASSERT_CONTAINS $p1 "downloading"
 
           CANCEL $srv
@@ -1246,8 +1241,8 @@ jobs:
           [family:windows] RUN ["pwsh", "-NoProfile", "-Command", "$null = curl.exe -fsSL --max-time 15 https://github.com; if ($LASTEXITCODE -eq 0) { exit 1 }; exit 0"]
 
           LET $p2: PIPE
-          [family:unix] WITH_IO [stderr=$p2] RUN ["bash", "./install.sh"]
-          [family:windows] WITH_IO [stderr=$p2] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
+          [family:unix] WITH_IO [stderr=$p2] RUN ["bash", "{{ $stage }}/install.sh"]
+          [family:windows] WITH_IO [stderr=$p2] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{{ $stage }}/install.ps1"]
           ASSERT_CONTAINS $p2 "using cached"
 
           # Configured shell: the stub asks users to put the install dir
@@ -1302,7 +1297,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18739
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1310,7 +1304,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1340,7 +1334,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
 
           LET $h1: STRING = HASH_SHA256($realgh)
           ASSERT_EQ $h1 $h0

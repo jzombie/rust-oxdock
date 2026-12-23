@@ -24,8 +24,13 @@ Two variants cover the two kinds of product:
   `<product>-<target>.tar.gz` and `SHA256SUMS` from the latest
   base, verifies the checksum, and places every binary in the
   tarball into `INSTALL_DIR` or the default install directory.
-  Setting `VERSION` takes the same assets from
-  `<tag base>/<tag>` instead. The generic scripts cover musl
+  Taking the script from a release tag takes the same
+  assets from `<tag base>/<tag>` instead: each release's
+  script installs its own baked release, and the
+  environment `VERSION` is never read. A script fetched from
+  the latest directory is the newest release's own copy, so
+  a saved script installs the release it was fetched with
+  rather than a future latest. The generic scripts cover musl
   Linux, macOS (ARM64, Intel, and Rosetta shells), and Windows
   MSVC targets. Generation fails for any other release
   target when either variant is selected.
@@ -135,9 +140,9 @@ LET $root: STRING = TEXT_TRIM_SUFFIX($manifest_dir, "/crates/oxdock-logic-tests"
 # Generate the generic installers into out.
 RUN ["cargo", "run", "--quiet", "--locked", "--manifest-path", "{{ $root }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", "demo", "--variant", "generic", "--latest-base", "https://example.com/demo/releases/latest/download", "--tag-base", "https://example.com/demo/releases/download", "--out-dir", "out"]
 
-# The Unix script carries the baked bases and product.
+# The Unix script carries the baked base and product.
 LET $sh: STRING = READ out/install.sh
-ASSERT_CONTAINS $sh "LATEST_BASE='https://example.com/demo/releases/latest/download'"
+ASSERT_CONTAINS $sh "RELEASE_BASE='https://example.com/demo/releases/latest/download'"
 ASSERT_CONTAINS $sh "PRODUCT=\"${OXDOCK_PRODUCT:-demo}\""
 
 # The generic variant ships no OxDock logic file.

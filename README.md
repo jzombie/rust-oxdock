@@ -65,12 +65,16 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.56.0-debug; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.sh | bash)
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.sh | bash
 ```
 
 ```sh
-powershell -c "Set-Item Env:VERSION v0.56.0-debug; (irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.ps1) | iex"
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.ps1) | iex"
 ```
+
+> [!NOTE]
+> A script fetched from the latest directory installs the
+> release it was fetched with, even when saved and run later.
 
 </details>
 

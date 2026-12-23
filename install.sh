@@ -8,7 +8,7 @@
 #
 # Content-addressed local cache: the first run downloads and verifies,
 # later runs reuse the cached tarball after re-verifying its hash, so
-# reruns need no network once warm (pin VERSION to stay fully offline).
+# reruns need no network once warm.
 # Override the cache root with OXDOCK_CACHE_DIR.
 
 # =====================================================================
@@ -16,10 +16,13 @@
 #
 #   curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh | bash
 #
-# Pin explicitly with VERSION (a tag name). The script rides
-# the release bundle, so take it from the same tag:
+# That copy is the newest release's own script: saved and
+# run later, it still installs the release it was fetched with.
 #
-#   (export VERSION=v0.56.0-debug; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.sh | bash)
+# Pin an exact release by taking this script from that
+# release's tag: the script installs its baked release:
+#
+#   curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v1.2.3/install.sh | bash
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
@@ -59,10 +62,11 @@
 main() {
 set -euo pipefail
 
-LATEST_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'
-TAG_BASE='https://github.com/jzombie/rust-oxdock/releases/download'
+RELEASE_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'
 
-VERSION="${VERSION:-}"
+# Baked at generation time. The environment VERSION is never
+# read: an ambient export cannot skew or break this install.
+VERSION="latest"
 DOWNLOAD_TIMEOUT="${INSTALL_DOWNLOAD_TIMEOUT:-60}"
 case "$DOWNLOAD_TIMEOUT" in
   ''|*[!0-9]*|???????*)
@@ -133,22 +137,16 @@ download_to_file() {
   fi
 }
 
-# Unset or "latest" installs from the latest base under the
-# literal "latest" cache key; anything else pins that exact tag
-# under the tag base. An explicit OXDOCK_RELEASE_BASE wins both.
+# The baked version word is the cache key: "latest" for an
+# unpinned copy, the exact tag otherwise. An explicit
+# OXDOCK_RELEASE_BASE wins the base; the key stays baked.
 # The sums refresh before the warm check below keeps the latest
 # cache honest: its key never changes, so without it a warm run
 # would serve the first release it ever fetched, forever.
-if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
-  VERSION="latest"
-fi
-
 if [ -n "${OXDOCK_RELEASE_BASE:-}" ]; then
   base="${OXDOCK_RELEASE_BASE%/}"
-elif [ "$VERSION" = "latest" ]; then
-  base="$LATEST_BASE"
 else
-  base="$TAG_BASE/$VERSION"
+  base="$RELEASE_BASE"
 fi
 
 # Install name and expected version ride through untouched: the
@@ -266,6 +264,27 @@ unpack_tarball_exe() {
   printf '%s' "$candidate"
 }
 
+# Drain a piped stdin capture once: a TTY is never drained, and
+# under handoff re-entry the outer copy already drained, so the
+# inherited capture stands. The bridged file travels by env.
+drain_stdin() {
+  if [ -n "${OXDOCK_STUB_ACTIVE:-}" ]; then
+    return 0
+  fi
+  OXDOCK_PIPED_SCRIPT=""
+  if [ ! -t 0 ]; then
+    stdin_tmp=$(mktemp)
+
+    trap 'rm -rf "${tmp:-}" "${stdin_tmp:-}"' EXIT
+
+    cat > "$stdin_tmp"
+    if [ -s "$stdin_tmp" ]; then
+      OXDOCK_PIPED_SCRIPT="$stdin_tmp"
+    else
+      rm -f "$stdin_tmp"
+    fi
+  fi
+}
 # Same hash as last time means same bytes: reuse the cached tarball
 # after re-verifying it. Anything missing or mismatched falls through
 # to a fresh download, so a corrupt cache heals itself. The executing
@@ -305,12 +324,12 @@ if [ -f "$VDIR/install.oxfile" ]; then
 fi
 
 # Latest mode re-checks the published checksums before trusting
-# a warm cache. Pinned runs skip the network entirely and stay
-# offline-warm; pin VERSION to stay fully offline in latest
-# mode too. The probe is skipped when no cached sums exist yet
+# a warm cache. Tag-pinned copies skip the network entirely and
+# stay offline-warm. The probe is skipped when no cached sums exist yet
 # (the populate block below downloads them anyway) and in the
 # re-executed stub, whose parent already probed this run.
 latest_stale=false
+probe_sums=""
 if [ "$VERSION" = "latest" ] && [ -z "${OXDOCK_STUB_ACTIVE:-}" ] && [ -f "$VDIR/SHA256SUMS" ]; then
   probe_sums=$(gh_curl "$base/SHA256SUMS")
 
@@ -318,6 +337,65 @@ if [ "$VERSION" = "latest" ] && [ -z "${OXDOCK_STUB_ACTIVE:-}" ] && [ -f "$VDIR/
   if [ "$probe_sums" != "$cached_sums" ]; then
     latest_stale=true
   fi
+fi
+
+# Unpinned copies resolve the bundled-stub handoff before the warm
+# check: this cache key never holds the payload (the pinned child
+# caches it under its tag), so testing the payload here would miss
+# on every warm run. A verified cached stub hands off with zero
+# downloads; a cold or stale one fetches only the sums and the stub
+# (reusing the probe's sums when it fetched them) and hands off, so
+# the outer copy prints no download line of its own. A bundle with
+# no stub entry (predating bundled installers) falls through to the
+# warm check and full population below.
+if [ "$VERSION" = "latest" ] && [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
+  if [ "$latest_stale" = false ] && [ -f "$VDIR/SHA256SUMS" ] && [ -f "$VDIR/install.sh" ] && verify_asset "install.sh"; then
+    drain_stdin
+    OXDOCK_STUB_ACTIVE=1
+    export OXDOCK_STUB_ACTIVE
+    export OXDOCK_PIPED_SCRIPT
+    # No exec: the outer EXIT trap must fire to unlink the bridged
+    # stdin capture. The child exits first, then this copy exits
+    # with the child's code.
+    rc=0
+    bash "$VDIR/install.sh" || rc=$?
+    exit "$rc"
+  fi
+
+  tmp=$(mktemp -d)
+
+  trap 'rm -rf "$tmp"' EXIT
+
+  if [ -n "$probe_sums" ]; then
+    printf '%s\n' "$probe_sums" > "$tmp/SHA256SUMS"
+  else
+    download_to_file "$base/SHA256SUMS" "$tmp/SHA256SUMS"
+  fi
+
+  if awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' "$tmp/SHA256SUMS" >/dev/null 2>&1; then
+    download_to_file "$base/install.sh" "$tmp/install.sh"
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "$tmp" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | sha256sum -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    else
+      (cd "$tmp" && awk -v a="install.sh" '$2 == a || $2 == "*" a { print; n++ } END { exit (n != 1) }' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "installer stub failed verification" >&2; exit 1; }
+    fi
+    mv "$tmp/SHA256SUMS" "$VDIR/SHA256SUMS"
+    mv "$tmp/install.sh" "$VDIR/install.sh"
+    drain_stdin
+    OXDOCK_STUB_ACTIVE=1
+    export OXDOCK_STUB_ACTIVE
+    export OXDOCK_PIPED_SCRIPT
+    rm -rf "$tmp"
+    # No exec and no trap reset: the outer EXIT trap fires on exit
+    # below to unlink the bridged stdin capture.
+    rc=0
+    bash "$VDIR/install.sh" || rc=$?
+    exit "$rc"
+  fi
+
+  rm -rf "$tmp"
+
+  trap - EXIT
 fi
 
 if [ "$latest_stale" = false ] && [ "$stubs_cached" = true ] && [ "$oxfile_cached" = true ] && [ -f "$VDIR/$ASSET" ] && [ -f "$VDIR/SHA256SUMS" ] && verify_asset "$ASSET" && [ "$engine_cached" = true ]; then
@@ -499,24 +577,9 @@ esac
 # offset in the middle of the script, and the re-executed copy would
 # bridge stub tail as a user script.
 run_installer() {
-# Stdin capture, no decisions: a TTY is never drained. Under handoff
-# re-entry the outer copy already drained, so inherit its capture
-# instead of reading the pipe twice.
-if [ -z "${OXDOCK_STUB_ACTIVE:-}" ]; then
-  OXDOCK_PIPED_SCRIPT=""
-  if [ ! -t 0 ]; then
-    stdin_tmp=$(mktemp)
-
-    trap 'rm -rf "$tmp" "$stdin_tmp"' EXIT
-
-    cat > "$stdin_tmp"
-    if [ -s "$stdin_tmp" ]; then
-      OXDOCK_PIPED_SCRIPT="$stdin_tmp"
-    else
-      rm -f "$stdin_tmp"
-    fi
-  fi
-fi
+# Stdin capture, no decisions (see drain_stdin): a TTY is never
+# drained, and under re-entry the outer capture stands.
+drain_stdin
 
 # Interactive consoles confirm the destination in the oxfile: export the
 # flag only with a console behind stdin. Re-probed, never inherited:

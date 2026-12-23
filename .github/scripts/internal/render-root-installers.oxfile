@@ -27,10 +27,8 @@ IF $variant != "" {
     LET $product_override: STRING = $rel.release_installer_product
     $product = $product_override
   }
-  LET $version: STRING = "{{ env:CRATE_VERSION }}"
-  IF $version == "" {
-    LET $manifest_version: STRING = $manifest.workspace.package.version
-    $version = $manifest_version
-  }
-  RUN ["cargo", "run", "--quiet", "--locked", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest, "--tag-base", $tag, "--pinned-version", $version, "--out-dir", "."]
+  # Unpinned on purpose: the committed copies are the floating
+  # latest generation, so they bake the latest base. Release
+  # bundles are generated pinned by the release pipeline.
+  RUN ["cargo", "run", "--quiet", "--locked", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest, "--tag-base", $tag, "--out-dir", "."]
 }

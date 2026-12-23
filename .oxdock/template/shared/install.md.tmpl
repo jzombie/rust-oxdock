@@ -21,12 +21,16 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v{{ env:CRATE_VERSION }}; curl -fsSL {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.sh | bash)
+curl -fsSL {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.sh | bash
 ```
 
 ```sh
-powershell -c "Set-Item Env:VERSION v{{ env:CRATE_VERSION }}; (irm {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1) | iex"
+powershell -c "(irm {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1) | iex"
 ```
+
+> [!NOTE]
+> A script fetched from the latest directory installs the
+> release it was fetched with, even when saved and run later.
 
 </details>
 

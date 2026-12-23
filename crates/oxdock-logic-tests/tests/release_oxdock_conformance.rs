@@ -4274,13 +4274,13 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
         `oxdock`:
 
         ```sh
-        (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
+        curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash
         ```
 
         `oxdock-render`:
 
         ```sh
-        (export VERSION=v9.9.9-t OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
+        (export OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
         ```
 
         ### Windows
@@ -4288,13 +4288,13 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
         `oxdock`:
 
         ```sh
-        powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
+        powershell -c "(irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
         ```
 
         `oxdock-render`:
 
         ```sh
-        powershell -c "Set-Item Env:VERSION v9.9.9-t; Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
+        powershell -c "Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
         ```
 
         ### Cargo

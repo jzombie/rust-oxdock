@@ -3,11 +3,13 @@
 use anyhow::{Context, Result, bail};
 use oxdock_fs::{GuardedPath, PathResolver};
 
-/// Template token replaced with the configured latest-release
-/// base URL.
-const TOKEN_LATEST_BASE: &str = "__OXDOCK_LATEST_BASE__";
-/// Template token replaced with the configured tag base URL.
-const TOKEN_TAG_BASE: &str = "__OXDOCK_TAG_BASE__";
+/// Template token replaced with the single baked release
+/// base URL: the tag directory for a pinned generation, the
+/// latest directory otherwise.
+const TOKEN_RELEASE_BASE: &str = "__OXDOCK_RELEASE_BASE__";
+/// Template token replaced with the baked version word: the
+/// `v<version>` tag for a pinned generation, else `latest`.
+const TOKEN_DEFAULT_VERSION: &str = "__OXDOCK_DEFAULT_VERSION__";
 /// Template token replaced with the configured product slug.
 const TOKEN_PRODUCT: &str = "__OXDOCK_PRODUCT__";
 /// Template tokens replaced with the copy-paste installer
@@ -104,11 +106,11 @@ pub struct InstallerConfig {
     pub product: String,
     /// Which template family renders.
     pub variant: Variant,
-    /// Bare version for the header pin example (for example
-    /// `0.54.0-alpha`). Required by the `Oxdock` variant.
-    /// `Generic` accepts it the same way (the pipeline passes
-    /// the release version): when absent, the header example
-    /// falls back to the placeholder `1.2.3`.
+    /// Bare version of the release being generated, when the
+    /// generation targets one (for example `0.54.0-alpha`).
+    /// Pinned generation bakes that release into the scripts
+    /// and shows its pin commands; absent bakes the latest base
+    /// and the placeholder header example `1.2.3`.
     pub pinned_version: Option<String>,
     /// Publishable Cargo installs for the instructions block:
     /// `(package, exact version)` pairs, one per shipped
@@ -278,11 +280,6 @@ impl InstallerConfig {
             bail!(
                 "installer product '{}' is not one of the installed binaries in bins",
                 self.product
-            );
-        }
-        if self.variant == Variant::Oxdock && self.pinned_version.is_none() {
-            bail!(
-                "the oxdock installer variant needs a pinned version for its header example (pass --pinned-version)"
             );
         }
         Ok(())
@@ -597,6 +594,25 @@ fn version_example(cfg: &InstallerConfig) -> &str {
     cfg.pinned_version.as_deref().unwrap_or("1.2.3")
 }
 
+/// The baked version word: the generation's own tag, or
+/// `latest` for unpinned generation. Cache key and display
+/// only; no environment input reaches it.
+fn baked_version(cfg: &InstallerConfig) -> String {
+    match &cfg.pinned_version {
+        Some(version) => format!("v{version}"),
+        None => "latest".to_string(),
+    }
+}
+
+/// The single baked release base: the pinned tag directory,
+/// or the latest directory when unpinned.
+fn release_base(cfg: &InstallerConfig) -> String {
+    match &cfg.pinned_version {
+        Some(version) => format!("{}/v{version}", cfg.tag_base.trim_end_matches('/')),
+        None => cfg.latest_base.trim_end_matches('/').to_string(),
+    }
+}
+
 /// The copy-paste command lines, spelled once here; template
 /// headers carry them as tokens. The PowerShell payloads wear
 /// outer double quotes and carry no `$`, backtick, or inner
@@ -617,7 +633,7 @@ fn cmd_sh_latest(cfg: &InstallerConfig) -> String {
 fn cmd_sh_pinned(cfg: &InstallerConfig) -> String {
     let version = version_example(cfg);
     format!(
-        "(export VERSION=v{version}; curl -fsSL {}/v{version}/install.sh | bash)",
+        "curl -fsSL {}/v{version}/install.sh | bash",
         cfg.tag_base.trim_end_matches('/')
     )
 }
@@ -632,7 +648,7 @@ fn cmd_ps_latest(cfg: &InstallerConfig) -> String {
 fn cmd_ps_pinned(cfg: &InstallerConfig) -> String {
     let version = version_example(cfg);
     format!(
-        "powershell -c \"Set-Item Env:VERSION v{version}; (irm {}/v{version}/install.ps1) | iex\"",
+        "powershell -c \"(irm {}/v{version}/install.ps1) | iex\"",
         cfg.tag_base.trim_end_matches('/')
     )
 }
@@ -656,7 +672,7 @@ fn cmd_sh_pinned_for(cfg: &InstallerConfig, product: &str) -> String {
     } else {
         let version = version_example(cfg);
         format!(
-            "(export VERSION=v{version} OXDOCK_PRODUCT={product}; curl -fsSL {}/v{version}/install.sh | bash)",
+            "(export OXDOCK_PRODUCT={product}; curl -fsSL {}/v{version}/install.sh | bash)",
             cfg.tag_base.trim_end_matches('/')
         )
     }
@@ -679,7 +695,7 @@ fn cmd_ps_pinned_for(cfg: &InstallerConfig, product: &str) -> String {
     } else {
         let version = version_example(cfg);
         format!(
-            "powershell -c \"Set-Item Env:VERSION v{version}; Set-Item Env:OXDOCK_PRODUCT {product}; (irm {}/v{version}/install.ps1) | iex\"",
+            "powershell -c \"Set-Item Env:OXDOCK_PRODUCT {product}; (irm {}/v{version}/install.ps1) | iex\"",
             cfg.tag_base.trim_end_matches('/')
         )
     }
@@ -700,8 +716,8 @@ fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
         .replace(TOKEN_CMD_SH_PINNED, &cmd_sh_pinned(cfg))
         .replace(TOKEN_CMD_PS_LATEST, &cmd_ps_latest(cfg))
         .replace(TOKEN_CMD_PS_PINNED, &cmd_ps_pinned(cfg))
-        .replace(TOKEN_LATEST_BASE, cfg.latest_base.trim_end_matches('/'))
-        .replace(TOKEN_TAG_BASE, cfg.tag_base.trim_end_matches('/'))
+        .replace(TOKEN_RELEASE_BASE, &release_base(cfg))
+        .replace(TOKEN_DEFAULT_VERSION, &baked_version(cfg))
         .replace(TOKEN_PRODUCT, &cfg.product);
     let rendered = line_ending::LineEnding::normalize(&substituted);
     if let Some(rest) = rendered.split(TOKEN_PREFIX).nth(1) {
@@ -943,16 +959,25 @@ mod tests {
     }
 
     #[test]
-    fn oxdock_variant_requires_the_oxdock_product_and_a_pinned_version() {
+    fn oxdock_variant_requires_the_oxdock_product() {
         let mut cfg = oxdock();
         cfg.product = "demo".to_string();
         let err = cfg.validate().expect_err("non-oxdock product");
         assert!(format!("{err:#}").contains("only ships product 'oxdock'"));
 
+        // Unpinned generation is legal for the oxdock variant:
+        // it bakes the latest base and the `latest` version word
+        // (the committed root copies are generated this way).
         let mut cfg = oxdock();
         cfg.pinned_version = None;
-        let err = cfg.validate().expect_err("missing pinned version");
-        assert!(format!("{err:#}").contains("needs a pinned version"));
+        let sh = cfg.render_sh().expect("unpinned oxdock renders");
+        assert!(sh.contains("VERSION=\"latest\""), "{sh}");
+        assert!(
+            sh.contains(
+                "RELEASE_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'"
+            ),
+            "{sh}"
+        );
     }
 
     #[test]
@@ -970,18 +995,27 @@ mod tests {
         assert!(format!("{err:#}").contains("invalid pinned version"));
 
         // Generic accepts a pinned version the same way: the
-        // header example shows it instead of the placeholder.
+        // header example shows it instead of the placeholder,
+        // and the script bakes that release.
         let mut cfg = generic();
         cfg.pinned_version = Some("2.0.0".to_string());
         cfg.validate().expect("generic pinned version validates");
         let sh = cfg.render_sh().expect("generic renders");
-        assert!(sh.contains("VERSION=v2.0.0"), "{sh}");
+        assert!(sh.contains("VERSION=\"v2.0.0\""), "{sh}");
+        assert!(
+            sh.contains("RELEASE_BASE='https://example.com/demo/releases/download/v2.0.0'"),
+            "{sh}"
+        );
         assert!(sh.contains("/v2.0.0/install.sh"), "{sh}");
         let ps1 = cfg.render_ps1().expect("generic ps1 renders");
+        assert!(ps1.contains("$Version = 'v2.0.0'"), "{ps1}");
         assert!(
-            ps1.contains("powershell -c \"Set-Item Env:VERSION v2.0.0;"),
+            ps1.contains(
+                "powershell -c \"(irm https://example.com/demo/releases/download/v2.0.0/install.ps1) | iex\""
+            ),
             "{ps1}"
         );
+        assert!(!ps1.contains("Env:VERSION"), "{ps1}");
     }
 
     #[test]
@@ -989,26 +1023,33 @@ mod tests {
         let cfg = generic();
         let sh = cfg.render_sh().expect("sh renders");
         assert!(
-            sh.contains("LATEST_BASE='https://example.com/demo/releases/latest/download'"),
+            sh.contains("RELEASE_BASE='https://example.com/demo/releases/latest/download'"),
             "{sh}"
         );
-        assert!(
-            sh.contains("TAG_BASE='https://example.com/demo/releases/download'"),
-            "{sh}"
-        );
+        assert!(sh.contains("VERSION=\"latest\""), "{sh}");
         assert!(
             sh.contains("PRODUCT=\"${OXDOCK_PRODUCT:-demo}\""),
             "product override with baked default: {sh}"
         );
-        assert!(sh.contains("$TAG_BASE/$VERSION"), "{sh}");
+        assert!(
+            !sh.contains("LATEST_BASE") && !sh.contains("TAG_BASE"),
+            "one baked base only: {sh}"
+        );
         assert!(!sh.contains("github.com"), "no host may be assumed: {sh}");
         assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
+        assert!(
+            !sh.contains("drain_stdin")
+                && !sh.contains("OXDOCK_STUB_ACTIVE")
+                && !sh.contains("OXDOCK_PIPED_SCRIPT"),
+            "engine handoff plumbing must not leak into generic sh: {sh}"
+        );
 
         let ps1 = cfg.render_ps1().expect("ps1 renders");
         assert!(
-            ps1.contains("$LatestBase = 'https://example.com/demo/releases/latest/download'"),
+            ps1.contains("$ReleaseBase = 'https://example.com/demo/releases/latest/download'"),
             "{ps1}"
         );
+        assert!(ps1.contains("$Version = 'latest'"), "{ps1}");
         assert!(
             ps1.contains(
                 "$Product = if ($env:OXDOCK_PRODUCT) { $env:OXDOCK_PRODUCT } else { 'demo' }"
@@ -1023,10 +1064,11 @@ mod tests {
         );
         assert!(
             ps1.contains(
-                "powershell -c \"Set-Item Env:VERSION v1.2.3; (irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex\""
+                "powershell -c \"(irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex\""
             ),
             "{ps1}"
         );
+        assert!(!ps1.contains("Env:VERSION"), "{ps1}");
         assert!(!ps1.contains("github.com"), "no host may be assumed: {ps1}");
         assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
 
@@ -1046,19 +1088,23 @@ mod tests {
         let sh = cfg.render_sh().expect("sh renders");
         assert!(
             sh.contains(
-                "LATEST_BASE='https://github.com/jzombie/rust-oxdock/releases/latest/download'"
+                "RELEASE_BASE='https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test'"
             ),
             "{sh}"
         );
-        assert!(sh.contains("VERSION=v9.9.9-test"), "{sh}");
+        assert!(sh.contains("VERSION=\"v9.9.9-test\""), "{sh}");
         assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
 
         let ps1 = cfg.render_ps1().expect("ps1 renders");
         assert!(ps1.contains("v9.9.9-test"), "{ps1}");
+        assert!(ps1.contains("$Version = 'v9.9.9-test'"), "{ps1}");
         assert!(
-            ps1.contains("powershell -c \"Set-Item Env:VERSION v9.9.9-test;"),
+            ps1.contains(
+                "powershell -c \"(irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.ps1) | iex\""
+            ),
             "{ps1}"
         );
+        assert!(!ps1.contains("Env:VERSION"), "{ps1}");
         assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
 
         let oxfile = cfg
@@ -1266,7 +1312,10 @@ mod tests {
             tag_base: "https://github.com/jzombie/rust-oxdock/releases/download".to_string(),
             product: "oxdock".to_string(),
             variant: Variant::Oxdock,
-            pinned_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            // Unpinned: the committed copies are the floating
+            // latest generation, so they bake the latest base.
+            // A release's own copies are generated pinned.
+            pinned_version: None,
             cargo_installs: Vec::new(),
             bins: Vec::new(),
         };
@@ -1275,16 +1324,14 @@ mod tests {
                 .read_to_string(&root.join(name).expect("root asset path"))
                 .unwrap_or_else(|err| panic!("read committed {name}: {err:#}"));
             assert_eq!(
-                rendered,
-                committed,
+                rendered, committed,
                 "{name} drifted from the crate templates: regenerate with \
                  `cargo run -p oxdock-render` (rewrites the roots from the \
                  workspace manifest), or by hand with \
                  `cargo run -p oxdock-installer -- --product oxdock --variant oxdock \
                  --latest-base https://github.com/jzombie/rust-oxdock/releases/latest/download \
                  --tag-base https://github.com/jzombie/rust-oxdock/releases/download \
-                 --pinned-version {} --out-dir <root>`",
-                env!("CARGO_PKG_VERSION")
+                 --out-dir <root>`"
             );
         }
     }
@@ -1489,8 +1536,10 @@ mod tests {
             "pinned heading carries the version: {pinned}"
         );
         assert!(
-            pinned.contains("(export VERSION=v9.9.9-test; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash)")
-                && pinned.contains("Set-Item Env:VERSION v9.9.9-test")
+            pinned.contains("curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash")
+                && pinned.contains("powershell -c \"(irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.ps1) | iex\"")
+                && !pinned.contains("Env:VERSION")
+                && !pinned.contains("export VERSION")
                 && !pinned.contains("latest/download"),
             "pinned instructions install only this release: {pinned}"
         );
@@ -1645,13 +1694,13 @@ mod tests {
             `oxdock`:
 
             ```sh
-            (export VERSION=v9.9.9-t; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)
+            curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash
             ```
 
             `oxdock-render`:
 
             ```sh
-            (export VERSION=v9.9.9-t OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)
+            (export OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)
             ```
 
             ### Windows
@@ -1659,13 +1708,13 @@ mod tests {
             `oxdock`:
 
             ```sh
-            powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
+            powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
             ```
 
             `oxdock-render`:
 
             ```sh
-            powershell -c "Set-Item Env:VERSION v9.9.9-t; Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
+            powershell -c "Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
             ```
 
             ### Cargo
