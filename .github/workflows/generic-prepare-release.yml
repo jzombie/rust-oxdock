@@ -983,8 +983,8 @@ jobs:
           path: ${{ runner.temp }}/oxdock-release
 
       # Verify the leg INSTALL.md matches the install section
-      # composed at resolve. The notes end with that section.
-      # Compare the file with the notes tail. A mismatch fails
+      # composed at resolve. The notes open with that section.
+      # Compare the file with the notes head. A mismatch fails
       # staging. Show the final notes in the stage summary.
       # With no installer variant there is no throwaway file.
       # Resolve already showed the final notes in that case.
@@ -998,7 +998,7 @@ jobs:
           if [ -s "$INSTRUCTIONS_PULL" ]; then
             notes="$NOTES_DIR/release-notes.md"
             size="$(wc -c < "$INSTRUCTIONS_PULL" | tr -d ' ')"
-            if ! tail -c "$size" "$notes" | cmp -s - "$INSTRUCTIONS_PULL"; then
+            if ! head -c "$size" "$notes" | cmp -s - "$INSTRUCTIONS_PULL"; then
               echo "the leg INSTALL.md differs from the install section composed at resolve: refusing to ship unpreviewed notes" >&2
               exit 1
             fi

@@ -83,12 +83,9 @@ FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
   }
   RETURN $DEFAULT_STAGING_BRANCH
 }
-# Single owner for release-notes creation. Joins the install
-# section (empty when no installer variant is configured)
-# onto the composed body: trailing newlines trimmed, one
-# blank line, then the section verbatim. Writes the notes
-# and pins the digest finalize verifies over exactly those
-# bytes. Returns the final text.
+# Write release-notes.md (optional install section prepended above body)
+# and its SHA256 digest to $RUNNER_TEMP/oxdock-release/.
+# Returns the final notes text.
 FUNC CREATE_RELEASE_NOTES($notes_body: STRING, $install_section: STRING): STRING {
   WORKSPACE SYSTEM
   IF TEXT_TRIM($notes_body) == "" {
@@ -100,11 +97,19 @@ FUNC CREATE_RELEASE_NOTES($notes_body: STRING, $install_section: STRING): STRING
   }
   LET $final: STRING = $notes_body
   IF TEXT_TRIM($install_section) != "" {
-    LET $trimmed_body: STRING = $notes_body
-    WHILE TEXT_ENDS_WITH($trimmed_body, "\n") {
-      $trimmed_body = TEXT_TRIM_SUFFIX($trimmed_body, "\n")
+    LET $trimmed_section: STRING = $install_section
+    WHILE TEXT_ENDS_WITH($trimmed_section, "\n") {
+      $trimmed_section = TEXT_TRIM_SUFFIX($trimmed_section, "\n")
     }
-    $final = "{{ $trimmed_body }}\n\n{{ $install_section }}"
+    LET $trimmed_body: STRING = $notes_body
+    WHILE TEXT_STARTS_WITH($trimmed_body, "\n") {
+      $trimmed_body = TEXT_TRIM_PREFIX($trimmed_body, "\n")
+    }
+    $final = """
+        {{ $trimmed_section }}
+
+        {{ $trimmed_body }}
+        """
   }
   LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
   LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")

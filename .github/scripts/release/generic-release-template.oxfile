@@ -60,7 +60,13 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   # CUSTOMIZE (1/3): set the version and the build legs.
   LET $version: STRING = "0.1.0"
   LET $commit_msg: STRING = REL::GET_GIT_COMMIT_NOTES()
-  REL::CREATE_RELEASE_NOTES("Release {{ $version }}.\n\n{{ $commit_msg }}\n", "")
+  LET $notes_body: STRING = """
+      Release {{ $version }}.
+
+      {{ $commit_msg }}
+
+      """
+  REL::CREATE_RELEASE_NOTES($notes_body, "")
   RETURN {
     version: $version,
     staging_branch: "pre-release",

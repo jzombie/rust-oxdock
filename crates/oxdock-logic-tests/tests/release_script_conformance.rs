@@ -1335,10 +1335,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
             "staging must ask the crate for its install instructions: {needle}"
         );
     }
-    // Resolve composes the final notes through the single
-    // creation owner (notes plus digest, install section
-    // included); staging only verifies the shipped leg file
-    // against that previewed tail and shows the final notes.
+    // Resolve composes via the creation owner; staging verifies only.
     let rel_helpers = read_repo(".github/scripts/release/helpers/release-helpers.oxfile")?;
     assert!(
         rel_helpers.contains("FUNC CREATE_RELEASE_NOTES")
@@ -1368,7 +1365,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "Verify the installer section matches the preview",
         "INSTALL.md",
         "oxdock-install.throwaway.md",
-        "tail -c \"$size\" \"$notes\" | cmp -s - \"$INSTRUCTIONS_PULL\"",
+        "head -c \"$size\" \"$notes\" | cmp -s - \"$INSTRUCTIONS_PULL\"",
         "[ ! -s \"$RUNNER_TEMP/oxdock-release/release-notes.sha256\" ]",
     ] {
         assert!(
@@ -1381,11 +1378,8 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         installer_lib.contains("\"INSTALL.md\""),
         "the crate owns the instructions filename staging copies"
     );
-    // The shipped file is Markdown: concatenated verbatim onto
-    // the release notes, it must carry the top-level section
-    // heading and fenced command blocks so GitHub renders the
-    // hierarchy and copy buttons instead of autolinking URLs
-    // inside prose paragraphs.
+    // The shipped file is Markdown prepended verbatim:
+    // top-level heading and fenced blocks required.
     for needle in ["## Install", "```sh"] {
         assert!(
             installer_lib.contains(needle),
@@ -1423,7 +1417,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         .unwrap_or(verify_section.len());
     assert!(
         verify_section[..verify_end].contains("cmp -s - \"$INSTRUCTIONS_PULL\""),
-        "the verify step must compare the leg file against the notes tail"
+        "the verify step must compare the leg file against the notes head"
     );
     assert!(
         verify_section[..verify_end].contains("GITHUB_STEP_SUMMARY"),

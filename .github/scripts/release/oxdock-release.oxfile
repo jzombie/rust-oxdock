@@ -96,7 +96,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   RUST::ASSERT_RAW_COMPATIBLE($bins, $formats, $want_bins)
   LET $version: STRING = CARGO::MANIFEST_VERSION()
   # Final notes compose here, in the one creation owner: the
-  # changelog body plus the generated install section (blank
+  # generated install section above the changelog body (blank
   # with no variant). The owner writes the file and pins the
   # digest; this phase only supplies the two parts.
   LET $install_section: STRING = ""

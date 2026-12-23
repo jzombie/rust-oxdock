@@ -9,12 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- Releases that ship shell script installers now include installation instructions in the release notes and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version Cargo install command in the same instructions.
+- Releases that ship shell script installers now include installation instructions at the top of the release notes, above the changelog body, and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version `cargo install --locked` command in the same instructions, which install this release (the version is in the section heading) rather than the latest release.
 
 ### Changed
 
 - Documented Windows install commands now use a wrapped `powershell -c "..."` form that runs unchanged from Command Prompt, Bash, and PowerShell (#432).
-- [breaking] Downstream release scripts: `REL::WRITE_RELEASE_NOTES($notes)` is replaced by `REL::CREATE_RELEASE_NOTES($notes_body, $install_section)`. Pass `""` as the install section when no installer variant supplies one. The owner now writes `release-notes.sha256` beside the notes, so remove any separate digest step.
+- [breaking] Downstream release scripts: `REL::WRITE_RELEASE_NOTES($notes)` is replaced by `REL::CREATE_RELEASE_NOTES($notes_body, $install_section)`. Pass `""` as the install section when no installer variant supplies one: a non-empty section composes above the notes body, so final notes open with it. The owner now writes `release-notes.sha256` beside the notes, so remove any separate digest step.
 - `STD::PATH_DIR(...) -> PATH` (#406): parent directory of a path, so a parent stays typed for the next join or consume step.
 - [breaking] Scripts are affected: `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` now return `PATH` instead of `STRING`, so computed paths stay typed through composition (#406). `TO_JSON` now encodes `PATH` values as text, including inside maps and lists. Scripts that compare producer results against strings, or return them from `STRING` functions, need a small update: bind the result as `PATH`, or demote it to `STRING` first.
 

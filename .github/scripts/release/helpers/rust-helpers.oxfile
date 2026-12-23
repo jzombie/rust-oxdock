@@ -1246,34 +1246,10 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
   RUN_OXDOCK_INSTALLER($config, $specs, $out_dir, false)
 }
 
-# One oxdock-installer generation run, the single owner of the
-# invocation: validates the config (variant spelling, bases,
-# product slug, pipeline checkout), then runs the crate.
-# Callers guard the blank variant (this FAILs on it, like any
-# other unknown spelling). Both generation sites run through
-# here: first-leg staging ships the scripts and instructions
-# into $out_dir, and the resolve preview captures the printed
-# instructions from stdout (nothing written, $out_dir unused),
-# so the previewed and shipped texts are two runs of one
-# generation. Returns captured stdout in print mode, "" in
-# file mode.
-# Isolated generation build: run from the pipeline checkout
-# itself so the caller's cwd toolchain and .cargo/config
-# cannot contaminate the build (--manifest-path alone does not
-# stop rustup or cargo walking up from cwd), into the explicit
-# target dir. Caller cargo/rust overrides stay unset:
-# INHERIT_ENV excludes them, and ENV KEY= would pass an empty
-# value cargo and rustup reject outright, so the pipeline
-# lockfile governs the build. Env and cwd are function-scoped
-# and restore on return. The argv is a literal list, never a
-# built list variable: RUN $argv lowers through the shell
-# form and splits path elements that contain spaces, while
-# every element here is a known scalar. Cargo coordinates
-# ride as one always-present flag: the typed pairs formatted
-# by INSTALLER_CARGO_ARG as comma-joined pkg@version, blank
-# when none are publishable (the crate's sentinel for no
-# Cargo block), so the argv stays one literal list on every
-# path.
+# Single owner of the oxdock-installer invocation: file mode
+# writes into $out_dir, print mode captures stdout.
+# Literal argv only (shell form splits spaced paths); cargo
+# pairs ride as one comma-joined flag, blank when none.
 FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING, $print_instructions: BOOL): STRING {
   LET $variant: STRING = $config.variant
   IF $variant != "generic" && $variant != "oxdock" {
@@ -1299,12 +1275,8 @@ FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_
   RETURN ""
 }
 
-# Render the install section text for the resolve-time final
-# notes: the installer crate prints the section to stdout and
-# writes nothing, so the preview needs no scratch dir, no
-# file reads, and no cleanup. Blank variant renders "".
-# Staging fails closed if the shipped file later disagrees
-# with this preview.
+# Print-mode preview of the install section for resolve.
+# Blank variant renders "".
 FUNC GENERATE_INSTALL_INSTRUCTIONS($config: INSTALLER_CONFIG, $specs: LIST<STRING>): STRING {
   LET $variant: STRING = $config.variant
   IF $variant == "" {

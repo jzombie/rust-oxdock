@@ -35,11 +35,7 @@ const OXDOCK_OXFILE: &str = include_str!("../templates/oxdock.oxfile.tmpl");
 pub const INSTALL_SH: &str = "install.sh";
 pub const INSTALL_PS1: &str = "install.ps1";
 pub const INSTALL_OXFILE: &str = "install.oxfile";
-/// Filename of the Markdown install instructions generated
-/// beside the scripts (see [`write_install_instructions`]):
-/// shipped as a release asset and copied onto the release
-/// notes by the pipeline, where the heading and fenced command
-/// blocks render with GitHub's copy buttons.
+/// Filename of the generated Markdown install instructions.
 pub const INSTALL_MD: &str = "INSTALL.md";
 
 /// Platforms the generated scripts can select, as `(triple,
@@ -307,80 +303,45 @@ impl InstallerConfig {
         Ok(assets)
     }
 
-    /// The Markdown install instructions shipped as
-    /// [`INSTALL_MD`], built from the same
-    /// `cmd_*` lines the script headers carry and gated to
-    /// `triples`: Unix commands ride only with a non-Windows
-    /// triple, Windows commands only with a Windows triple.
-    /// One `## Install` section whose latest, pinned, and Cargo
-    /// parts are `###` subheadings, with platform variants as
-    /// `####` subheadings when both families are selected (so a
-    /// Windows block never reads as a peer of the pinned
-    /// section), and a fenced block per command family, so the
-    /// file reads as-is in any editor and the
-    /// pipeline can copy it verbatim onto the Markdown release
-    /// notes (and the run summary), where GitHub renders the
-    /// heading hierarchy and per-block copy buttons and never
-    /// autolinks the URLs inside commands. An unsupported
-    /// triple fails naming the supported set; no triples
-    /// renders "".
+    /// Render `INSTALL.md` for `triples`.
+    /// Uses pinned commands when `pinned_version` is set, latest commands otherwise.
+    /// Returns `""` for empty `triples`; errors on unsupported triples.
     pub fn render_install_instructions(&self, triples: &[&str]) -> Result<String> {
         let selection = self.platform_selection(triples)?;
         if selection.labels.is_empty() {
             return Ok(String::new());
         }
+        let heading = match &self.pinned_version {
+            Some(version) => format!("## Install {} v{version}\n", self.product),
+            None => format!("## Install {}\n", self.product),
+        };
         let mut out = format!(
-            "## Install\n\nInstall {} with the shell script installer. Supported platforms: {}.\n\n### Latest release\n",
-            self.product,
-            selection.labels.join(", ")
+            "{heading}\nSupported platforms: {}.\n",
+            join_english(&selection.labels)
         );
-        // Platform variants are `####` subheadings only when
-        // both families are selected: a lone family's blocks
-        // sit directly under their `###` section heading, while
-        // a mixed selection labels each variant so the Windows
-        // blocks read as variants of Latest/Pin, never as peers
-        // of Pin itself.
-        let both_families = selection.has_unix && selection.has_windows;
-        let unix_heading = both_families.then(|| family_heading(&selection.unix_families));
+        let pinned = self.pinned_version.is_some();
         if selection.has_unix {
-            if let Some(heading) = &unix_heading {
-                out.push_str(&format!("\n#### {heading}\n"));
-            }
-            out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_latest(self)));
+            let command = if pinned {
+                cmd_sh_pinned(self)
+            } else {
+                cmd_sh_latest(self)
+            };
+            out.push_str(&format!(
+                "\n### {}\n\n```sh\n{command}\n```\n",
+                join_english(&selection.unix_families)
+            ));
         }
         if selection.has_windows {
-            if both_families {
-                out.push_str(&format!(
-                    "\n#### Windows\n\n```sh\n{}\n```\n",
-                    cmd_ps_latest(self)
-                ));
+            let command = if pinned {
+                cmd_ps_pinned(self)
             } else {
-                out.push_str(&format!("\n```sh\n{}\n```\n", cmd_ps_latest(self)));
-            }
-        }
-        out.push_str(&format!(
-            "\n### Pin this release (v{})\n",
-            version_example(self)
-        ));
-        if selection.has_unix {
-            if let Some(heading) = &unix_heading {
-                out.push_str(&format!("\n#### {heading}\n"));
-            }
-            out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_pinned(self)));
-        }
-        if selection.has_windows {
-            if both_families {
-                out.push_str(&format!(
-                    "\n#### Windows\n\n```sh\n{}\n```\n",
-                    cmd_ps_pinned(self)
-                ));
-            } else {
-                out.push_str(&format!("\n```sh\n{}\n```\n", cmd_ps_pinned(self)));
-            }
+                cmd_ps_latest(self)
+            };
+            out.push_str(&format!("\n### Windows\n\n```sh\n{command}\n```\n"));
         }
         if !self.cargo_installs.is_empty() {
             out.push_str(&format!(
-                "\n### Install with Cargo\n\n```sh\n{}\n```\n",
+                "\n### Cargo\n\n```sh\n{}\n```\n",
                 cmd_cargo_installs(self)
             ));
         }
@@ -445,15 +406,17 @@ struct PlatformSelection {
     has_windows: bool,
 }
 
-/// The non-Windows variant subheading text for a selection:
-/// the families in first-seen order (`Linux`, `macOS`, or
-/// `Linux and macOS`).
-fn family_heading(unix_families: &[&str]) -> String {
-    match unix_families {
+/// Join items as an English list ("A", "A and B", "A, B, and C").
+fn join_english(items: &[&str]) -> String {
+    match items {
         [] => String::new(),
         [only] => (*only).to_string(),
         [first, second] => format!("{first} and {second}"),
-        many => many.join(", "),
+        many => format!(
+            "{}, and {}",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        ),
     }
 }
 
@@ -622,14 +585,11 @@ fn cmd_ps_pinned(cfg: &InstallerConfig) -> String {
     )
 }
 
-/// The exact-version `cargo install` lines, one per configured
-/// package, in the `@` shorthand the README install block
-/// already uses. Empty renders nothing (the caller gates on
-/// non-emptiness, validation proves every pair well-shaped).
+/// Format exact-version `cargo install --locked` lines.
 fn cmd_cargo_installs(cfg: &InstallerConfig) -> String {
     cfg.cargo_installs
         .iter()
-        .map(|(package, version)| format!("cargo install {package}@{version}"))
+        .map(|(package, version)| format!("cargo install --locked {package}@{version}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1272,6 +1232,9 @@ mod tests {
                 &cfg.render_ps1().expect("ps1 renders"),
                 &["powershell -c \""],
             ));
+            // Parity covers the rendered form only.
+            let pinned = cfg.pinned_version.is_some();
+            want.retain(|line| line.contains("latest/download") != pinned);
             want.sort();
             let instructions = cfg
                 .render_install_instructions(&triples)
@@ -1308,39 +1271,42 @@ mod tests {
             ])
             .expect("mixed instructions render");
         let want = indoc::indoc! {r#"
-            ## Install
+            ## Install demo
 
-            Install demo with the shell script installer. Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), Windows (x86_64), Windows (ARM64).
+            Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), Windows (x86_64), and Windows (ARM64).
 
-            ### Latest release
-
-            #### Linux and macOS
+            ### Linux and macOS
 
             ```sh
             curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash
             ```
 
-            #### Windows
+            ### Windows
 
             ```sh
             powershell -c "(irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
             ```
-
-            ### Pin this release (v1.2.3)
-
-            #### Linux and macOS
-
-            ```sh
-            (export VERSION=v1.2.3; curl -fsSL https://example.com/demo/releases/download/v1.2.3/install.sh | bash)
-            ```
-
-            #### Windows
-
-            ```sh
-            powershell -c "Set-Item Env:VERSION v1.2.3; (irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex"
-            ```
         "#};
         assert_eq!(instructions, want);
+    }
+
+    #[test]
+    fn english_lists_join_with_and_before_the_last_item() {
+        assert_eq!(join_english(&[]), "");
+        assert_eq!(join_english(&["Linux (x86_64)"]), "Linux (x86_64)");
+        assert_eq!(
+            join_english(&["Linux (x86_64)", "macOS (ARM64)"]),
+            "Linux (x86_64) and macOS (ARM64)"
+        );
+        assert_eq!(
+            join_english(&["Linux (x86_64)", "macOS (ARM64)", "Windows (x86_64)"]),
+            "Linux (x86_64), macOS (ARM64), and Windows (x86_64)"
+        );
+        assert_eq!(
+            join_english(&["A", "B", "C", "D"]),
+            "A, B, C, and D",
+            "longer lists keep commas and close with and"
+        );
     }
 
     #[test]
@@ -1352,7 +1318,11 @@ mod tests {
             unix.contains("Supported platforms: Linux (x86_64)."),
             "{unix}"
         );
-        assert_eq!(unix.matches("curl -fsSL ").count(), 2, "{unix}");
+        assert_eq!(unix.matches("curl -fsSL ").count(), 1, "{unix}");
+        assert!(
+            unix.contains("### Linux\n\n```sh\ncurl"),
+            "unix-only block carries its family subheading: {unix}"
+        );
         assert!(
             !unix.contains("powershell") && !unix.contains("install.ps1"),
             "unix-only instructions must not advertise Windows: {unix}"
@@ -1366,17 +1336,19 @@ mod tests {
             ])
             .expect("windows instructions render");
         assert!(
-            windows.contains("Supported platforms: Windows (x86_64), Windows (ARM64)."),
+            windows.contains("Supported platforms: Windows (x86_64) and Windows (ARM64)."),
             "duplicate triple labels once: {windows}"
         );
-        assert_eq!(windows.matches("powershell -c \"").count(), 2, "{windows}");
+        assert_eq!(windows.matches("powershell -c \"").count(), 1, "{windows}");
+        assert!(
+            windows.contains("### Windows\n\n```sh\npowershell"),
+            "windows-only block carries its subheading: {windows}"
+        );
         assert!(
             !windows.contains("curl") && !windows.contains("install.sh"),
             "windows-only instructions must not advertise Unix: {windows}"
         );
-        // Single-family selections carry no platform
-        // subheadings; a mixed selection labels every variant
-        // under its section subheading, Windows included.
+        // No `####` nesting; one matrix only.
         assert!(!unix.contains("####"), "unix-only has no variants: {unix}");
         assert!(
             !windows.contains("####"),
@@ -1385,14 +1357,30 @@ mod tests {
         let both = generic()
             .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
             .expect("mixed instructions render");
-        assert_eq!(both.matches("#### ").count(), 4, "{both}");
+        assert_eq!(both.matches("### ").count(), 2, "{both}");
         assert!(
-            both.contains("### Pin this release (v1.2.3)\n\n#### Linux\n\n```sh\n(export VERSION="),
-            "pinned Windows must nest under Pin, not peer it: {both}"
+            both.contains("### Linux\n\n```sh\ncurl")
+                && both.contains("### Windows\n\n```sh\npowershell"),
+            "mixed families carry sibling subheadings: {both}"
         );
         assert!(
-            both.contains("### Latest release\n\n#### Linux\n\n```sh\ncurl"),
-            "latest variants carry family subheadings: {both}"
+            !both.contains("### Latest release") && !both.contains("Pin this release"),
+            "one matrix only, no latest/pin sections: {both}"
+        );
+        // A configured pin puts the version in the heading
+        // and renders only this release's pinned commands.
+        let pinned = oxdock()
+            .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            .expect("pinned instructions render");
+        assert!(
+            pinned.starts_with("## Install oxdock v9.9.9-test\n"),
+            "pinned heading carries the version: {pinned}"
+        );
+        assert!(
+            pinned.contains("(export VERSION=v9.9.9-test; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash)")
+                && pinned.contains("Set-Item Env:VERSION v9.9.9-test")
+                && !pinned.contains("latest/download"),
+            "pinned instructions install only this release: {pinned}"
         );
 
         assert_eq!(
@@ -1423,8 +1411,8 @@ mod tests {
             .expect("plain instructions render");
         assert!(!plain.contains("cargo install"), "{plain}");
 
-        // Configured: one exact-version `@` line per package
-        // in a single block after the pinned script blocks.
+        // Configured: one exact-version `--locked` `@` line
+        // per package in a single block after the script blocks.
         let mut cfg = generic();
         cfg.cargo_installs = vec![
             ("demo".to_string(), "1.2.3".to_string()),
@@ -1440,16 +1428,18 @@ mod tests {
         );
         assert!(
             with_cargo.contains(
-                "### Install with Cargo\n\n```sh\ncargo install demo@1.2.3\ncargo install demo-render@1.2.3\n```\n"
+                "### Cargo\n\n```sh\ncargo install --locked demo@1.2.3\ncargo install --locked demo-render@1.2.3\n```\n"
             ),
             "{with_cargo}"
         );
         assert!(
-            with_cargo.find("cargo install demo").expect("cargo block")
+            with_cargo
+                .find("cargo install --locked demo")
+                .expect("cargo block")
                 > with_cargo
-                    .find("Set-Item Env:VERSION")
-                    .expect("pinned ps block"),
-            "cargo block follows the pinned blocks: {with_cargo}"
+                    .find("powershell -c")
+                    .expect("windows script block"),
+            "cargo block follows the script blocks: {with_cargo}"
         );
 
         // Shapes fail closed at validation, per entry.

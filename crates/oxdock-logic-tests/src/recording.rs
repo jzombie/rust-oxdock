@@ -28,12 +28,8 @@ struct Responder {
     repeat: bool,
 }
 
-/// Side effect run after an argv invocation is recorded, with the
-/// argv itself: lets a test simulate a tool that writes files
-/// (the installer crate rendering its outputs) or prints to
-/// stdout (the crate's print mode) instead of only scripting
-/// shell stdout. Returning `Some(bytes)` scripts the captured
-/// stdout for that invocation; the first hook to answer wins.
+/// Post-record argv hook: simulates file-writing or printing
+/// tools. `Some(bytes)` scripts captured stdout.
 pub type ArgvHook = Arc<dyn Fn(&[String]) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Process manager that records instead of spawning. Clones share one

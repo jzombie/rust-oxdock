@@ -31,7 +31,7 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     resolve time without a scratch file. With\n\
     --cargo-installs PKG@VERSION,... (comma-joined pairs)\n\
     the instructions gain one exact-version\n\
-    `cargo install <pkg>@<version>` line per package: pass\n\
+    `cargo install --locked <pkg>@<version>` line per package: pass\n\
     only publishable packages, together with\n\
     --instructions-out-dir or --print-instructions.\n\
     \n\
@@ -177,11 +177,7 @@ fn resolve_cargo_installs(options: &Options) -> Result<Vec<(String, String)>> {
     Ok(installs)
 }
 
-/// Mode exclusivity: print mode writes nothing, so pairing it
-/// with either output dir would silently discard the caller's
-/// directory. Both pairings fail closed, like every other
-/// flag pairing here, instead of exiting 0 having written
-/// nowhere.
+/// Reject print mode paired with either output dir.
 fn validate_mode_flags(options: &Options) -> Result<()> {
     if options.print_instructions && options.instructions_out_dir.is_some() {
         bail!("--print-instructions cannot combine with --instructions-out-dir ({USAGE})");

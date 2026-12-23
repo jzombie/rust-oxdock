@@ -356,10 +356,7 @@ impl OxdockRun {
         self.execute_call("DO_RESOLVE", Vec::new())
     }
 
-    /// Simulate the installer crate's print mode: the mocked
-    /// cargo run captures `text` as the stdout of any
-    /// `--print-instructions` invocation, exactly the bytes
-    /// the real crate prints there.
+    /// Script `text` as stdout for `--print-instructions` runs.
     fn simulate_installer_stdout(&self, text: &str) {
         let text = text.as_bytes().to_vec();
         self.manager
@@ -2098,15 +2095,8 @@ fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
     Ok(())
 }
 
-/// Resolve composes the final notes end to end: the changelog
-/// body plus the installer crate's rendered section (its file
-/// output simulated by the harness hook), written by the
-/// single creation owner with the digest pinned beside the
-/// notes. The generation runs exactly once, in print mode,
-/// after the toolchain bootstrap. Stage later verifies the
-/// shipped INSTALL.md
-/// against this previewed tail, so what resolve shows is what
-/// ships or staging fails closed.
+/// Resolve prepends the install section, pins the digest,
+/// and generates exactly once in print mode after bootstrap.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
@@ -2137,12 +2127,12 @@ fn oxdock_resolve_composes_install_section_and_pins_digest() -> Result<()> {
     );
     let notes = read_runner_notes(&run.root)?;
     assert!(
-        notes.contains("Thing.\n\n## Install"),
-        "notes join the changelog body to the install section with one blank line: {notes}"
+        notes.contains("```\n\n## [9.9.9-t]"),
+        "notes join the install section to the changelog body with one blank line: {notes}"
     );
     assert!(
-        notes.ends_with(&install_md),
-        "notes end with the crate-rendered section verbatim: {notes}"
+        notes.starts_with(&install_md),
+        "notes open with the crate-rendered section verbatim: {notes}"
     );
     assert_eq!(
         read_runner_digest(&run.root)?.trim(),
@@ -3187,9 +3177,8 @@ fn notes_setter_rejects_empty_text() -> Result<()> {
     Ok(())
 }
 
-/// The pipeline entry concatenates the changelog section and the
-/// caller-supplied extra notes: empty extra leaves the changelog
-/// bytes untouched, set extra appends after a blank line.
+/// Extra notes prepend above the changelog section;
+/// empty extra leaves the changelog bytes verbatim.
 #[test]
 #[cfg(feature = "markdown")]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -3205,11 +3194,11 @@ fn notes_write_concatenates_changelog_and_extra() -> Result<()> {
     let combined = run.call_extra(NOTES_VERSION, NOTES_VERSION, extra)?;
     assert!(
         combined.contains("Thing."),
-        "combined notes open with the changelog section: {combined}"
+        "combined notes carry the changelog section: {combined}"
     );
     assert!(
-        combined.contains("Thing.\n\nVerify with the attached SHA256SUMS."),
-        "combined notes join sections with one blank line: {combined}"
+        combined.contains("Verify with the attached SHA256SUMS.\n\n## [9.9.9-t]"),
+        "combined notes open with the extra section after one blank line: {combined}"
     );
     assert!(
         combined.len() > getter.len(),
@@ -3712,11 +3701,8 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     Ok(())
 }
 
-/// The creation owner writes body plus optional install
-/// section to the fixed runner-temp path and pins the digest
-/// finalize verifies: empty install writes the body verbatim,
-/// a section joins after trimmed trailing newlines and one
-/// blank line, and an empty body fails closed either way.
+/// CREATE_RELEASE_NOTES writes the fixed path and pins the
+/// digest; empty body fails closed.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
@@ -3741,12 +3727,12 @@ fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     )?;
     assert_eq!(
         read_runner_notes(&run.root)?,
-        "Changelog body.\n\nExtra note.",
-        "install section joins after one blank line"
+        "Extra note.\n\nChangelog body.\n\n",
+        "install section opens above the body after one blank line"
     );
     assert_eq!(
         read_runner_digest(&run.root)?.trim(),
-        sha256_hex(b"Changelog body.\n\nExtra note."),
+        sha256_hex(b"Extra note.\n\nChangelog body.\n\n"),
         "digest covers the joined bytes"
     );
     for body in ["  \n", ""] {
@@ -4131,17 +4117,8 @@ fn notes_gate_accepts_leap_feb29() -> Result<()> {
     Ok(())
 }
 
-/// Golden composition: for one fixed variable set (changelog
-/// fixture, installer coordinates, triples, Cargo installs),
-/// the final release notes are pinned byte for byte. The
-/// changelog half comes from the real extractor
-/// (`GET_CHANGELOG_VERSION_NOTES` over the fixture, stopping
-/// before the older section), the install half from the real
-/// crate renderer, and the join, write, and digest come
-/// from the single creation owner (`CREATE_RELEASE_NOTES`)
-/// invoked over the two parts. Any wording, ordering, fence,
-/// or separator change on either surface fails here until
-/// this golden is re-read and updated deliberately.
+/// Golden pin: extractor + crate renderer through
+/// CREATE_RELEASE_NOTES, byte for byte, install first.
 #[test]
 #[cfg(feature = "markdown")]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -4187,6 +4164,29 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
 
     let final_notes = run.create(&changelog_notes, &install_md)?;
     let want = indoc::indoc! {r#"
+        ## Install oxdock v9.9.9-t
+
+        Supported platforms: Linux (x86_64), macOS (ARM64), and Windows (x86_64).
+
+        ### Linux and macOS
+
+        ```sh
+        (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
+        ```
+
+        ### Windows
+
+        ```sh
+        powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
+        ```
+
+        ### Cargo
+
+        ```sh
+        cargo install --locked oxdock@9.9.9-t
+        cargo install --locked oxdock-render@9.9.9-t
+        ```
+
         ## [9.9.9-t] - 2026-12-15
 
         ### Added
@@ -4196,45 +4196,6 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
         ### Fixed
 
         - Thing two.
-
-        ## Install
-
-        Install oxdock with the shell script installer. Supported platforms: Linux (x86_64), macOS (ARM64), Windows (x86_64).
-
-        ### Latest release
-
-        #### Linux and macOS
-
-        ```sh
-        curl -fsSL https://github.com/acme/demo/releases/latest/download/install.sh | bash
-        ```
-
-        #### Windows
-
-        ```sh
-        powershell -c "(irm https://github.com/acme/demo/releases/latest/download/install.ps1) | iex"
-        ```
-
-        ### Pin this release (v9.9.9-t)
-
-        #### Linux and macOS
-
-        ```sh
-        (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
-        ```
-
-        #### Windows
-
-        ```sh
-        powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
-        ```
-
-        ### Install with Cargo
-
-        ```sh
-        cargo install oxdock@9.9.9-t
-        cargo install oxdock-render@9.9.9-t
-        ```
     "#};
     assert_eq!(final_notes, want);
     // The composed bytes also round-trip through the real
