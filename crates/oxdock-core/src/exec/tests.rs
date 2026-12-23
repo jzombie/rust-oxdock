@@ -6031,7 +6031,7 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
     assert_eq!(
         signature("STD::TO_JSON"),
-        "STRING|INT|FLOAT|BOOL|NULL|LIST|MAP"
+        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP"
     );
 }
 
