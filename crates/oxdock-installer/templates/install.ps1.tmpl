@@ -14,20 +14,21 @@
 # =====================================================================
 # Install with the default product, or set $env:OXDOCK_PRODUCT.
 #
-#   (irm '__OXDOCK_LATEST_BASE__/install.ps1') | iex
+#   __OXDOCK_CMD_PS_LATEST__
 #
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   $env:VERSION = 'v__OXDOCK_VERSION_EXAMPLE__'; (irm '__OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.ps1') | iex
+#   __OXDOCK_CMD_PS_PINNED__
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
-# Ctrl+C stops a stalled download. Run via the piped form above. .\install.ps1 directly fails
+# Ctrl+C stops a stalled download. Run via the wrapped form above. .\install.ps1 directly fails
 # under the default execution policy ("running scripts is disabled
 # on this system").
-# On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the irm
-# line with a SecurityProtocol assignment adding Tls12 (-bor):
+# On Windows PowerShell 5.1 without TLS 1.2 enabled, put a
+# SecurityProtocol assignment adding Tls12 (-bor) inside the -c
+# payload, before the irm call:
 #   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults
@@ -65,20 +66,21 @@
 # script itself rides the release bundle, so the latest
 # directory serves it directly:
 #
-#   (irm '__OXDOCK_LATEST_BASE__/install.ps1') | iex
+#   __OXDOCK_CMD_PS_LATEST__
 #
 # Pin an exact release by taking the script and the assets from
 # the same tag (otherwise VERSION alone pins just the assets):
 #
-#   $env:VERSION = 'v__OXDOCK_VERSION_EXAMPLE__'; (irm '__OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.ps1') | iex
+#   __OXDOCK_CMD_PS_PINNED__
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
-# Ctrl+C stops a stalled download. Run via the piped form above. .\install.ps1 directly fails
+# Ctrl+C stops a stalled download. Run via the wrapped form above. .\install.ps1 directly fails
 # under the default execution policy ("running scripts is disabled
 # on this system").
-# On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the irm
-# line with a SecurityProtocol assignment adding Tls12 (-bor):
+# On Windows PowerShell 5.1 without TLS 1.2 enabled, put a
+# SecurityProtocol assignment adding Tls12 (-bor) inside the -c
+# payload, before the irm call:
 #   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 #
 # Pass INSTALL_DIR to choose the destination (default

@@ -15,12 +15,12 @@
 # =====================================================================
 # Install with the default product, or set OXDOCK_PRODUCT.
 #
-#   curl -fsSL __OXDOCK_LATEST_BASE__/install.sh | bash
+#   __OXDOCK_CMD_SH_LATEST__
 #
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   (export VERSION=v__OXDOCK_VERSION_EXAMPLE__; curl -fsSL __OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.sh | bash)
+#   __OXDOCK_CMD_SH_PINNED__
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
@@ -64,12 +64,12 @@
 # script itself rides the release bundle, so the latest
 # directory serves it directly:
 #
-#   curl -fsSL __OXDOCK_LATEST_BASE__/install.sh | bash
+#   __OXDOCK_CMD_SH_LATEST__
 #
 # Pin an exact release by taking the script and the assets from
 # the same tag (otherwise VERSION alone pins just the assets):
 #
-#   (export VERSION=v__OXDOCK_VERSION_EXAMPLE__; curl -fsSL __OXDOCK_TAG_BASE__/v__OXDOCK_VERSION_EXAMPLE__/install.sh | bash)
+#   __OXDOCK_CMD_SH_PINNED__
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:

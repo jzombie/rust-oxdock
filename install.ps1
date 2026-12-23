@@ -13,20 +13,21 @@
 # =====================================================================
 # Install with the default product, or set $env:OXDOCK_PRODUCT.
 #
-#   (irm 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1') | iex
+#   powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex"
 #
 # Pin explicitly with VERSION (a tag name). The script rides
 # the release bundle, so take it from the same tag:
 #
-#   $env:VERSION = 'v0.56.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1') | iex
+#   powershell -c "Set-Item Env:VERSION v0.56.0-alpha; (irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1) | iex"
 #
 # Asset downloads inside are bounded by INSTALL_DOWNLOAD_TIMEOUT
 # (seconds, default 60). The stub fetch itself is interactive:
-# Ctrl+C stops a stalled download. Run via the piped form above. .\install.ps1 directly fails
+# Ctrl+C stops a stalled download. Run via the wrapped form above. .\install.ps1 directly fails
 # under the default execution policy ("running scripts is disabled
 # on this system").
-# On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the irm
-# line with a SecurityProtocol assignment adding Tls12 (-bor):
+# On Windows PowerShell 5.1 without TLS 1.2 enabled, put a
+# SecurityProtocol assignment adding Tls12 (-bor) inside the -c
+# payload, before the irm call:
 #   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 # =====================================================================
 # Pass INSTALL_DIR to choose the destination; the installer defaults

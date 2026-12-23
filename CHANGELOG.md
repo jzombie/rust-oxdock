@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Releases that ship shell script installers now include installation instructions in the release notes and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version Cargo install command in the same instructions.
+
+### Changed
+
+- Documented Windows install commands now use a wrapped `powershell -c "..."` form that runs unchanged from Command Prompt, Bash, and PowerShell (#432).
+
 ## [0.56.0-alpha] - 2026-12-22
 
 ### Added

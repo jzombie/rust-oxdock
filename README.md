@@ -54,13 +54,13 @@ curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/insta
 ```
 Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 
-**Windows (PowerShell, not Command Prompt):**
-```powershell
-(irm 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1') | iex
+**Windows:**
+```sh
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex"
 ```
-Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
+Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
 
-On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;` inside the `-c` payload, before the `(irm ...)` call.
 
 For a reproducible install, pin an explicit release:
 
@@ -68,8 +68,8 @@ For a reproducible install, pin an explicit release:
 (export VERSION=v0.56.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.sh | bash)
 ```
 
-```powershell
-$env:VERSION = 'v0.56.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1') | iex
+```sh
+powershell -c "Set-Item Env:VERSION v0.56.0-alpha; (irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1) | iex"
 ```
 
 </details>

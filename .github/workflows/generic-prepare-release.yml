@@ -98,7 +98,18 @@
 #   latest base serves them directly; pin a tag under the tag
 #   base for an exact release):
 #     curl -fsSL <latest-base>/install.sh | bash
-#     (irm <latest-base>/install.ps1) | iex
+#     powershell -c "(irm <latest-base>/install.ps1) | iex"
+#   The same generation run also writes
+#   INSTALL.md (the gated install commands as
+#   Markdown) beside the scripts. Staging copies it out of
+#   the leg artifacts, concatenates it onto the release
+#   notes, and writes the final notes to the stage job
+#   summary; the copy leaves the file in the leg tree, so the
+#   sweep also attaches it as a downloadable release asset.
+#   Gating follows the supported platforms the release
+#   actually builds (the Windows block rides only when a
+#   Windows target is in the matrix, and an unselectable
+#   target fails generation on the first leg).
 # - CHANGELOG section: body text only (--notes-file), never a
 #   download. Also printed to the step summary and uploaded as the
 #   release-notes run artifact.
@@ -862,6 +873,46 @@ jobs:
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
+      # The release notes arrived from resolve with changelog
+      # text only. The installer crate also writes INSTALL.md
+      # on the first leg. Copy INSTALL.md to a throwaway file
+      # under runner temp before the sweep. The append step
+      # below adds that copy to the notes, then deletes it.
+      # Copy, do not move. The original stays in the leg tree,
+      # and the sweep attaches it as a downloadable asset.
+      # When an installer variant is set, exactly one INSTALL.md
+      # must exist and it must not be empty. When no variant is
+      # set, none may exist. Any other result fails staging.
+      - name: Copy the installer instructions out of the leg artifacts
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
+        shell: bash
+        env:
+          RELEASE_INSTALLER_VARIANT: ${{ needs.resolve.outputs.installer_variant }}
+          BY_LEG_DIR: ${{ runner.temp }}/oxdock-release/by-leg
+          INSTRUCTIONS_PULL: ${{ runner.temp }}/oxdock-install.throwaway.md
+        run: |
+          set -euo pipefail
+          rm -f "$INSTRUCTIONS_PULL"
+          found=0
+          for f in "$BY_LEG_DIR"/*/INSTALL.md; do
+            [ -f "$f" ] || continue
+            found=$((found + 1))
+            cp "$f" "$INSTRUCTIONS_PULL"
+          done
+          if [ -n "$RELEASE_INSTALLER_VARIANT" ]; then
+            if [ "$found" -ne 1 ]; then
+              echo "installer variant is set but $found INSTALL.md files rode the legs (want exactly 1 from the first leg)" >&2
+              exit 1
+            fi
+            if [ ! -s "$INSTRUCTIONS_PULL" ]; then
+              echo "installer variant is set but the copied INSTALL.md is empty" >&2
+              exit 1
+            fi
+          elif [ "$found" -ne 0 ]; then
+            echo "INSTALL.md rode the legs without an installer variant" >&2
+            exit 1
+          fi
+
       # Sweep the staged artifacts: every leg named in the matrix must
       # have arrived as a directory with at least one regular file,
       # every filename must be a bare attachable name, and no two
@@ -923,6 +974,35 @@ jobs:
         with:
           name: release-notes
           path: ${{ runner.temp }}/oxdock-release
+
+      # Add INSTALL.md to the end of the release notes. Write
+      # the new digest over the final notes. Show the final
+      # notes in the stage job summary.
+      # With no installer variant there is no throwaway file.
+      # Leave the notes as resolve wrote them in that case.
+      # Resolve already showed those notes in its summary.
+      - name: Append the installer section to the release notes
+        shell: bash
+        env:
+          INSTRUCTIONS_PULL: ${{ runner.temp }}/oxdock-install.throwaway.md
+          NOTES_DIR: ${{ runner.temp }}/oxdock-release
+        run: |
+          set -euo pipefail
+          if [ -s "$INSTRUCTIONS_PULL" ]; then
+            notes="$NOTES_DIR/release-notes.md"
+            while [ -s "$notes" ] && [ "$(tail -c 1 "$notes" | wc -l)" -eq 1 ]; do
+              truncate -s -1 "$notes"
+            done
+            printf '\n\n' >> "$notes"
+            cat "$INSTRUCTIONS_PULL" >> "$notes"
+            (cd "$NOTES_DIR" && sha256sum release-notes.md | cut -d' ' -f1 > release-notes.sha256)
+            {
+              echo "## Release notes"
+              echo ""
+              cat "$notes"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -f "$INSTRUCTIONS_PULL"
 
       # Dry-run preview: notes plus the exact asset list, so
       # reviewers see what a real run would ship.

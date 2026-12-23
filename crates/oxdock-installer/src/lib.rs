@@ -10,8 +10,12 @@ const TOKEN_LATEST_BASE: &str = "__OXDOCK_LATEST_BASE__";
 const TOKEN_TAG_BASE: &str = "__OXDOCK_TAG_BASE__";
 /// Template token replaced with the configured product slug.
 const TOKEN_PRODUCT: &str = "__OXDOCK_PRODUCT__";
-/// Template token replaced with the pinned version example.
-const TOKEN_VERSION_EXAMPLE: &str = "__OXDOCK_VERSION_EXAMPLE__";
+/// Template tokens replaced with the copy-paste installer
+/// command lines (see the `cmd_*` functions below).
+const TOKEN_CMD_SH_LATEST: &str = "__OXDOCK_CMD_SH_LATEST__";
+const TOKEN_CMD_SH_PINNED: &str = "__OXDOCK_CMD_SH_PINNED__";
+const TOKEN_CMD_PS_LATEST: &str = "__OXDOCK_CMD_PS_LATEST__";
+const TOKEN_CMD_PS_PINNED: &str = "__OXDOCK_CMD_PS_PINNED__";
 /// Every token shares this prefix: the leftover check is one scan
 /// over the prefix, never a per-token restatement.
 const TOKEN_PREFIX: &str = "__OXDOCK_";
@@ -31,6 +35,25 @@ const OXDOCK_OXFILE: &str = include_str!("../templates/oxdock.oxfile.tmpl");
 pub const INSTALL_SH: &str = "install.sh";
 pub const INSTALL_PS1: &str = "install.ps1";
 pub const INSTALL_OXFILE: &str = "install.oxfile";
+/// Filename of the Markdown install instructions generated
+/// beside the scripts (see [`write_install_instructions`]):
+/// shipped as a release asset and copied onto the release
+/// notes by the pipeline, where the heading and fenced command
+/// blocks render with GitHub's copy buttons.
+pub const INSTALL_MD: &str = "INSTALL.md";
+
+/// Platforms the generated scripts can select, as `(triple,
+/// instructions label)` rows: the single owner behind the
+/// install instructions gating. Both variants select this same
+/// set (PowerShell covers the Windows rows).
+pub const SUPPORTED_PLATFORMS: [(&str, &str); 6] = [
+    ("x86_64-unknown-linux-musl", "Linux (x86_64)"),
+    ("aarch64-unknown-linux-musl", "Linux (ARM64)"),
+    ("aarch64-apple-darwin", "macOS (ARM64)"),
+    ("x86_64-apple-darwin", "macOS (Intel)"),
+    ("x86_64-pc-windows-msvc", "Windows (x86_64)"),
+    ("aarch64-pc-windows-msvc", "Windows (ARM64)"),
+];
 
 /// Which installer shape a config produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +114,13 @@ pub struct InstallerConfig {
     /// the release version): when absent, the header example
     /// falls back to the placeholder `1.2.3`.
     pub pinned_version: Option<String>,
+    /// Cargo package for the `cargo install` block in the
+    /// instructions: set only when the package is publishable,
+    /// always paired with `cargo_version`.
+    pub cargo_package: Option<String>,
+    /// Exact publishable version for the `cargo install` block
+    /// (the package's own version, never a placeholder).
+    pub cargo_version: Option<String>,
 }
 
 fn is_owner_slug(value: &str) -> bool {
@@ -103,6 +133,25 @@ fn is_owner_slug(value: &str) -> bool {
 
 fn is_product_slug(value: &str) -> bool {
     is_owner_slug(value)
+}
+
+/// Cargo package name shape: a leading ASCII letter, then
+/// letters, digits, `-`, or `_`.
+fn is_cargo_package_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+/// Whether a version carries a leading `v` before a digit
+/// (`v1.2.3`), the spelling bare versions must not use.
+fn has_leading_v(value: &str) -> bool {
+    value.len() > 1
+        && value.starts_with('v')
+        && value[1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
 }
 
 /// A base URL on any host or mirror, locked to one grammar:
@@ -192,18 +241,32 @@ impl InstallerConfig {
                 self.product
             );
         }
-        if let Some(version) = &self.pinned_version {
-            let leading_v = version.len() > 1
-                && version.starts_with('v')
-                && version[1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_digit());
-            if !is_version_example(version) || leading_v {
+        if let Some(version) = &self.pinned_version
+            && (!is_version_example(version) || has_leading_v(version))
+        {
+            bail!(
+                "invalid pinned version '{version}' (want a bare version like '0.54.0-alpha', without a leading v)"
+            );
+        }
+        match (&self.cargo_package, &self.cargo_version) {
+            (Some(package), Some(version)) => {
+                if !is_cargo_package_name(package) {
+                    bail!(
+                        "invalid cargo package '{package}' (want a leading letter, then letters, digits, '-' or '_')"
+                    );
+                }
+                if !is_version_example(version) || has_leading_v(version) {
+                    bail!(
+                        "invalid cargo version '{version}' (want the exact bare publishable version like '0.54.0-alpha', without a leading v)"
+                    );
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
                 bail!(
-                    "invalid pinned version '{version}' (want a bare version like '0.54.0-alpha', without a leading v)"
+                    "cargo package and cargo version pass together (pass --cargo-package PKG --cargo-version VERSION, or neither)"
                 );
             }
+            (None, None) => {}
         }
         if self.variant == Variant::Oxdock && self.pinned_version.is_none() {
             bail!(
@@ -249,6 +312,120 @@ impl InstallerConfig {
         }
         Ok(assets)
     }
+
+    /// The Markdown install instructions shipped as
+    /// [`INSTALL_MD`], built from the same
+    /// `cmd_*` lines the script headers carry and gated to
+    /// `triples`: Unix commands ride only with a non-Windows
+    /// triple, Windows commands only with a Windows triple.
+    /// One `## Install` section with a fenced block per command
+    /// family, so the file reads as-is in any editor and the
+    /// pipeline can copy it verbatim onto the Markdown release
+    /// notes (and the run summary), where GitHub renders the
+    /// heading hierarchy and per-block copy buttons and never
+    /// autolinks the URLs inside commands. An unsupported
+    /// triple fails naming the supported set; no triples
+    /// renders "".
+    pub fn render_install_instructions(&self, triples: &[&str]) -> Result<String> {
+        let selection = self.platform_selection(triples)?;
+        if selection.labels.is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = format!(
+            "## Install\n\nInstall {} with the shell script installer. Supported platforms: {}.\n\nLatest release:\n",
+            self.product,
+            selection.labels.join(", ")
+        );
+        if selection.has_unix {
+            out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_latest(self)));
+        }
+        if selection.has_windows {
+            out.push_str(&format!(
+                "\nWindows:\n\n```sh\n{}\n```\n",
+                cmd_ps_latest(self)
+            ));
+        }
+        out.push_str(&format!(
+            "\nPin this release (v{}):\n",
+            version_example(self)
+        ));
+        if selection.has_unix {
+            out.push_str(&format!("\n```sh\n{}\n```\n", cmd_sh_pinned(self)));
+        }
+        if selection.has_windows {
+            out.push_str(&format!(
+                "\nWindows:\n\n```sh\n{}\n```\n",
+                cmd_ps_pinned(self)
+            ));
+        }
+        if self.cargo_package.is_some() {
+            out.push_str(&format!(
+                "\nInstall with Cargo:\n\n```sh\n{}\n```\n",
+                cmd_cargo_install(self)
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The one platform gate behind the install instructions:
+    /// every triple must be selectable, labels dedupe in
+    /// first-seen order, and the Unix/Windows flags record
+    /// which command families the selection carries.
+    fn platform_selection(&self, triples: &[&str]) -> Result<PlatformSelection> {
+        self.validate()?;
+        let mut labels: Vec<&'static str> = Vec::new();
+        let mut has_unix = false;
+        let mut has_windows = false;
+        for triple in triples {
+            let label = platform_label(triple).with_context(|| {
+                format!(
+                    "release target '{triple}' has no installer mapping (supported: {}): \
+                     align release_targets with the installer or drop release_installer_variant",
+                    SUPPORTED_PLATFORMS
+                        .iter()
+                        .map(|(known, _)| *known)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+            if is_windows_triple(triple) {
+                has_windows = true;
+            } else {
+                has_unix = true;
+            }
+        }
+        Ok(PlatformSelection {
+            labels,
+            has_unix,
+            has_windows,
+        })
+    }
+}
+
+/// One gated platform selection (see
+/// `InstallerConfig::platform_selection`).
+struct PlatformSelection {
+    labels: Vec<&'static str>,
+    has_unix: bool,
+    has_windows: bool,
+}
+
+/// Label for a selectable triple, `None` outside
+/// [`SUPPORTED_PLATFORMS`].
+fn platform_label(triple: &str) -> Option<&'static str> {
+    SUPPORTED_PLATFORMS
+        .iter()
+        .find(|(known, _)| *known == triple)
+        .map(|(_, label)| *label)
+}
+
+/// Whether a triple targets Windows (the `.exe` rows the
+/// PowerShell script serves).
+fn is_windows_triple(triple: &str) -> bool {
+    triple.contains("-windows-")
 }
 
 /// Marker opening a template section: followed by one
@@ -355,15 +532,73 @@ fn assemble(template: &str, variant: Variant) -> Result<String> {
 /// endings normalize here, at the single rendering owner, so a
 /// checkout with `core.autocrlf=true` can never ship CRLF
 /// scripts (a CRLF shebang breaks Unix hosts).
+/// The pinned version example: the configured bare version,
+/// or the placeholder when none is configured.
+fn version_example(cfg: &InstallerConfig) -> &str {
+    cfg.pinned_version.as_deref().unwrap_or("1.2.3")
+}
+
+/// The copy-paste command lines, spelled once here; template
+/// headers carry them as tokens. The PowerShell payloads wear
+/// outer double quotes and carry no `$`, backtick, or inner
+/// `"`: the pinned form sets the environment variable in
+/// argument mode (`Set-Item`) and passes the validated bare
+/// URL. With nothing for Command Prompt, Bash, or PowerShell
+/// to expand, interpolate, or strip while forwarding to the
+/// native `powershell.exe`, the one line runs unchanged in all
+/// three. Validation restricts bases and versions to the same
+/// bareword-safe characters.
+fn cmd_sh_latest(cfg: &InstallerConfig) -> String {
+    format!(
+        "curl -fsSL {}/install.sh | bash",
+        cfg.latest_base.trim_end_matches('/')
+    )
+}
+
+fn cmd_sh_pinned(cfg: &InstallerConfig) -> String {
+    let version = version_example(cfg);
+    format!(
+        "(export VERSION=v{version}; curl -fsSL {}/v{version}/install.sh | bash)",
+        cfg.tag_base.trim_end_matches('/')
+    )
+}
+
+fn cmd_ps_latest(cfg: &InstallerConfig) -> String {
+    format!(
+        "powershell -c \"(irm {}/install.ps1) | iex\"",
+        cfg.latest_base.trim_end_matches('/')
+    )
+}
+
+fn cmd_ps_pinned(cfg: &InstallerConfig) -> String {
+    let version = version_example(cfg);
+    format!(
+        "powershell -c \"Set-Item Env:VERSION v{version}; (irm {}/v{version}/install.ps1) | iex\"",
+        cfg.tag_base.trim_end_matches('/')
+    )
+}
+
+/// The exact-version `cargo install` line. Callers gate on the
+/// paired fields (validation proves both present together);
+/// the placeholders here only keep this total for the
+/// unconfigured shape, which never renders.
+fn cmd_cargo_install(cfg: &InstallerConfig) -> String {
+    format!(
+        "cargo install {} --version {}",
+        cfg.cargo_package.as_deref().unwrap_or("demo"),
+        cfg.cargo_version.as_deref().unwrap_or("1.2.3")
+    )
+}
+
 fn substitute(template: &str, cfg: &InstallerConfig) -> Result<String> {
     let substituted = template
+        .replace(TOKEN_CMD_SH_LATEST, &cmd_sh_latest(cfg))
+        .replace(TOKEN_CMD_SH_PINNED, &cmd_sh_pinned(cfg))
+        .replace(TOKEN_CMD_PS_LATEST, &cmd_ps_latest(cfg))
+        .replace(TOKEN_CMD_PS_PINNED, &cmd_ps_pinned(cfg))
         .replace(TOKEN_LATEST_BASE, cfg.latest_base.trim_end_matches('/'))
         .replace(TOKEN_TAG_BASE, cfg.tag_base.trim_end_matches('/'))
-        .replace(TOKEN_PRODUCT, &cfg.product)
-        .replace(
-            TOKEN_VERSION_EXAMPLE,
-            cfg.pinned_version.as_deref().unwrap_or("1.2.3"),
-        );
+        .replace(TOKEN_PRODUCT, &cfg.product);
     let rendered = line_ending::LineEnding::normalize(&substituted);
     if let Some(rest) = rendered.split(TOKEN_PREFIX).nth(1) {
         let token: String = rest
@@ -408,6 +643,38 @@ pub fn write_assets(cfg: &InstallerConfig, out_dir: &GuardedPath) -> Result<Vec<
     Ok(written)
 }
 
+/// Write [`INSTALL_MD`] for `cfg` into
+/// `out_dir`, creating it when absent. Refuses to overwrite an
+/// existing file: the name is generated beside the scripts, so
+/// a colliding staged asset must fail the leg instead of being
+/// silently replaced. Returns the path.
+pub fn write_install_instructions(
+    cfg: &InstallerConfig,
+    triples: &[&str],
+    out_dir: &GuardedPath,
+) -> Result<GuardedPath> {
+    let instructions = cfg.render_install_instructions(triples)?;
+    let resolver = PathResolver::new_guarded(out_dir.clone(), out_dir.clone())
+        .context("installer instructions resolver")?;
+    resolver
+        .create_dir_all(out_dir)
+        .with_context(|| format!("create installer instructions dir {}", out_dir.display()))?;
+    let path = out_dir
+        .join(INSTALL_MD)
+        .with_context(|| format!("resolve installer instructions file {INSTALL_MD}"))?;
+    if path.exists() {
+        bail!(
+            "refusing to overwrite existing installer instructions {}: \
+             remove the colliding staged file first",
+            path.display()
+        );
+    }
+    resolver
+        .write_file(&path, instructions.as_bytes())
+        .with_context(|| format!("write installer instructions {}", path.display()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +686,8 @@ mod tests {
             product: "demo".to_string(),
             variant: Variant::Generic,
             pinned_version: None,
+            cargo_package: None,
+            cargo_version: None,
         }
     }
 
@@ -430,6 +699,8 @@ mod tests {
             product: "oxdock".to_string(),
             variant: Variant::Oxdock,
             pinned_version: Some("9.9.9-test".to_string()),
+            cargo_package: None,
+            cargo_version: None,
         }
     }
 
@@ -602,6 +873,11 @@ mod tests {
         let sh = cfg.render_sh().expect("generic renders");
         assert!(sh.contains("VERSION=v2.0.0"), "{sh}");
         assert!(sh.contains("/v2.0.0/install.sh"), "{sh}");
+        let ps1 = cfg.render_ps1().expect("generic ps1 renders");
+        assert!(
+            ps1.contains("powershell -c \"Set-Item Env:VERSION v2.0.0;"),
+            "{ps1}"
+        );
     }
 
     #[test]
@@ -627,6 +903,18 @@ mod tests {
             "{ps1}"
         );
         assert!(ps1.contains("$Product = 'demo'"), "{ps1}");
+        assert!(
+            ps1.contains(
+                "powershell -c \"(irm https://example.com/demo/releases/latest/download/install.ps1) | iex\""
+            ),
+            "{ps1}"
+        );
+        assert!(
+            ps1.contains(
+                "powershell -c \"Set-Item Env:VERSION v1.2.3; (irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex\""
+            ),
+            "{ps1}"
+        );
         assert!(!ps1.contains("github.com"), "no host may be assumed: {ps1}");
         assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
 
@@ -654,7 +942,11 @@ mod tests {
         assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
 
         let ps1 = cfg.render_ps1().expect("ps1 renders");
-        assert!(ps1.contains("'v9.9.9-test'"), "{ps1}");
+        assert!(ps1.contains("v9.9.9-test"), "{ps1}");
+        assert!(
+            ps1.contains("powershell -c \"Set-Item Env:VERSION v9.9.9-test;"),
+            "{ps1}"
+        );
         assert!(!ps1.contains(TOKEN_PREFIX), "leftover token in ps1");
 
         let oxfile = cfg
@@ -863,6 +1155,8 @@ mod tests {
             product: "oxdock".to_string(),
             variant: Variant::Oxdock,
             pinned_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            cargo_package: None,
+            cargo_version: None,
         };
         for (name, rendered, _) in cfg.assets().expect("assets") {
             let committed = resolver
@@ -903,5 +1197,254 @@ mod tests {
         for path in &written {
             assert!(path.exists(), "{} must exist", path.display());
         }
+    }
+
+    #[test]
+    fn install_instructions_commands_match_script_headers() {
+        // Parity by construction: the instructions are built
+        // from the same cmd_* lines the headers carry. Pin it
+        // anyway, so a future formatting change to one surface
+        // fails here instead of drifting the other.
+        fn header_commands(script: &str, prefixes: &[&str]) -> Vec<String> {
+            script
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim_start().strip_prefix('#')?.trim();
+                    prefixes
+                        .iter()
+                        .any(|p| trimmed.starts_with(p))
+                        .then(|| trimmed.to_string())
+                })
+                .collect()
+        }
+        let triples = [
+            "x86_64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ];
+        for cfg in [generic(), oxdock()] {
+            let mut want = header_commands(
+                &cfg.render_sh().expect("sh renders"),
+                &["curl ", "(export "],
+            );
+            want.extend(header_commands(
+                &cfg.render_ps1().expect("ps1 renders"),
+                &["powershell -c \""],
+            ));
+            want.sort();
+            let instructions = cfg
+                .render_install_instructions(&triples)
+                .expect("instructions render");
+            let mut md_commands: Vec<String> = instructions
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    ["curl ", "(export ", "powershell -c \""]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                })
+                .map(str::to_string)
+                .collect();
+            md_commands.sort();
+            assert_eq!(
+                md_commands,
+                want,
+                "{} instructions commands must equal its header commands",
+                cfg.variant.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn install_instructions_mixed_matrix_renders_exactly() {
+        let instructions = generic()
+            .render_install_instructions(&[
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
+                "aarch64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+            ])
+            .expect("mixed instructions render");
+        let want = indoc::indoc! {r#"
+            ## Install
+
+            Install demo with the shell script installer. Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), Windows (x86_64), Windows (ARM64).
+
+            Latest release:
+
+            ```sh
+            curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash
+            ```
+
+            Windows:
+
+            ```sh
+            powershell -c "(irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
+            ```
+
+            Pin this release (v1.2.3):
+
+            ```sh
+            (export VERSION=v1.2.3; curl -fsSL https://example.com/demo/releases/download/v1.2.3/install.sh | bash)
+            ```
+
+            Windows:
+
+            ```sh
+            powershell -c "Set-Item Env:VERSION v1.2.3; (irm https://example.com/demo/releases/download/v1.2.3/install.ps1) | iex"
+            ```
+        "#};
+        assert_eq!(instructions, want);
+    }
+
+    #[test]
+    fn install_instructions_gates_unix_and_windows_blocks() {
+        let unix = generic()
+            .render_install_instructions(&["x86_64-unknown-linux-musl"])
+            .expect("unix instructions render");
+        assert!(
+            unix.contains("Supported platforms: Linux (x86_64)."),
+            "{unix}"
+        );
+        assert_eq!(unix.matches("curl -fsSL ").count(), 2, "{unix}");
+        assert!(
+            !unix.contains("powershell") && !unix.contains("install.ps1"),
+            "unix-only instructions must not advertise Windows: {unix}"
+        );
+
+        let windows = generic()
+            .render_install_instructions(&[
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+            ])
+            .expect("windows instructions render");
+        assert!(
+            windows.contains("Supported platforms: Windows (x86_64), Windows (ARM64)."),
+            "duplicate triple labels once: {windows}"
+        );
+        assert_eq!(windows.matches("powershell -c \"").count(), 2, "{windows}");
+        assert!(
+            !windows.contains("curl") && !windows.contains("install.sh"),
+            "windows-only instructions must not advertise Unix: {windows}"
+        );
+
+        assert_eq!(
+            generic()
+                .render_install_instructions(&[])
+                .expect("empty renders empty"),
+            ""
+        );
+        for cfg in [generic(), oxdock()] {
+            let err = cfg
+                .render_install_instructions(&["x86_64-unknown-linux-gnu"])
+                .expect_err("unsupported triple fails closed");
+            assert!(
+                format!("{err:#}")
+                    .contains("release target 'x86_64-unknown-linux-gnu' has no installer mapping"),
+                "{} variant: {err:#}",
+                cfg.variant.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn install_instructions_cargo_block_renders_only_when_configured() {
+        let triples = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"];
+        // Unconfigured: no Cargo block anywhere.
+        let plain = generic()
+            .render_install_instructions(&triples)
+            .expect("plain instructions render");
+        assert!(!plain.contains("cargo install"), "{plain}");
+
+        // Configured: one exact-version block after the pinned
+        // script blocks.
+        let mut cfg = generic();
+        cfg.cargo_package = Some("demo".to_string());
+        cfg.cargo_version = Some("1.2.3".to_string());
+        let with_cargo = cfg
+            .render_install_instructions(&triples)
+            .expect("cargo instructions render");
+        assert_eq!(
+            with_cargo.matches("cargo install ").count(),
+            1,
+            "{with_cargo}"
+        );
+        assert!(
+            with_cargo.contains(
+                "Install with Cargo:\n\n```sh\ncargo install demo --version 1.2.3\n```\n"
+            ),
+            "{with_cargo}"
+        );
+        assert!(
+            with_cargo.find("cargo install demo").expect("cargo block")
+                > with_cargo
+                    .find("Set-Item Env:VERSION")
+                    .expect("pinned ps block"),
+            "cargo block follows the pinned blocks: {with_cargo}"
+        );
+
+        // Pairing and shapes fail closed at validation.
+        let mut half = generic();
+        half.cargo_package = Some("demo".to_string());
+        let err = half.validate().expect_err("package without version fails");
+        assert!(
+            format!("{err:#}").contains("cargo package and cargo version pass together"),
+            "{err:#}"
+        );
+        let mut half = generic();
+        half.cargo_version = Some("1.2.3".to_string());
+        assert!(half.validate().is_err(), "version without package fails");
+        let mut bad = generic();
+        bad.cargo_package = Some("1demo".to_string());
+        bad.cargo_version = Some("1.2.3".to_string());
+        let err = bad.validate().expect_err("bad cargo name fails");
+        assert!(
+            format!("{err:#}").contains("invalid cargo package"),
+            "{err:#}"
+        );
+        let mut bad = generic();
+        bad.cargo_package = Some("demo".to_string());
+        bad.cargo_version = Some("v1.2.3".to_string());
+        let err = bad.validate().expect_err("leading-v cargo version fails");
+        assert!(
+            format!("{err:#}").contains("invalid cargo version"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "needs a host tempdir for the output dir")]
+    fn write_install_instructions_writes_once_and_refuses_overwrite() {
+        let temp = GuardedPath::tempdir().expect("tempdir");
+        let out = temp.as_guarded_path().join("out").expect("out path");
+        let triples = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"];
+        let written =
+            write_install_instructions(&generic(), &triples, &out).expect("writes instructions");
+        assert_eq!(
+            written
+                .as_path()
+                .file_name()
+                .expect("file name")
+                .to_string_lossy(),
+            INSTALL_MD
+        );
+        let resolver = PathResolver::new_guarded(out.clone(), out.clone()).expect("resolver");
+        let body = resolver
+            .read_to_string(&written)
+            .expect("reads instructions");
+        assert_eq!(
+            body,
+            generic()
+                .render_install_instructions(&triples)
+                .expect("renders")
+        );
+        let err = write_install_instructions(&generic(), &triples, &out)
+            .expect_err("second write must refuse");
+        assert!(
+            format!("{err:#}").contains("refusing to overwrite existing installer instructions"),
+            "{err:#}"
+        );
     }
 }

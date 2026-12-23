@@ -906,31 +906,29 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
     Ok(())
 }
 
-/// The promotion gate certifies a merge to `main` without CI
-/// matrices: via `workflow_call` from a thin caller wrapper
-/// carrying the `pull_request_target`/`merge_group` triggers
-/// (a
-/// push trigger would race later staging commits against the
-/// promoted tip, and plain `pull_request` would execute the
-/// workflow definition from the PR merge commit, letting a
-/// gated PR rewrite its own gate; the definition must come
-/// from the base branch), targeting `main`, comparing the PR
-/// merge tree (`HEAD^{tree}` from the synthetic merge checkout
-/// under `merge_group`, `git merge-tree --write-tree` over the
-/// immutable base and PR head SHAs otherwise; the pull head
-/// ref is fetched as transport only and its OID must equal the
-/// trigger head SHA, so a racing push cannot move the
-/// evaluated tree) against the fetched staging tip, and
-/// requiring the latest push run per manifest-declared
-/// required check to be completed and successful. The check
-/// names come from `[workspace.metadata.promotion_gate]
-/// required_checks` in the caller's Cargo.toml, read by the
-/// embedded OxDock script, not from a workflow-side list.
-/// Latest overall matters: after a re-run starts, an older
-/// green completed run must not satisfy the gate while the new
-/// attempt is still queued. Only runs from GitHub Actions push
-/// runs on the staging branch count: other apps, events, or
-/// branches sharing the tip SHA must never satisfy it.
+/// The promotion gate certifies a merge to `main`.
+///
+/// - Reusable only (`workflow_call`): a thin caller wrapper
+///   carries the `pull_request_target`/`merge_group` triggers,
+///   so the gate definition comes from the base branch. A push
+///   trigger would race later staging commits against the
+///   promoted tip, and plain `pull_request` would let a gated
+///   PR rewrite its own gate.
+/// - The PR merge tree must equal the staging tip tree: it is
+///   `HEAD^{tree}` under `merge_group`, otherwise
+///   `git merge-tree --write-tree` over the immutable base and
+///   PR head SHAs. The fetched pull head ref is transport
+///   only; its OID must equal the trigger head SHA, so a
+///   racing push cannot move the evaluated tree.
+/// - The latest push run per required check must be completed
+///   and successful. Check names come from
+///   `[workspace.metadata.promotion_gate] required_checks` in
+///   the caller's Cargo.toml, read by the embedded script.
+///   Latest overall matters: after a re-run starts, an older
+///   green run must not pass while the new attempt is queued.
+///   Only GitHub Actions push runs on the staging branch
+///   count; other apps, events, or branches sharing the tip
+///   SHA never satisfy the gate.
 #[test]
 #[cfg_attr(
     miri,
@@ -1291,7 +1289,8 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     assert!(
         !finalize.contains("install.sh")
             && !finalize.contains("install.ps1")
-            && !finalize.contains("install.oxfile"),
+            && !finalize.contains("install.oxfile")
+            && !finalize.contains("INSTALL.md"),
         "finalize must attach the swept set, never named installer files"
     );
     let own = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
@@ -1306,13 +1305,126 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     assert!(
         !own.contains("install.sh")
             && !own.contains("install.ps1")
-            && !own.contains("install.oxfile"),
+            && !own.contains("install.oxfile")
+            && !own.contains("INSTALL.md"),
         "installer filenames must not be hardcoded in the release script: generation owns them"
     );
     let helpers = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
     assert!(
         helpers.contains("oxdock-installer"),
         "the shared staging primitive must invoke the oxdock-installer crate from the pipeline checkout"
+    );
+    // Boundary: the crate owns installer text (command lines,
+    // platform gate, notes section). The DSL only passes
+    // coordinates and target triples through argv.
+    for banned in ["powershell -c", "curl -fsSL", "## Install", "cargo install"] {
+        assert!(
+            !helpers.contains(banned),
+            "rust-helpers must not spell installer text ({banned}): oxdock-installer owns it"
+        );
+    }
+    for needle in [
+        "--instructions-out-dir",
+        "--targets",
+        "--cargo-package",
+        "--cargo-version",
+        "INSTALL.md",
+    ] {
+        assert!(
+            helpers.contains(needle),
+            "staging must ask the crate for its install instructions: {needle}"
+        );
+    }
+    // Staging copies the crate's instructions out of the leg
+    // tree before the sweep, concatenates them onto the
+    // notes, re-pins the digest finalize verifies, and shows
+    // the final notes in the stage job summary.
+    for needle in [
+        "Copy the installer instructions out of the leg artifacts",
+        "Append the installer section to the release notes",
+        "INSTALL.md",
+        "oxdock-install.throwaway.md",
+        "[ ! -s \"$INSTRUCTIONS_PULL\" ]",
+        "sha256sum release-notes.md",
+    ] {
+        assert!(
+            prepare.contains(needle),
+            "prepare staging must concatenate the crate instructions onto the notes: {needle}"
+        );
+    }
+    let installer_lib = read_repo("crates/oxdock-installer/src/lib.rs")?;
+    assert!(
+        installer_lib.contains("\"INSTALL.md\""),
+        "the crate owns the instructions filename staging copies"
+    );
+    // The shipped file is Markdown: concatenated verbatim onto
+    // the release notes, it must carry the top-level section
+    // heading and fenced command blocks so GitHub renders the
+    // hierarchy and copy buttons instead of autolinking URLs
+    // inside prose paragraphs.
+    for needle in ["## Install", "```sh"] {
+        assert!(
+            installer_lib.contains(needle),
+            "the crate must spell Markdown install structure: {needle}"
+        );
+    }
+    // One fence language everywhere: the wrapped PowerShell
+    // invocation is a shell command line, fenced `sh` in the
+    // crate output and in the README install block alike.
+    assert!(
+        !installer_lib.contains("```powershell"),
+        "install instructions must fence every command block as sh"
+    );
+    assert!(
+        !installer_lib.contains("install-notes.md"),
+        "the single instructions file replaces the notes scratch file"
+    );
+    // Copy, never move: the shipped file must stay in the leg
+    // tree for the sweep while its copy feeds the notes.
+    assert!(
+        prepare.contains("cp \"$f\" \"$INSTRUCTIONS_PULL\""),
+        "staging must copy the instructions file, leaving the shipped original for the sweep"
+    );
+    assert!(
+        !prepare.contains("mv \"$f\""),
+        "staging must never move the instructions file out of the sweep"
+    );
+    let append_at = prepare
+        .find("- name: Append the installer section to the release notes")
+        .context("append step")?;
+    let append_section = &prepare[append_at..];
+    let append_end = append_section[1..]
+        .find("- name:")
+        .map(|i| i + 1)
+        .unwrap_or(append_section.len());
+    assert!(
+        append_section[..append_end].contains("GITHUB_STEP_SUMMARY"),
+        "the append step must show the final notes in the stage job summary"
+    );
+    // The variant reaches the stage job only through declared
+    // outputs: the contract step writes it, jobs.resolve
+    // republishes it, and the workflow_call surface forwards
+    // it. An undeclared expansion would silently read empty.
+    assert!(
+        prepare.contains("value: ${{ jobs.resolve.outputs.installer_variant }}"),
+        "workflow_call outputs must republish the resolve installer_variant"
+    );
+    let contract_script = read_repo(".github/scripts/internal/gha-release-contract.oxfile")?;
+    assert!(
+        contract_script.contains("installer_variant={{ $installer_variant_out }}"),
+        "the contract step must write installer_variant to GITHUB_OUTPUT"
+    );
+    // Generation fails fast on an unselectable triple, before
+    // release binaries compile: staging precedes CARGO_BUILD.
+    let stage_at = own
+        .find("RUST::STAGE_INSTALLER_SCRIPTS($leg.name")
+        .context("installer staging call in DO_BUILD")?;
+    let cargo_at = own
+        .find("RUST::CARGO_BUILD($leg.bin")
+        .context("cargo build call in DO_BUILD")?;
+    assert!(
+        stage_at < cargo_at,
+        "DO_BUILD must stage installers before CARGO_BUILD so an unsupported target fails before compiling"
     );
     // The latest base serves releases/latest/download semantics
     // (newest non-prerelease): finalize must never mark the

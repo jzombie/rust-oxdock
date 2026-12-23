@@ -10,13 +10,13 @@ curl -fsSL {{ $global.stub_url_sh }} | bash
 ```
 Installs to `~/{{ $global.unix_default_suffix }}`. Set `INSTALL_DIR` to choose another destination.
 
-**Windows (PowerShell, not Command Prompt):**
-```powershell
-(irm '{{ $global.stub_url_ps1 }}') | iex
+**Windows:**
+```sh
+powershell -c "(irm {{ $global.stub_url_ps1 }}) | iex"
 ```
-Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
+Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}`, already on PATH. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
 
-On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;` inside the `-c` payload, before the `(irm ...)` call.
 
 For a reproducible install, pin an explicit release:
 
@@ -24,8 +24,8 @@ For a reproducible install, pin an explicit release:
 (export VERSION=v{{ env:CRATE_VERSION }}; curl -fsSL {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.sh | bash)
 ```
 
-```powershell
-$env:VERSION = 'v{{ env:CRATE_VERSION }}'; (irm '{{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1') | iex
+```sh
+powershell -c "Set-Item Env:VERSION v{{ env:CRATE_VERSION }}; (irm {{ $global.workspace_url }}/releases/download/v{{ env:CRATE_VERSION }}/install.ps1) | iex"
 ```
 
 </details>

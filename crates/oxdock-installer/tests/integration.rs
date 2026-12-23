@@ -40,6 +40,8 @@ fn generic_config() -> InstallerConfig {
         product: "demo".to_string(),
         variant: Variant::Generic,
         pinned_version: None,
+        cargo_package: None,
+        cargo_version: None,
     }
 }
 
@@ -50,6 +52,8 @@ fn oxdock_config() -> InstallerConfig {
         product: "oxdock".to_string(),
         variant: Variant::Oxdock,
         pinned_version: Some("0.0.0-test".to_string()),
+        cargo_package: None,
+        cargo_version: None,
     }
 }
 
@@ -1426,10 +1430,10 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
         );
         assert_eq!(
             ps1.lines()
-                .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm '"))
+                .filter(|l| { l.trim_start().starts_with('#') && l.contains("(irm ") })
                 .count(),
             2,
-            "{} ps1 headers must be the plain irm pipe form",
+            "{} ps1 headers must be the wrapped powershell -c form",
             cfg.variant.as_str()
         );
         assert_eq!(
@@ -1447,7 +1451,32 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
         assert_eq!(
             ps1.matches("$prevVersion = $env:VERSION").count(),
             0,
-            "{} ps1 pinned header must stay the plain env assignment",
+            "{} ps1 pinned header must stay the wrapped env assignment",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("powershell -c \"Set-Item Env:VERSION v")
+                .count(),
+            1,
+            "{} ps1 pinned header must be the double-quoted argument-mode form",
+            cfg.variant.as_str()
+        );
+        // Exactly the outer quote pair per header line and no
+        // inner quotes or `$`: inner quotes are stripped by
+        // Windows PowerShell 5.1 forwarding, and `$` would
+        // interpolate in Bash and PowerShell double quotes.
+        // The bare payload is what lets one spelling run from
+        // Command Prompt, Bash, and PowerShell unchanged.
+        assert_eq!(
+            ps1.lines()
+                .filter(|l| {
+                    l.trim_start().starts_with('#')
+                        && l.contains("powershell -c \"")
+                        && (l.matches('"').count() != 2 || l.contains('$'))
+                })
+                .count(),
+            0,
+            "{} ps1 headers must carry only the outer double quotes and no $",
             cfg.variant.as_str()
         );
         assert_eq!(
@@ -1485,10 +1514,10 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
     let readme = resolver.read_to_string(&ws_root.join("README.md")?)?;
     assert!(
         readme.contains("curl -fsSL ")
-            && readme.contains("(irm '")
+            && readme.contains("powershell -c \"(irm ")
             && !readme.contains("(trap '' PIPE;")
             && !readme.contains("(t=\"${INSTALL_DOWNLOAD_TIMEOUT"),
-        "root README must carry the plain outer forms"
+        "root README must carry the wrapped outer forms"
     );
     let action = resolver.read_to_string(&ws_root.join("action.yml")?)?;
     assert!(

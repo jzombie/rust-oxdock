@@ -892,6 +892,184 @@ fn rust_lib_resolve_bins_reads_manifest_and_dedupes() -> Result<()> {
     Ok(())
 }
 
+/// One `cargo metadata` package entry as the resolver reads it:
+/// name, version, bin targets, and the publish field (`None`
+/// omits the key, as older fixtures do).
+fn metadata_package_value(
+    name: &str,
+    version: &str,
+    publish: Option<oxdock_core::Value>,
+    bins: &[&str],
+) -> oxdock_core::Value {
+    use std::collections::BTreeMap;
+    let targets: Vec<oxdock_core::Value> = bins
+        .iter()
+        .map(|bin| {
+            let mut target = BTreeMap::new();
+            target.insert("name".to_string(), str_value(bin));
+            target.insert("kind".to_string(), list_value(&["bin"]));
+            oxdock_core::Value::map(target)
+        })
+        .collect();
+    let mut package = BTreeMap::new();
+    package.insert("name".to_string(), str_value(name));
+    package.insert("version".to_string(), str_value(version));
+    package.insert("targets".to_string(), oxdock_core::Value::list(targets));
+    if let Some(publish) = publish {
+        package.insert("publish".to_string(), publish);
+    }
+    oxdock_core::Value::map(package)
+}
+
+/// The Cargo resolver names the publishable package behind a
+/// product (by package name or renamed bin) with its exact
+/// version, reads unpublished and registry-restricted packages
+/// as no Cargo coordinates, and fails closed when two packages
+/// produce one product.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_installer_cargo_gates_on_publish() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let blank = serde_json::json!({"package": "", "version": ""});
+    let resolve = |run: &LibRun,
+                   packages: Vec<oxdock_core::Value>,
+                   product: &str|
+     -> Result<serde_json::Value> {
+        run.call(
+            "RESOLVE_INSTALLER_CARGO",
+            vec![oxdock_core::Value::list(packages), str_value(product)],
+        )
+    };
+    // Publish null (the `cargo metadata` spelling of publishable
+    // to the default registry): exact package and version.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value(
+            "demo",
+            "1.2.3",
+            Some(oxdock_core::Value::null()),
+            &["demo"],
+        )],
+        "demo",
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!({"package": "demo", "version": "1.2.3"})
+    );
+    // Renamed bin: the package name wins over the bin name, and
+    // an absent publish key (older metadata) reads publishable.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value("demo-pkg", "2.0.0", None, &["demo"])],
+        "demo",
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!({"package": "demo-pkg", "version": "2.0.0"}),
+        "renamed bin resolves to its package"
+    );
+    // publish = false reads back as an empty list: no coordinates.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value(
+            "demo",
+            "1.2.3",
+            Some(oxdock_core::Value::list(vec![])),
+            &["demo"],
+        )],
+        "demo",
+    )?;
+    assert_eq!(got, blank, "publish=false must not render a Cargo block");
+    // Restricted to a named registry: a bare `cargo install`
+    // cannot serve it, so no coordinates either.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value(
+            "demo",
+            "1.2.3",
+            Some(list_value(&["my-reg"])),
+            &["demo"],
+        )],
+        "demo",
+    )?;
+    assert_eq!(
+        got, blank,
+        "registry-restricted must not render a Cargo block"
+    );
+    // No package produces the product: blank, not a guess.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value(
+            "demo",
+            "1.2.3",
+            Some(oxdock_core::Value::null()),
+            &["demo"],
+        )],
+        "other",
+    )?;
+    assert_eq!(got, blank, "unknown product resolves blank");
+    // A library-only package named like the product has no bin
+    // to install: blank, never a broken install command.
+    let got = resolve(
+        &run,
+        vec![metadata_package_value(
+            "demo",
+            "1.2.3",
+            Some(oxdock_core::Value::null()),
+            &[],
+        )],
+        "demo",
+    )?;
+    assert_eq!(got, blank, "library-only package must not resolve");
+    // The same library beside the binary package that provides
+    // the product bin: only the binary package matches, with no
+    // false ambiguity.
+    let got = resolve(
+        &run,
+        vec![
+            metadata_package_value("demo", "1.2.3", Some(oxdock_core::Value::null()), &[]),
+            metadata_package_value(
+                "demo-cli",
+                "2.0.0",
+                Some(oxdock_core::Value::null()),
+                &["demo"],
+            ),
+        ],
+        "demo",
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!({"package": "demo-cli", "version": "2.0.0"}),
+        "library-only namesake must not collide with the bin provider"
+    );
+    // Two packages producing one product: fail closed naming both.
+    let (_, stderr) = run.call_err(
+        "RESOLVE_INSTALLER_CARGO",
+        vec![
+            oxdock_core::Value::list(vec![
+                metadata_package_value(
+                    "demo-a",
+                    "1.2.3",
+                    Some(oxdock_core::Value::null()),
+                    &["demo"],
+                ),
+                metadata_package_value(
+                    "demo-b",
+                    "1.2.3",
+                    Some(oxdock_core::Value::null()),
+                    &["demo"],
+                ),
+            ]),
+            str_value("demo"),
+        ],
+    );
+    assert!(
+        stderr.contains("multiple packages"),
+        "ambiguous product must fail closed: {stderr}"
+    );
+    Ok(())
+}
+
 /// The library resolves formats from the override, then the
 /// manifest, else tarball; unknown or empty-when-wanted formats
 /// fail closed.
@@ -1405,7 +1583,7 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://github.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_installer_variant = \"oxdock\"\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://github.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\nrelease_publish_crates_io = true\nrelease_installer_variant = \"oxdock\"\n",
     )?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -1460,8 +1638,17 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "https://github.com/acme/demo/releases/download".to_string(),
         "--pinned-version".to_string(),
         "9.9.9-t".to_string(),
+        "--cargo-package".to_string(),
+        "oxdock".to_string(),
+        "--cargo-version".to_string(),
+        "9.9.9-t".to_string(),
         "--out-dir".to_string(),
         first_out.as_path().display().to_string(),
+        "--instructions-out-dir".to_string(),
+        first_out.as_path().display().to_string(),
+        "--targets".to_string(),
+        "x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc"
+            .to_string(),
     ];
     // A literal argv records each element separately: assert the
     // structured argv so element boundaries are part of the proof.
@@ -1532,7 +1719,7 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
 #[cfg(feature = "markdown")]
 fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
     let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"git@git.example.com:/acme/demo.git\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\n",
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"git@git.example.com:/acme/demo.git\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_publish_crates_io = true\nrelease_installer_variant = \"generic\"\n",
     )?;
     let plan = run.execute()?;
     assert_eq!(
@@ -1597,7 +1784,14 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
         ("--product", "demo"),
         ("--variant", "generic"),
         ("--pinned-version", "9.9.9-t"),
+        ("--cargo-package", "demo"),
+        ("--cargo-version", "9.9.9-t"),
         ("--out-dir", out_display.as_str()),
+        ("--instructions-out-dir", out_display.as_str()),
+        (
+            "--targets",
+            "x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc",
+        ),
     ] {
         assert!(
             has_pair(flag, value),
@@ -1611,6 +1805,73 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
     assert!(
         !argv.iter().any(|arg| arg.contains("github.com")),
         "generic argv must not carry a github.com host: {argv:?}"
+    );
+    Ok(())
+}
+
+/// A GitHub-only release (`release_publish_crates_io = false`)
+/// never publishes, so generation receives the blank Cargo pair
+/// even when the package itself is publishable: the instructions
+/// must not advertise an install version that will not exist.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_build_skips_cargo_block_when_crates_io_publish_is_off() -> Result<()> {
+    let run = oxdock_harness(
+        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://github.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_publish_crates_io = false\nrelease_installer_variant = \"generic\"\n",
+    )?;
+    let root = run.root.clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let bin_path = root.join("target/x86_64-unknown-linux-musl/release/demo")?;
+    setup.create_dir_all(&bin_path.parent().context("parent")?)?;
+    setup.write_file(&bin_path, b"bin-a")?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo\", \"version\": \"9.9.9-t\", \"publish\": null, \"targets\": [{\"name\": \"demo\", \"kind\": [\"bin\"]}]}]}",
+    );
+    let out = root.join("target/artifacts")?;
+    run.execute_call(
+        "DO_BUILD",
+        vec![
+            oxdock_core::Value::string(
+                "{\"name\":\"demo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"demo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}"
+                    .to_string(),
+            ),
+            oxdock_core::Value::string(out.as_path().display().to_string()),
+        ],
+    )?;
+    let generations: Vec<Vec<String>> = run
+        .manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args)
+                if args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == "oxdock-installer") =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(generations.len(), 1, "one generation: {generations:?}");
+    let argv = &generations[0];
+    let has_pair = |flag: &str, value: &str| {
+        argv.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == value)
+    };
+    assert!(
+        has_pair("--cargo-package", ""),
+        "publish off must pass the blank cargo package: {argv:?}"
+    );
+    assert!(
+        has_pair("--cargo-version", ""),
+        "publish off must pass the blank cargo version: {argv:?}"
+    );
+    assert!(
+        !has_pair("--cargo-package", "demo"),
+        "publish off must not advertise a crates.io install: {argv:?}"
     );
     Ok(())
 }
@@ -1646,10 +1907,6 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
             "cannot derive installer bases from repository 'https://example.com'",
         ),
         (
-            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_targets = [\"x86_64-unknown-linux-gnu@ubuntu-latest\"]\nrelease_installer_variant = \"generic\"\n",
-            "release target 'x86_64-unknown-linux-gnu' has no generic installer mapping",
-        ),
-        (
             "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_installer_variant = \"generic\"\nrelease_installer_latest_base = \"https://example.com/$(evil)/latest\"\n",
             "invalid installer latest base",
         ),
@@ -1673,17 +1930,20 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_resolve_rejects_installer_name_collisions() -> Result<()> {
-    let run = oxdock_harness(
-        "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_first_leg_assets = [\"install.sh\"]\nrelease_installer_variant = \"generic\"\n",
-    )?;
-    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    setup.write_file(&run.root.join("install.sh")?, b"sh")?;
-    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
-    let rendered = format!("{chain}\n{stderr}");
-    assert!(
-        rendered.contains("collides with generated installer 'install.sh'"),
-        "collision must fail at resolve naming generation ownership: {rendered}"
-    );
+    for generated in ["install.sh", "INSTALL.md"] {
+        let manifest = format!(
+            "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\nrepository = \"https://example.com/acme/demo\"\n\n[workspace.metadata.release]\nrelease_bins = [\"demo\"]\nrelease_first_leg_assets = [\"{generated}\"]\nrelease_installer_variant = \"generic\"\n"
+        );
+        let run = oxdock_harness(&manifest)?;
+        let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+        setup.write_file(&run.root.join(generated)?, b"x")?;
+        let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+        let rendered = format!("{chain}\n{stderr}");
+        assert!(
+            rendered.contains(&format!("collides with generated installer '{generated}'")),
+            "{generated} collision must fail at resolve naming generation ownership: {rendered}"
+        );
+    }
     Ok(())
 }
 
@@ -2918,6 +3178,41 @@ fn sweep_attaches_every_leg_file_once() -> Result<()> {
     assert_eq!(
         reader.read_file(&run.root.join("artifacts/b.tar.gz")?)?,
         b"b"
+    );
+    Ok(())
+}
+
+/// The generated instructions file rides the sweep from the
+/// first leg like the scripts: it lands in the artifact dir
+/// byte-for-byte and in the swept list finalize attaches.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn sweep_attaches_installer_instructions_from_first_leg() -> Result<()> {
+    let instructions: &[u8] = b"## Install\n\nInstall demo with confidence.\n";
+    let run = sweep_harness(
+        SWEEP_MATRIX,
+        &[
+            (
+                "a",
+                &[
+                    ("INSTALL.md", instructions),
+                    ("install.sh", b"sh".as_slice()),
+                ],
+            ),
+            ("b", &[("b.tar.gz", b"b".as_slice())]),
+        ],
+    )?;
+    run.execute()?;
+    let swept = run.swept()?;
+    assert_eq!(swept.len(), 3, "every first-leg file rides: {swept:?}");
+    assert!(
+        swept.iter().any(|name| name == "INSTALL.md"),
+        "instructions file must be swept for attach: {swept:?}"
+    );
+    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    assert_eq!(
+        reader.read_file(&run.root.join("artifacts/INSTALL.md")?)?,
+        instructions
     );
     Ok(())
 }
