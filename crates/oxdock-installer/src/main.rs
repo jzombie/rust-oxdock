@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use oxdock_installer::{InstallerConfig, Variant, write_assets, write_install_instructions};
+use oxdock_installer::{
+    InstallerConfig, Variant, write_assets, write_install_instructions, write_installers_json,
+};
 
 const USAGE: &str = "usage: oxdock-installer --product SLUG \
     [--variant generic|oxdock] --latest-base URL --tag-base URL \
@@ -27,8 +29,9 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     \n\
     With --instructions-out-dir DIR and --targets TRIPLE,... the run also\n\
     writes the Markdown install instructions\n\
-    (INSTALL.md) into DIR, gated to the named\n\
-    target triples. The release pipeline attaches that file as\n\
+    (INSTALL.md) and the installer index\n\
+    (installers.json) into DIR, gated to the named\n\
+    target triples. The release pipeline attaches those files as\n\
     a release asset. With --print-instructions instead, the run\n\
     writes nothing and prints the same instructions to stdout:\n\
     the pipeline previews the section in the release notes at\n\
@@ -282,6 +285,8 @@ fn run() -> Result<()> {
             .context("resolve --instructions-out-dir")?;
         let refs: Vec<&str> = triples.iter().map(String::as_str).collect();
         let written = write_install_instructions(&cfg, &refs, &instructions_root)?;
+        println!("wrote {}", written.display());
+        let written = write_installers_json(&cfg, &refs, &instructions_root)?;
         println!("wrote {}", written.display());
     }
     Ok(())

@@ -682,6 +682,29 @@ fn cli_writes_assets_and_fails_closed_on_a_bad_base() -> Result<()> {
     Ok(())
 }
 
+/// CLI file mode with `--instructions-out-dir` also writes
+/// `installers.json` beside `INSTALL.md`.
+#[test]
+#[cfg_attr(miri, ignore = "needs host process (installer binary) and a tempdir")]
+fn cli_writes_installers_json_beside_instructions() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let bin = escape_dsl_string(env!("CARGO_BIN_EXE_oxdock-installer"));
+    let script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["__BIN__", "--product", "demo", "--variant", "generic", "--latest-base", "https://example.com/demo/releases/latest/download", "--tag-base", "https://example.com/demo/releases/download", "--out-dir", "out", "--instructions-out-dir", "out", "--targets", "x86_64-unknown-linux-musl"]
+    "#}
+    .replace("__BIN__", &bin);
+    parse_and_run(&root, &script, &[]).context("CLI writes assets plus instructions")?;
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let index = resolver.read_to_string(&root.join("out")?.join("installers.json")?)?;
+    assert_eq!(
+        index,
+        generic_config().render_installers_json(&["x86_64-unknown-linux-musl"])?
+    );
+    Ok(())
+}
+
 /// Run one PowerShell program's parser over `ps1` and fail on any
 /// parse error. The path rides a single-quoted literal (doubled
 /// quote escape) so a `$` in a temp path never interpolates, the

@@ -1574,6 +1574,8 @@ dependencies = [
  "oxdock-fs",
  "oxdock-sys-test-utils",
  "proptest",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

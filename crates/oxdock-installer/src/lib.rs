@@ -39,6 +39,10 @@ pub const INSTALL_PS1: &str = "install.ps1";
 pub const INSTALL_OXFILE: &str = "install.oxfile";
 /// Filename of the generated Markdown install instructions.
 pub const INSTALL_MD: &str = "INSTALL.md";
+/// Filename of the generated structured installer index:
+/// absolute latest and pinned installer URLs for downstream
+/// consumers (docs, sites, other tools) to link directly.
+pub const INSTALLERS_JSON: &str = "installers.json";
 
 /// Platforms the generated scripts can select, as `(triple,
 /// instructions label)` rows: the single owner behind the
@@ -209,6 +213,58 @@ fn is_version_example(value: &str) -> bool {
             ch.is_ascii_alphanumeric()
                 || (idx > 0 && (ch == '-' || ch == '_' || ch == '.' || ch == '+'))
         })
+}
+
+/// Structured form of `installers.json`: field order is
+/// the emitted JSON order.
+#[derive(serde::Serialize)]
+struct InstallersIndex {
+    schema: u32,
+    product: String,
+    variant: &'static str,
+    version: Option<String>,
+    tag: Option<String>,
+    generator: GeneratorInfo,
+    products: Vec<String>,
+    installers: Vec<InstallerLink>,
+    commands: Vec<InstallerCommand>,
+    instructions: &'static str,
+    checksums: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct GeneratorInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct InstallerLink {
+    file: &'static str,
+    platforms: Vec<&'static str>,
+    url: String,
+    latest_url: String,
+}
+
+/// Per-product command entries split by platform family,
+/// so consumers never guess which platforms a command serves.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum InstallerCommand {
+    Unix {
+        product: String,
+        family: &'static str,
+        platforms: Vec<&'static str>,
+        shell: String,
+        latest_shell: String,
+    },
+    Windows {
+        product: String,
+        family: &'static str,
+        platforms: Vec<&'static str>,
+        powershell: String,
+        latest_powershell: String,
+    },
 }
 
 impl InstallerConfig {
@@ -383,6 +439,115 @@ impl InstallerConfig {
             ));
         }
         Ok(out)
+    }
+
+    /// Render `installers.json`: absolute installer links
+    /// plus the exact per-product install commands (the
+    /// same `cmd_*_for` lines the instructions carry),
+    /// each naming its platform family and triples, for
+    /// downstream consumers to link and copy directly.
+    pub fn render_installers_json(&self, triples: &[&str]) -> Result<String> {
+        let selection = self.platform_selection(triples)?;
+        let variant = match self.variant {
+            Variant::Generic => "generic",
+            Variant::Oxdock => "oxdock",
+        };
+        let installed: Vec<String> = if self.bins.is_empty() {
+            vec![self.product.clone()]
+        } else {
+            self.bins.clone()
+        };
+        let base = release_base(self);
+        let latest_base = self.latest_base.trim_end_matches('/');
+        let selected: Vec<&'static str> = SUPPORTED_PLATFORMS
+            .iter()
+            .filter(|(known, _)| triples.contains(known))
+            .map(|(known, _)| *known)
+            .collect();
+        let unix_platforms: Vec<&'static str> = selected
+            .iter()
+            .copied()
+            .filter(|triple| !is_windows_triple(triple))
+            .collect();
+        let windows_platforms: Vec<&'static str> = selected
+            .iter()
+            .copied()
+            .filter(|triple| is_windows_triple(triple))
+            .collect();
+        let mut files: Vec<(&str, Vec<&'static str>)> = Vec::new();
+        if selection.has_unix {
+            files.push((INSTALL_SH, unix_platforms.clone()));
+        }
+        if selection.has_windows {
+            files.push((INSTALL_PS1, windows_platforms.clone()));
+        }
+        if self.variant == Variant::Oxdock && !selected.is_empty() {
+            files.push((INSTALL_OXFILE, selected.clone()));
+        }
+        let installers = files
+            .iter()
+            .map(|(file, platforms)| InstallerLink {
+                file,
+                platforms: platforms.clone(),
+                url: format!("{base}/{file}"),
+                latest_url: format!("{latest_base}/{file}"),
+            })
+            .collect();
+        let pinned = self.pinned_version.is_some();
+        let mut commands: Vec<InstallerCommand> = Vec::new();
+        for product in &installed {
+            if selection.has_unix {
+                let shell = if pinned {
+                    cmd_sh_pinned_for(self, product)
+                } else {
+                    cmd_sh_latest_for(self, product)
+                };
+                commands.push(InstallerCommand::Unix {
+                    product: product.clone(),
+                    family: "unix",
+                    platforms: unix_platforms.clone(),
+                    shell,
+                    latest_shell: cmd_sh_latest_for(self, product),
+                });
+            }
+            if selection.has_windows {
+                let powershell = if pinned {
+                    cmd_ps_pinned_for(self, product)
+                } else {
+                    cmd_ps_latest_for(self, product)
+                };
+                commands.push(InstallerCommand::Windows {
+                    product: product.clone(),
+                    family: "windows",
+                    platforms: windows_platforms.clone(),
+                    powershell,
+                    latest_powershell: cmd_ps_latest_for(self, product),
+                });
+            }
+        }
+        let index = InstallersIndex {
+            schema: 1,
+            product: self.product.clone(),
+            variant,
+            version: self.pinned_version.clone(),
+            tag: self
+                .pinned_version
+                .as_ref()
+                .map(|version| format!("v{version}")),
+            generator: GeneratorInfo {
+                name: "OxDock",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            products: installed,
+            installers,
+            commands,
+            instructions: INSTALL_MD,
+            checksums: "SHA256SUMS",
+        };
+        let mut rendered =
+            serde_json::to_string_pretty(&index).context("serialize installers.json")?;
+        rendered.push('\n');
+        Ok(rendered)
     }
 
     /// The one platform gate behind the install instructions:
@@ -763,36 +928,56 @@ pub fn write_assets(cfg: &InstallerConfig, out_dir: &GuardedPath) -> Result<Vec<
     Ok(written)
 }
 
-/// Write [`INSTALL_MD`] for `cfg` into
-/// `out_dir`, creating it when absent. Refuses to overwrite an
-/// existing file: the name is generated beside the scripts, so
-/// a colliding staged asset must fail the leg instead of being
-/// silently replaced. Returns the path.
+/// Write a generated text asset into `out_dir`, creating it
+/// when absent. Refuses to overwrite an existing file: the
+/// name is generated beside the scripts, so a colliding
+/// staged asset must fail the leg instead of being silently
+/// replaced. Returns the path.
+fn write_generated_text_file(
+    name: &str,
+    contents: &str,
+    out_dir: &GuardedPath,
+    what: &str,
+) -> Result<GuardedPath> {
+    let resolver = PathResolver::new_guarded(out_dir.clone(), out_dir.clone())
+        .with_context(|| format!("installer {what} resolver"))?;
+    resolver
+        .create_dir_all(out_dir)
+        .with_context(|| format!("create installer {what} dir {}", out_dir.display()))?;
+    let path = out_dir
+        .join(name)
+        .with_context(|| format!("resolve installer {what} file {name}"))?;
+    if path.exists() {
+        bail!(
+            "refusing to overwrite existing installer {what} {}: \
+             remove the colliding staged file first",
+            path.display()
+        );
+    }
+    resolver
+        .write_file(&path, contents.as_bytes())
+        .with_context(|| format!("write installer {what} {}", path.display()))?;
+    Ok(path)
+}
+
+/// Write [`INSTALL_MD`] for `cfg` into `out_dir`. Returns the path.
 pub fn write_install_instructions(
     cfg: &InstallerConfig,
     triples: &[&str],
     out_dir: &GuardedPath,
 ) -> Result<GuardedPath> {
     let instructions = cfg.render_install_instructions(triples)?;
-    let resolver = PathResolver::new_guarded(out_dir.clone(), out_dir.clone())
-        .context("installer instructions resolver")?;
-    resolver
-        .create_dir_all(out_dir)
-        .with_context(|| format!("create installer instructions dir {}", out_dir.display()))?;
-    let path = out_dir
-        .join(INSTALL_MD)
-        .with_context(|| format!("resolve installer instructions file {INSTALL_MD}"))?;
-    if path.exists() {
-        bail!(
-            "refusing to overwrite existing installer instructions {}: \
-             remove the colliding staged file first",
-            path.display()
-        );
-    }
-    resolver
-        .write_file(&path, instructions.as_bytes())
-        .with_context(|| format!("write installer instructions {}", path.display()))?;
-    Ok(path)
+    write_generated_text_file(INSTALL_MD, &instructions, out_dir, "instructions")
+}
+
+/// Write [`INSTALLERS_JSON`] for `cfg` into `out_dir`. Returns the path.
+pub fn write_installers_json(
+    cfg: &InstallerConfig,
+    triples: &[&str],
+    out_dir: &GuardedPath,
+) -> Result<GuardedPath> {
+    let index = cfg.render_installers_json(triples)?;
+    write_generated_text_file(INSTALLERS_JSON, &index, out_dir, "index")
 }
 
 #[cfg(test)]
@@ -1725,6 +1910,273 @@ mod tests {
             ```
         "#};
         assert_eq!(instructions, want);
+    }
+
+    #[test]
+    fn installers_json_pinned_multi_package_renders_exactly() {
+        let mut cfg = oxdock();
+        cfg.pinned_version = Some("9.9.9-t".to_string());
+        cfg.bins = vec!["oxdock".to_string(), "oxdock-render".to_string()];
+        let index = cfg
+            .render_installers_json(&[
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+            ])
+            .expect("index renders");
+        let want = indoc::indoc! {r#"
+            {
+              "schema": 1,
+              "product": "oxdock",
+              "variant": "oxdock",
+              "version": "9.9.9-t",
+              "tag": "v9.9.9-t",
+              "generator": {
+                "name": "OxDock",
+                "version": "__OXDOCK_GENERATOR_VERSION__"
+              },
+              "products": [
+                "oxdock",
+                "oxdock-render"
+              ],
+              "installers": [
+                {
+                  "file": "install.sh",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl",
+                    "aarch64-unknown-linux-musl",
+                    "aarch64-apple-darwin",
+                    "x86_64-apple-darwin"
+                  ],
+                  "url": "https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh",
+                  "latest_url": "https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh"
+                },
+                {
+                  "file": "install.ps1",
+                  "platforms": [
+                    "x86_64-pc-windows-msvc",
+                    "aarch64-pc-windows-msvc"
+                  ],
+                  "url": "https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1",
+                  "latest_url": "https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1"
+                },
+                {
+                  "file": "install.oxfile",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl",
+                    "aarch64-unknown-linux-musl",
+                    "aarch64-apple-darwin",
+                    "x86_64-apple-darwin",
+                    "x86_64-pc-windows-msvc",
+                    "aarch64-pc-windows-msvc"
+                  ],
+                  "url": "https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.oxfile",
+                  "latest_url": "https://github.com/jzombie/rust-oxdock/releases/latest/download/install.oxfile"
+                }
+              ],
+              "commands": [
+                {
+                  "product": "oxdock",
+                  "family": "unix",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl",
+                    "aarch64-unknown-linux-musl",
+                    "aarch64-apple-darwin",
+                    "x86_64-apple-darwin"
+                  ],
+                  "shell": "curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash",
+                  "latest_shell": "curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh | bash"
+                },
+                {
+                  "product": "oxdock",
+                  "family": "windows",
+                  "platforms": [
+                    "x86_64-pc-windows-msvc",
+                    "aarch64-pc-windows-msvc"
+                  ],
+                  "powershell": "powershell -c \"(irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex\"",
+                  "latest_powershell": "powershell -c \"(irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex\""
+                },
+                {
+                  "product": "oxdock-render",
+                  "family": "unix",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl",
+                    "aarch64-unknown-linux-musl",
+                    "aarch64-apple-darwin",
+                    "x86_64-apple-darwin"
+                  ],
+                  "shell": "(export OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)",
+                  "latest_shell": "(export OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/install.sh | bash)"
+                },
+                {
+                  "product": "oxdock-render",
+                  "family": "windows",
+                  "platforms": [
+                    "x86_64-pc-windows-msvc",
+                    "aarch64-pc-windows-msvc"
+                  ],
+                  "powershell": "powershell -c \"Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex\"",
+                  "latest_powershell": "powershell -c \"Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex\""
+                }
+              ],
+              "instructions": "INSTALL.md",
+              "checksums": "SHA256SUMS"
+            }
+        "#}
+        .replace("__OXDOCK_GENERATOR_VERSION__", env!("CARGO_PKG_VERSION"));
+        assert_eq!(index, want);
+    }
+
+    #[test]
+    fn installers_json_unpinned_generic_renders_exactly() {
+        let index = generic()
+            .render_installers_json(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            .expect("index renders");
+        let want = indoc::indoc! {r#"
+            {
+              "schema": 1,
+              "product": "demo",
+              "variant": "generic",
+              "version": null,
+              "tag": null,
+              "generator": {
+                "name": "OxDock",
+                "version": "__OXDOCK_GENERATOR_VERSION__"
+              },
+              "products": [
+                "demo"
+              ],
+              "installers": [
+                {
+                  "file": "install.sh",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl"
+                  ],
+                  "url": "https://example.com/demo/releases/latest/download/install.sh",
+                  "latest_url": "https://example.com/demo/releases/latest/download/install.sh"
+                },
+                {
+                  "file": "install.ps1",
+                  "platforms": [
+                    "x86_64-pc-windows-msvc"
+                  ],
+                  "url": "https://example.com/demo/releases/latest/download/install.ps1",
+                  "latest_url": "https://example.com/demo/releases/latest/download/install.ps1"
+                }
+              ],
+              "commands": [
+                {
+                  "product": "demo",
+                  "family": "unix",
+                  "platforms": [
+                    "x86_64-unknown-linux-musl"
+                  ],
+                  "shell": "curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash",
+                  "latest_shell": "curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash"
+                },
+                {
+                  "product": "demo",
+                  "family": "windows",
+                  "platforms": [
+                    "x86_64-pc-windows-msvc"
+                  ],
+                  "powershell": "powershell -c \"(irm https://example.com/demo/releases/latest/download/install.ps1) | iex\"",
+                  "latest_powershell": "powershell -c \"(irm https://example.com/demo/releases/latest/download/install.ps1) | iex\""
+                }
+              ],
+              "instructions": "INSTALL.md",
+              "checksums": "SHA256SUMS"
+            }
+        "#}
+        .replace("__OXDOCK_GENERATOR_VERSION__", env!("CARGO_PKG_VERSION"));
+        assert_eq!(index, want);
+    }
+
+    #[test]
+    fn installers_json_gates_installers_to_built_platforms() {
+        fn files_and_families(index: &str) -> (Vec<String>, Vec<String>) {
+            let value: serde_json::Value =
+                serde_json::from_str(index).expect("index parses as JSON");
+            let files = value["installers"]
+                .as_array()
+                .expect("installers array")
+                .iter()
+                .map(|entry| entry["file"].as_str().expect("file name").to_string())
+                .collect();
+            let families = value["commands"]
+                .as_array()
+                .expect("commands array")
+                .iter()
+                .map(|entry| {
+                    entry["family"]
+                        .as_str()
+                        .expect("command family")
+                        .to_string()
+                })
+                .collect();
+            (files, families)
+        }
+        let unix_only = oxdock()
+            .render_installers_json(&["x86_64-unknown-linux-musl"])
+            .expect("unix-only index renders");
+        let (files, families) = files_and_families(&unix_only);
+        assert_eq!(
+            files,
+            ["install.sh", "install.oxfile"],
+            "unix-only release advertises no Windows installer: {unix_only}"
+        );
+        assert_eq!(
+            families,
+            ["unix"],
+            "unix-only release carries no Windows command: {unix_only}"
+        );
+        let windows_only = generic()
+            .render_installers_json(&["x86_64-pc-windows-msvc"])
+            .expect("windows-only index renders");
+        let (files, families) = files_and_families(&windows_only);
+        assert_eq!(
+            files,
+            ["install.ps1"],
+            "windows-only release advertises no Unix installer: {windows_only}"
+        );
+        assert_eq!(
+            families,
+            ["windows"],
+            "windows-only release carries no Unix command: {windows_only}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "needs a host tempdir for the output dir")]
+    fn write_installers_json_writes_once_and_refuses_overwrite() {
+        let temp = GuardedPath::tempdir().expect("tempdir");
+        let out = temp.as_guarded_path().join("out").expect("out path");
+        let triples = ["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"];
+        let written = write_installers_json(&generic(), &triples, &out).expect("writes index");
+        assert_eq!(
+            written
+                .as_path()
+                .file_name()
+                .expect("file name")
+                .to_string_lossy(),
+            INSTALLERS_JSON
+        );
+        let resolver = PathResolver::new_guarded(out.clone(), out.clone()).expect("resolver");
+        let body = resolver.read_to_string(&written).expect("reads index");
+        assert_eq!(
+            body,
+            generic().render_installers_json(&triples).expect("renders")
+        );
+        let err = write_installers_json(&generic(), &triples, &out)
+            .expect_err("second write must refuse");
+        assert!(
+            format!("{err:#}").contains("refusing to overwrite existing installer index"),
+            "{err:#}"
+        );
     }
 
     #[test]

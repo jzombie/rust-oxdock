@@ -1171,7 +1171,7 @@ FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets:
 FUNC INSTALLER_NAMES($variant: STRING): LIST<STRING> {
   LET $names: LIST<STRING> = []
   IF $variant != "" {
-    $names = ["install.sh", "install.ps1", "INSTALL.md"]
+    $names = ["install.sh", "install.ps1", "INSTALL.md", "installers.json"]
   }
   IF $variant == "oxdock" {
     LIST_APPEND $names "install.oxfile"

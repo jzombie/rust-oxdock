@@ -83,7 +83,12 @@ generator also emits `INSTALL.md` beside the
 scripts from the same command formatting, gated to the
 target triples it is handed: Unix and Windows commands ride
 in separate blocks only for built platforms, and an
-unselectable triple fails generation. In a release that
+unselectable triple fails generation. It also emits
+`installers.json` beside the scripts: absolute `url` and
+`latest_url` links per installer plus the exact per-product
+install commands, so a website or another app can link the
+scripts directly without sending readers to the release page
+first. In a release that
 publishes to crates.io, each publishable binary package also
 gets an exact-version `cargo install --locked <pkg>@<version>` line
 (pass --cargo-installs PKG@VERSION,... with --instructions-out-dir or --print-instructions, or populate cargo_installs on InstallerConfig); other
