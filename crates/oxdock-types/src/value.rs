@@ -400,6 +400,21 @@ impl PartialEq for MapValue {
 }
 
 /// Workspace path, resolved against cwd and guarded against escape.
+///
+/// Bind `PATH` when the engine will consume the value as a filesystem
+/// location: opening, reading, writing, probing, or feeding another
+/// path producer. Bind `STRING` when the value is only text to compare,
+/// print, interpolate, or store, including names such as a final path
+/// segment.
+///
+/// Path producers (`PATH_JOIN`, `PATH_REL`, `PATH_DIR`, `CWD`) return
+/// `PATH`, so typed paths stay typed through composition. `PATH`
+/// words render their stored text verbatim at every boundary
+/// (templates, `STRING` demotion, `RUN` args, `ENV`): separators stay
+/// as constructed (native for joins, forward slashes for `PATH_REL`
+/// remainders and `PATH_DIR` parents), and guard resolution at the
+/// consuming step accepts both spellings. Binding a `PATH` word as
+/// `STRING` demotes it to that rendered text.
 #[oxdock_type(crate_path = "::oxdock_types", name = "PATH")]
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::disallowed_types)]
