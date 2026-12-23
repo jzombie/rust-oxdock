@@ -114,6 +114,10 @@ pub struct InstallerConfig {
     /// `(package, exact version)` pairs, one per shipped
     /// binary package. Empty renders no Cargo block.
     pub cargo_installs: Vec<(String, String)>,
+    /// Release products shipped as separate tarballs, in
+    /// order, each selected via `OXDOCK_PRODUCT`. Empty
+    /// names only the product.
+    pub bins: Vec<String>,
 }
 
 fn is_owner_slug(value: &str) -> bool {
@@ -258,6 +262,24 @@ impl InstallerConfig {
             }
             seen_packages.push(package.as_str());
         }
+        let mut seen_bins: Vec<&str> = Vec::new();
+        for bin in &self.bins {
+            if !is_product_slug(bin) {
+                bail!(
+                    "invalid installed binary '{bin}' in bins (want a leading letter or digit, then letters, digits, '_' or '-')"
+                );
+            }
+            if seen_bins.contains(&bin.as_str()) {
+                bail!("duplicate installed binary '{bin}' in bins");
+            }
+            seen_bins.push(bin.as_str());
+        }
+        if !self.bins.is_empty() && !self.bins.iter().any(|bin| bin == &self.product) {
+            bail!(
+                "installer product '{}' is not one of the installed binaries in bins",
+                self.product
+            );
+        }
         if self.variant == Variant::Oxdock && self.pinned_version.is_none() {
             bail!(
                 "the oxdock installer variant needs a pinned version for its header example (pass --pinned-version)"
@@ -304,16 +326,22 @@ impl InstallerConfig {
     }
 
     /// Render `INSTALL.md` for `triples`.
-    /// Uses pinned commands when `pinned_version` is set, latest commands otherwise.
+    /// Uses pinned commands when `pinned_version` is set, latest otherwise; one labelled block per product in `bins`.
     /// Returns `""` for empty `triples`; errors on unsupported triples.
     pub fn render_install_instructions(&self, triples: &[&str]) -> Result<String> {
         let selection = self.platform_selection(triples)?;
         if selection.labels.is_empty() {
             return Ok(String::new());
         }
+        let installed: Vec<&str> = if self.bins.is_empty() {
+            vec![self.product.as_str()]
+        } else {
+            self.bins.iter().map(String::as_str).collect()
+        };
+        let names = join_english(&installed);
         let heading = match &self.pinned_version {
-            Some(version) => format!("## Install {} v{version}\n", self.product),
-            None => format!("## Install {}\n", self.product),
+            Some(version) => format!("## Install {names} v{version}\n"),
+            None => format!("## Install {names}\n"),
         };
         let mut out = format!(
             "{heading}\nSupported platforms: {}.\n",
@@ -321,23 +349,35 @@ impl InstallerConfig {
         );
         let pinned = self.pinned_version.is_some();
         if selection.has_unix {
-            let command = if pinned {
-                cmd_sh_pinned(self)
-            } else {
-                cmd_sh_latest(self)
-            };
-            out.push_str(&format!(
-                "\n### {}\n\n```sh\n{command}\n```\n",
-                join_english(&selection.unix_families)
-            ));
+            let commands: Vec<String> = installed
+                .iter()
+                .map(|product| {
+                    if pinned {
+                        cmd_sh_pinned_for(self, product)
+                    } else {
+                        cmd_sh_latest_for(self, product)
+                    }
+                })
+                .collect();
+            push_platform_commands(
+                &mut out,
+                &join_english(&selection.unix_families),
+                &installed,
+                &commands,
+            );
         }
         if selection.has_windows {
-            let command = if pinned {
-                cmd_ps_pinned(self)
-            } else {
-                cmd_ps_latest(self)
-            };
-            out.push_str(&format!("\n### Windows\n\n```sh\n{command}\n```\n"));
+            let commands: Vec<String> = installed
+                .iter()
+                .map(|product| {
+                    if pinned {
+                        cmd_ps_pinned_for(self, product)
+                    } else {
+                        cmd_ps_latest_for(self, product)
+                    }
+                })
+                .collect();
+            push_platform_commands(&mut out, "Windows", &installed, &commands);
         }
         if !self.cargo_installs.is_empty() {
             out.push_str(&format!(
@@ -404,6 +444,18 @@ struct PlatformSelection {
     unix_families: Vec<&'static str>,
     has_unix: bool,
     has_windows: bool,
+}
+
+/// Append one platform section: a `###` heading, then one
+/// labelled fenced block per product when several ship.
+fn push_platform_commands(out: &mut String, heading: &str, products: &[&str], commands: &[String]) {
+    out.push_str(&format!("\n### {heading}\n"));
+    for (product, command) in products.iter().zip(commands) {
+        if products.len() > 1 {
+            out.push_str(&format!("\n`{product}`:\n"));
+        }
+        out.push_str(&format!("\n```sh\n{command}\n```\n"));
+    }
 }
 
 /// Join items as an English list ("A", "A and B", "A, B, and C").
@@ -585,6 +637,54 @@ fn cmd_ps_pinned(cfg: &InstallerConfig) -> String {
     )
 }
 
+/// Per-product forms: each product ships its own tarball, so
+/// a non-default product selects it via `OXDOCK_PRODUCT`.
+fn cmd_sh_latest_for(cfg: &InstallerConfig, product: &str) -> String {
+    if product == cfg.product {
+        cmd_sh_latest(cfg)
+    } else {
+        format!(
+            "(export OXDOCK_PRODUCT={product}; curl -fsSL {}/install.sh | bash)",
+            cfg.latest_base.trim_end_matches('/')
+        )
+    }
+}
+
+fn cmd_sh_pinned_for(cfg: &InstallerConfig, product: &str) -> String {
+    if product == cfg.product {
+        cmd_sh_pinned(cfg)
+    } else {
+        let version = version_example(cfg);
+        format!(
+            "(export VERSION=v{version} OXDOCK_PRODUCT={product}; curl -fsSL {}/v{version}/install.sh | bash)",
+            cfg.tag_base.trim_end_matches('/')
+        )
+    }
+}
+
+fn cmd_ps_latest_for(cfg: &InstallerConfig, product: &str) -> String {
+    if product == cfg.product {
+        cmd_ps_latest(cfg)
+    } else {
+        format!(
+            "powershell -c \"Set-Item Env:OXDOCK_PRODUCT {product}; (irm {}/install.ps1) | iex\"",
+            cfg.latest_base.trim_end_matches('/')
+        )
+    }
+}
+
+fn cmd_ps_pinned_for(cfg: &InstallerConfig, product: &str) -> String {
+    if product == cfg.product {
+        cmd_ps_pinned(cfg)
+    } else {
+        let version = version_example(cfg);
+        format!(
+            "powershell -c \"Set-Item Env:VERSION v{version}; Set-Item Env:OXDOCK_PRODUCT {product}; (irm {}/v{version}/install.ps1) | iex\"",
+            cfg.tag_base.trim_end_matches('/')
+        )
+    }
+}
+
 /// Format exact-version `cargo install --locked` lines.
 fn cmd_cargo_installs(cfg: &InstallerConfig) -> String {
     cfg.cargo_installs
@@ -691,6 +791,7 @@ mod tests {
             variant: Variant::Generic,
             pinned_version: None,
             cargo_installs: Vec::new(),
+            bins: vec!["demo".to_string()],
         }
     }
 
@@ -703,6 +804,7 @@ mod tests {
             variant: Variant::Oxdock,
             pinned_version: Some("9.9.9-test".to_string()),
             cargo_installs: Vec::new(),
+            bins: vec!["oxdock".to_string()],
         }
     }
 
@@ -894,7 +996,10 @@ mod tests {
             sh.contains("TAG_BASE='https://example.com/demo/releases/download'"),
             "{sh}"
         );
-        assert!(sh.contains("PRODUCT='demo'"), "{sh}");
+        assert!(
+            sh.contains("PRODUCT=\"${OXDOCK_PRODUCT:-demo}\""),
+            "product override with baked default: {sh}"
+        );
         assert!(sh.contains("$TAG_BASE/$VERSION"), "{sh}");
         assert!(!sh.contains("github.com"), "no host may be assumed: {sh}");
         assert!(!sh.contains(TOKEN_PREFIX), "leftover token in sh");
@@ -904,7 +1009,12 @@ mod tests {
             ps1.contains("$LatestBase = 'https://example.com/demo/releases/latest/download'"),
             "{ps1}"
         );
-        assert!(ps1.contains("$Product = 'demo'"), "{ps1}");
+        assert!(
+            ps1.contains(
+                "$Product = if ($env:OXDOCK_PRODUCT) { $env:OXDOCK_PRODUCT } else { 'demo' }"
+            ),
+            "product override with baked default: {ps1}"
+        );
         assert!(
             ps1.contains(
                 "powershell -c \"(irm https://example.com/demo/releases/latest/download/install.ps1) | iex\""
@@ -1158,6 +1268,7 @@ mod tests {
             variant: Variant::Oxdock,
             pinned_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             cargo_installs: Vec::new(),
+            bins: Vec::new(),
         };
         for (name, rendered, _) in cfg.assets().expect("assets") {
             let committed = resolver
@@ -1266,6 +1377,7 @@ mod tests {
                 "x86_64-unknown-linux-musl",
                 "aarch64-unknown-linux-musl",
                 "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
                 "x86_64-pc-windows-msvc",
                 "aarch64-pc-windows-msvc",
             ])
@@ -1273,7 +1385,7 @@ mod tests {
         let want = indoc::indoc! {r#"
             ## Install demo
 
-            Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), Windows (x86_64), and Windows (ARM64).
+            Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
 
             ### Linux and macOS
 
@@ -1477,6 +1589,93 @@ mod tests {
                 "{err:#}"
             );
         }
+    }
+
+    #[test]
+    fn bins_validate_against_the_product() {
+        let mut cfg = oxdock();
+        cfg.bins = vec!["oxdock".to_string(), "oxdock-render".to_string()];
+        cfg.validate().expect("product among bins validates");
+        cfg.bins = vec!["oxdock-render".to_string()];
+        let err = cfg.validate().expect_err("product outside bins fails");
+        assert!(
+            format!("{err:#}").contains("is not one of the installed binaries"),
+            "{err:#}"
+        );
+        cfg.bins = vec!["oxdock".to_string(), "oxdock".to_string()];
+        let err = cfg.validate().expect_err("duplicate bins fail");
+        assert!(
+            format!("{err:#}").contains("duplicate installed binary 'oxdock'"),
+            "{err:#}"
+        );
+        cfg.bins = vec!["oxdock".to_string(), "not a slug".to_string()];
+        let err = cfg.validate().expect_err("malformed bin fails");
+        assert!(
+            format!("{err:#}").contains("invalid installed binary 'not a slug'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn install_instructions_multi_package_renders_exactly() {
+        let mut cfg = oxdock();
+        cfg.pinned_version = Some("9.9.9-t".to_string());
+        cfg.cargo_installs = vec![
+            ("oxdock".to_string(), "9.9.9-t".to_string()),
+            ("oxdock-render".to_string(), "9.9.9-t".to_string()),
+        ];
+        cfg.bins = vec!["oxdock".to_string(), "oxdock-render".to_string()];
+        let instructions = cfg
+            .render_install_instructions(&[
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl",
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+            ])
+            .expect("multi-package instructions render");
+        let want = indoc::indoc! {r#"
+            ## Install oxdock and oxdock-render v9.9.9-t
+
+            Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
+
+            ### Linux and macOS
+
+            `oxdock`:
+
+            ```sh
+            (export VERSION=v9.9.9-t; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)
+            ```
+
+            `oxdock-render`:
+
+            ```sh
+            (export VERSION=v9.9.9-t OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.sh | bash)
+            ```
+
+            ### Windows
+
+            `oxdock`:
+
+            ```sh
+            powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
+            ```
+
+            `oxdock-render`:
+
+            ```sh
+            powershell -c "Set-Item Env:VERSION v9.9.9-t; Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-t/install.ps1) | iex"
+            ```
+
+            ### Cargo
+
+            ```sh
+            cargo install --locked oxdock@9.9.9-t
+            cargo install --locked oxdock-render@9.9.9-t
+            ```
+        "#};
+        assert_eq!(instructions, want);
     }
 
     #[test]

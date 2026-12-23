@@ -385,6 +385,7 @@ fn oxdock_test_config() -> InstallerConfig {
         variant: Variant::Oxdock,
         pinned_version: Some("9.9.9-test".to_string()),
         cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -396,6 +397,7 @@ fn generic_test_config() -> InstallerConfig {
         variant: Variant::Generic,
         pinned_version: None,
         cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -1633,6 +1635,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     variant: Variant::Generic,
                     pinned_version: None,
                     cargo_installs: Vec::new(),
+                    bins: Vec::new(),
                 },
                 true,
             )
@@ -1649,6 +1652,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     variant: Variant::Oxdock,
                     pinned_version: Some(v.to_string()),
                     cargo_installs: Vec::new(),
+                    bins: Vec::new(),
                 },
                 true,
             )
@@ -1662,6 +1666,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 variant: Variant::Generic,
                 pinned_version: None,
                 cargo_installs: Vec::new(),
+                bins: Vec::new(),
             },
             false,
         )
@@ -1680,6 +1685,7 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 variant: Variant::Generic,
                 pinned_version: None,
                 cargo_installs: Vec::new(),
+                bins: Vec::new(),
             },
             false,
         )

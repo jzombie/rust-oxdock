@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- Releases that ship shell script installers now include installation instructions at the top of the release notes, above the changelog body, and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version `cargo install --locked` command in the same instructions, which install this release (the version is in the section heading) rather than the latest release.
+- Releases that ship shell script installers now include installation instructions at the top of the release notes, above the changelog body, and as a downloadable `INSTALL.md` beside `install.sh` and `install.ps1` (#433). The instructions are shown in the release workflow summary, show one labelled install command per product for multi-product releases, cover only the platforms the release builds, and a target the installers cannot serve now fails the release before anything is built. Packages marked publishable also get an exact-version `cargo install --locked` command in the same instructions, which install this release (the version is in the section heading) rather than the latest release.
 
 ### Changed
 

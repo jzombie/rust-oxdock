@@ -238,6 +238,7 @@ if ($env:OXDOCK_RELEASE_BASE) {
 $Product = if ($env:OXDOCK_PRODUCT) { $env:OXDOCK_PRODUCT } else { 'oxdock' }
 $RawName = if ($env:OXDOCK_BINARY_NAME) { $env:OXDOCK_BINARY_NAME } else { $Product }
 
+if ($Product -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') { throw "invalid OXDOCK_PRODUCT '$Product' (want a product slug: leading letter or digit, then letters, digits, '_' or '-')" }
 # Emulated x64 PowerShell on ARM64 Windows reports AMD64 through
 # PROCESSOR_ARCHITECTURE; the W6432 variable carries the native
 # architecture underneath emulation, so it wins when present.

@@ -84,7 +84,9 @@
 #   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 #
 # Pass INSTALL_DIR to choose the destination (default
-# %LOCALAPPDATA%\Microsoft\WindowsApps). Point
+# %LOCALAPPDATA%\Microsoft\WindowsApps). Pass
+# $env:OXDOCK_PRODUCT to install another product's tarball
+# from the same release. Point
 # INSTALL_RELEASE_BASE at a mirror root (no trailing slash) to
 # fetch the asset and checksums from elsewhere.
 
@@ -219,7 +221,7 @@ function Remove-VerbatimPrefix {
 
 #@end
 #@section plain
-$Product = '__OXDOCK_PRODUCT__'
+$Product = if ($env:OXDOCK_PRODUCT) { $env:OXDOCK_PRODUCT } else { '__OXDOCK_PRODUCT__' }
 
 #@end
 #@section always
@@ -283,6 +285,7 @@ $RawName = if ($env:OXDOCK_BINARY_NAME) { $env:OXDOCK_BINARY_NAME } else { $Prod
 
 #@end
 #@section always
+if ($Product -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') { throw "invalid OXDOCK_PRODUCT '$Product' (want a product slug: leading letter or digit, then letters, digits, '_' or '-')" }
 # Emulated x64 PowerShell on ARM64 Windows reports AMD64 through
 # PROCESSOR_ARCHITECTURE; the W6432 variable carries the native
 # architecture underneath emulation, so it wins when present.

@@ -101,7 +101,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   # digest; this phase only supplies the two parts.
   LET $install_section: STRING = ""
   IF $installer_variant != "" {
-    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos}
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
     $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
   }
   LET $release_notes: STRING = REL::CREATE_RELEASE_NOTES(CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version), $install_section)
@@ -167,7 +167,7 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
     IF RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
       $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
     }
-    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos}
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos, bins: $bins}
     RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_config, $specs, $out_dir)
   }
   RUST::CARGO_BUILD($leg.bin, $leg.target, $build_args)

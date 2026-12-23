@@ -1524,6 +1524,100 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     Ok(())
 }
 
+/// Installer product: first bin by default, explicit wins.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let bins = || list_value(&["oxdock", "oxdock-render"]);
+    for variant in ["generic", "oxdock"] {
+        let got = run.call(
+            "RESOLVE_INSTALLER_PRODUCT",
+            vec![manifest_value(true, vec![]), bins(), str_value(variant)],
+        )?;
+        assert_eq!(
+            got,
+            serde_json::json!("oxdock"),
+            "{variant} defaults to the first bin of many"
+        );
+    }
+    let got = run.call(
+        "RESOLVE_INSTALLER_PRODUCT",
+        vec![
+            manifest_value(
+                true,
+                vec![("release_installer_product", str_value("oxdock-render"))],
+            ),
+            bins(),
+            str_value("generic"),
+        ],
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!("oxdock-render"),
+        "explicit product wins over the first bin"
+    );
+    let got = run.call(
+        "RESOLVE_INSTALLER_PRODUCT",
+        vec![
+            manifest_value(
+                true,
+                vec![("release_installer_product", str_value("custom"))],
+            ),
+            list_value(&[]),
+            str_value("generic"),
+        ],
+    )?;
+    assert_eq!(
+        got,
+        serde_json::json!("custom"),
+        "explicit product with no bins resolved names the product alone"
+    );
+    let (chain, stderr) = run.call_err(
+        "RESOLVE_INSTALLER_PRODUCT",
+        vec![
+            manifest_value(
+                true,
+                vec![("release_installer_product", str_value("oxdock-render"))],
+            ),
+            bins(),
+            str_value("oxdock"),
+        ],
+    );
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("only ships product oxdock"),
+        "oxdock variant rejects a foreign product: {rendered}"
+    );
+    let (chain, stderr) = run.call_err(
+        "RESOLVE_INSTALLER_PRODUCT",
+        vec![
+            manifest_value(true, vec![]),
+            list_value(&[]),
+            str_value("generic"),
+        ],
+    );
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("no release bins"),
+        "no bins and no explicit product fails closed: {rendered}"
+    );
+    let (chain, stderr) = run.call_err(
+        "RESOLVE_INSTALLER_PRODUCT",
+        vec![
+            manifest_value(true, vec![("release_installer_product", str_value("  "))]),
+            bins(),
+            str_value("generic"),
+        ],
+    );
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("set but blank"),
+        "blank explicit product fails closed: {rendered}"
+    );
+    Ok(())
+}
+
 /// Raw with a multi-binary product fails at resolve, before the
 /// matrix burns any time: raw names one file per binary.
 #[test]
@@ -1726,6 +1820,8 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "9.9.9-t".to_string(),
         "--cargo-installs".to_string(),
         "oxdock@9.9.9-t,oxdock-render@9.9.9-t".to_string(),
+        "--bins".to_string(),
+        "oxdock,oxdock-render".to_string(),
         "--out-dir".to_string(),
         first_out.as_path().display().to_string(),
         "--instructions-out-dir".to_string(),
@@ -2115,6 +2211,7 @@ fn oxdock_resolve_composes_install_section_and_pins_digest() -> Result<()> {
         variant: oxdock_installer::Variant::Generic,
         pinned_version: Some("9.9.9-t".to_string()),
         cargo_installs: vec![("demo".to_string(), "9.9.9-t".to_string())],
+        bins: vec!["demo".to_string()],
     };
     let install_md =
         cfg.render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])?;
@@ -4155,29 +4252,49 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
             ("oxdock".to_string(), NOTES_VERSION.to_string()),
             ("oxdock-render".to_string(), NOTES_VERSION.to_string()),
         ],
+        bins: vec!["oxdock".to_string(), "oxdock-render".to_string()],
     };
     let install_md = cfg.render_install_instructions(&[
         "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
         "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
         "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
     ])?;
 
     let final_notes = run.create(&changelog_notes, &install_md)?;
     let want = indoc::indoc! {r#"
-        ## Install oxdock v9.9.9-t
+        ## Install oxdock and oxdock-render v9.9.9-t
 
-        Supported platforms: Linux (x86_64), macOS (ARM64), and Windows (x86_64).
+        Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
 
         ### Linux and macOS
+
+        `oxdock`:
 
         ```sh
         (export VERSION=v9.9.9-t; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
         ```
 
+        `oxdock-render`:
+
+        ```sh
+        (export VERSION=v9.9.9-t OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/acme/demo/releases/download/v9.9.9-t/install.sh | bash)
+        ```
+
         ### Windows
+
+        `oxdock`:
 
         ```sh
         powershell -c "Set-Item Env:VERSION v9.9.9-t; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
+        ```
+
+        `oxdock-render`:
+
+        ```sh
+        powershell -c "Set-Item Env:VERSION v9.9.9-t; Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/acme/demo/releases/download/v9.9.9-t/install.ps1) | iex"
         ```
 
         ### Cargo

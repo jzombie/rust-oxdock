@@ -79,7 +79,9 @@
 #
 # Pass INSTALL_DIR to choose the destination (default
 # $HOME/.local/bin on Unix, %LOCALAPPDATA%\Microsoft\WindowsApps
-# under Git Bash). Point INSTALL_RELEASE_BASE at a mirror root
+# under Git Bash). Pass OXDOCK_PRODUCT to install another
+# product's tarball from the same release. Point
+# INSTALL_RELEASE_BASE at a mirror root
 # (no trailing slash) to fetch the asset and checksums from
 # elsewhere.
 
@@ -90,7 +92,7 @@ set -euo pipefail
 
 #@end
 #@section plain
-PRODUCT='__OXDOCK_PRODUCT__'
+PRODUCT="${OXDOCK_PRODUCT:-__OXDOCK_PRODUCT__}"
 LATEST_BASE='__OXDOCK_LATEST_BASE__'
 TAG_BASE='__OXDOCK_TAG_BASE__'
 
@@ -206,6 +208,9 @@ RAW_NAME="${OXDOCK_BINARY_NAME:-$PRODUCT}"
 
 #@end
 #@section always
+case "$PRODUCT" in
+  ''|*[!A-Za-z0-9_-]*|-*|_*) echo "invalid OXDOCK_PRODUCT '$PRODUCT' (want a product slug: leading letter or digit, then letters, digits, '_' or '-')" >&2; exit 1 ;;
+esac
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
 

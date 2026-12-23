@@ -88,7 +88,7 @@ TYPE CARGO_INSTALL = MAP<package: STRING, version: STRING>
 # installs ride as typed pairs; STAGE_INSTALLER_SCRIPTS formats
 # them as comma-joined pkg@version pairs for the crate, blank
 # when no shipped package is publishable.
-TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>>
+TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>, bins?: LIST<STRING>>
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -413,10 +413,9 @@ FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
   RETURN "{{ $repo_url }}/releases/download"
 }
 
-# Installer product: explicit release_installer_product wins
-# (blank fails closed), else the first resolved release bin.
-# The oxdock variant only ever ships product oxdock, so any
-# other answer fails here naming the generic alternative.
+# Installer product: explicit wins (blank fails closed), else
+# first resolved release bin. Product-in-bins membership is
+# validated by oxdock-installer; the oxdock lock fails here.
 FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $variant: STRING): STRING {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
   LET $product: STRING = ""
@@ -1205,6 +1204,17 @@ FUNC INSTALLER_CARGO_ARG($config: INSTALLER_CONFIG): STRING {
   RETURN INSTALLER_CARGO_PAIRS($cargo_installs)
 }
 
+# Comma-joined installed binary names for one installer
+# config: blank when the config carries none.
+FUNC INSTALLER_BINS_ARG($config: INSTALLER_CONFIG): STRING {
+  LET $bins: LIST<STRING> = []
+  IF HAS_KEY($config, "bins") {
+    LET $all: LIST<STRING> = $config.bins
+    $bins = $all
+  }
+  RETURN TEXT_JOIN($bins, ",")
+}
+
 # Generate the configured installer scripts (RESOLVE_INSTALLER_*)
 # on the first leg only, beside that leg's artifacts: the sweep
 # then hashes and attaches them like ordinary assets with zero
@@ -1266,12 +1276,13 @@ FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_
   LET $target_dir: STRING = INSTALLER_TARGET_DIR()
   LET $targets: STRING = INSTALLER_TRIPLES($specs)
   LET $cargo_arg: STRING = INSTALLER_CARGO_ARG($config)
+  LET $bins_arg: STRING = INSTALLER_BINS_ARG($config)
   WORKDIR "{{ $pipeline }}"
   IF $print_instructions {
-    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--print-instructions", "--targets", $targets]
+    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
     RETURN $printed
   }
-  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
   RETURN ""
 }
 

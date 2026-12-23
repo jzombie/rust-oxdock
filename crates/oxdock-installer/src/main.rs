@@ -3,7 +3,7 @@ use oxdock_installer::{InstallerConfig, Variant, write_assets, write_install_ins
 
 const USAGE: &str = "usage: oxdock-installer --product SLUG \
     [--variant generic|oxdock] --latest-base URL --tag-base URL \
-    [--pinned-version VERSION] [--cargo-installs PKG@VERSION,...] \
+    [--pinned-version VERSION] [--cargo-installs PKG@VERSION,...] [--bins BIN,...] \
     (--out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...] | --print-instructions --targets TRIPLE,...)";
 
 const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a repository's releases.\n\
@@ -33,11 +33,16 @@ const HELP: &str = "Generate generic install.sh and install.ps1 scripts for a re
     the instructions gain one exact-version\n\
     `cargo install --locked <pkg>@<version>` line per package: pass\n\
     only publishable packages, together with\n\
-    --instructions-out-dir or --print-instructions.\n\
+    --instructions-out-dir or --print-instructions. With\n\
+    --bins BIN,... (comma-joined) the instructions gain one\n\
+    labelled command block per release product (each shipped\n\
+    as its own tarball and selected via OXDOCK_PRODUCT);\n\
+    pass it together with --instructions-out-dir or\n\
+    --print-instructions.\n\
     \n\
     usage: oxdock-installer --product SLUG [--variant generic|oxdock] \\\n\
     \x20 --latest-base URL --tag-base URL [--pinned-version VERSION] \\\n\
-    \x20 [--cargo-installs PKG@VERSION,...] \\\n\
+    \x20 [--cargo-installs PKG@VERSION,...] [--bins BIN,...] \\\n\
     \x20 (--out-dir DIR [--instructions-out-dir DIR --targets TRIPLE,...] \\\n\
     \x20  | --print-instructions --targets TRIPLE,...)";
 
@@ -49,6 +54,7 @@ struct Options {
     tag_base: Option<String>,
     pinned_version: Option<String>,
     cargo_installs: Option<String>,
+    bins: Option<String>,
     out_dir: Option<String>,
     instructions_out_dir: Option<String>,
     targets: Option<String>,
@@ -81,6 +87,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--tag-base" => &mut options.tag_base,
             "--pinned-version" => &mut options.pinned_version,
             "--cargo-installs" => &mut options.cargo_installs,
+            "--bins" => &mut options.bins,
             "--out-dir" => &mut options.out_dir,
             "--instructions-out-dir" => &mut options.instructions_out_dir,
             "--targets" => &mut options.targets,
@@ -177,6 +184,33 @@ fn resolve_cargo_installs(options: &Options) -> Result<Vec<(String, String)>> {
     Ok(installs)
 }
 
+/// Resolve installed binaries: comma-joined names under
+/// `--bins`, beside an instructions request only (the same
+/// fail-closed pairing as `--cargo-installs`). The pipeline
+/// always passes the flag, blank when no bins ship.
+fn resolve_bins(options: &Options) -> Result<Vec<String>> {
+    let Some(raw) = &options.bins else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if !instructions_requested(options) {
+        bail!("--bins requires --instructions-out-dir or --print-instructions ({USAGE})");
+    }
+    let mut bins = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            bail!(
+                "invalid --bins entry '{entry}' (want BIN names, comma-joined: --bins BIN,...) ({USAGE})"
+            );
+        }
+        bins.push(entry.to_string());
+    }
+    Ok(bins)
+}
+
 /// Reject print mode paired with either output dir.
 fn validate_mode_flags(options: &Options) -> Result<()> {
     if options.print_instructions && options.instructions_out_dir.is_some() {
@@ -199,6 +233,7 @@ fn run() -> Result<()> {
     // the flag pairing fails closed before anything writes.
     let triples = resolve_triples(&options)?;
     let cargo_installs = resolve_cargo_installs(&options)?;
+    let bins = resolve_bins(&options)?;
     validate_mode_flags(&options)?;
     let product = required(options.product, "--product")?;
     let latest_base = required(options.latest_base, "--latest-base")?;
@@ -214,6 +249,7 @@ fn run() -> Result<()> {
         variant,
         pinned_version: options.pinned_version,
         cargo_installs,
+        bins,
     };
     cfg.validate()?;
     // Print mode renders the instructions to stdout and writes
@@ -474,5 +510,48 @@ mod tests {
         })
         .expect("duplicate entries parse");
         assert_eq!(dup.len(), 2);
+    }
+
+    #[test]
+    fn bins_resolve_as_comma_joined_names_beside_instructions() {
+        let paired = Options {
+            print_instructions: true,
+            bins: Some("oxdock, oxdock-render".to_string()),
+            ..Options::default()
+        };
+        assert_eq!(
+            resolve_bins(&paired).expect("bin names resolve"),
+            ["oxdock", "oxdock-render"]
+        );
+        let sentinel = Options {
+            bins: Some(String::new()),
+            ..Options::default()
+        };
+        assert_eq!(
+            resolve_bins(&sentinel).expect("empty flag resolves none"),
+            Vec::<String>::new()
+        );
+        let orphan = Options {
+            bins: Some("oxdock".to_string()),
+            ..Options::default()
+        };
+        let err = resolve_bins(&orphan).expect_err("bins without instructions must fail");
+        assert!(
+            format!("{err:#}")
+                .contains("--bins requires --instructions-out-dir or --print-instructions"),
+            "{err:#}"
+        );
+        for raw in [",", " , ,", "oxdock,", "oxdock,,oxdock-render"] {
+            let bad = Options {
+                instructions_out_dir: Some("out".to_string()),
+                bins: Some(raw.to_string()),
+                ..Options::default()
+            };
+            let err = resolve_bins(&bad).expect_err("empty bins entries must fail");
+            assert!(
+                format!("{err:#}").contains("invalid --bins entry"),
+                "{raw}: {err:#}"
+            );
+        }
     }
 }

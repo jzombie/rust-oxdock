@@ -41,6 +41,7 @@ fn generic_config() -> InstallerConfig {
         variant: Variant::Generic,
         pinned_version: None,
         cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -52,6 +53,7 @@ fn oxdock_config() -> InstallerConfig {
         variant: Variant::Oxdock,
         pinned_version: Some("0.0.0-test".to_string()),
         cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -132,6 +134,49 @@ fn stage_bundle(
     let sums = format!("{}  {}\n", hex(&digest), asset);
     resolver.write_file(&bundle.join("SHA256SUMS")?, sums.as_bytes())?;
     Ok(asset)
+}
+
+/// Stage one tarball per product (`oxdock-<target>` holding
+/// `oxdock`, `oxdock-render-<target>` holding `oxdock-render`)
+/// with a correct two-line `SHA256SUMS`.
+#[cfg(unix)]
+fn stage_product_bundles(
+    root: &GuardedPath,
+    resolver: &PathResolver,
+    bundle: &GuardedPath,
+) -> Result<()> {
+    let target = bundle_target();
+    let mut sums = String::new();
+    for (product, body) in [
+        ("oxdock", "#!/bin/sh\necho oxdock-fixture\n"),
+        ("oxdock-render", "#!/bin/sh\necho render-fixture\n"),
+    ] {
+        let asset = format!("{product}-{target}.tar.gz");
+        let stage = bundle.join(&format!("stage-{product}"))?;
+        resolver.create_dir_all(&stage)?;
+        let bin = stage.join(product)?;
+        resolver.write_file(&bin, body.as_bytes())?;
+        let chmod_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["chmod", "+x", "__BIN__"]
+        "#}
+        .replace("__BIN__", &escape_dsl_string(&bin.display()));
+        parse_and_run(root, &chmod_script, &[]).context("chmod the fixture binary")?;
+        let tar_path = bundle.join(&asset)?;
+        let tar_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "__PRODUCT__"]
+        "#}
+        .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+        .replace("__STAGE__", &escape_dsl_string(&stage.display()))
+        .replace("__PRODUCT__", product);
+        parse_and_run(root, &tar_script, &[]).context("tar the product bundle")?;
+        let tar_bytes = resolver.read_file(&tar_path)?;
+        let digest = Sha256::digest(&tar_bytes);
+        sums.push_str(&format!("{}  {}\n", hex(&digest), asset));
+    }
+    resolver.write_file(&bundle.join("SHA256SUMS")?, sums.as_bytes())?;
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -264,6 +309,117 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         no_home_dest.join("demo")?.exists(),
         "the binary must be placed even when HOME is unset"
     );
+    Ok(())
+}
+
+/// Each product ships its own tarball: the default command
+/// installs `oxdock`, `OXDOCK_PRODUCT=oxdock-render` installs
+/// `oxdock-render` from the same script and release.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "needs host processes (tar, bash) and a tempdir")]
+fn generic_sh_installs_each_product_from_its_own_tarball() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    let mut cfg = generic_config();
+    cfg.product = "oxdock".to_string();
+    let scripts = root.join("scripts-multi")?;
+    write_assets(&cfg, &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let ps1_text = resolver.read_to_string(&scripts.join("install.ps1")?)?;
+    assert!(
+        ps1_text.contains("if ($env:OXDOCK_PRODUCT)"),
+        "generic ps1 must honor the product override: {ps1_text}"
+    );
+    assert!(
+        ps1_text.contains("-notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$'"),
+        "generic ps1 must validate the product slug: {ps1_text}"
+    );
+
+    let bundle = root.join("bundle-multi")?;
+    resolver.create_dir_all(&bundle)?;
+    stage_product_bundles(&root, &resolver, &bundle)?;
+
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION, OXDOCK_PRODUCT]
+        WORKSPACE SYSTEM
+        RUN ["bash", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    for (selector, placed_name, body, absent) in [
+        (
+            None,
+            "oxdock",
+            "#!/bin/sh\necho oxdock-fixture\n",
+            "oxdock-render",
+        ),
+        (
+            Some("oxdock-render"),
+            "oxdock-render",
+            "#!/bin/sh\necho render-fixture\n",
+            "oxdock",
+        ),
+    ] {
+        let dest = root.join(&format!("dest-{placed_name}"))?;
+        let mut envs = vec![
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            (
+                "INSTALL_RELEASE_BASE",
+                format!("file://{}", bundle.display()),
+            ),
+            ("VERSION", "test-tag".to_string()),
+        ];
+        if let Some(product) = selector {
+            envs.push(("OXDOCK_PRODUCT", product.to_string()));
+        }
+        parse_and_run(&root, &run_script, &envs)
+            .with_context(|| format!("install {placed_name}"))?;
+        let placed = dest.join(placed_name)?;
+        assert_eq!(
+            resolver.read_to_string(&placed)?,
+            body,
+            "{placed_name} lands from its own tarball"
+        );
+        let exec_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["test", "-x", "__BIN__"]
+        "#}
+        .replace("__BIN__", &escape_dsl_string(&placed.display()));
+        parse_and_run(&root, &exec_script, &[])
+            .with_context(|| format!("{placed_name} must be executable"))?;
+        assert!(
+            !dest.join(absent)?.exists(),
+            "the other product stays out of {placed_name} install"
+        );
+    }
+
+    for (idx, evil) in ["../evil", "a/b", "a b", "-lead", "..evil"]
+        .iter()
+        .enumerate()
+    {
+        let dest = root.join(&format!("dest-evil-{idx}"))?;
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            (
+                "INSTALL_RELEASE_BASE",
+                format!("file://{}", bundle.display()),
+            ),
+            ("VERSION", "test-tag".to_string()),
+            ("OXDOCK_PRODUCT", (*evil).to_string()),
+        ];
+        let outcome = parse_and_run(&root, &run_script, &envs);
+        assert!(
+            outcome.is_err(),
+            "malformed OXDOCK_PRODUCT {evil:?} must fail closed"
+        );
+        assert!(
+            !dest.join("oxdock")?.exists(),
+            "nothing places for malformed OXDOCK_PRODUCT {evil:?}"
+        );
+    }
+
     Ok(())
 }
 

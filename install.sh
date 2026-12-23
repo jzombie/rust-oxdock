@@ -163,6 +163,9 @@ fi
 PRODUCT="${OXDOCK_PRODUCT:-oxdock}"
 RAW_NAME="${OXDOCK_BINARY_NAME:-$PRODUCT}"
 
+case "$PRODUCT" in
+  ''|*[!A-Za-z0-9_-]*|-*|_*) echo "invalid OXDOCK_PRODUCT '$PRODUCT' (want a product slug: leading letter or digit, then letters, digits, '_' or '-')" >&2; exit 1 ;;
+esac
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
 

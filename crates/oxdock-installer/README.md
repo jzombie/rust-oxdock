@@ -114,9 +114,10 @@ let cfg = InstallerConfig {
     variant: Variant::Generic,
     pinned_version: None,
     cargo_installs: Vec::new(),
+    bins: Vec::new(),
 };
 let sh = cfg.render_sh().expect("generic config renders");
-assert!(sh.contains("PRODUCT='demo'"));
+assert!(sh.contains("PRODUCT=\"${OXDOCK_PRODUCT:-demo}\""));
 assert!(sh.contains("https://example.com/demo/releases/latest/download"));
 ```
 

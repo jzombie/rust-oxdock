@@ -1328,6 +1328,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "--print-instructions",
         "--targets",
         "--cargo-installs",
+        "--bins",
         "INSTALL.md",
     ] {
         assert!(
