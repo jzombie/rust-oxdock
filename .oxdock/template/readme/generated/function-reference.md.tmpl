@@ -1618,11 +1618,15 @@ LET $dot: PATH = PATH_DIR("some-dir/")
 LET $dot_expect: PATH = "."
 ASSERT_EQ $dot $dot_expect
 
-# Parents compose: joining back rebuilds the deep path.
+# Parents compose: joining back rebuilds the deep path as a PATH.
 LET $rejoined: PATH = PATH_JOIN($d, "some-file")
+LET $deep: PATH = "some-dir/sub/some-file"
+ASSERT_EQ $rejoined $deep
+
+# Stored text renders verbatim: forward-slash parent, native join separator.
 LET $rejoined_text: STRING = $rejoined
 [family:unix] ASSERT_EQ $rejoined_text "some-dir/sub/some-file"
-[family:windows] ASSERT_EQ $rejoined_text "some-dir\\sub\\some-file"
+[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\\some-file"
 ```
 
 ### STD::PATH_JOIN
