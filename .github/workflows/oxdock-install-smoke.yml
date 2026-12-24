@@ -1013,13 +1013,13 @@ jobs:
           # Full-content match: the announcement is not guaranteed to be
           # the first stderr line on every stub path and platform, so a
           # first-line read goes flaky where a substring holds steady.
-          # The installed announcement's version word differs by stub
-          # era (`latest` from the #383 bundled stub, `v<version>` from
-          # the transitional handed-off stub), so assert the common
-          # prefix here; the dest asserts below and the `--help` version
-          # assert pin the rest. See the TODO above.
-          ASSERT_CONTAINS $e "downloading oxdock latest"
-          ASSERT_CONTAINS $o "installed oxdock "
+          # The committed latest stub hands off to the release bundle
+          # stub, whose pinned generation announces the baked tag, so
+          # assert that exact tag here (resolved independently above);
+          # the dest asserts below and the `--help` version assert pin
+          # the rest.
+          ASSERT_CONTAINS $e "downloading oxdock {{ env:SMOKE_TAG }}"
+          ASSERT_CONTAINS $o "installed oxdock {{ env:SMOKE_TAG }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
