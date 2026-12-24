@@ -78,7 +78,7 @@ fn tracer_stages_run_through_pipe_in_order() {
         LET $exe: STRING = STD::INTERPRETER()
         LET $child: PIPE
         WITH_IO [stdout=$child] ECHO "{{ $mod }}"
-        LET $out: STRING = WITH_IO [stdin=$child] RUN [$exe, "--interpret", "--root", $wsroot, "--config", "render.json"]
+        LET $out: STRING = WITH_IO [stdin=$child] RUN [$exe, "--interpret", "--root", $wsroot, "--config", ".oxdock-render.json"]
     "#};
     let output = engine(&root)
         .run_script(&root, parent)

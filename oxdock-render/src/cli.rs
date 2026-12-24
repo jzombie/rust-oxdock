@@ -21,7 +21,7 @@ pub struct Options {
     /// with the full pipeline engine (`--root`/`--config` still
     /// apply). This is how the binary serves its own stages.
     pub interpret: bool,
-    /// Write a template `render.json` and stop.
+    /// Write a template `.oxdock-render.json` and stop.
     pub init: bool,
     /// Print usage and stop.
     pub help: bool,
@@ -50,7 +50,7 @@ pub fn usage() -> String {
           --config <path>   pipeline config (default: {CONFIG_FILENAME})
           --print-child     print the generated script, skip the run
           --interpret       read a script from stdin and run it (pipe stage mode)
-          --init            write a template render.json, then stop
+          --init            write a template {CONFIG_FILENAME}, then stop
           --help, -h        print this help and exit
           --version, -V, -v print the version and exit
     "}
@@ -166,6 +166,10 @@ mod tests {
         ] {
             assert!(text.contains(flag), "usage names {flag}: {text}");
         }
+        assert!(
+            text.contains(CONFIG_FILENAME),
+            "usage names the default config {CONFIG_FILENAME}: {text}"
+        );
     }
 
     #[test]
@@ -244,8 +248,8 @@ mod tests {
     fn unknown_short_flag_and_positional_fail() {
         let err = parse_options(&args(&["-x"])).expect_err("bad short must fail");
         assert!(format!("{err:#}").contains("unknown flag '-x'"));
-        let err = parse_options(&args(&["render.json"])).expect_err("positional must fail");
-        assert!(format!("{err:#}").contains("unexpected argument 'render.json'"));
+        let err = parse_options(&args(&[".oxdock-render.json"])).expect_err("positional must fail");
+        assert!(format!("{err:#}").contains("unexpected argument '.oxdock-render.json'"));
     }
 
     #[test]

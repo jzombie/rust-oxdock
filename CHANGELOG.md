@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- [breaking] The `oxdock-render` pipeline config default is renamed from `render.json` to `.oxdock-render.json` (#391): rename the file at the workspace root (and in copied examples), or pass the old path explicitly with `--config render.json` or `RENDER_CONFIG=render.json`. `oxdock-render --init` now scaffolds `.oxdock-render.json`, and a tree carrying only the old name fails closed naming the new default.
+
 ## [0.57.0-alpha] - 2026-12-23
 
 ### Added
