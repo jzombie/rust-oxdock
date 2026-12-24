@@ -78,7 +78,7 @@ fn fixture_opt(
             resolver.create_dir_all(&dir).expect("create dir");
         }
         let path = root.join(rel).expect("join file");
-        let bytes: Vec<u8> = if inject && *rel == "render.json" {
+        let bytes: Vec<u8> = if inject && *rel == ".oxdock-render.json" {
             with_lifecycle(contents).into_bytes()
         } else {
             contents.as_bytes().to_vec()
@@ -141,7 +141,7 @@ const FRAG_B: &str = "B {{ $global.extra }}";
 fn base_tree(policy: &str) -> Vec<(String, String)> {
     vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
-        ("render.json".to_string(), config(policy)),
+        (".oxdock-render.json".to_string(), config(policy)),
         ("base.json".to_string(), BASE_VALUES.to_string()),
         ("overlay.json".to_string(), OVERLAY_VALUES.to_string()),
         ("target.json".to_string(), TARGET.to_string()),
@@ -355,7 +355,7 @@ fn empty_scopes_fail_closed_instead_of_rendering_nothing() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": [], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -383,8 +383,8 @@ fn omitted_lifecycle_falls_back_to_generic() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = r#"{"global_values": ["base.json", "overlay.json"], "merge_policy": "overwrite", "scopes": ["."], "generated": [], "staging_dir": "target/t-docs"}"#.to_string();
     let (_temp, root, resolver) = fixture_opt(&as_refs(&tree), false);
     oxdock_render::run_with_options(root.as_path(), test_options()).expect("render");
@@ -406,7 +406,7 @@ fn custom_scope_keys_and_staging_render() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": [], "staging_dir": "target/custom", "version_key": "VER", "vars": {"global": "g", "ctx": "c"}}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -447,7 +447,7 @@ fn unknown_generated_key_lists_known_keys() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": [{"key": "nope", "out": "x.md"}]}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -484,7 +484,7 @@ fn slim_and_full_share_fragments_with_split_content() {
     let tree = [
         ("Cargo.toml", MANIFEST),
         (
-            "render.json",
+            ".oxdock-render.json",
             r#"{"global_values": "values.json", "scopes": ["."], "generated": []}"#,
         ),
         ("values.json", VALUES),
@@ -540,7 +540,7 @@ fn base_prefix_resolves_inputs_under_base() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "values.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("values.json".to_string(), VALUES.to_string()),
@@ -579,7 +579,7 @@ fn base_leaves_shared_patterns_at_wsroot() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "values.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("values.json".to_string(), VALUES.to_string()),
@@ -622,7 +622,7 @@ fn base_not_a_directory_fails_closed() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "values.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("values.json".to_string(), VALUES.to_string()),
@@ -695,7 +695,7 @@ fn toc_renders_tree_from_final_readme() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -749,7 +749,7 @@ fn toc_renders_inline_bar_for_single_level() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -793,7 +793,7 @@ fn toc_replaces_multiple_sentinels_independently() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -837,7 +837,7 @@ fn toc_rejects_multi_level_inline_at_dispatch() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -878,7 +878,7 @@ fn toc_renders_immediately_without_deferral() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -922,7 +922,7 @@ fn context_reference_renders_once_with_resolving_links() {
     let tree = vec![
         ("Cargo.toml", MANIFEST),
         (
-            "render.json",
+            ".oxdock-render.json",
             r#"{"global_values": "base.json", "scopes": ["."], "generated": [{"key": "function_reference", "out": "gen/fn.md.tmpl"}, {"key": "context_reference", "out": "gen/ctx.md.tmpl"}]}"#,
         ),
         ("base.json", BASE_VALUES),
@@ -982,7 +982,7 @@ fn function_reference_without_context_fragment_leaves_dangling_anchors() {
     let tree = vec![
         ("Cargo.toml", MANIFEST),
         (
-            "render.json",
+            ".oxdock-render.json",
             r#"{"global_values": "base.json", "scopes": ["."], "generated": [{"key": "function_reference", "out": "gen/fn.md.tmpl"}]}"#,
         ),
         ("base.json", BASE_VALUES),
@@ -1015,7 +1015,7 @@ fn toc_rejects_unknown_defer_targets_at_dispatch() {
     let tree = vec![
         ("Cargo.toml".to_string(), MANIFEST.to_string()),
         (
-            "render.json".to_string(),
+            ".oxdock-render.json".to_string(),
             r#"{"global_values": "base.json", "scopes": ["."], "generated": []}"#.to_string(),
         ),
         ("base.json".to_string(), BASE_VALUES.to_string()),
@@ -1139,8 +1139,8 @@ fn pre_and_post_hooks_run_around_render() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1167,12 +1167,12 @@ fn hook_nested_import_resolves_against_hook_dir() {
     // A hook runs as its own script file: a relative import inside
     // the hook resolves against the hook's directory, not the
     // workspace root (regression: hooks used to run from their text,
-    // so `./lanes.oxfile` looked next to render.json and failed).
+    // so `./lanes.oxfile` looked next to .oxdock-render.json and failed).
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1205,8 +1205,8 @@ fn hooks_read_user_disk_never_embedded_pipeline() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1238,8 +1238,8 @@ fn failing_pre_hook_halts_before_render() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1276,8 +1276,8 @@ fn empty_scope_fails_naming_the_scope() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = r#"{"global_values": "base.json", "scopes": ["empty"], "generated": []}"#.to_string();
     tree.push(("empty/README.md".to_string(), "not a target\n".to_string()));
     let (_temp, root, _resolver) = fixture(&as_refs(&tree));
@@ -1303,8 +1303,8 @@ fn missing_hook_file_fails_naming_the_hook() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1332,8 +1332,8 @@ fn failing_post_hook_fails_after_render() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = HOOK_RENDER.to_string();
     tree.push((
         "scripts/pre.oxfile".to_string(),
@@ -1370,8 +1370,8 @@ fn unknown_render_key_fails_fast() {
     let mut tree = base_tree("overwrite");
     let entry = tree
         .iter_mut()
-        .find(|(rel, _)| rel == "render.json")
-        .expect("base tree carries render.json");
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
     entry.1 = r#"{"global_values": ["base.json"], "scope": ["."], "generated": []}"#.to_string();
     let (_temp, root, _resolver) = fixture(&as_refs(&tree));
     let err = err_text(
@@ -1429,6 +1429,39 @@ fn init_scaffold_renders() {
         resolver.read_to_string(&written).expect("read after"),
         before
     );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "fixture render needs a host tempdir filesystem, blocked by Miri isolation"
+)]
+fn old_render_json_name_no_longer_resolves_by_default() {
+    // The default pipeline config is `.oxdock-render.json` (#391):
+    // a tree carrying only the old generic name fails closed naming
+    // the new default instead of silently resolving, while the same
+    // tree under the new name renders.
+    let mut tree = base_tree("overwrite");
+    let entry = tree
+        .iter_mut()
+        .find(|(rel, _)| rel == ".oxdock-render.json")
+        .expect("base tree carries .oxdock-render.json");
+    entry.0 = "render.json".to_string();
+    let (_temp, root, _resolver) = fixture(&as_refs(&tree));
+    let err = err_text(
+        oxdock_render::run_with_options(root.as_path(), test_options())
+            .expect_err("old default name must fail"),
+    );
+    assert!(
+        err.contains("no .oxdock-render.json under"),
+        "error names the new default: {err}"
+    );
+
+    let tree = base_tree("overwrite");
+    let (_temp, root, resolver) = fixture(&as_refs(&tree));
+    oxdock_render::run_with_options(root.as_path(), test_options()).expect("render");
+    let out = read(&resolver, &root, "out.md");
+    assert!(out.contains("# Base 1"), "new default name renders: {out}");
 }
 
 #[test]

@@ -17,7 +17,7 @@ cargo run -p oxdock-render
 Render another checkout with its own pipeline:
 
 ```sh
-oxdock-render --root /path/to/repo --config render.json
+oxdock-render --root /path/to/repo --config .oxdock-render.json
 ```
 
 See what would run without writing anything:
@@ -33,9 +33,9 @@ oxdock-render --init --root /path/to/repo
 ```
 
 Flags: `--root <path>` (workspace root, default: discovered),
-`--config <path>` (pipeline config, default: `render.json`),
+`--config <path>` (pipeline config, default: `.oxdock-render.json`),
 `--print-child` (print the generated script, skip the run),
-`--init` (write a template `render.json`, then stop).
+`--init` (write a template `.oxdock-render.json`, then stop).
 
 Fail-closed throughout: duplicate target names, zero discovered
 targets, misspelled placeholders, unknown values, and unknown
@@ -43,7 +43,7 @@ config keys fail the run instead of writing wrong outputs.
 
 ### Hooks
 
-`pre` and `post` hooks in `render.json` run ordinary OxDock scripts
+`pre` and `post` hooks in `.oxdock-render.json` run ordinary OxDock scripts
 around the render, so codegen or checks ride the same invocation:
 
 ```json
@@ -86,7 +86,7 @@ writes live in the DSL as named `FUNC` stages.
 
 Each run performs the same steps, in order:
 
-1. Load `render.json`: global values, which files to scan,
+1. Load `.oxdock-render.json`: global values, which files to scan,
    generated inputs, naming rules, and hooks. Every JSON file
    the pipeline reads allows `//` and `/* */` comments, so
    configs document themselves inline. Unknown keys fail

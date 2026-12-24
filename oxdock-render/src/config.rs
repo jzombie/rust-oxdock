@@ -9,12 +9,12 @@ use anyhow::{Context, Result, bail};
 use oxdock_core::Value;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
 
-/// Canonical `render.json` filename: the neutral default when no
+/// Canonical `.oxdock-render.json` filename: the neutral default when no
 /// explicit config is given. Named once so the resolver,
 /// `--init`, and the pipe-child fallback can never disagree.
-pub(crate) const CONFIG_FILENAME: &str = "render.json";
+pub(crate) const CONFIG_FILENAME: &str = ".oxdock-render.json";
 
-/// Known `render.json` keys, named once so validation, readers,
+/// Known `.oxdock-render.json` keys, named once so validation, readers,
 /// and error text can never disagree. New keys grow this list
 /// and every use follows.
 pub(crate) const KEY_GENERATED: &str = "generated";
@@ -37,7 +37,7 @@ pub(crate) const KEY_LIFECYCLE_TYPES: &str = "types";
 pub(crate) const KEY_GENERATED_KEY: &str = "key";
 pub(crate) const KEY_GENERATED_OUT: &str = "out";
 
-/// Known top-level `render.json` keys. Anything else fails closed so
+/// Known top-level `.oxdock-render.json` keys. Anything else fails closed so
 /// typos (`scope` for `scopes`) surface instead of silently changing
 /// the pipeline. Mirrors every `$cfg.*` read in the lifecycle
 /// scripts, plus `hooks` below.
@@ -61,7 +61,7 @@ const LIFECYCLE_KEYS: &[&str] = &[KEY_LIFECYCLE_FILES, KEY_LIFECYCLE_TYPES];
 /// Known `generated` entry keys; both are required per entry.
 const GENERATED_ENTRY_KEYS: &[&str] = &[KEY_GENERATED_KEY, KEY_GENERATED_OUT];
 
-/// Template `render.json` written by `--init`: the minimal valid
+/// Template `.oxdock-render.json` written by `--init`: the minimal valid
 /// pipeline (hooks first, workspace root scope). Authored as an
 /// OxDock template (`init.json.tmpl`) and expanded through the
 /// pipeline's own fragment engine before writing, so the suggested
@@ -132,7 +132,7 @@ fn expect_string_list(
         .collect()
 }
 
-/// Strict `render.json` validation: unknown keys fail naming the
+/// Strict `.oxdock-render.json` validation: unknown keys fail naming the
 /// known set, mistyped values name the expected shape. Presence is
 /// required only for keys the entry script reads unconditionally
 /// (`scopes`, `global_values`); everything else is optional but
@@ -279,7 +279,7 @@ pub(crate) fn hooks_of(value: &serde_json::Value) -> Hooks {
 }
 
 /// Write the template config into a directory without touching an
-/// existing `render.json`: returns the written path, or fails naming
+/// existing `.oxdock-render.json`: returns the written path, or fails naming
 /// the file to delete first. Used by `--init`.
 pub fn init_config_file(root: &GuardedPath) -> Result<GuardedPath> {
     let resolver =
@@ -385,7 +385,7 @@ mod tests {
             "template carries no live placeholders; a deliberate {{ }} must wire scope explicitly"
         );
         let value = parse(&rendered);
-        validate_config(&value, "render.json").expect("template is valid");
+        validate_config(&value, ".oxdock-render.json").expect("template is valid");
         assert_eq!(hooks_of(&value), Hooks::default());
     }
 
@@ -400,7 +400,7 @@ mod tests {
                 "scopes": ["."] // after a value
             }"#,
         );
-        validate_config(&value, "render.json").expect("comments parse");
+        validate_config(&value, ".oxdock-render.json").expect("comments parse");
         assert_eq!(
             value.get("global_values").and_then(|v| v.as_str()),
             Some("http://x/y")
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn minimal_config_validates() {
         let value = parse(r#"{"global_values": "v.json", "scopes": ["."]}"#);
-        validate_config(&value, "render.json").expect("minimal is valid");
+        validate_config(&value, ".oxdock-render.json").expect("minimal is valid");
         assert_eq!(hooks_of(&value), Hooks::default());
     }
 
@@ -429,7 +429,7 @@ mod tests {
                 "hooks": {"pre": ["a.oxfile"], "post": ["b.oxfile", "c.oxfile"]}
             }"#,
         );
-        validate_config(&value, "render.json").expect("full is valid");
+        validate_config(&value, ".oxdock-render.json").expect("full is valid");
         assert_eq!(
             hooks_of(&value),
             Hooks {
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn unknown_top_level_key_fails_naming_known_keys() {
         let value = parse(r#"{"global_values": "v.json", "scopes": ["."], "scope": ["."]}"#);
-        let err = validate_config(&value, "render.json").expect_err("typo must fail");
+        let err = validate_config(&value, ".oxdock-render.json").expect_err("typo must fail");
         let rendered = format!("{err:#}");
         assert!(rendered.contains("unknown key 'scope'"), "{rendered}");
         assert!(rendered.contains("scopes"), "{rendered}");
