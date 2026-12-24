@@ -144,7 +144,7 @@ fn read_repo(path: &str) -> Result<String> {
 }
 
 /// The render post-hook regenerates the committed root
-/// installers: `render.json` declares it, and both scripts
+/// installers: `.oxdock-render.json` declares it, and both scripts
 /// parse. The regeneration itself lives outside
 /// `oxdock-render` (hook script plus `--call` wrapper over
 /// the shared pipeline resolvers), so generic render runs in
@@ -152,13 +152,13 @@ fn read_repo(path: &str) -> Result<String> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads render.json and hook scripts from the repository checkout layout"
+    ignore = "reads .oxdock-render.json and hook scripts from the repository checkout layout"
 )]
 fn render_hook_regenerates_root_installers() -> Result<()> {
-    let config = read_repo("render.json")?;
+    let config = read_repo(".oxdock-render.json")?;
     assert!(
         config.contains(".github/scripts/internal/render-root-installers.oxfile"),
-        "render.json post hook regenerates root installers"
+        ".oxdock-render.json post hook regenerates root installers"
     );
     let hook = read_repo(".github/scripts/internal/render-root-installers.oxfile")?;
     oxdock_core::parse_script(&hook).context("render hook failed to parse")?;

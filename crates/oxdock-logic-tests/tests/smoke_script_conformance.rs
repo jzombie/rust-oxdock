@@ -99,6 +99,11 @@ fn smoke_steps_parse_and_cover_all_legs() -> Result<()> {
         "via-stdin",
         "scripts/smoke/run-ephemeral",
         "SMOKE_TAG",
+        // Newest leg: the handed-off pinned bundle stub announces the
+        // baked tag, so the download assert names the exact resolved
+        // tag. A revert to the `latest` word fails here, not in CI.
+        "ASSERT_CONTAINS $e \"downloading oxdock {{ env:SMOKE_TAG }}\"",
+        "ASSERT_CONTAINS $o \"installed oxdock {{ env:SMOKE_TAG }} to \"",
         "using cached",
         "install.sh | bash",
         "\"oxdock\", \"--version\"",
