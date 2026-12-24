@@ -6,7 +6,7 @@
 # `release_build_args`, `release_first_leg_assets`,
 # `release_installer_variant` (with `release_installer_product`
 # and `release_installer_latest_base` / `release_installer_tag_base`
-# overrides),
+# overrides), `release_notes_addendum`,
 # `release_publish_crates_io`, `release_github_release`, and
 # `cargo publish --workspace` convergence. Any other Rust repo
 # copies this shape with its own bins, targets, and flags (or
@@ -18,17 +18,11 @@
 # writes it from RESOLVE_JSON).
 INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH, RUNNER_TEMP, PIPELINE_DIR]
 IMPORT [STD, "helpers/rust-helpers.oxfile" AS RUST, "../helpers/cargo-helpers.oxfile" AS CARGO, "helpers/release-helpers.oxfile" AS REL, "helpers/changelog-helpers.oxfile" AS CHANGELOG]
-IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN FROM "helpers/rust-helpers.oxfile"]
+IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL FROM "helpers/rust-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
 WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
-
-FUNC COMPOSE_RELEASE_NOTES(): STRING {
-  LET $version: STRING = CARGO::MANIFEST_VERSION()
-  LET $changelog: STRING = CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version)
-  RETURN $changelog
-}
 
 # Resolve: declare WHAT ships. The whole manifest surface
 # validates here, before any matrix leg spins up: build args,
@@ -45,6 +39,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $assets: LIST<STRING> = RUST::RESOLVE_FIRST_LEG_ASSETS($manifest)
   LET $publish_crates_io: BOOL = RUST::RESOLVE_PUBLISH_CRATES_IO($manifest)
   LET $github_release: BOOL = RUST::RESOLVE_GITHUB_RELEASE($manifest)
+  LET $addendum: STRING = RUST::RESOLVE_RELEASE_NOTES_ADDENDUM($manifest)
   IF !$github_release {
     IF !$publish_crates_io {
       FAIL "release_github_release and release_publish_crates_io cannot both be false: nothing would publish or release"
@@ -65,6 +60,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $installer_product: STRING = ""
   LET $installer_latest: STRING = ""
   LET $installer_tag: STRING = ""
+  LET $cargos: LIST<CARGO_INSTALL> = []
   IF $installer_variant != "" {
     IF !$want_bins {
       FAIL "release_installer_variant requires non-empty release_bins: no build leg exists to generate installer scripts"
@@ -75,13 +71,24 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
     $installer_latest = RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest)
     $installer_tag = RUST::RESOLVE_INSTALLER_TAG_BASE($manifest)
     $installer_product = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
-    # The generic scripts select assets by triple mapping only:
-    # an unsupported release target fails here, naming the
-    # supported set, instead of shipping an installer that
-    # cannot select its own asset on that platform.
-    IF $installer_variant == "generic" {
-      RUST::ASSERT_GENERIC_INSTALLER_TARGETS($specs)
+    # Resolve now runs cargo (metadata plus the installer
+    # crate build below), so the toolchain guarantee DO_BUILD
+    # already had applies here too. Bootstrap is a no-op when
+    # a usable toolchain is already active.
+    RUST::ENSURE_TOOLCHAIN()
+    # Cargo pairs resolve here, with the publish gate, so the
+    # resolve job composes the final notes (install section
+    # included) before any leg runs. The build legs resolve the
+    # same pairs for the shipped instructions asset; stage fails
+    # closed if the two generations ever disagree.
+    IF $publish_crates_io {
+      LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+      $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
     }
+    # Target selectability is the installer crate's gate: it
+    # fails generation at resolve (and again on the first leg)
+    # for any triple its scripts cannot select, for either
+    # variant.
     # Generated names own their basenames: a declared first-leg
     # asset colliding with one fails at resolve, not mid-build
     # after the first leg already compiled.
@@ -89,14 +96,21 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   }
   RUST::ASSERT_RAW_COMPATIBLE($bins, $formats, $want_bins)
   LET $version: STRING = CARGO::MANIFEST_VERSION()
-  LET $release_notes: STRING = COMPOSE_RELEASE_NOTES()
+  # Final notes compose here, in the one creation owner: the
+  # install section above the body (changelog plus any manifest
+  # release_notes_addendum). The owner writes file and digest.
+  LET $install_section: STRING = ""
+  IF $installer_variant != "" {
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
+    $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
+  }
+  LET $notes_body: STRING = REL::PREPEND_RELEASE_NOTES_ADDENDUM($addendum, CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version))
+  LET $release_notes: STRING = REL::CREATE_RELEASE_NOTES($notes_body, $install_section)
   ECHO_STDERR """
     Release notes
     =============
     {{ $release_notes }}
     """
-
-  REL::WRITE_RELEASE_NOTES($release_notes)
 
   # The resolved extras ride the plan so the contract echoes
   # them into the preview: reviewers see the declared first-leg
@@ -135,21 +149,32 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
   LET $assets: LIST<STRING> = RUST::RESOLVE_FIRST_LEG_ASSETS($manifest)
   RUST::ENSURE_TOOLCHAIN()
   RUST::SETUP_TARGET($leg.target)
-  RUST::CARGO_BUILD($leg.bin, $leg.target, $build_args)
   LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+  # Generated installer scripts ride the first leg the same
+  # way, staged before CARGO_BUILD: STAGE_INSTALLER_SCRIPTS
+  # no-ops off the first leg and when no variant is configured,
+  # so this chain stays unconditional, and generation fails
+  # fast on an unselectable target triple instead of after the
+  # first leg already compiled release binaries.
+  LET $installer_variant: STRING = RUST::RESOLVE_INSTALLER_VARIANT($manifest)
+  IF $installer_variant != "" {
+    LET $installer_product: STRING = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
+    # The Cargo block advertises crates.io installs, so it
+    # rides only when this release actually publishes there:
+    # a GitHub-only release must not name a version that will
+    # never exist on the registry. Every publishable release
+    # bin gets its own exact-version line.
+    LET $cargos: LIST<CARGO_INSTALL> = []
+    IF RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
+      $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
+    }
+    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos, bins: $bins}
+    RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_config, $specs, $out_dir)
+  }
+  RUST::CARGO_BUILD($leg.bin, $leg.target, $build_args)
   LET $names: LIST<STRING> = RUST::PACKAGE_BINS($packages, $leg.bin)
   RUST::PACK_ARTIFACTS($leg.bin, $leg.target, $leg.exe, $out_dir, $formats, $names)
   RUST::STAGE_FIRST_LEG_ASSETS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $assets, $out_dir)
-  # Generated installer scripts ride the first leg the same way:
-  # STAGE_INSTALLER_SCRIPTS no-ops off the first leg and when no
-  # variant is configured, so this chain stays unconditional.
-  LET $installer_variant: STRING = RUST::RESOLVE_INSTALLER_VARIANT($manifest)
-  IF $installer_variant != "" {
-    LET $installer_latest: STRING = RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest)
-    LET $installer_tag: STRING = RUST::RESOLVE_INSTALLER_TAG_BASE($manifest)
-    LET $installer_product: STRING = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
-    RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_variant, $installer_product, $installer_latest, $installer_tag, CARGO::MANIFEST_VERSION(), $out_dir)
-  }
 }
 
 # Publish: WHERE does it go. Runs once, after the sweep, before

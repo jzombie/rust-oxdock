@@ -1,7 +1,7 @@
 // Release branch policy: pure string precedence and validation.
 // Rust extractor delegates here. Import boundary reverts
 // ENV/WORKDIR/WORKSPACE/LET.
-INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE, PIPELINE_DIR]
 IMPORT [STD]
 
 # Default staging branch, the single owner for the `pre-release`
@@ -11,6 +11,23 @@ IMPORT [STD]
 # their own literals (GitHub requires literal triggers; tests prove the
 # wiring independently), but runtime resolution flows only from here.
 CONST $DEFAULT_STAGING_BRANCH: STRING = "pre-release"
+
+# Single owner for the credit line closing composed
+# notes: read from the rendered snippet in the pinned
+# pipeline checkout. Missing or empty fails closed.
+FUNC RELEASE_NOTES_CREDIT_TEXT(): STRING {
+  WORKSPACE SYSTEM
+  LET $pipeline: STRING = TEXT_TRIM("{{ env:PIPELINE_DIR }}")
+  IF $pipeline == "" {
+    FAIL "PIPELINE_DIR is unset: refusing to compose release notes without the pinned pipeline checkout"
+  }
+  LET $raw_credit: STRING = READ "{{ $pipeline }}/.github/scripts/release/helpers/release-notes-credit.txt"
+  LET $credit: STRING = TEXT_TRIM($raw_credit)
+  IF $credit == "" {
+    FAIL "release notes credit snippet is empty: refusing to compose release notes without the OxDock credit"
+  }
+  RETURN $credit
+}
 
 # Single owner for SemVer shape.
 FUNC ASSERT_RELEASE_VERSION($version: STRING): VOID {
@@ -83,22 +100,76 @@ FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
   }
   RETURN $DEFAULT_STAGING_BRANCH
 }
-# Single owner for release-notes writes.
-FUNC WRITE_RELEASE_NOTES($notes: STRING): VOID {
+# Edge-newline trims shared by the notes composers below: a
+# join owns exactly one blank line at each seam.
+FUNC TRIM_TRAILING_NEWLINES($text: STRING): STRING {
+  LET $trimmed: STRING = $text
+  WHILE TEXT_ENDS_WITH($trimmed, "\n") {
+    $trimmed = TEXT_TRIM_SUFFIX($trimmed, "\n")
+  }
+  RETURN $trimmed
+}
+
+FUNC TRIM_LEADING_NEWLINES($text: STRING): STRING {
+  LET $trimmed: STRING = $text
+  WHILE TEXT_STARTS_WITH($trimmed, "\n") {
+    $trimmed = TEXT_TRIM_PREFIX($trimmed, "\n")
+  }
+  RETURN $trimmed
+}
+
+# Prepend an addendum above a notes body, separated by one
+# blank line. A blank addendum returns the body unchanged.
+FUNC PREPEND_RELEASE_NOTES_ADDENDUM($addendum: STRING, $body: STRING): STRING {
+  IF TEXT_TRIM($addendum) == "" {
+    RETURN $body
+  }
+  IF TEXT_TRIM($body) == "" {
+    FAIL "refusing to prepend an addendum to an empty release notes body"
+  }
+  LET $trimmed_addendum: STRING = TRIM_LEADING_NEWLINES(TRIM_TRAILING_NEWLINES($addendum))
+  LET $trimmed_body: STRING = TRIM_LEADING_NEWLINES($body)
+  RETURN """
+      {{ $trimmed_addendum }}
+
+      {{ $trimmed_body }}
+      """
+}
+
+# Write release-notes.md (optional install section prepended above body)
+# and its SHA256 digest to $RUNNER_TEMP/oxdock-release/.
+# Returns the final notes text.
+FUNC CREATE_RELEASE_NOTES($notes_body: STRING, $install_section: STRING): STRING {
   WORKSPACE SYSTEM
-  IF TEXT_TRIM($notes) == "" {
+  IF TEXT_TRIM($notes_body) == "" {
     FAIL "refusing to write empty release notes"
   }
   LET $run_tmp: STRING = TEXT_TRIM("{{ env:RUNNER_TEMP }}")
   IF $run_tmp == "" {
     FAIL "RUNNER_TEMP is not set"
   }
+  LET $final: STRING = $notes_body
+  IF TEXT_TRIM($install_section) != "" {
+    LET $trimmed_section: STRING = TRIM_TRAILING_NEWLINES($install_section)
+    LET $trimmed_body: STRING = TRIM_LEADING_NEWLINES($notes_body)
+    $final = """
+        {{ $trimmed_section }}
+
+        {{ $trimmed_body }}
+        """
+  }
+  LET $composed: STRING = TRIM_TRAILING_NEWLINES($final)
+  LET $credit: STRING = RELEASE_NOTES_CREDIT_TEXT()
+  $final = "{{ $composed }}\n\n{{ $credit }}\n"
   LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
   LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
   IF $parent != $out {
     MKDIR $parent
   }
-  WRITE $out $notes
+  WRITE $out $final
+  LET $digest: STRING = HASH_SHA256($out)
+  WRITE "{{ $run_tmp }}/oxdock-release/release-notes.sha256" "{{ $digest }}\n"
+  RETURN $final
 }
 
 # Single owner for commit-message notes.
@@ -113,4 +184,4 @@ FUNC GET_GIT_COMMIT_NOTES(): STRING {
   RETURN $trimmed
 }
 
-EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC WRITE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]
+EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC PREPEND_RELEASE_NOTES_ADDENDUM, FUNC CREATE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]

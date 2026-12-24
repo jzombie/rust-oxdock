@@ -40,6 +40,8 @@ fn generic_config() -> InstallerConfig {
         product: "demo".to_string(),
         variant: Variant::Generic,
         pinned_version: None,
+        cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -50,6 +52,8 @@ fn oxdock_config() -> InstallerConfig {
         product: "oxdock".to_string(),
         variant: Variant::Oxdock,
         pinned_version: Some("0.0.0-test".to_string()),
+        cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -132,6 +136,49 @@ fn stage_bundle(
     Ok(asset)
 }
 
+/// Stage one tarball per product (`oxdock-<target>` holding
+/// `oxdock`, `oxdock-render-<target>` holding `oxdock-render`)
+/// with a correct two-line `SHA256SUMS`.
+#[cfg(unix)]
+fn stage_product_bundles(
+    root: &GuardedPath,
+    resolver: &PathResolver,
+    bundle: &GuardedPath,
+) -> Result<()> {
+    let target = bundle_target();
+    let mut sums = String::new();
+    for (product, body) in [
+        ("oxdock", "#!/bin/sh\necho oxdock-fixture\n"),
+        ("oxdock-render", "#!/bin/sh\necho render-fixture\n"),
+    ] {
+        let asset = format!("{product}-{target}.tar.gz");
+        let stage = bundle.join(&format!("stage-{product}"))?;
+        resolver.create_dir_all(&stage)?;
+        let bin = stage.join(product)?;
+        resolver.write_file(&bin, body.as_bytes())?;
+        let chmod_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["chmod", "+x", "__BIN__"]
+        "#}
+        .replace("__BIN__", &escape_dsl_string(&bin.display()));
+        parse_and_run(root, &chmod_script, &[]).context("chmod the fixture binary")?;
+        let tar_path = bundle.join(&asset)?;
+        let tar_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "__PRODUCT__"]
+        "#}
+        .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+        .replace("__STAGE__", &escape_dsl_string(&stage.display()))
+        .replace("__PRODUCT__", product);
+        parse_and_run(root, &tar_script, &[]).context("tar the product bundle")?;
+        let tar_bytes = resolver.read_file(&tar_path)?;
+        let digest = Sha256::digest(&tar_bytes);
+        sums.push_str(&format!("{}  {}\n", hex(&digest), asset));
+    }
+    resolver.write_file(&bundle.join("SHA256SUMS")?, sums.as_bytes())?;
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -198,7 +245,7 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         stage_bundle(&root, &resolver, &bundle, lying)?;
         let dest = root.join(if lying { "dest-lying" } else { "dest-ok" })?;
         let run_script = indoc::indoc! {r#"
-            INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION]
+            INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE]
             WORKSPACE SYSTEM
             RUN ["bash", "__INSTALL__"]
         "#}
@@ -209,7 +256,6 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
                 "INSTALL_RELEASE_BASE",
                 format!("file://{}", bundle.display()),
             ),
-            ("VERSION", "test-tag".to_string()),
         ];
         let outcome = parse_and_run(&root, &run_script, &envs);
         if lying {
@@ -236,6 +282,31 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         }
     }
 
+    // An ambient VERSION is ignored: the script installs its
+    // baked release (here via the explicit base), so a caller
+    // export for its own project cannot skew or break the run.
+    let ambient_dest = root.join("dest-ambient-version")?;
+    let ambient_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION]
+        WORKSPACE SYSTEM
+        RUN ["bash", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    let ambient_envs = [
+        ("INSTALL_DIR", ambient_dest.as_path().display().to_string()),
+        (
+            "INSTALL_RELEASE_BASE",
+            format!("file://{}", root.join("bundle-ok")?.display()),
+        ),
+        ("VERSION", "v9.9.9-ambient".to_string()),
+    ];
+    parse_and_run(&root, &ambient_script, &ambient_envs)
+        .context("ambient VERSION must be ignored against a valid bundle")?;
+    assert!(
+        ambient_dest.join("demo")?.exists(),
+        "ambient VERSION must not block the baked-release install"
+    );
+
     // The off-PATH notice runs under set -u after placement: with
     // HOME unset (explicit INSTALL_DIR, minimal environments) it
     // must not abort a successful install, and its profile path is
@@ -243,7 +314,7 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
     let no_home_dest = root.join("dest-no-home")?;
     let bundle_ok = root.join("bundle-ok")?;
     let run_script = indoc::indoc! {r#"
-        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION]
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE]
         WORKSPACE SYSTEM
         RUN ["env", "-u", "HOME", "bash", "__INSTALL__"]
     "#}
@@ -254,7 +325,6 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
             "INSTALL_RELEASE_BASE",
             format!("file://{}", bundle_ok.display()),
         ),
-        ("VERSION", "test-tag".to_string()),
     ];
     parse_and_run(&root, &run_script, &envs)
         .context("install with HOME unset and off-PATH destination must succeed")?;
@@ -262,6 +332,115 @@ fn generic_sh_installs_a_staged_bundle_and_rejects_a_lying_checksum() -> Result<
         no_home_dest.join("demo")?.exists(),
         "the binary must be placed even when HOME is unset"
     );
+    Ok(())
+}
+
+/// Each product ships its own tarball: the default command
+/// installs `oxdock`, `OXDOCK_PRODUCT=oxdock-render` installs
+/// `oxdock-render` from the same script and release.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "needs host processes (tar, bash) and a tempdir")]
+fn generic_sh_installs_each_product_from_its_own_tarball() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    let mut cfg = generic_config();
+    cfg.product = "oxdock".to_string();
+    let scripts = root.join("scripts-multi")?;
+    write_assets(&cfg, &scripts).context("generate installers")?;
+    let install_sh = scripts.join("install.sh")?;
+    let ps1_text = resolver.read_to_string(&scripts.join("install.ps1")?)?;
+    assert!(
+        ps1_text.contains("if ($env:OXDOCK_PRODUCT)"),
+        "generic ps1 must honor the product override: {ps1_text}"
+    );
+    assert!(
+        ps1_text.contains("-notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$'"),
+        "generic ps1 must validate the product slug: {ps1_text}"
+    );
+
+    let bundle = root.join("bundle-multi")?;
+    resolver.create_dir_all(&bundle)?;
+    stage_product_bundles(&root, &resolver, &bundle)?;
+
+    let run_script = indoc::indoc! {r#"
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, OXDOCK_PRODUCT]
+        WORKSPACE SYSTEM
+        RUN ["bash", "__INSTALL__"]
+    "#}
+    .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    for (selector, placed_name, body, absent) in [
+        (
+            None,
+            "oxdock",
+            "#!/bin/sh\necho oxdock-fixture\n",
+            "oxdock-render",
+        ),
+        (
+            Some("oxdock-render"),
+            "oxdock-render",
+            "#!/bin/sh\necho render-fixture\n",
+            "oxdock",
+        ),
+    ] {
+        let dest = root.join(&format!("dest-{placed_name}"))?;
+        let mut envs = vec![
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            (
+                "INSTALL_RELEASE_BASE",
+                format!("file://{}", bundle.display()),
+            ),
+        ];
+        if let Some(product) = selector {
+            envs.push(("OXDOCK_PRODUCT", product.to_string()));
+        }
+        parse_and_run(&root, &run_script, &envs)
+            .with_context(|| format!("install {placed_name}"))?;
+        let placed = dest.join(placed_name)?;
+        assert_eq!(
+            resolver.read_to_string(&placed)?,
+            body,
+            "{placed_name} lands from its own tarball"
+        );
+        let exec_script = indoc::indoc! {r#"
+            WORKSPACE SYSTEM
+            RUN ["test", "-x", "__BIN__"]
+        "#}
+        .replace("__BIN__", &escape_dsl_string(&placed.display()));
+        parse_and_run(&root, &exec_script, &[])
+            .with_context(|| format!("{placed_name} must be executable"))?;
+        assert!(
+            !dest.join(absent)?.exists(),
+            "the other product stays out of {placed_name} install"
+        );
+    }
+
+    for (idx, evil) in ["../evil", "a/b", "a b", "-lead", "..evil"]
+        .iter()
+        .enumerate()
+    {
+        let dest = root.join(&format!("dest-evil-{idx}"))?;
+        let envs = [
+            ("INSTALL_DIR", dest.as_path().display().to_string()),
+            (
+                "INSTALL_RELEASE_BASE",
+                format!("file://{}", bundle.display()),
+            ),
+            ("OXDOCK_PRODUCT", (*evil).to_string()),
+        ];
+        let outcome = parse_and_run(&root, &run_script, &envs);
+        assert!(
+            outcome.is_err(),
+            "malformed OXDOCK_PRODUCT {evil:?} must fail closed"
+        );
+        assert!(
+            !dest.join("oxdock")?.exists(),
+            "nothing places for malformed OXDOCK_PRODUCT {evil:?}"
+        );
+    }
+
     Ok(())
 }
 
@@ -285,7 +464,7 @@ fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
 
     for (cfg_name, cfg, guards, new_guards) in [
         ("generic", generic_config(), 0usize, 1usize),
-        ("oxdock", oxdock_config(), 8usize, 0usize),
+        ("oxdock", oxdock_config(), 11usize, 0usize),
     ] {
         let dir = root.join(&format!("guard-{cfg_name}"))?;
         write_assets(&cfg, &dir).context("generate installers")?;
@@ -312,7 +491,7 @@ fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
     let dest = root.join("dest-missing")?;
     let cache = root.join("cache-missing")?;
     let run_script = indoc::indoc! {r#"
-        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, VERSION, OXDOCK_CACHE_DIR]
+        INHERIT_ENV [INSTALL_DIR, INSTALL_RELEASE_BASE, OXDOCK_CACHE_DIR]
         WORKSPACE SYSTEM
         RUN ["bash", "__INSTALL__"]
     "#}
@@ -323,7 +502,6 @@ fn generic_sh_rejects_a_bundle_missing_from_sha256sums() -> Result<()> {
             "INSTALL_RELEASE_BASE",
             format!("file://{}", bundle.display()),
         ),
-        ("VERSION", "test-tag-missing".to_string()),
         ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
     ];
     let outcome = parse_and_run(&root, &run_script, &envs);
@@ -484,7 +662,7 @@ fn cli_writes_assets_and_fails_closed_on_a_bad_base() -> Result<()> {
     let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
     let sh = resolver.read_to_string(&root.join("out")?.join("install.sh")?)?;
     assert!(
-        sh.contains("LATEST_BASE='https://example.com/demo/releases/latest/download'"),
+        sh.contains("RELEASE_BASE='https://example.com/demo/releases/latest/download'"),
         "{sh}"
     );
     assert!(
@@ -500,6 +678,29 @@ fn cli_writes_assets_and_fails_closed_on_a_bad_base() -> Result<()> {
     assert!(
         parse_and_run(&root, &bad_script, &[]).is_err(),
         "an invalid base must fail closed"
+    );
+    Ok(())
+}
+
+/// CLI file mode with `--instructions-out-dir` also writes
+/// `installers.json` beside `INSTALL.md`.
+#[test]
+#[cfg_attr(miri, ignore = "needs host process (installer binary) and a tempdir")]
+fn cli_writes_installers_json_beside_instructions() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let bin = escape_dsl_string(env!("CARGO_BIN_EXE_oxdock-installer"));
+    let script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["__BIN__", "--product", "demo", "--variant", "generic", "--latest-base", "https://example.com/demo/releases/latest/download", "--tag-base", "https://example.com/demo/releases/download", "--out-dir", "out", "--instructions-out-dir", "out", "--targets", "x86_64-unknown-linux-musl"]
+    "#}
+    .replace("__BIN__", &bin);
+    parse_and_run(&root, &script, &[]).context("CLI writes assets plus instructions")?;
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let index = resolver.read_to_string(&root.join("out")?.join("installers.json")?)?;
+    assert_eq!(
+        index,
+        generic_config().render_installers_json(&["x86_64-unknown-linux-musl"])?
     );
     Ok(())
 }
@@ -781,6 +982,31 @@ fn run_generated_sh(
     parse_and_run(root, &run_script, envs)
 }
 
+/// Like `run_generated_sh`, but captures the child's stderr so the
+/// announcements a run prints can be asserted exactly.
+#[cfg(unix)]
+fn run_generated_sh_capturing_stderr(
+    root: &GuardedPath,
+    install_sh: &GuardedPath,
+    envs: &[(&str, String)],
+    inherit: &str,
+) -> Result<String> {
+    let run_script =
+        format!("INHERIT_ENV [{inherit}]\nWORKSPACE SYSTEM\nRUN [\"bash\", \"__INSTALL__\"]\n")
+            .replace("__INSTALL__", &escape_dsl_string(&install_sh.display()));
+    let steps = oxdock_core::parse_script(&run_script)
+        .map_err(|err| anyhow::anyhow!("generated fixture script failed to parse: {err}"))?;
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let mut io = oxdock_core::ExecIo::new();
+    io.set_stderr(Some(buffer.clone()));
+    for (key, value) in envs {
+        io.insert_inherit_env(key.to_string(), value.clone());
+    }
+    oxdock_core::run_steps_with_context_result_with_io(root, root, &steps, io)
+        .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    Ok(String::from_utf8_lossy(&buffer.lock().expect("stderr buffer lock")).into_owned())
+}
+
 #[test]
 #[cfg(unix)]
 #[cfg_attr(miri, ignore = "needs host processes (bash) and a tempdir")]
@@ -1013,7 +1239,11 @@ fn engine_sh_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Result<
     let root = temp.as_guarded_path().clone();
     let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
     let scripts = root.join("scripts-warm")?;
-    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    // Unpinned generation: the probe semantics under test are
+    // latest-mode only (a pinned copy skips the probe entirely).
+    let mut cfg = oxdock_config();
+    cfg.pinned_version = None;
+    write_assets(&cfg, &scripts).context("generate installers")?;
     let install_sh = scripts.join("install.sh")?;
     let install_ps1_bytes = resolver.read_file(&scripts.join("install.ps1")?)?;
     let install_sh_bytes = resolver.read_file(&install_sh)?;
@@ -1104,6 +1334,172 @@ fn engine_sh_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Result<
         stall.recorded_paths(),
         vec!["/SHA256SUMS".to_string()],
         "the stalled request must be the warm-cache sums probe, not a cold download"
+    );
+    Ok(())
+}
+
+/// Unpinned-to-pinned handoff: an unpinned engine stub facing a
+/// bundle with a bundled pinned stub downloads only the stub
+/// first and hands off, so the payload lands once under the
+/// pinned tag key and never under `latest`. The warm re-run
+/// hands off from the cached stub with no download announcement
+/// and no payload or stub requests.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(
+    miri,
+    ignore = "needs host processes (bash, curl, tar), loopback listener, tempdir"
+)]
+fn engine_sh_unpinned_stub_hands_off_before_downloading_the_payload() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    // Pinned generation: the bundle shapes the outer stub faces.
+    let pinned_dir = root.join("scripts-pinned")?;
+    write_assets(&oxdock_config(), &pinned_dir).context("generate pinned installers")?;
+    // Unpinned generation: the outer stub under test.
+    let mut outer_cfg = oxdock_config();
+    outer_cfg.pinned_version = None;
+    let outer_dir = root.join("scripts-outer")?;
+    write_assets(&outer_cfg, &outer_dir).context("generate unpinned installers")?;
+    let outer_sh = outer_dir.join("install.sh")?;
+
+    // Stage a fake engine bundle: the tarball's `oxdock` binary
+    // exits 0, so population completes without a real interpreter.
+    let bundle = root.join("bundle-handoff")?;
+    resolver.create_dir_all(&bundle)?;
+    let stage = bundle.join("stage")?;
+    resolver.create_dir_all(&stage)?;
+    let fake_bin = stage.join("oxdock")?;
+    resolver.write_file(&fake_bin, b"#!/bin/sh\nexit 0\n")?;
+    let chmod_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["chmod", "+x", "__BIN__"]
+    "#}
+    .replace("__BIN__", &escape_dsl_string(&fake_bin.display()));
+    parse_and_run(&root, &chmod_script, &[]).context("chmod fake engine")?;
+    let asset = format!("oxdock-{}.tar.gz", bundle_target());
+    let tar_path = bundle.join(&asset)?;
+    let tar_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "oxdock"]
+    "#}
+    .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+    .replace("__STAGE__", &escape_dsl_string(&stage.display()));
+    parse_and_run(&root, &tar_script, &[]).context("tar fake bundle")?;
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    files.insert(asset.clone(), resolver.read_file(&tar_path)?);
+    for name in ["install.sh", "install.ps1"] {
+        files.insert(
+            name.to_string(),
+            resolver.read_file(&pinned_dir.join(name)?)?,
+        );
+    }
+    files.insert(
+        "install.oxfile".to_string(),
+        b"# dummy installer logic\n".to_vec(),
+    );
+    let mut sums = String::new();
+    for name in [
+        asset.as_str(),
+        "install.sh",
+        "install.ps1",
+        "install.oxfile",
+    ] {
+        let digest = Sha256::digest(&files[name]);
+        sums.push_str(&format!("{}  {}\n", hex(&digest), name));
+    }
+    files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+    let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+
+    let cache = root.join("cache-handoff")?;
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", record.addr.clone()),
+    ];
+    let cold_stderr = run_generated_sh_capturing_stderr(
+        &root,
+        &outer_sh,
+        &envs,
+        "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE",
+    )
+    .context("unpinned stub must hand off and install through the pinned copy")?;
+    assert!(
+        cold_stderr.contains("downloading oxdock v0.0.0-test"),
+        "cold run must announce the pinned download: {cold_stderr}"
+    );
+    assert!(
+        !cold_stderr.contains("downloading oxdock latest"),
+        "cold run must not announce an outer latest download: {cold_stderr}"
+    );
+
+    assert!(
+        !cache.join("latest")?.join(&asset)?.exists(),
+        "payload must not be cached under latest"
+    );
+    assert!(
+        cache.join("v0.0.0-test")?.join(&asset)?.exists(),
+        "payload cached once under the pinned tag"
+    );
+    let asset_requests = record
+        .recorded_paths()
+        .iter()
+        .filter(|path| path.ends_with(&asset))
+        .count();
+    assert_eq!(
+        asset_requests,
+        1,
+        "payload must download once, requests: {:?}",
+        record.recorded_paths()
+    );
+    let cold_paths = record.recorded_paths();
+
+    let warm_stderr = run_generated_sh_capturing_stderr(
+        &root,
+        &outer_sh,
+        &envs,
+        "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE",
+    )
+    .context("warm unpinned stub must hand off from the cached stub")?;
+    assert!(
+        warm_stderr.contains("using cached oxdock v0.0.0-test"),
+        "warm run must announce the pinned cache hit: {warm_stderr}"
+    );
+    assert!(
+        !warm_stderr.contains("downloading"),
+        "warm run must not announce a download: {warm_stderr}"
+    );
+    assert!(
+        !cache.join("latest")?.join(&asset)?.exists(),
+        "payload must still not be cached under latest after the warm run"
+    );
+
+    let warm_paths = record.recorded_paths();
+    let new_paths = &warm_paths[cold_paths.len()..];
+    let sums_requests = new_paths
+        .iter()
+        .filter(|path| path.ends_with("SHA256SUMS"))
+        .count();
+    assert!(
+        sums_requests <= 1,
+        "warm run may fetch checksums only for the freshness probe, requests: {new_paths:?}"
+    );
+    assert_eq!(
+        new_paths
+            .iter()
+            .filter(|path| path.ends_with(&asset))
+            .count(),
+        0,
+        "warm run must not re-download the payload, requests: {new_paths:?}"
+    );
+    assert_eq!(
+        new_paths
+            .iter()
+            .filter(|path| path.ends_with("install.sh"))
+            .count(),
+        0,
+        "warm run must not re-download the stub, requests: {new_paths:?}"
     );
     Ok(())
 }
@@ -1426,10 +1822,10 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
         );
         assert_eq!(
             ps1.lines()
-                .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm '"))
+                .filter(|l| { l.trim_start().starts_with('#') && l.contains("(irm ") })
                 .count(),
             2,
-            "{} ps1 headers must be the plain irm pipe form",
+            "{} ps1 headers must be the wrapped powershell -c form",
             cfg.variant.as_str()
         );
         assert_eq!(
@@ -1445,9 +1841,41 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
             cfg.variant.as_str()
         );
         assert_eq!(
-            ps1.matches("$prevVersion = $env:VERSION").count(),
+            ps1.matches("$env:VERSION").count(),
             0,
-            "{} ps1 pinned header must stay the plain env assignment",
+            "{} ps1 must never read VERSION from the environment",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.matches("Env:VERSION").count(),
+            0,
+            "{} ps1 pinned header must be the plain tag-URL irm form",
+            cfg.variant.as_str()
+        );
+        assert_eq!(
+            ps1.lines()
+                .filter(|l| l.contains("(irm ") && l.contains("/download/v"))
+                .count(),
+            1,
+            "{} ps1 pinned header must fetch the script at its tag",
+            cfg.variant.as_str()
+        );
+        // Exactly the outer quote pair per header line and no
+        // inner quotes or `$`: inner quotes are stripped by
+        // Windows PowerShell 5.1 forwarding, and `$` would
+        // interpolate in Bash and PowerShell double quotes.
+        // The bare payload is what lets one spelling run from
+        // Command Prompt, Bash, and PowerShell unchanged.
+        assert_eq!(
+            ps1.lines()
+                .filter(|l| {
+                    l.trim_start().starts_with('#')
+                        && l.contains("powershell -c \"")
+                        && (l.matches('"').count() != 2 || l.contains('$'))
+                })
+                .count(),
+            0,
+            "{} ps1 headers must carry only the outer double quotes and no $",
             cfg.variant.as_str()
         );
         assert_eq!(
@@ -1485,10 +1913,10 @@ fn rendered_outer_fetch_surfaces_match_contract() -> Result<()> {
     let readme = resolver.read_to_string(&ws_root.join("README.md")?)?;
     assert!(
         readme.contains("curl -fsSL ")
-            && readme.contains("(irm '")
+            && readme.contains("powershell -c \"(irm ")
             && !readme.contains("(trap '' PIPE;")
             && !readme.contains("(t=\"${INSTALL_DOWNLOAD_TIMEOUT"),
-        "root README must carry the plain outer forms"
+        "root README must carry the wrapped outer forms"
     );
     let action = resolver.read_to_string(&ws_root.join("action.yml")?)?;
     assert!(
@@ -1980,7 +2408,11 @@ fn pwsh_engine_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Resul
     }
     let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
     let scripts = root.join("scripts-pwsh-warm")?;
-    write_assets(&oxdock_config(), &scripts).context("generate installers")?;
+    // Unpinned generation: the probe semantics under test are
+    // latest-mode only (a pinned copy skips the probe entirely).
+    let mut cfg = oxdock_config();
+    cfg.pinned_version = None;
+    write_assets(&cfg, &scripts).context("generate installers")?;
     let install_ps1 = scripts.join("install.ps1")?;
     let asset = match std::env::consts::ARCH {
         "aarch64" => "oxdock-aarch64-pc-windows-msvc.tar.gz",
@@ -2040,6 +2472,195 @@ fn pwsh_engine_warm_cache_stalled_probe_fails_bounded_and_keeps_cache() -> Resul
         stall.recorded_paths(),
         vec!["/SHA256SUMS".to_string()],
         "the stalled request must be the warm-cache sums probe, not a cold download"
+    );
+    Ok(())
+}
+
+/// pwsh twin of `run_generated_sh_capturing_stderr`: captures the
+/// child's stderr so announcements can be asserted exactly.
+#[cfg(windows)]
+fn run_generated_pwsh_capturing_stderr(
+    root: &GuardedPath,
+    install_ps1: &GuardedPath,
+    envs: &[(&str, String)],
+    inherit: &str,
+) -> Result<String> {
+    let run_script = format!(
+        "INHERIT_ENV [{inherit}]\nWORKSPACE SYSTEM\nRUN [\"pwsh\", \"-NoProfile\", \"-NonInteractive\", \"-File\", \"__INSTALL__\"]\n"
+    )
+    .replace("__INSTALL__", &escape_dsl_string(&install_ps1.display()));
+    let steps = oxdock_core::parse_script(&run_script)
+        .map_err(|err| anyhow::anyhow!("generated fixture script failed to parse: {err}"))?;
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let mut io = oxdock_core::ExecIo::new();
+    io.set_stderr(Some(buffer.clone()));
+    for (key, value) in envs {
+        io.insert_inherit_env(key.to_string(), value.clone());
+    }
+    let outcome = oxdock_core::run_steps_with_context_result_with_io(root, root, &steps, io);
+    let stderr = String::from_utf8_lossy(&buffer.lock().expect("stderr buffer lock")).into_owned();
+    outcome.map_err(|err| anyhow::anyhow!("{err:#}\n--- captured pwsh stderr ---\n{stderr}"))?;
+    Ok(stderr)
+}
+
+/// Unpinned-to-pinned handoff (pwsh twin of
+/// `engine_sh_unpinned_stub_hands_off_before_downloading_the_payload`):
+/// an unpinned engine stub facing a bundle with a bundled pinned stub
+/// downloads only the stub first and hands off, so the payload lands
+/// once under the pinned tag key and never under `latest`. The warm
+/// re-run hands off from the cached stub with no download
+/// announcement and no payload or stub requests.
+#[test]
+#[cfg(windows)]
+#[cfg_attr(miri, ignore = "needs host pwsh process and loopback listener")]
+fn pwsh_engine_unpinned_stub_hands_off_before_downloading_the_payload() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    if !pwsh_present(&root) {
+        return Ok(());
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+
+    // Pinned generation: the bundle shapes the outer stub faces.
+    let pinned_dir = root.join("scripts-pwsh-pinned")?;
+    write_assets(&oxdock_config(), &pinned_dir).context("generate pinned installers")?;
+    // Unpinned generation: the outer stub under test.
+    let mut outer_cfg = oxdock_config();
+    outer_cfg.pinned_version = None;
+    let outer_dir = root.join("scripts-pwsh-outer")?;
+    write_assets(&outer_cfg, &outer_dir).context("generate unpinned installers")?;
+    let outer_ps1 = outer_dir.join("install.ps1")?;
+
+    // Stage a fake engine bundle: the tarball's `oxdock.exe` is never
+    // executed (OXDOCK_ENGINE below swaps execution to attrib.exe,
+    // which accepts the oxfile path argument, prints its attributes,
+    // and exits 0), so its bytes need not be a real binary.
+    let bundle = root.join("bundle-pwsh-handoff")?;
+    let stage = bundle.join("stage")?;
+    resolver.create_dir_all(&stage)?;
+    resolver.write_file(&stage.join("oxdock.exe")?, b"fake-exe-bytes")?;
+    let asset = match std::env::consts::ARCH {
+        "aarch64" => "oxdock-aarch64-pc-windows-msvc.tar.gz",
+        _ => "oxdock-x86_64-pc-windows-msvc.tar.gz",
+    };
+    let tar_path = bundle.join(asset)?;
+    let tar_script = indoc::indoc! {r#"
+        WORKSPACE SYSTEM
+        RUN ["tar", "-czf", "__TAR__", "-C", "__STAGE__", "oxdock.exe"]
+    "#}
+    .replace("__TAR__", &escape_dsl_string(&tar_path.display()))
+    .replace("__STAGE__", &escape_dsl_string(&stage.display()));
+    parse_and_run(&root, &tar_script, &[]).context("tar the pwsh fixture bundle")?;
+
+    // A real PE that ignores extra arguments successfully: pwsh 7
+    // (via .NET CreateProcess) cannot start a .bat file directly.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let engine_exe = format!(r"{system_root}\System32\attrib.exe");
+    let engine_path =
+        GuardedPath::new_root_from_str(&engine_exe).context("resolve fake engine path")?;
+    assert!(
+        engine_path.exists(),
+        "fake engine {engine_exe} must exist on Windows"
+    );
+
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    files.insert(asset.to_string(), resolver.read_file(&tar_path)?);
+    for name in ["install.sh", "install.ps1"] {
+        files.insert(
+            name.to_string(),
+            resolver.read_file(&pinned_dir.join(name)?)?,
+        );
+    }
+    files.insert(
+        "install.oxfile".to_string(),
+        b"# dummy installer logic\n".to_vec(),
+    );
+    let mut sums = String::new();
+    for name in [asset, "install.sh", "install.ps1", "install.oxfile"] {
+        let digest = Sha256::digest(&files[name]);
+        sums.push_str(&format!("{}  {}\n", hex(&digest), name));
+    }
+    files.insert("SHA256SUMS".to_string(), sums.into_bytes());
+    let record = serve_loopback(LoopbackMode::Record(Arc::new(files)));
+
+    let cache = root.join("cache-pwsh-handoff")?;
+    let envs = [
+        ("OXDOCK_CACHE_DIR", cache.as_path().display().to_string()),
+        ("OXDOCK_RELEASE_BASE", record.addr.clone()),
+        ("OXDOCK_ENGINE", engine_exe),
+    ];
+    let inherit = "OXDOCK_CACHE_DIR, OXDOCK_RELEASE_BASE, OXDOCK_ENGINE";
+    let cold_stderr = run_generated_pwsh_capturing_stderr(&root, &outer_ps1, &envs, inherit)
+        .context("unpinned stub must hand off and install through the pinned copy")?;
+    assert!(
+        cold_stderr.contains("downloading oxdock v0.0.0-test"),
+        "cold run must announce the pinned download: {cold_stderr}"
+    );
+    assert!(
+        !cold_stderr.contains("downloading oxdock latest"),
+        "cold run must not announce an outer latest download: {cold_stderr}"
+    );
+    assert!(
+        !cache.join("latest")?.join(asset)?.exists(),
+        "payload must not be cached under latest"
+    );
+    assert!(
+        cache.join("v0.0.0-test")?.join(asset)?.exists(),
+        "payload cached once under the pinned tag"
+    );
+    let asset_requests = record
+        .recorded_paths()
+        .iter()
+        .filter(|path| path.ends_with(asset))
+        .count();
+    assert_eq!(
+        asset_requests,
+        1,
+        "payload must download once, requests: {:?}",
+        record.recorded_paths()
+    );
+    let cold_paths = record.recorded_paths();
+
+    let warm_stderr = run_generated_pwsh_capturing_stderr(&root, &outer_ps1, &envs, inherit)
+        .context("warm unpinned stub must hand off from the cached stub")?;
+    assert!(
+        warm_stderr.contains("using cached oxdock v0.0.0-test"),
+        "warm run must announce the pinned cache hit: {warm_stderr}"
+    );
+    assert!(
+        !warm_stderr.contains("downloading"),
+        "warm run must not announce a download: {warm_stderr}"
+    );
+    assert!(
+        !cache.join("latest")?.join(asset)?.exists(),
+        "payload must still not be cached under latest after the warm run"
+    );
+
+    let warm_paths = record.recorded_paths();
+    let new_paths = &warm_paths[cold_paths.len()..];
+    let sums_requests = new_paths
+        .iter()
+        .filter(|path| path.ends_with("SHA256SUMS"))
+        .count();
+    assert!(
+        sums_requests <= 1,
+        "warm run may fetch checksums only for the freshness probe, requests: {new_paths:?}"
+    );
+    assert_eq!(
+        new_paths
+            .iter()
+            .filter(|path| path.ends_with(asset))
+            .count(),
+        0,
+        "warm run must not re-download the payload, requests: {new_paths:?}"
+    );
+    assert_eq!(
+        new_paths
+            .iter()
+            .filter(|path| path.ends_with("install.ps1"))
+            .count(),
+        0,
+        "warm run must not re-download the stub, requests: {new_paths:?}"
     );
     Ok(())
 }

@@ -384,6 +384,8 @@ fn oxdock_test_config() -> InstallerConfig {
         product: "oxdock".to_string(),
         variant: Variant::Oxdock,
         pinned_version: Some("9.9.9-test".to_string()),
+        cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -394,6 +396,8 @@ fn generic_test_config() -> InstallerConfig {
         product: "demo".to_string(),
         variant: Variant::Generic,
         pinned_version: None,
+        cargo_installs: Vec::new(),
+        bins: Vec::new(),
     }
 }
 
@@ -430,10 +434,10 @@ fn rendered_installers_embed_canonical_hardened_blocks() {
     );
     assert_eq!(
         ps.lines()
-            .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm '"))
+            .filter(|l| l.trim_start().starts_with('#') && l.contains("(irm "))
             .count(),
         2,
-        "root install.ps1 headers must be the plain irm pipe form"
+        "root install.ps1 headers must be the wrapped powershell -c form"
     );
     assert!(
         !sh.contains("(trap '' PIPE;") && !sh.contains(SH_OUTER_VALIDATION_SNIPPET.trim()),
@@ -1630,6 +1634,8 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     product: p.to_string(),
                     variant: Variant::Generic,
                     pinned_version: None,
+                    cargo_installs: Vec::new(),
+                    bins: Vec::new(),
                 },
                 true,
             )
@@ -1645,6 +1651,8 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                     product: "oxdock".to_string(),
                     variant: Variant::Oxdock,
                     pinned_version: Some(v.to_string()),
+                    cargo_installs: Vec::new(),
+                    bins: Vec::new(),
                 },
                 true,
             )
@@ -1657,6 +1665,8 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 product: p.to_string(),
                 variant: Variant::Generic,
                 pinned_version: None,
+                cargo_installs: Vec::new(),
+                bins: Vec::new(),
             },
             false,
         )
@@ -1674,6 +1684,8 @@ fn config_case_strategy() -> impl Strategy<Value = (InstallerConfig, bool)> {
                 product: "demo".to_string(),
                 variant: Variant::Generic,
                 pinned_version: None,
+                cargo_installs: Vec::new(),
+                bins: Vec::new(),
             },
             false,
         )
