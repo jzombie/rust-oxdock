@@ -98,82 +98,100 @@ function Invoke-DownloadFile {
     if ($initialUri.Scheme -notin 'http', 'https') {
       throw "download failed: $Url : unsupported scheme '$($initialUri.Scheme)'"
     }
-    $currentUrl = $Url
-    for ($hop = 0; $hop -le 10; $hop++) {
-      $request = [Net.HttpWebRequest]::Create($currentUrl)
-      $request.Timeout = $DownloadTimeoutSec * 1000
-      $request.ReadWriteTimeout = $DownloadTimeoutSec * 1000
-      $request.AllowAutoRedirect = $false
-      $request.UserAgent = 'oxdock-installer'
-      $headers = @{}
-      if ($HeadersForUrl) { $headers = & $HeadersForUrl $currentUrl }
-      foreach ($name in $headers.Keys) { $request.Headers[$name] = [string]$headers[$name] }
-      try {
-        $response = $request.GetResponse()
-      } catch [Net.WebException] {
-        if ($null -ne $_.Exception.Response) {
-          $response = [Net.HttpWebResponse]$_.Exception.Response
-        } else {
+    # Transient statuses (408/429/5xx) retry the whole transfer a
+    # bounded number of times: release hosts answer blips with 503s
+    # that clear in seconds, and a fresh attempt re-resolves the
+    # redirect chain. Stalls, resets, and any other status or shape
+    # error still fail on first sight.
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+      $currentUrl = $Url
+      $transientFailure = $null
+      for ($hop = 0; $hop -le 10; $hop++) {
+        $request = [Net.HttpWebRequest]::Create($currentUrl)
+        $request.Timeout = $DownloadTimeoutSec * 1000
+        $request.ReadWriteTimeout = $DownloadTimeoutSec * 1000
+        $request.AllowAutoRedirect = $false
+        $request.UserAgent = 'oxdock-installer'
+        $headers = @{}
+        if ($HeadersForUrl) { $headers = & $HeadersForUrl $currentUrl }
+        foreach ($name in $headers.Keys) { $request.Headers[$name] = [string]$headers[$name] }
+        try {
+          $response = $request.GetResponse()
+        } catch [Net.WebException] {
+          if ($null -ne $_.Exception.Response) {
+            $response = [Net.HttpWebResponse]$_.Exception.Response
+          } else {
+            throw "download failed: $currentUrl : $($_.Exception.Message)"
+          }
+        } catch {
           throw "download failed: $currentUrl : $($_.Exception.Message)"
         }
-      } catch {
-        throw "download failed: $currentUrl : $($_.Exception.Message)"
-      }
-      try {
-        $status = [int]$response.StatusCode
-        if ($status -in 301, 302, 303, 307, 308) {
-          $location = $response.Headers['Location']
-          if (-not $location) { throw "download failed: $currentUrl : HTTP $status without Location" }
-          if ($hop -eq 10) { throw "download failed: $Url : too many redirects" }
-          $nextUri = [Uri]::new([Uri]$currentUrl, $location)
-          if ($nextUri.Scheme -notin 'http', 'https') {
-            throw "download failed: $currentUrl : redirect to unsupported scheme '$($nextUri.Scheme)'"
-          }
-          if ($initialUri.Scheme -eq 'https' -and $nextUri.Scheme -ne 'https') {
-            throw "download failed: $currentUrl : refusing HTTPS to HTTP redirect downgrade"
-          }
-          $currentUrl = $nextUri.AbsoluteUri
-          continue
-        }
-        if ($status -ne 200) { throw "download failed: $currentUrl : HTTP $status" }
-        $expectedLen = $response.ContentLength
-        $stream = $response.GetResponseStream()
         try {
-          $file = [IO.File]::Create($part)
-          try {
-            try {
-              $stream.CopyTo($file)
-              $file.Flush()
-              $actualLen = $file.Length
-            } catch {
-              $actualLen = $file.Length
-              # Some runtimes throw mid-copy on a premature EOF
-              # instead of returning a short body. Only that shape
-              # (no inner exception, premature-EOF type or wording)
-              # defers to the length check below; timeouts, resets,
-              # and disk errors keep their real message. PowerShell
-              # wraps method exceptions, so unwrap before sniffing.
-              $copyEx = $_.Exception
-              $realEx = $copyEx
-              while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
-                $realEx = $realEx.InnerException
-              }
-              $isPrematureEof = ($null -eq $realEx.InnerException) -and (
-                $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
-                $realEx.Message -match 'ended prematurely'
-              )
-              if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
-                throw "download failed: $currentUrl : $($realEx.Message)"
-              }
+          $status = [int]$response.StatusCode
+          if ($status -in 301, 302, 303, 307, 308) {
+            $location = $response.Headers['Location']
+            if (-not $location) { throw "download failed: $currentUrl : HTTP $status without Location" }
+            if ($hop -eq 10) { throw "download failed: $Url : too many redirects" }
+            $nextUri = [Uri]::new([Uri]$currentUrl, $location)
+            if ($nextUri.Scheme -notin 'http', 'https') {
+              throw "download failed: $currentUrl : redirect to unsupported scheme '$($nextUri.Scheme)'"
             }
-          } finally { $file.Dispose() }
-          if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
-            throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
+            if ($initialUri.Scheme -eq 'https' -and $nextUri.Scheme -ne 'https') {
+              throw "download failed: $currentUrl : refusing HTTPS to HTTP redirect downgrade"
+            }
+            $currentUrl = $nextUri.AbsoluteUri
+            continue
           }
-        } finally { $stream.Dispose() }
-        Move-Item -LiteralPath $part -Destination $OutFile -Force
-        return
-      } finally { $response.Dispose() }
+          if ($status -ne 200) {
+            if ($status -in 408, 429, 500, 502, 503, 504) {
+              $transientFailure = "download failed: $currentUrl : HTTP $status"
+              break
+            }
+            throw "download failed: $currentUrl : HTTP $status"
+          }
+          $expectedLen = $response.ContentLength
+          $stream = $response.GetResponseStream()
+          try {
+            $file = [IO.File]::Create($part)
+            try {
+              try {
+                $stream.CopyTo($file)
+                $file.Flush()
+                $actualLen = $file.Length
+              } catch {
+                $actualLen = $file.Length
+                # Some runtimes throw mid-copy on a premature EOF
+                # instead of returning a short body. Only that shape
+                # (no inner exception, premature-EOF type or wording)
+                # defers to the length check below; timeouts, resets,
+                # and disk errors keep their real message. PowerShell
+                # wraps method exceptions, so unwrap before sniffing.
+                $copyEx = $_.Exception
+                $realEx = $copyEx
+                while ($realEx -is [System.Management.Automation.MethodInvocationException] -and $null -ne $realEx.InnerException) {
+                  $realEx = $realEx.InnerException
+                }
+                $isPrematureEof = ($null -eq $realEx.InnerException) -and (
+                  $realEx.GetType().FullName -eq 'System.Net.Http.HttpIOException' -or
+                  $realEx.Message -match 'ended prematurely'
+                )
+                if (-not $isPrematureEof -or $expectedLen -lt 0 -or $actualLen -eq $expectedLen) {
+                  throw "download failed: $currentUrl : $($realEx.Message)"
+                }
+              }
+            } finally { $file.Dispose() }
+            if ($expectedLen -ge 0 -and $actualLen -ne $expectedLen) {
+              throw "download failed: $currentUrl : truncated body ($actualLen of $expectedLen bytes)"
+            }
+          } finally { $stream.Dispose() }
+          Move-Item -LiteralPath $part -Destination $OutFile -Force
+          return
+        } finally { $response.Dispose() }
+      }
+      if ($null -eq $transientFailure) { throw "download failed: $Url : too many redirects" }
+      if ($attempt -eq 4) { throw $transientFailure }
+      if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+      Start-Sleep -Seconds $attempt
     }
   } catch {
     if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
