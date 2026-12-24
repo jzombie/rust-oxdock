@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
-## [0.56.0-debug] - 2026-12-23
+## [0.57.0-alpha] - 2026-12-23
 
 ### Added
 

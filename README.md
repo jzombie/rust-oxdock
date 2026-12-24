@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.56.0-debug/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.57.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -65,11 +65,11 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.sh | bash
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.sh | bash
 ```
 
 ```sh
-powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-debug/install.ps1) | iex"
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.ps1) | iex"
 ```
 
 </details>
@@ -88,7 +88,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.56.0-debug
+cargo install oxdock@0.57.0-alpha
 ```
 
 From a local checkout:
@@ -102,7 +102,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.56.0-debug
+cargo add oxdock@0.57.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -8950,8 +8950,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.56.0-debug"
-    ASSERT_EQ $b "beta OxDock 0.56.0-debug"
+    ASSERT_EQ $a "alpha OxDock 0.57.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.57.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8963,7 +8963,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.56.0-debug"
+    "alpha OxDock 0.57.0-alpha"
 );
 ```
 
@@ -9651,13 +9651,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.56.0-debug` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.57.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.56.0-debug",
+  version = "0.57.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }
