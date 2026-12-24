@@ -797,6 +797,8 @@ enum LoopbackMode {
     },
     /// Answers 503 headers and a partial body, then stalls:
     /// transport fails mid-body while `-w` still reports 503.
+    /// Unix-only: construction lives in the `#[cfg(unix)]` sh tests.
+    #[cfg(unix)]
     StallAfter503,
 }
 
@@ -899,6 +901,7 @@ fn serve_loopback(mode: LoopbackMode) -> LoopbackGuard {
                     };
                     match &mode {
                         LoopbackMode::Stall => hold(&stop_thread),
+                        #[cfg(unix)]
                         LoopbackMode::StallAfter503 => {
                             let _ = stream.write_all(
                                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nbusy",
