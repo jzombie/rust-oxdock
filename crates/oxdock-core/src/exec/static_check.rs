@@ -16,13 +16,14 @@
 //!
 //! The rules, in full:
 //!
-//! - Every terminal `RETURN` checks top-down against the declared
-//!   return type via structural subtyping (`is_compatible`): unions
-//!   widen only by membership on the declared side and narrow by
-//!   containment on the actual side, containers recurse, and
-//!   `VOID` unifies only with itself. There is no bottom-up
-//!   unification on the script-function path. `EXIT` ends a path
-//!   without contributing a type.
+//! - Every terminal `RETURN` checks against the declared return
+//!   type under the `TextNormalizing` policy
+//!   (`typing::can_coerce_static`, the single admission owner):
+//!   zero-conversion structural identity, plus `STRING`/`PATH`
+//!   normalization, which the runtime return exit applies with
+//!   the same planned ops. Other scalar conversions never run at
+//!   `RETURN`. There is no bottom-up unification on the
+//!   script-function path. `EXIT` ends a path without a type.
 //! - A body with a `RETURN` on some live path but reachable
 //!   fallthrough fails with `MissingReturn` unless the declared
 //!   type is `VOID`. A body with no live `RETURN` is `VOID` only
@@ -137,6 +138,7 @@ use super::{
     import::{ClosureFile, ClosureSite},
     required_arity,
     type_binder::{DefSite, def_site_from_step},
+    typing::{CoercionPolicy, can_coerce_static},
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -160,6 +162,87 @@ enum GuardClass {
 enum StaticTy {
     Ty(TypeTag),
     Void,
+}
+
+/// Declared return as the static type a call site observes: a `VOID`
+/// declaration maps to pass-level `Void`, every other declaration
+/// (concrete, union, or `ANY`) is the tag itself. Single owner for
+/// the `FuncInfo.declared` to `StaticTy` mapping: completed bodies
+/// return it from `check_function_body_probed`, and inference-cycle
+/// breaks return it while a body is still being checked, so call
+/// sites see the declared signature in every expression position.
+fn declared_return_ty(declared: &TypeTag) -> StaticTy {
+    if matches!(declared, TypeTag::Void) {
+        StaticTy::Void
+    } else {
+        StaticTy::Ty(declared.clone())
+    }
+}
+
+/// Per-unit `FUNC` visibility for the sealed definition jail:
+/// unit key to base name to whether the unit holds any live
+/// top-level definition of that name. A name present with `false`
+/// is known only from sealed positions (block-nested, inside a
+/// `FUNC` body, or on a dead guard), so no body may call it and
+/// no out-of-block call may resolve it. Recorded guard-blind over
+/// every definition in the unit, including dead blocks collection
+/// skips. Single owner behind `is_known_block_local` and the
+/// walk-time jail snapshot.
+type FuncVisibilityMap = HashMap<String, HashMap<String, bool>>;
+
+/// Record one lowered tree's `FUNC` definitions into `out` (base
+/// name to has-live-top-level). `sealed_ctx` marks positions below
+/// the file top level; dead guards seal their subtree the same
+/// way. Structured interiors ride the shared `child_bodies`
+/// owner, so every body shape records exactly like collection.
+fn record_func_visibility_lowered(
+    lowered: &[super::closure::LoweredStep],
+    sealed_ctx: bool,
+    out: &mut HashMap<String, bool>,
+) {
+    for node in lowered {
+        match node {
+            // Block children are sealed whether the block guard is
+            // live or dead; only the file top level is live-top.
+            super::closure::LoweredStep::Block { body, .. } => {
+                record_func_visibility_lowered(body, true, out);
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                record_func_visibility_step(step, sealed_ctx, out);
+            }
+        }
+    }
+}
+
+/// One leaf behind [`record_func_visibility_lowered`]: a `FuncDef`
+/// records its name and seals its body; every other kind seals
+/// its structured interiors.
+fn record_func_visibility_step(step: &Step, sealed_ctx: bool, out: &mut HashMap<String, bool>) {
+    let sealed_ctx = sealed_ctx || matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
+    match &step.kind {
+        StepKind::FuncDef { name, body, .. } => {
+            let live_top = out.entry(name.clone()).or_insert(false);
+            if !sealed_ctx {
+                *live_top = true;
+            }
+            record_func_visibility_lowered(&super::closure::lower_blocks(body), true, out);
+        }
+        kind => {
+            for child in super::import::child_bodies(kind) {
+                record_func_visibility_lowered(&super::closure::lower_blocks(child), true, out);
+            }
+        }
+    }
+}
+
+/// Record one unit's whole lowered tree into `map` under its unit
+/// key. Entry and file units record identically.
+fn collect_func_visibility(
+    unit: &str,
+    lowered: &[super::closure::LoweredStep],
+    map: &mut FuncVisibilityMap,
+) {
+    record_func_visibility_lowered(lowered, false, map.entry(unit.to_string()).or_default());
 }
 
 /// One probed `FUNC` definition as collected: owned spellings plus
@@ -191,6 +274,12 @@ struct FuncInfo {
     /// Definition site: distinguishes same-named block-local
     /// functions in different blocks of one unit.
     site: super::type_binder::DefSite,
+    /// Defined below its file's top level (inside a block or
+    /// another function body). Runtime seals every body in its
+    /// definition jail, which excludes these names, so static
+    /// resolution excludes them from frame and home hits alike;
+    /// only same-block walk frames see them.
+    block_local: bool,
 }
 
 /// One top-level binding with its guard and constness. Guards ride along
@@ -446,8 +535,8 @@ struct Checker<'a, P: ProcessManager> {
     /// `pure_function_table`, never `Ctx` or `Script`, so the template
     /// gate reads this instead of `hosts`.
     pure_hosts: HashMap<String, FuncMeta>,
-    inferred: HashMap<String, StaticTy>,
-    inferring: Vec<String>,
+    inferred: HashMap<(String, DefSite), StaticTy>,
+    inferring: Vec<(String, DefSite)>,
     visits: u64,
     /// Fail closed on qualified calls no table can resolve: set for
     /// the closure pass (which sees every unit's imports) so sibling
@@ -548,6 +637,18 @@ struct Checker<'a, P: ProcessManager> {
     /// Uncalled tops keep the full union (lenient); the stack only
     /// narrows, never widens.
     func_harvest_stack: Vec<HashMap<String, Option<TypeTag>>>,
+    /// Sealed block-local names for the body currently being
+    /// checked, innermost last: pushed by the walk for bodies of
+    /// block-local definitions, which cannot call themselves or
+    /// block-local siblings at runtime. Resolution fails those
+    /// names closed with `unknown function` instead of widening.
+    func_jail: Vec<HashSet<String>>,
+    /// Per-unit `FUNC` visibility (see [`FuncVisibilityMap`]):
+    /// seeded once per closure so sealed-name resolution is scoped
+    /// to the owning unit, never the merged cross-unit function
+    /// map. Empty in lenient single-file checkers, where the home
+    /// index clause of `is_known_block_local` still applies.
+    func_visibility: FuncVisibilityMap,
 }
 
 /// Closure tables plus the unit under check, so an `IMPORT` step
@@ -647,6 +748,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
             &probe.body,
             Some(module),
             probe.site,
+            false,
         )?;
         if checker.func_touches_module(&probe_key)? {
             return Ok(Some(name.clone()));
@@ -1351,6 +1453,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 blocks
                     .get(&super::closure::UnitId::ENTRY)
                     .map_or(&[][..], Vec::as_slice),
+                false,
             )?;
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
@@ -1406,8 +1509,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                         &gates,
                     )?;
                 }
-                checker
-                    .collect_home_lowered(file, blocks.get(&unit).map_or(&[][..], Vec::as_slice))?;
+                checker.collect_home_lowered(
+                    file,
+                    blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    false,
+                )?;
                 extend_funcs_checked(&mut all_funcs, checker.funcs, &file.path)?;
                 home_funcs.extend(checker.home_funcs);
                 harvest_first.extend(checker.harvest_first);
@@ -1518,16 +1624,39 @@ pub fn validate_script_closure<P: ProcessManager>(
             &exec.module_table,
             &mut body_scopes,
         );
+        // Per-unit sealed-name visibility for every checker below:
+        // recorded guard-blind over every definition in each unit
+        // (dead blocks included), so resolution never consults the
+        // merged cross-unit function map for block-local knowledge.
+        let mut func_visibility: FuncVisibilityMap = HashMap::new();
+        collect_func_visibility(
+            super::import::ENTRY_UNIT,
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+            &mut func_visibility,
+        );
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            collect_func_visibility(
+                &file.key,
+                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                &mut func_visibility,
+            );
+        }
         // Infer every collected function under its owner's scope
         // FIRST, into one shared memo, so call sites reuse
         // owner-checked signatures instead of inferring in whatever
         // scope happens to be current. Sorted for determinism.
-        let mut inferred: HashMap<String, StaticTy> = HashMap::new();
+        let mut inferred: HashMap<(String, DefSite), StaticTy> = HashMap::new();
         let mut keys: Vec<String> = all_funcs.keys().cloned().collect();
 
         keys.sort();
         for key in keys {
             let owner = all_funcs.get(&key).and_then(|info| info.module.clone());
+            let site = all_funcs
+                .get(&key)
+                .map_or(DefSite::unknown(), |info| info.site);
             // Inference runs under the owner's own alias scope, so a
             // sibling module's alias never makes an unknown callee look
             // known while inferring.
@@ -1576,10 +1705,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &top_harvests,
                     &harvest_bindings,
                     blocks,
+                    &func_visibility,
                 );
                 checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
-                inferred.insert(key.clone(), ty);
+                inferred.insert((key.clone(), site), ty);
             }
         }
         // Infer private home entries under the same owner scope, so a
@@ -1591,15 +1721,15 @@ pub fn validate_script_closure<P: ProcessManager>(
         home_keys.sort();
         for (module, base) in home_keys {
             let canonical = super::native::file_func_key(&module, &base);
-            if inferred.contains_key(&canonical) {
-                continue;
-            }
             let Some(overloads) = home_funcs.get(&(module.clone(), base.clone())) else {
                 continue;
             };
             let Some((_, info)) = overloads.last().cloned() else {
                 continue;
             };
+            if inferred.contains_key(&(canonical.clone(), info.site)) {
+                continue;
+            }
             let owner_targets: super::native::AliasTargets =
                 file_targets.get(&module).cloned().unwrap_or_default();
             {
@@ -1642,10 +1772,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &top_harvests,
                     &harvest_bindings,
                     blocks,
+                    &func_visibility,
                 );
                 checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
-                inferred.insert(canonical.clone(), ty);
+                inferred.insert((canonical.clone(), info.site), ty);
             }
         }
         // Check every body with exactly its own scope visible: entry
@@ -1666,7 +1797,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             lets: &ModuleLets,
             const_exports: &HashMap<String, Vec<String>>,
             entry_lets: &[GuardedLet],
-            inferred: &HashMap<String, StaticTy>,
+            inferred: &HashMap<(String, DefSite), StaticTy>,
             files: &'a [ClosureFile],
             alias_targets: &super::native::AliasTargets,
             body_scopes: &BodyScopes,
@@ -1684,8 +1815,10 @@ pub fn validate_script_closure<P: ProcessManager>(
             top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
             harvest_bindings: &HashMap<String, super::state::HarvestBindings>,
             blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
+            func_visibility: &FuncVisibilityMap,
         ) -> Checker<'a, P> {
             let mut checker = Checker::new(exec);
+            checker.func_visibility = func_visibility.clone();
             checker.funcs = funcs.clone();
             checker.home_funcs = home_funcs.clone();
             checker.harvest_first = harvest_first.clone();
@@ -1749,6 +1882,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &top_harvests,
                 &harvest_bindings,
                 blocks,
+                &func_visibility,
             )
             .check_top_level_lowered(
                 blocks
@@ -1786,6 +1920,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &top_harvests,
                     &harvest_bindings,
                     blocks,
+                    &func_visibility,
                 )
                 .check_import_body_lowered(
                     &file.key,
@@ -1821,6 +1956,11 @@ pub fn validate_script_types_counted<P: ProcessManager>(
     checker.entry_env_union = file_env_union(steps);
     checker.entry_lets = module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)?;
     let lowered = super::closure::lower_blocks(steps);
+    collect_func_visibility(
+        super::import::ENTRY_UNIT,
+        &lowered,
+        &mut checker.func_visibility,
+    );
     checker.collect_lowered(&lowered)?;
     checker.check_top_level_lowered(&lowered)?;
     for key in checker.func_keys() {
@@ -1854,7 +1994,7 @@ pub(crate) fn collect_home_lowered_for_test<P: ProcessManager>(
     name: &str,
 ) -> DiagnosticResult<(bool, bool)> {
     let mut checker = Checker::new(exec);
-    checker.collect_home_lowered(file, lowered)?;
+    checker.collect_home_lowered(file, lowered, false)?;
     let key = (file.key.clone(), name.to_string());
     Ok((
         checker.harvest_first.contains_key(&key),
@@ -1947,51 +2087,6 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
                 })
         }
         _ => false,
-    }
-}
-
-/// Top-down declared-return compatibility: recursive structural subtyping.
-/// ANY as declared admits anything. Union actual requires every member
-/// compatible with declared. Union declared admits when actual matches
-/// some member. Generic containers recurse structurally. Otherwise exact
-/// equality via tags_equal. VOID never admits a value (call-site rejects).
-fn is_compatible(actual: &TypeTag, declared: &TypeTag) -> bool {
-    if matches!(actual, TypeTag::Void) || matches!(declared, TypeTag::Void) {
-        return matches!(actual, TypeTag::Void) && matches!(declared, TypeTag::Void);
-    }
-    if matches!(declared, TypeTag::Any) {
-        return true;
-    }
-    if let TypeTag::Union(_, members) = actual {
-        return members.iter().all(|m| is_compatible(m, declared));
-    }
-    if let TypeTag::Union(_, members) = declared {
-        return members.iter().any(|m| is_compatible(actual, m));
-    }
-    match (actual, declared) {
-        (TypeTag::ListOf(a), TypeTag::ListOf(e)) => is_compatible(a, e),
-        (TypeTag::MapOf(a), TypeTag::MapOf(e)) => is_compatible(a, e),
-        (TypeTag::Record(a_fields), TypeTag::MapOf(e)) => {
-            a_fields.iter().all(|field| is_compatible(&field.ty, e))
-        }
-        (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => is_compatible(a, e),
-        (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
-            e_fields
-                .iter()
-                .all(|ef| match a_fields.iter().find(|af| af.name == ef.name) {
-                    Some(af) => is_compatible(&af.ty, &ef.ty),
-                    None => ef.optional,
-                })
-                && a_fields
-                    .iter()
-                    .all(|af| e_fields.iter().any(|ef| ef.name == af.name))
-        }
-        (TypeTag::Record(_), TypeTag::Map) => true,
-        (TypeTag::MapOf(_), TypeTag::Map) => true,
-        (TypeTag::ListOf(_), TypeTag::List) => true,
-        (TypeTag::HandleOf(a), TypeTag::Handle) => is_compatible(a, &TypeTag::Any),
-        (TypeTag::Handle, TypeTag::HandleOf(e)) => is_compatible(&TypeTag::Any, e),
-        _ => tags_equal(actual, declared),
     }
 }
 
@@ -3939,6 +4034,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             isolated_depth: 0,
             active_unit: super::import::ENTRY_UNIT.to_string(),
             func_harvest_stack: Vec::new(),
+            func_jail: Vec::new(),
+            func_visibility: HashMap::new(),
         }
     }
 
@@ -4061,12 +4158,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// steps are skipped: unregistered code is never checked.
     /// Each function is keyed by bare and `SCRIPT::`-qualified name
     /// so calls resolve regardless of parser qualification.
-    fn collect_owned(&mut self, steps: &[Step], module: Option<&str>) -> DiagnosticResult<()> {
+    fn collect_owned(
+        &mut self,
+        steps: &[Step],
+        module: Option<&str>,
+        block_local: bool,
+    ) -> DiagnosticResult<()> {
         for step in steps {
             if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                 continue;
             }
-            self.collect_step(step, module)?;
+            self.collect_step(step, module, block_local)?;
         }
         Ok(())
     }
@@ -4080,6 +4182,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         lowered: &[super::closure::LoweredStep],
         module: Option<&str>,
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         for node in lowered {
             match node {
@@ -4090,13 +4193,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     {
                         continue;
                     }
-                    self.collect_owned_lowered(body, module)?;
+                    self.collect_owned_lowered(body, module, true)?;
                 }
                 super::closure::LoweredStep::Leaf(step) => {
                     if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                         continue;
                     }
-                    self.collect_step(step, module)?;
+                    self.collect_step(step, module, block_local)?;
                 }
             }
         }
@@ -4105,7 +4208,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 
     /// Entry shorthand over pre-folded blocks.
     fn collect_lowered(&mut self, lowered: &[super::closure::LoweredStep]) -> DiagnosticResult<()> {
-        self.collect_owned_lowered(lowered, None)
+        self.collect_owned_lowered(lowered, None, false)
     }
 
     /// Seed env unions for function-body seeding: the entry's union
@@ -4665,6 +4768,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         body: &[Step],
         module: Option<&str>,
         site: super::type_binder::DefSite,
+        block_local: bool,
     ) -> DiagnosticResult<FuncInfo> {
         let resolved = Self::resolve_params_with_targets(
             self.exec,
@@ -4690,6 +4794,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             module: module.map(|m| m.to_string()),
             name: name.to_string(),
             site,
+            block_local,
         })
     }
 
@@ -4755,13 +4860,30 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         body: &[Step],
         module: Option<&str>,
         site: super::type_binder::DefSite,
+        block_local: bool,
     ) -> DiagnosticResult<()> {
-        let info = self.make_func_info(name, params, return_type, is_async, body, module, site)?;
-        for key in keys {
-            self.funcs.insert(key, info.clone());
+        let info = self.make_func_info(
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            module,
+            site,
+            block_local,
+        )?;
+        // Block-local definitions never enter the merged function
+        // map: they would clobber same-named top-level entries and
+        // collide in memoized returns. The walk checks their bodies
+        // under their sealed jail, and same-block calls resolve
+        // through the walk's nested frames instead.
+        if !block_local {
+            for key in keys {
+                self.funcs.insert(key, info.clone());
+            }
         }
         let nested = body.to_vec();
-        self.collect_owned(&nested, module)?;
+        self.collect_owned(&nested, module, true)?;
         Ok(())
     }
 
@@ -4771,6 +4893,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         file: &super::import::ClosureFile,
         step: &Step,
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         if let StepKind::FuncDef {
             name,
@@ -4791,6 +4914,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     body,
                     Some(file.key.as_str()),
                     def_site_from_step(step),
+                    block_local,
                 )?;
                 self.harvest_first.insert(key, info);
             }
@@ -4804,6 +4928,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         owner: &str,
         module: Option<&str>,
         step: &Step,
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         if let StepKind::FuncDef {
             name,
@@ -4822,6 +4947,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 body,
                 module,
                 def_site_from_step(step),
+                block_local,
             )?;
             self.home_funcs
                 .entry((owner.to_string(), name.clone()))
@@ -4837,14 +4963,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         file: &super::import::ClosureFile,
         lowered: &[super::closure::LoweredStep],
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         for node in lowered {
             match node {
                 super::closure::LoweredStep::Block { body, .. } => {
-                    self.record_harvest_first_tree(file, body)?;
+                    self.record_harvest_first_tree(file, body, true)?;
                 }
                 super::closure::LoweredStep::Leaf(step) => {
-                    self.record_harvest_first(file, step)?;
+                    self.record_harvest_first(file, step, block_local)?;
                 }
             }
         }
@@ -4859,6 +4986,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         file: &super::import::ClosureFile,
         lowered: &[super::closure::LoweredStep],
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         for node in lowered {
             match node {
@@ -4867,17 +4995,22 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         .as_ref()
                         .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                     {
-                        self.record_harvest_first_tree(file, body)?;
+                        self.record_harvest_first_tree(file, body, true)?;
                         continue;
                     }
-                    self.collect_home_lowered(file, body)?;
+                    self.collect_home_lowered(file, body, true)?;
                 }
                 super::closure::LoweredStep::Leaf(step) => {
-                    self.record_harvest_first(file, step)?;
+                    self.record_harvest_first(file, step, block_local)?;
                     if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                         continue;
                     }
-                    self.index_home_leaf(file.key.as_str(), Some(file.key.as_str()), step)?;
+                    self.index_home_leaf(
+                        file.key.as_str(),
+                        Some(file.key.as_str()),
+                        step,
+                        block_local,
+                    )?;
                 }
             }
         }
@@ -4891,6 +5024,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     fn collect_home_entry_lowered(
         &mut self,
         lowered: &[super::closure::LoweredStep],
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         for node in lowered {
             match node {
@@ -4901,20 +5035,25 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     {
                         continue;
                     }
-                    self.collect_home_entry_lowered(body)?;
+                    self.collect_home_entry_lowered(body, true)?;
                 }
                 super::closure::LoweredStep::Leaf(step) => {
                     if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                         continue;
                     }
-                    self.index_home_leaf(super::import::ENTRY_UNIT, None, step)?;
+                    self.index_home_leaf(super::import::ENTRY_UNIT, None, step, block_local)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn collect_step(&mut self, step: &Step, module: Option<&str>) -> DiagnosticResult<()> {
+    fn collect_step(
+        &mut self,
+        step: &Step,
+        module: Option<&str>,
+        block_local: bool,
+    ) -> DiagnosticResult<()> {
         if let StepKind::FuncDef {
             name,
             params,
@@ -4936,6 +5075,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 body,
                 module,
                 def_site_from_step(step),
+                block_local,
             )?;
             return Ok(());
         }
@@ -4946,7 +5086,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // expansion and import walks. `FuncDef` bodies stay above:
         // `define_collected` already walks them.
         for nested in super::import::child_bodies(&step.kind) {
-            self.collect_owned(nested, module)?;
+            self.collect_owned(nested, module, true)?;
         }
         Ok(())
     }
@@ -5000,7 +5140,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         let func_exported: std::collections::HashSet<&str> =
             func_exports.iter().map(|e| e.as_str()).collect();
-        self.collect_site_leaves_lowered(site, file, lowered, &func_exported)?;
+        self.collect_site_leaves_lowered(site, file, lowered, &func_exported, false)?;
         // Harvests never execute the file body: any wanted function
         // that observes module state has nothing to read, so fail the
         // site with the fix attached. Keys are canonical (defining
@@ -5028,6 +5168,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         file: &super::import::ClosureFile,
         lowered: &[super::closure::LoweredStep],
         func_exported: &std::collections::HashSet<&str>,
+        block_local: bool,
     ) -> DiagnosticResult<()> {
         let module = file.key.as_str();
         let alias = site.alias.as_deref();
@@ -5041,7 +5182,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     {
                         continue;
                     }
-                    self.collect_site_leaves_lowered(site, file, body, func_exported)?;
+                    self.collect_site_leaves_lowered(site, file, body, func_exported, true)?;
                 }
                 super::closure::LoweredStep::Leaf(step) => {
                     if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
@@ -5079,6 +5220,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     body,
                                     Some(module),
                                     def_site_from_step(step),
+                                    block_local,
                                 )?;
                             }
                             None => {
@@ -5097,13 +5239,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     body,
                                     Some(module),
                                     def_site_from_step(step),
+                                    block_local,
                                 )?;
                             }
                         }
                     } else {
                         // Control-flow bodies can nest definitions; collect
                         // those under the same module owner.
-                        self.collect_step(step, Some(module))?;
+                        self.collect_step(step, Some(module), block_local)?;
                     }
                 }
             }
@@ -5183,25 +5326,20 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Phase B: inferred return type of one script function,
-    /// memoized. Recursive and forward references widen to `ANY`
-    /// while inference is in progress.
+    /// memoized. Delegates to [`Self::func_return_owned`], the single
+    /// owner of inference, after resolving the collected definition.
+    /// A key absent from the collected functions (single-file probes
+    /// with no closure view) stays `ANY`: the parse-time gate owns
+    /// unknown-name errors there, not this pass.
     fn func_return(&mut self, key: &str, depth: usize) -> DiagnosticResult<StaticTy> {
-        if let Some(known) = self.inferred.get(key) {
-            return Ok(known.clone());
-        }
-        if self.inferring.iter().any(|name| name == key) {
-            return Ok(StaticTy::Ty(TypeTag::Any));
-        }
         let info = self.funcs.get(key).cloned();
         let Some(info) = info else {
             return Ok(StaticTy::Ty(TypeTag::Any));
         };
-        self.inferring.push(key.to_string());
-        let result = self.check_function_body(key, &info, depth);
-        self.inferring.pop();
-        let ty = result?;
-        self.inferred.insert(key.to_string(), ty.clone());
-        Ok(ty)
+        if let Some(known) = self.inferred.get(&(key.to_string(), info.site)) {
+            return Ok(known.clone());
+        }
+        self.func_return_owned(&info, key, depth)
     }
 
     /// Check one function body: terminal unification, MissingReturn,
@@ -5397,7 +5535,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         if !out.has_return {
             if is_void {
-                return Ok(StaticTy::Void);
+                return Ok(declared_return_ty(declared));
             }
             return Err(check_diag::check_func_no_return(key, declared));
         }
@@ -5412,13 +5550,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &yielded.tag,
                 ));
             }
-            return Ok(StaticTy::Void);
+            return Ok(declared_return_ty(declared));
         }
         if out.types.is_empty() {
             return Err(check_diag::check_func_no_value_return(key, declared));
         }
+        // RETURN admission is the shared owner under the
+        // TextNormalizing policy: structural identity plus the
+        // STRING/PATH ops the runtime return exit applies. Other
+        // scalar conversions stay at binds and arguments.
         for yielded in &out.types {
-            if !is_compatible(&yielded.tag, declared) {
+            if !can_coerce_static(&yielded.tag, declared, CoercionPolicy::TextNormalizing) {
                 return Err(check_diag::check_func_return_mismatch(
                     key,
                     declared,
@@ -5427,7 +5569,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 ));
             }
         }
-        Ok(StaticTy::Ty(declared.clone()))
+        Ok(declared_return_ty(declared))
     }
 
     /// Walk one body sequentially. A conditionally-guarded step keeps
@@ -5803,21 +5945,21 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 &clean_var(out_var),
             ));
         }
-        if !is_compatible(&payload, tag) && !is_compatible(tag, &payload) {
-            // Top-down: capture type must accept the task payload.
-            // Allow coercible pairs via check_arg shape.
-            if self
-                .check_arg(tag, StaticTy::Ty(payload.clone()), &step_ctx(scope.idx))
-                .is_err()
-            {
-                return Err(check_diag::check_await_yield_mismatch(
-                    idx + 1,
-                    &clean_var(task_var),
-                    &payload,
-                    &clean_var(out_var),
-                    tag,
-                ));
-            }
+        // AWAIT binds like `LET` (`check_value_against` is the single
+        // bind owner): the declared tag must accept the task
+        // payload top-down, coercible pairs included, `ANY`
+        // deferring to the runtime bind coercion.
+        if self
+            .check_value_against(tag, StaticTy::Ty(payload.clone()), &step_ctx(scope.idx))
+            .is_err()
+        {
+            return Err(check_diag::check_await_yield_mismatch(
+                idx + 1,
+                &clean_var(task_var),
+                &payload,
+                &clean_var(out_var),
+                tag,
+            ));
         }
         Ok(())
     }
@@ -5889,7 +6031,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
         } else {
             for yielded in &inner.types {
-                if !is_compatible(&yielded.tag, &payload) {
+                // Task `RETURN` admits exactly like `FUNC` `RETURN`:
+                // identity plus `STRING`/`PATH` normalization, which
+                // the worker applies at the task exit before storing
+                // the value (see `assign_async_with`).
+                if !can_coerce_static(&yielded.tag, &payload, CoercionPolicy::TextNormalizing) {
                     return Err(check_diag::check_async_return_mismatch(
                         idx + 1,
                         &clean_var(var),
@@ -6402,6 +6548,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // probes keep the full unit-top union (dead code stays
                 // lenient). Nested bodies isolate to the unit top
                 // level like the runtime call frames.
+                // Block-local means below the file top level: any
+                // non-top return boundary, or a pushed block frame
+                // at the top level. Collection marks the same way.
+                let block_local = !matches!(scope.ret, RetCtx::Top) || env.func_frames.len() > 1;
                 let info = FuncInfo {
                     params: resolved,
                     declared,
@@ -6410,16 +6560,53 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     module: env.module.as_ref().map(|scope| scope.key.clone()),
                     name: name.clone(),
                     site: def_site_from_step(step),
+                    block_local,
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime
-                // definition order), including the body's own
-                // self-calls. Block forks discard it on exit, exactly
-                // like runtime scope pops.
+                // definition order). Block forks discard it on exit,
+                // exactly like runtime scope pops. The body itself
+                // checks under the sealed jail below: block-local
+                // names are invisible inside their own bodies.
                 if let Some(frame) = env.func_frames.last_mut() {
                     frame.insert(name.clone(), info.clone());
                 }
-                self.check_function_body(name, &info, depth + 1)?;
+                if block_local {
+                    // Only block-local frame entries seal: top-level
+                    // definitions recorded in the outermost frame stay
+                    // callable from block-local bodies, exactly like
+                    // the runtime frame floor allows.
+                    let mut sealed: HashSet<String> = env
+                        .func_frames
+                        .iter()
+                        .flat_map(|frame| {
+                            frame
+                                .iter()
+                                .filter(|(_, info)| info.block_local)
+                                .map(|(name, _)| name.clone())
+                        })
+                        .collect();
+                    // Every sealed-only name in this unit joins the
+                    // jail, including forward siblings defined
+                    // after this step and definitions inside dead
+                    // blocks the walk never reaches: the runtime
+                    // frame floor hides all of them from this body.
+                    if let Some(names) = self.func_visibility.get(&self.active_unit) {
+                        sealed.extend(
+                            names
+                                .iter()
+                                .filter(|(_, live_top)| !**live_top)
+                                .map(|(base, _)| base.clone()),
+                        );
+                    }
+                    sealed.insert(name.clone());
+                    self.func_jail.push(sealed);
+                    let checked = self.check_function_body(name, &info, depth + 1);
+                    let _ = self.func_jail.pop();
+                    checked?;
+                } else {
+                    self.check_function_body(name, &info, depth + 1)?;
+                }
                 Ok(live)
             }
             StepKind::Call { name, args } => {
@@ -7078,26 +7265,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // Same-constructor shapes compare exactly below; the runtime
         // walk re-validates every element, so a mixed literal still
         // fails loudly at execution.
-        if super::typing::plan_coercion(&super::typing::CoercionPlanInput {
-            actual: &actual,
-            expected,
-        })
-        .is_some()
-        {
+        if can_coerce_static(&actual, expected, CoercionPolicy::BindOrArg) {
             return Ok(());
         }
-        // Handles delegate to the canonical relation so the gates
-        // cannot drift: shaped satisfies bare by payload (VOID never
-        // flows); bare satisfies only bare or ANY-payload. See
-        // is_compatible.
-        if matches!(expected, TypeTag::Handle | TypeTag::HandleOf(_))
-            && matches!(actual, TypeTag::Handle | TypeTag::HandleOf(_))
-        {
-            return match is_compatible(&actual, expected) {
-                true => Ok(()),
-                false => Err(exact_mismatch(ctx, expected, &actual)),
-            };
-        }
+        // Handles are covered by the planned check above: the
+        // owner encodes shaped-satisfies-bare (VOID payload never
+        // flows) and bare-satisfies-ANY-payload, so no second
+        // handle relation lives here.
         if matches!(
             (&actual, expected),
             (TypeTag::ListOf(_), TypeTag::ListOf(_))
@@ -7120,7 +7294,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Single owner for every nested position: top-level and collection
     /// elements run this walker, so positions cannot drift. Union members
     /// never nest (construction flattens), so member iteration stays flat.
-    /// Handles use one shared payload rule here and in `is_compatible`.
+    /// Handles use the shared payload rule in `plan_coercion`.
     fn check_exact(
         &mut self,
         expected: &TypeTag,
@@ -7224,6 +7398,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // wins to preserve the unguarded last-wins rule.
                 let mut pick: Option<FuncInfo> = None;
                 for (guard, info) in overloads {
+                    // Block-local defs never resolve through the
+                    // home frame: runtime seals bodies against
+                    // them, and same-block calls find them through
+                    // the nested walk frames instead.
+                    if info.block_local {
+                        continue;
+                    }
                     if oxdock_parser::guards_overlap(guard.as_ref(), self.site) {
                         pick = Some(info.clone());
                     }
@@ -7251,6 +7432,61 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             site,
         }
         .walk(unit, base)
+    }
+
+    /// Bare/`SCRIPT::` base name for a call spelling; `None` for
+    /// other qualified spellings. Single owner for the strip rule
+    /// frame resolution and the sealed-jail gate share.
+    fn script_base_name(name: &str) -> Option<&str> {
+        match name.split_once(MODULE_SEPARATOR) {
+            Some((head, tail)) if head == oxdock_parser::SCRIPT_MODULE_NAME => Some(tail),
+            Some(_) => None,
+            None => Some(name),
+        }
+    }
+
+    /// Whether this call names a function sealed out of the body
+    /// currently being checked (see `func_jail`).
+    fn in_sealed_jail(&self, name: &str) -> bool {
+        let Some(base) = Self::script_base_name(name) else {
+            return false;
+        };
+        self.func_jail
+            .last()
+            .is_some_and(|sealed| sealed.contains(base))
+    }
+
+    /// Whether this unit knows `base` only from sealed positions
+    /// (no live top-level definition): the unit-scoped visibility
+    /// map recorded guard-blind over every definition, dead blocks
+    /// included. The merged cross-unit `funcs` map is never
+    /// consulted here, so a sibling unit's block-local definition
+    /// cannot seal this unit's live top-level overload.
+    fn unit_sealed_only(&self, unit: &str, base: &str) -> bool {
+        self.func_visibility
+            .get(unit)
+            .and_then(|names| names.get(base))
+            .is_some_and(|live_top| !live_top)
+    }
+
+    /// Whether the closure knows this name only as sealed
+    /// definitions in this unit: recorded guard-blind in the
+    /// unit-scoped visibility map (dead blocks included, so a
+    /// forward sibling defined after the caller in the same block
+    /// is sealed here even though the walk has not reached it),
+    /// or only as block-local home overloads in checkers without
+    /// a seeded visibility map.
+    fn is_known_block_local(&self, unit: &str, name: &str) -> bool {
+        let Some(base) = Self::script_base_name(name) else {
+            return false;
+        };
+        let home_only_local = self
+            .home_funcs
+            .get(&(unit.to_string(), base.to_string()))
+            .is_some_and(|overloads| {
+                !overloads.is_empty() && overloads.iter().all(|(_, info)| info.block_local)
+            });
+        home_only_local || self.unit_sealed_only(unit, base)
     }
 
     /// Resolve a callee through the shared alias-target matcher;
@@ -7393,11 +7629,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     host_params: None,
                 });
             }
-        } else if let Some(base) = match name.split_once(MODULE_SEPARATOR) {
-            Some((head, tail)) if head == oxdock_parser::SCRIPT_MODULE_NAME => Some(tail),
-            Some(_) => None,
-            None => Some(name),
-        } {
+        } else if let Some(base) = Self::script_base_name(name) {
             // Bare and `SCRIPT::` spellings walk the frame stack
             // (#322): innermost nested frame outward, then the
             // owning file frame (entry included), then bare
@@ -7442,6 +7674,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 ret,
                 host_params: meta.params.clone(),
             });
+        }
+        // Sealed jail: block-local bodies cannot call themselves
+        // or block-local siblings, and static analysis agrees
+        // with the runtime frame floor. This fires before any
+        // lenient widening below.
+        if self.in_sealed_jail(name)
+            || self.is_known_block_local(super::import::unit_key(env_module), name)
+        {
+            return Err(check_diag::check_unknown_function(
+                name,
+                &self.missing_import_hint(&effective, name),
+            ));
         }
         // Unimported qualified calls fail closed on the closure pass:
         // a known-alias miss already bailed above, so anything reaching
@@ -7581,24 +7825,38 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Memoized script return with recursion guard, keyed by the
-    /// registry key the call resolved through.
+    /// registry key the call resolved through plus the definition
+    /// site. A hit on the
+    /// `inferring` stack (a direct, mutual, or longer recursive
+    /// cycle, or a forward edge into a body still being checked)
+    /// breaks the cycle with the callee's declared return through
+    /// [`declared_return_ty`], never a widened `ANY` unless the
+    /// declaration itself is `ANY`: every RETURN in the cycle then
+    /// checks against the declarations it actually returns, so
+    /// agreeing cycles pass and disagreeing ones still fail with
+    /// `dsl.check.func_return_mismatch` instead of being masked.
     fn func_return_owned(
         &mut self,
         info: &FuncInfo,
         key: &str,
         depth: usize,
     ) -> DiagnosticResult<StaticTy> {
-        if let Some(known) = self.inferred.get(key) {
+        // Memoization and the recursion guard key by (registry key,
+        // definition site): same-named definitions at distinct sites
+        // (a top-level `FUNC` and a block-local shadow, sibling
+        // blocks reusing one name) never alias one inferred return.
+        let memo = (key.to_string(), info.site);
+        if let Some(known) = self.inferred.get(&memo) {
             return Ok(known.clone());
         }
-        if self.inferring.iter().any(|name| name == key) {
-            return Ok(StaticTy::Ty(TypeTag::Any));
+        if self.inferring.iter().any(|name| name == &memo) {
+            return Ok(declared_return_ty(&info.declared));
         }
-        self.inferring.push(key.to_string());
+        self.inferring.push(memo.clone());
         let result = self.check_function_body(key, info, depth);
         self.inferring.pop();
         let ty = result?;
-        self.inferred.insert(key.to_string(), ty.clone());
+        self.inferred.insert(memo, ty.clone());
         Ok(ty)
     }
 
@@ -8253,6 +8511,13 @@ mod tests {
         })
     }
 
+    /// Zero-conversion admission under the shared owner: the
+    /// identity preorder the deleted parallel relation used to
+    /// restate, now exercised through `can_coerce_static`.
+    fn identity_admits(actual: &TypeTag, expected: &TypeTag) -> bool {
+        can_coerce_static(actual, expected, CoercionPolicy::IdentityOnly)
+    }
+
     #[test]
     fn guard_trichotomy_classifies_statically() {
         assert_eq!(classify_guard(None), GuardClass::Unconditional);
@@ -8521,7 +8786,9 @@ mod tests {
         // `child_bodies` owner instead of restating `If` / `Switch` /
         // loop arms: a `FUNC` inside a `Timeout` body (no manual arm
         // ever covered it) collects like the conditional-arm defs.
-        // Restoring the manual arms misses the timeout def.
+        // Block-local defs stay out of the merged `funcs` map (the
+        // walk checks them under their sealed jail); only the
+        // top-level def registers there.
         use oxdock_fs::MockFs;
         use oxdock_process::MockProcessManager;
         fn func_step(name: &str, line: usize) -> Step {
@@ -8571,11 +8838,15 @@ mod tests {
                 col: 0,
             },
         ];
-        checker.collect_owned(&steps, None).expect("collect");
-        for want in ["TOP", "COND", "TIMEOUT_NESTED"] {
+        checker.collect_owned(&steps, None, false).expect("collect");
+        assert!(
+            checker.funcs.contains_key("TOP"),
+            "top-level func registers"
+        );
+        for sealed in ["COND", "TIMEOUT_NESTED"] {
             assert!(
-                checker.funcs.contains_key(want),
-                "missing collected func {want}"
+                !checker.funcs.contains_key(sealed),
+                "block-local func {sealed} must stay out of the merged map"
             );
         }
     }
@@ -8941,14 +9212,26 @@ mod tests {
                 "INT|STRING".into(),
                 vec![TypeTag::Int, TypeTag::String].into(),
             ))),
+            TypeTag::HandleOf(Arc::new(TypeTag::Union(
+                "INT|STRING|BOOL".into(),
+                vec![TypeTag::Int, TypeTag::String, TypeTag::Bool].into(),
+            ))),
             TypeTag::ListOf(Arc::new(TypeTag::Union(
                 "INT|STRING".into(),
                 vec![TypeTag::Int, TypeTag::String].into(),
+            ))),
+            TypeTag::ListOf(Arc::new(TypeTag::Union(
+                "INT|STRING|BOOL".into(),
+                vec![TypeTag::Int, TypeTag::String, TypeTag::Bool].into(),
             ))),
             TypeTag::ListOf(Arc::new(TypeTag::ListOf(Arc::new(TypeTag::Int)))),
             TypeTag::MapOf(Arc::new(TypeTag::Union(
                 "INT|STRING".into(),
                 vec![TypeTag::Int, TypeTag::String].into(),
+            ))),
+            TypeTag::MapOf(Arc::new(TypeTag::Union(
+                "INT|STRING|BOOL".into(),
+                vec![TypeTag::Int, TypeTag::String, TypeTag::Bool].into(),
             ))),
             TypeTag::Record(
                 vec![
@@ -8971,6 +9254,34 @@ mod tests {
                         alias: None,
                     },
                 ]
+                .into(),
+            ),
+            // Record presence ladder for transitivity: empty admits
+            // into optional-only, optional admits into nothing
+            // required, and a defaulted required field admits only
+            // from itself or a required actual. No chain may skip
+            // the middle rung.
+            TypeTag::Record(vec![].into()),
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "x".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: true,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+            ),
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "x".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: false,
+                    default: Some(oxdock_parser::Value::int(5)),
+                    alias: None,
+                }]
                 .into(),
             ),
             TypeTag::Union(
@@ -9012,7 +9323,7 @@ mod tests {
     fn subtyping_is_reflexive() {
         for tag in law_universe() {
             assert!(
-                is_compatible(&tag, &tag),
+                identity_admits(&tag, &tag),
                 "must admit itself: {}",
                 render_structural(&tag)
             );
@@ -9026,13 +9337,13 @@ mod tests {
         for tag in law_universe() {
             let is_void = matches!(tag, TypeTag::Void);
             assert_eq!(
-                is_compatible(&TypeTag::Void, &tag),
+                identity_admits(&TypeTag::Void, &tag),
                 is_void,
                 "VOID actual vs {}",
                 render_structural(&tag)
             );
             assert_eq!(
-                is_compatible(&tag, &TypeTag::Void),
+                identity_admits(&tag, &TypeTag::Void),
                 is_void,
                 "{} actual vs VOID",
                 render_structural(&tag)
@@ -9047,7 +9358,7 @@ mod tests {
                 continue;
             }
             assert!(
-                is_compatible(&tag, &TypeTag::Any),
+                identity_admits(&tag, &TypeTag::Any),
                 "{} must flow into ANY",
                 render_structural(&tag)
             );
@@ -9060,7 +9371,7 @@ mod tests {
         // LET-gate rule); only ANY itself admits it.
         for tag in law_universe() {
             assert_eq!(
-                is_compatible(&TypeTag::Any, &tag),
+                identity_admits(&TypeTag::Any, &tag),
                 matches!(tag, TypeTag::Any),
                 "ANY actual vs {}",
                 render_structural(&tag)
@@ -9076,24 +9387,24 @@ mod tests {
         for payload in [TypeTag::String, TypeTag::Int, TypeTag::Void, TypeTag::Any] {
             let shaped = TypeTag::HandleOf(Arc::new(payload));
             assert_eq!(
-                is_compatible(&shaped, &TypeTag::Handle),
-                is_compatible(&shaped, &TypeTag::HandleOf(Arc::new(TypeTag::Any))),
+                identity_admits(&shaped, &TypeTag::Handle),
+                identity_admits(&shaped, &TypeTag::HandleOf(Arc::new(TypeTag::Any))),
                 "shaped->bare must equal shaped->HANDLE<ANY>: {}",
                 render_structural(&shaped)
             );
             assert!(
-                !is_compatible(
+                !identity_admits(
                     &TypeTag::HandleOf(Arc::new(TypeTag::Void)),
                     &TypeTag::Handle
                 ),
                 "HANDLE<VOID> must never erase to HANDLE"
             );
         }
-        assert!(is_compatible(
+        assert!(identity_admits(
             &TypeTag::Handle,
             &TypeTag::HandleOf(Arc::new(TypeTag::Any))
         ));
-        assert!(!is_compatible(
+        assert!(!identity_admits(
             &TypeTag::Handle,
             &TypeTag::HandleOf(Arc::new(TypeTag::String))
         ));
@@ -9111,15 +9422,15 @@ mod tests {
         let universe = law_universe();
         for a in &universe {
             for b in &universe {
-                if !is_compatible(a, b) {
+                if !identity_admits(a, b) {
                     continue;
                 }
                 for c in &universe {
-                    if !is_compatible(b, c) {
+                    if !identity_admits(b, c) {
                         continue;
                     }
                     assert!(
-                        is_compatible(a, c),
+                        identity_admits(a, c),
                         "transitivity violated: {} <: {} <: {} but {} !<: {}",
                         render_structural(a),
                         render_structural(b),
@@ -9142,12 +9453,12 @@ mod tests {
             "INT|STRING|BOOL".into(),
             vec![TypeTag::Int, TypeTag::String, TypeTag::Bool].into(),
         );
-        assert!(is_compatible(&TypeTag::Int, &narrow));
-        assert!(is_compatible(&TypeTag::String, &narrow));
-        assert!(!is_compatible(&TypeTag::Bool, &narrow));
-        assert!(is_compatible(&narrow, &wide));
-        assert!(!is_compatible(&wide, &narrow));
-        assert!(!is_compatible(&narrow, &TypeTag::Int));
+        assert!(identity_admits(&TypeTag::Int, &narrow));
+        assert!(identity_admits(&TypeTag::String, &narrow));
+        assert!(!identity_admits(&TypeTag::Bool, &narrow));
+        assert!(identity_admits(&narrow, &wide));
+        assert!(!identity_admits(&wide, &narrow));
+        assert!(!identity_admits(&narrow, &TypeTag::Int));
     }
 
     #[test]
@@ -9235,8 +9546,8 @@ mod tests {
         // bare or ANY-payload. One documented divergence: ANY
         // payloads defer to the runtime walk (expected ANY or actual
         // ANY passes), exactly like LIST<ANY> vs LIST<STRING> — the
-        // strict top-down checker (is_compatible) has no such
-        // deferral by design.
+        // strict identity admission (can_coerce_static under
+        // IdentityOnly) has no such deferral by design.
         use oxdock_fs::MockFs;
         let fs = MockFs::new();
         let state: ExecState<MockProcessManager> =

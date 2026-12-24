@@ -5288,6 +5288,628 @@ fn func_union_return_admits_declared_members() {
 }
 
 #[test]
+fn func_direct_recursion_in_return_position() {
+    // Tail-position self-recursion checks against the declared
+    // return, never a widened ANY (#440).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC DOWN($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN true
+            }
+            RETURN DOWN($n - 1)
+        }
+        LET $hit: BOOL = DOWN(10)
+        ASSERT_EQ $hit true
+    "#};
+    run_script(&root, script).expect("direct RETURN recursion runs");
+}
+
+#[test]
+fn func_branching_recursion_in_return_arithmetic() {
+    // Recursive calls inside arithmetic take the declared type, so
+    // no typed LET bridge is needed on either branch (#440).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC FIB($n: INT): INT {
+            IF $n < 2 {
+                RETURN $n
+            }
+            RETURN FIB($n - 1) + FIB($n - 2)
+        }
+        FUNC FACT($n: INT): INT {
+            IF $n == 0 {
+                RETURN 1
+            }
+            RETURN $n * FACT($n - 1)
+        }
+        LET $f: INT = FIB(10)
+        ASSERT_EQ $f 55
+        LET $fact: INT = FACT(5)
+        ASSERT_EQ $fact 120
+    "#};
+    run_script(&root, script).expect("arithmetic RETURN recursion runs");
+}
+
+#[test]
+fn func_mutual_recursion_in_return_position() {
+    // The #440 repro unmodified in shape: each RETURN calls the
+    // other function directly.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC IS_EVEN($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN true
+            }
+            RETURN IS_ODD($n - 1)
+        }
+        FUNC IS_ODD($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN false
+            }
+            RETURN IS_EVEN($n - 1)
+        }
+        LET $e: BOOL = IS_EVEN(4)
+        LET $o: BOOL = IS_ODD(4)
+        ASSERT_EQ $e true
+        ASSERT_EQ $o false
+    "#};
+    run_script(&root, script).expect("mutual RETURN recursion runs");
+}
+
+#[test]
+fn func_longer_cycle_in_return_position() {
+    // Cycles are not limited to pairs: MOD0 -> MOD1 -> MOD2 -> MOD0.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC MOD0($n: INT): INT {
+            IF $n == 0 {
+                RETURN 0
+            }
+            RETURN MOD1($n - 1)
+        }
+        FUNC MOD1($n: INT): INT {
+            IF $n == 0 {
+                RETURN 1
+            }
+            RETURN MOD2($n - 1)
+        }
+        FUNC MOD2($n: INT): INT {
+            IF $n == 0 {
+                RETURN 2
+            }
+            RETURN MOD0($n - 1)
+        }
+        LET $m: INT = MOD0(7)
+        ASSERT_EQ $m 1
+    "#};
+    run_script(&root, script).expect("three-function cycle runs");
+}
+
+#[test]
+fn func_forward_reference_in_return_position() {
+    // Non-recursive forward references keep resolving regardless of
+    // definition order (the hoisting control).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC CALLER(): STRING {
+            RETURN CALLEE()
+        }
+        FUNC CALLEE(): STRING {
+            RETURN "forward-ok"
+        }
+        LET $c: STRING = CALLER()
+        ASSERT_EQ $c "forward-ok"
+    "#};
+    run_script(&root, script).expect("forward reference runs");
+}
+
+#[test]
+fn func_union_return_recursion_flows_into_path_join() {
+    // A union-declared recursive return keeps its declared union
+    // through the cycle and flows directly into the builtin union
+    // parameter, with no LET bridge (#440).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        FUNC UP($n: INT): STRING|PATH {
+            IF $n == 0 {
+                RETURN "."
+            }
+            RETURN UP($n - 1)
+        }
+        LET $joined: STRING = STD::PATH_JOIN(UP(2), "x")
+        LET $expected: STRING = STD::PATH_JOIN(".", "x")
+        ASSERT_EQ $joined $expected
+    "#};
+    run_script(&root, script).expect("union recursion into PATH_JOIN runs");
+}
+
+#[test]
+fn func_path_join_returned_as_string() {
+    // PATH_JOIN yields PATH in every position: binding it as STRING
+    // and returning it from a STRING function are the same
+    // text-family admission (#440 repro B).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        FUNC WORK_ROOT(): STRING {
+            RETURN "."
+        }
+        FUNC WRAP(): STRING {
+            RETURN STD::PATH_JOIN(WORK_ROOT(), "x")
+        }
+        LET $returned: STRING = WRAP()
+        LET $bound: STRING = STD::PATH_JOIN(WORK_ROOT(), "x")
+        ASSERT_EQ $returned $bound
+    "#};
+    run_script(&root, script).expect("PATH_JOIN as STRING return runs");
+}
+
+#[test]
+fn func_concrete_returns_flow_into_union_param_in_return() {
+    // Concrete STRING results nest directly into a script union
+    // parameter inside RETURN, no LET bridge (probe-matrix row).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        FUNC JOIN2($a: STRING|PATH, $b: STRING|PATH): STRING {
+            LET $x: STRING = STD::PATH_JOIN($a, $b)
+            RETURN $x
+        }
+        FUNC WORK_ROOT(): STRING {
+            RETURN "."
+        }
+        FUNC OUT_SEGMENT(): STRING {
+            RETURN "x"
+        }
+        FUNC WRAP(): STRING {
+            RETURN JOIN2(WORK_ROOT(), OUT_SEGMENT())
+        }
+        LET $got: STRING = WRAP()
+        LET $expected: STRING = STD::PATH_JOIN(".", "x")
+        ASSERT_EQ $got $expected
+    "#};
+    run_script(&root, script).expect("concrete into union param in RETURN runs");
+}
+
+#[test]
+fn func_union_actual_into_concrete_agrees_in_argument_and_return() {
+    // STRING|PATH into STRING is one answer in both positions: the
+    // argument spelling and the RETURN spelling both pass (#440
+    // repro A). The rejected shape is pinned in the unit tests.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC MAYBE(): STRING|PATH {
+            RETURN "/x"
+        }
+        FUNC NEEDS($p: STRING): STRING {
+            RETURN $p
+        }
+        FUNC WRAP(): STRING {
+            RETURN MAYBE()
+        }
+        LET $via_arg: STRING = NEEDS(MAYBE())
+        ASSERT_EQ $via_arg "/x"
+        LET $via_return: STRING = WRAP()
+        ASSERT_EQ $via_return "/x"
+    "#};
+    run_script(&root, script).expect("text union into concrete runs in both positions");
+}
+
+#[test]
+fn func_non_text_union_into_concrete_rejected_in_both_positions() {
+    // INT|BOOL into INT admits in neither position: the BOOL member
+    // fits no INT admission, statically, naming the full union.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let via_return = indoc! {r#"
+        FUNC MAYBE($c: BOOL): INT|BOOL {
+            IF $c {
+                RETURN 1
+            }
+            RETURN true
+        }
+        FUNC WRAP(): INT {
+            RETURN MAYBE(true)
+        }
+        LET $v: INT = WRAP()
+    "#};
+    let err = run_script(&root, via_return).expect_err("RETURN position must reject");
+    let text = err.to_string();
+    assert!(text.contains("declares INT"), "{text}");
+    assert!(text.contains("yields INT|BOOL"), "{text}");
+    let via_arg = indoc! {r#"
+        FUNC MAYBE($c: BOOL): INT|BOOL {
+            IF $c {
+                RETURN 1
+            }
+            RETURN true
+        }
+        FUNC NEEDS($x: INT): INT {
+            RETURN $x
+        }
+        LET $v: INT = NEEDS(MAYBE(true))
+    "#};
+    let err = run_script(&root, via_arg).expect_err("argument position must reject");
+    let text = err.to_string();
+    assert!(text.contains("expected `INT`, got `INT|BOOL`"), "{text}");
+}
+
+#[test]
+fn func_recursion_depth_limit_fails_loudly() {
+    // Unbounded recursion reaches the runtime depth budget and
+    // fails with its keyed diagnostic instead of overflowing.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC BOOM(): INT {
+            RETURN BOOM()
+        }
+        LET $x: INT = BOOM()
+    "#};
+    let err = run_script(&root, script).expect_err("unbounded recursion must fail");
+    assert!(
+        err.to_string()
+            .contains("recursion depth limit exceeded in FUNC BOOM"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn func_block_local_recursion_is_the_documented_boundary() {
+    // Block-local nested FUNC bodies cannot call themselves or
+    // sibling nested FUNCs. Static analysis seals the same jail
+    // the runtime enforces, so every spelling fails before any
+    // step runs with the unknown-function diagnostic. Hoist
+    // recursive functions to the top level (see FUNC docs).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let self_call = indoc! {r#"
+        IF true {
+            FUNC DOWN2($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN true
+                }
+                RETURN DOWN2($n - 1)
+            }
+            LET $b: BOOL = DOWN2(2)
+        }
+    "#};
+    let err = run_script(&root, self_call).expect_err("nested self-call must fail");
+    assert!(
+        err.to_string().contains("unknown function `SCRIPT::DOWN2`"),
+        "{err:#}"
+    );
+    let sibling_call = indoc! {r#"
+        IF true {
+            FUNC A(): STRING {
+                RETURN "a"
+            }
+            FUNC B(): STRING {
+                LET $x: STRING = A()
+                RETURN $x
+            }
+            LET $b: STRING = B()
+        }
+    "#};
+    let err = run_script(&root, sibling_call).expect_err("nested sibling call must fail");
+    assert!(
+        err.to_string().contains("unknown function `SCRIPT::A`"),
+        "{err:#}"
+    );
+    let dead_self_call = indoc! {r#"
+        IF false {
+            FUNC DOWN2($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN true
+                }
+                RETURN DOWN2($n - 1)
+            }
+            LET $b: BOOL = DOWN2(2)
+        }
+        ECHO "never reached"
+    "#};
+    let err = run_script(&root, dead_self_call).expect_err("dead nested self-call must fail");
+    assert!(
+        err.to_string().contains("unknown function `SCRIPT::DOWN2`"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn func_string_return_normalizes_path_value_at_exit() {
+    // The runtime return exit applies the planned text op: a PATH
+    // result leaving a STRING function is a STRING word at every
+    // call site, with no LET bridge and inside list literals.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        FUNC JOINED(): STRING {
+            RETURN STD::PATH_JOIN(".", "x")
+        }
+        LET $expected: STRING = STD::PATH_JOIN(".", "x")
+        ASSERT_EQ JOINED() $expected
+        LET $xs: LIST<STRING> = [JOINED()]
+        LET $first: STRING = $xs.0
+        ASSERT_EQ $first $expected
+    "#};
+    run_script(&root, script).expect("normalized STRING return runs");
+}
+
+#[test]
+fn func_path_return_normalizes_string_value_at_exit() {
+    // The mirror direction: a STRING result leaving a PATH
+    // function is validated and arrives as a PATH word.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC AS_PATH($s: STRING): PATH {
+            RETURN $s
+        }
+        LET $ps: LIST<PATH> = [AS_PATH("./x")]
+        LET $p0: PATH = $ps.0
+        LET $expected: PATH = "./x"
+        ASSERT_EQ $p0 $expected
+    "#};
+    run_script(&root, script).expect("normalized PATH return runs");
+}
+
+#[test]
+fn func_list_return_text_elements_rejected_statically() {
+    // Container interiors convert nothing: LIST<PATH> never fits
+    // LIST<STRING> at RETURN, and the mismatch names both shapes.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC F($lp: LIST<PATH>): LIST<STRING> {
+            RETURN $lp
+        }
+        LET $lp: LIST<PATH> = []
+        LET $ss: LIST<STRING> = F($lp)
+    "#};
+    let err = run_script(&root, script).expect_err("list element conversion must fail");
+    let text = err.to_string();
+    assert!(text.contains("declares LIST<STRING>"), "{text}");
+    assert!(text.contains("yields LIST<PATH>"), "{text}");
+}
+
+#[test]
+fn async_func_recursion_returns_handle_value() {
+    // ASYNC FUNC declares HANDLE<T> and its body returns a handle
+    // value, so a recursive RETURN of the call itself is exactly
+    // the declared shape, for payload and VOID alike. Returning
+    // the payload instead fails at the RETURN site.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        ASYNC FUNC DOWNH($n: INT): HANDLE<INT> {
+            IF $n == 0 {
+                LET $t: HANDLE<INT> = ASYNC { RETURN 7 }
+                RETURN $t
+            }
+            RETURN DOWNH($n - 1)
+        }
+        LET $h: HANDLE<INT> = DOWNH(3)
+        LET $v: INT = AWAIT $h
+        ASSERT_EQ $v 7
+    "#};
+    run_script(&root, script).expect("recursive ASYNC FUNC runs");
+    let void_script = indoc! {r#"
+        ASYNC FUNC NOOP_DOWN($n: INT): HANDLE<VOID> {
+            IF $n == 0 {
+                LET $t: HANDLE<VOID> = ASYNC { ECHO "leaf" }
+                RETURN $t
+            }
+            RETURN NOOP_DOWN($n - 1)
+        }
+        LET $h: HANDLE<VOID> = NOOP_DOWN(2)
+        AWAIT $h
+    "#};
+    run_script(&root, void_script).expect("void recursive ASYNC FUNC runs");
+    let bad_script = indoc! {r#"
+        ASYNC FUNC BAD($n: INT): HANDLE<INT> {
+            IF $n == 0 {
+                LET $t: HANDLE<INT> = ASYNC { RETURN 7 }
+                RETURN $t
+            }
+            RETURN 1
+        }
+        LET $h: HANDLE<INT> = BAD(2)
+    "#};
+    let err = run_script(&root, bad_script).expect_err("payload return must fail");
+    let text = err.to_string();
+    assert!(text.contains("declares HANDLE<INT>"), "{text}");
+    assert!(text.contains("yields INT"), "{text}");
+}
+
+#[test]
+fn func_union_return_arm_order_normalizes_same() {
+    // Both written orders of a text-bearing union declaration
+    // admit the STRING result and normalize it to a PATH word
+    // at the exit: the PATH-typed expected value only matches
+    // when the active variant really is PATH.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC F(): BOOL|PATH {
+            RETURN "./y"
+        }
+        FUNC G(): PATH|BOOL {
+            RETURN "./y"
+        }
+        LET $u: BOOL|PATH = F()
+        LET $v: PATH|BOOL = G()
+        LET $ep: PATH = "./y"
+        ASSERT_EQ $u $ep
+        ASSERT_EQ $v $ep
+    "#};
+    run_script(&root, script).expect("both union orders normalize identically");
+}
+
+#[test]
+fn async_task_return_normalizes_text_payload() {
+    // ASYNC task RETURN admits and applies the same text ops as
+    // FUNC RETURN: the stored task value already carries the
+    // declared payload variant, in both directions. Awaiting
+    // into the payload union keeps that variant, which the
+    // strictly-typed assertions pin.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $t: HANDLE<STRING> = ASYNC { RETURN STD::PATH_JOIN(".", "x") }
+        LET $s: STRING|PATH = AWAIT $t
+        LET $expected: STRING = STD::PATH_JOIN(".", "x")
+        ASSERT_EQ $s $expected
+        LET $t2: HANDLE<PATH> = ASYNC { RETURN "./y" }
+        LET $p: STRING|PATH = AWAIT $t2
+        LET $epath: PATH = "./y"
+        ASSERT_EQ $p $epath
+    "#};
+    run_script(&root, script).expect("async text payloads normalize at task exit");
+}
+
+#[test]
+fn vague_union_function_arguments_run_by_member() {
+    // A function result nested into a vague union parameter checks
+    // by member, never by the union label: `INT` and `NULL` results
+    // enter `INT|NULL` in either written order, an `INT` or a
+    // `HANDLE<INT>` result enters `INT|HANDLE<ANY>` (bare-handle
+    // payload `ANY`), and `NULL` or handle results enter
+    // `NULL|HANDLE<ANY>`. The same members admit in `RETURN`
+    // position under the identical rule.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC INT_RET(): INT { RETURN 42 }
+        FUNC NULL_RET(): NULL { RETURN null }
+        FUNC HANDLE_RET(): HANDLE<INT> {
+            LET $t: HANDLE<INT> = ASYNC { RETURN 1 }
+            RETURN $t
+        }
+        FUNC TAKE_INT_NULL($v: INT|NULL): STRING {
+            IF $v == null { RETURN "null" }
+            RETURN "int"
+        }
+        FUNC TAKE_NULL_INT($v: NULL|INT): STRING {
+            IF $v == null { RETURN "null" }
+            RETURN "int"
+        }
+        FUNC TAKE_INT_HANDLE($v: INT|HANDLE<ANY>): STRING { RETURN "ok" }
+        FUNC TAKE_HANDLE_INT($v: HANDLE<ANY>|INT): STRING { RETURN "ok" }
+        FUNC TAKE_NULL_HANDLE($v: NULL|HANDLE<ANY>): STRING { RETURN "ok" }
+        FUNC TAKE_HANDLE_NULL($v: HANDLE<ANY>|NULL): STRING { RETURN "ok" }
+        FUNC WRAP_INT_NULL(): INT|NULL { RETURN INT_RET() }
+        FUNC WRAP_NULL_HANDLE(): NULL|HANDLE<ANY> { RETURN HANDLE_RET() }
+        LET $a: STRING = TAKE_INT_NULL(INT_RET())
+        ASSERT_EQ $a "int"
+        LET $b: STRING = TAKE_INT_NULL(NULL_RET())
+        ASSERT_EQ $b "null"
+        LET $c: STRING = TAKE_NULL_INT(INT_RET())
+        ASSERT_EQ $c "int"
+        LET $d: STRING = TAKE_NULL_INT(NULL_RET())
+        ASSERT_EQ $d "null"
+        LET $e: STRING = TAKE_INT_HANDLE(INT_RET())
+        LET $f: STRING = TAKE_INT_HANDLE(HANDLE_RET())
+        LET $g: STRING = TAKE_HANDLE_INT(HANDLE_RET())
+        LET $h: STRING = TAKE_NULL_HANDLE(NULL_RET())
+        LET $i: STRING = TAKE_NULL_HANDLE(HANDLE_RET())
+        LET $j: STRING = TAKE_HANDLE_NULL(HANDLE_RET())
+        LET $k: INT|NULL = WRAP_INT_NULL()
+        LET $l: NULL|HANDLE<ANY> = WRAP_NULL_HANDLE()
+        ASSERT_EQ $k 42
+    "#};
+    run_script(&root, script).expect("vague union members admit matching function results");
+}
+
+#[test]
+fn vague_union_function_arguments_reject_non_members() {
+    // Non-members never enter a vague union through a nested call:
+    // a `STRING` result is neither `INT` nor `NULL`, an `INT` result
+    // is neither `NULL` nor a handle, and a `HANDLE<VOID>` result
+    // never satisfies the bare-handle `HANDLE<ANY>` member (the
+    // void-payload exclusion), in argument position alike.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let cases: [(&str, &str, &str, &str); 3] = [
+        (
+            indoc! {r#"
+                FUNC STR_RET(): STRING { RETURN "s" }
+                FUNC TAKE($v: INT|NULL): STRING { RETURN "ok" }
+                LET $a: STRING = TAKE(STR_RET())
+            "#},
+            "expected `INT|NULL`",
+            "got `STRING`",
+            "string result must not enter INT|NULL",
+        ),
+        (
+            indoc! {r#"
+                FUNC INT_RET(): INT { RETURN 42 }
+                FUNC TAKE($v: NULL|HANDLE<ANY>): STRING { RETURN "ok" }
+                LET $a: STRING = TAKE(INT_RET())
+            "#},
+            "expected `NULL|HANDLE<ANY>`",
+            "got `INT`",
+            "int result must not enter NULL|HANDLE<ANY>",
+        ),
+        (
+            indoc! {r#"
+                FUNC VOID_HANDLE_RET(): HANDLE<VOID> {
+                    LET $t: HANDLE<VOID> = ASYNC { ECHO "x" }
+                    RETURN $t
+                }
+                FUNC TAKE($v: INT|HANDLE<ANY>): STRING { RETURN "ok" }
+                LET $a: STRING = TAKE(VOID_HANDLE_RET())
+            "#},
+            "expected `INT|HANDLE<ANY>`",
+            "got `HANDLE<VOID>`",
+            "void-payload handle must not enter HANDLE<ANY>",
+        ),
+    ];
+    for (script, want_expected, want_got, why) in cases {
+        let err = run_script(&root, script).expect_err(why);
+        let text = err.to_string();
+        assert!(text.contains(want_expected), "{why}: {text}");
+        assert!(text.contains(want_got), "{why}: {text}");
+    }
+}
+
+#[test]
+fn union_interior_widening_flows_in_bind_argument_and_return() {
+    // Widening inside a container is zero-conversion identity in
+    // every position: a `LIST<INT|STRING>` returns as
+    // `LIST<INT|STRING|BOOL>` (interior union distribution), and a
+    // `HANDLE<INT|STRING>` binds into a `HANDLE<INT|STRING|BOOL>`
+    // slot and nests into a wide-handle parameter directly.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        FUNC WIDEN($xs: LIST<INT|STRING>): LIST<INT|STRING|BOOL> {
+            RETURN $xs
+        }
+        FUNC TAKE_HANDLE($h: HANDLE<INT|STRING|BOOL>): STRING { RETURN "ok" }
+        LET $ys: LIST<INT|STRING> = [1, "a"]
+        LET $zs: LIST<INT|STRING|BOOL> = WIDEN($ys)
+        LET $h1: HANDLE<INT|STRING> = ASYNC { RETURN 1 }
+        LET $h2: HANDLE<INT|STRING|BOOL> = $h1
+        LET $ok: STRING = TAKE_HANDLE($h1)
+        ASSERT_EQ $ok "ok"
+    "#};
+    run_script(&root, script).expect("union interior widening flows in every position");
+}
+
+#[test]
 fn func_any_return_admits_all_branches() {
     // Declared ANY admits every terminal type top-down; the function
     // still runs and both paths execute.

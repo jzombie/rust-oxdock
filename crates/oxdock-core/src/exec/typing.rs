@@ -169,6 +169,36 @@ pub(crate) enum CoercionOp {
     PathToString,
 }
 
+/// Which runtime conversions a position may perform. Static
+/// admission and the runtime boundary share one policy value, so
+/// a position never accepts a pair its runtime does not execute.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoercionPolicy {
+    /// Zero-conversion structural match only (container interiors).
+    IdentityOnly,
+    /// Identity plus `STRING`/`PATH` normalization (`RETURN` in
+    /// `FUNC` bodies and `ASYNC` tasks, whose runtime exits apply
+    /// exactly those ops).
+    TextNormalizing,
+    /// Full bind/argument coercion (`LET`, call arguments, `AWAIT`).
+    BindOrArg,
+}
+
+impl CoercionOp {
+    pub(crate) fn allowed_in(self, policy: CoercionPolicy) -> bool {
+        match policy {
+            CoercionPolicy::IdentityOnly => matches!(self, Self::Identity),
+            CoercionPolicy::TextNormalizing => {
+                matches!(
+                    self,
+                    Self::Identity | Self::StringToPath | Self::PathToString
+                )
+            }
+            CoercionPolicy::BindOrArg => true,
+        }
+    }
+}
+
 /// Bundled inputs for [`plan_coercion`]: the flowing tag and the
 /// declared slot. One struct so call sites never restate the pair.
 pub(crate) struct CoercionPlanInput<'a> {
@@ -176,25 +206,102 @@ pub(crate) struct CoercionPlanInput<'a> {
     pub(crate) expected: &'a TypeTag,
 }
 
-/// Single owner for scalar coercion admission. Returns the op when
-/// the pair converts by value, `None` otherwise. Covers exact
-/// identity, `ANY` target, the scalar pairs the runtime executor
-/// applies, and bare-into-shaped narrowing through `VerifyShape`.
-/// `VOID` never plans on either side: it carries no runtime value.
-/// Unions, handles, and same-constructor shapes stay with their
-/// owners; they report `None` here and their own checks admit them
-/// downstream.
+/// Whether the pair plans as zero-conversion identity. Container
+/// interiors recurse through here, so an element conversion (for
+/// example `PATH` into `LIST<STRING>`) never plans as identity.
+fn plan_identity(actual: &TypeTag, expected: &TypeTag) -> bool {
+    can_coerce_static(actual, expected, CoercionPolicy::IdentityOnly)
+}
+
+/// Record-to-record identity: every expected field is present with
+/// an identity-planned type (or is optional), and no extra fields.
+/// Presence is zero-conversion: an optional actual field satisfies
+/// only an optional expected field, and a missing actual field
+/// satisfies only an optional expected field. Defaults never
+/// materialize under an identity plan (the runtime `RETURN` exit
+/// applies no record fill), so a defaulted expected field admits
+/// neither an absent nor an optional actual field here; `LET` and
+/// argument positions admit defaulted fields through `check_exact`
+/// plus the bind-time default fill instead.
+fn record_identity(actual: &[oxdock_parser::Field], expected: &[oxdock_parser::Field]) -> bool {
+    expected
+        .iter()
+        .all(|ef| match actual.iter().find(|af| af.name == ef.name) {
+            Some(af) => plan_identity(&af.ty, &ef.ty) && (ef.optional || !af.optional),
+            None => ef.optional,
+        })
+        && actual
+            .iter()
+            .all(|af| expected.iter().any(|ef| ef.name == af.name))
+}
+
+/// Single owner for coercion admission, static and runtime. Returns
+/// the op the runtime executor applies for the pair, `None` when no
+/// conversion exists. Covers zero-conversion structural identity
+/// (exact tags, `ANY` target, same-constructor containers whose
+/// interiors plan as identity, shaped-into-bare widening, and the
+/// handle payload rules), the scalar pairs the executor applies,
+/// bare-into-shaped narrowing through `VerifyShape`, and expected
+/// unions (an identity arm wins over a converting arm, so a value
+/// keeps its active variant inside `STRING|PATH`). `VOID` plans
+/// only against `VOID`. An actual-side union never reaches here at
+/// runtime (a runtime word carries one tag); static callers
+/// distribute through [`can_coerce_static`]. Every op admits under
+/// the full bind/argument policy: position-restricted callers go
+/// through [`plan_coercion_for`].
 pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp> {
-    if matches!(input.actual, TypeTag::Void) || matches!(input.expected, TypeTag::Void) {
-        return None;
+    plan_coercion_for(input, CoercionPolicy::BindOrArg)
+}
+
+/// [`plan_coercion`] under a position policy: expected-union arm
+/// selection ignores arms whose op the policy disallows, so arm
+/// order never changes admission (`STRING` into `BOOL|PATH` plans
+/// `StringToPath` under `TextNormalizing`, never the disallowed
+/// `StringToBool`). Non-union pairs plan exactly like
+/// [`plan_coercion`]; callers still gate the result with
+/// [`CoercionOp::allowed_in`].
+pub(crate) fn plan_coercion_for(
+    input: &CoercionPlanInput<'_>,
+    policy: CoercionPolicy,
+) -> Option<CoercionOp> {
+    let actual = input.actual;
+    let expected = input.expected;
+    if matches!(actual, TypeTag::Void) || matches!(expected, TypeTag::Void) {
+        return if matches!(actual, TypeTag::Void) && matches!(expected, TypeTag::Void) {
+            Some(CoercionOp::Identity)
+        } else {
+            None
+        };
     }
-    if matches!(input.expected, TypeTag::Any) {
+    if matches!(expected, TypeTag::Any) {
         return Some(CoercionOp::Identity);
     }
-    if tags_equal(input.actual, input.expected) {
+    if tags_equal(actual, expected) {
         return Some(CoercionOp::Identity);
     }
-    match (input.actual, input.expected) {
+    if let TypeTag::Union(_, arms) = expected {
+        let mut converting: Option<CoercionOp> = None;
+        for arm in arms.iter() {
+            match plan_coercion_for(
+                &CoercionPlanInput {
+                    actual,
+                    expected: arm,
+                },
+                policy,
+            ) {
+                // `Identity` is allowed in every policy, so an
+                // identity arm still wins outright; a converting
+                // arm latches only when this position may run it.
+                Some(CoercionOp::Identity) => return Some(CoercionOp::Identity),
+                Some(op) if op.allowed_in(policy) => {
+                    converting.get_or_insert(op);
+                }
+                _ => {}
+            }
+        }
+        return converting;
+    }
+    match (actual, expected) {
         (TypeTag::String, TypeTag::Bool) => Some(CoercionOp::StringToBool),
         (TypeTag::String, TypeTag::Duration) => Some(CoercionOp::StringToDuration),
         (TypeTag::String, TypeTag::Path) => Some(CoercionOp::StringToPath),
@@ -211,8 +318,49 @@ pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp>
         (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
             Some(CoercionOp::VerifyShape)
         }
+        (TypeTag::ListOf(a), TypeTag::ListOf(e)) if plan_identity(a, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e)) if plan_identity(a, e) => Some(CoercionOp::Identity),
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) if plan_identity(a, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::HandleOf(a), TypeTag::Handle) if plan_identity(a, &TypeTag::Any) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::Handle, TypeTag::HandleOf(e)) if plan_identity(&TypeTag::Any, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::Record(a_fields), TypeTag::MapOf(e)) => a_fields
+            .iter()
+            .all(|field| plan_identity(&field.ty, e))
+            .then_some(CoercionOp::Identity),
+        (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
+            record_identity(a_fields, e_fields).then_some(CoercionOp::Identity)
+        }
         _ => None,
     }
+}
+
+/// Static admission over [`plan_coercion_for`] under a position
+/// policy. Static expressions can carry a union actual where a
+/// runtime word never does, so union actuals distribute here:
+/// every member must admit under the policy. Expected unions
+/// resolve inside `plan_coercion_for` under the same policy
+/// (identity arm first, disallowed converting arms ignored), so
+/// static admission and the runtime boundary plan identically.
+pub(crate) fn can_coerce_static(
+    actual: &TypeTag,
+    expected: &TypeTag,
+    policy: CoercionPolicy,
+) -> bool {
+    if let TypeTag::Union(_, members) = actual {
+        return members
+            .iter()
+            .all(|member| can_coerce_static(member, expected, policy));
+    }
+    plan_coercion_for(&CoercionPlanInput { actual, expected }, policy)
+        .is_some_and(|op| op.allowed_in(policy))
 }
 
 /// Single owner for qualified-match collapse: 0 matches unknown, 1 shape
