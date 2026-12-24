@@ -3328,8 +3328,8 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             let _ = cx.state.module_stack.pop();
             return match (outcome, pop_res) {
                 (Ok(value), Ok(())) => {
-                    let _ = (&def.return_type, &def.return_spelling, def.is_async);
-                    Ok(value)
+                    let _ = (&def.return_spelling, def.is_async);
+                    super::args::coerce_return_value(value, &def.return_type)
                 }
                 (Err(e), _) => Err(e),
                 (Ok(_), Err(e)) => Err(e),
@@ -4903,6 +4903,13 @@ where
     // Recorded on the entry so a later capture can tell "void task"
     // (binds 0) from "fell off the end" (loud error).
     let returns_value = super::type_binder::bound_body_returns_value(&bound_body);
+    // Task-exit payload for `RETURN` normalization: the worker runs
+    // the same text ops the static `TextNormalizing` policy admits,
+    // so the stored value already carries the declared variant.
+    let payload_for_worker = match &tag {
+        super::typing::TypeTag::HandleOf(inner) => (**inner).clone(),
+        _ => super::typing::TypeTag::Any,
+    };
     let (entry_tx, entry_rx) = std::sync::mpsc::channel::<Arc<super::state::TaskEntry>>();
     let join = std::thread::spawn(move || {
         // Slot guard first: dropping on return or unwind releases the
@@ -4942,7 +4949,9 @@ where
             Flow::Return { value, .. } => {
                 // Only an explicit `RETURN` publishes a task value;
                 // there is no stdout sniffing. `LET $out: STRING = AWAIT $t`
-                // binds this value.
+                // binds this value, normalized to the declared
+                // payload exactly like a script `FUNC` exit.
+                let value = super::args::coerce_return_value(value, &payload_for_worker)?;
                 entry
                     .state
                     .lock()
