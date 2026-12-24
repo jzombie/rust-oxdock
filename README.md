@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.56.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.57.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -54,25 +54,29 @@ curl -fsSL https://github.com/jzombie/rust-oxdock/releases/latest/download/insta
 ```
 Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 
-**Windows (PowerShell, not Command Prompt):**
-```powershell
-(irm 'https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1') | iex
+**Windows:**
+```sh
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex"
 ```
-Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:INSTALL_DIR` to choose another destination.
+Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
 
-On Windows PowerShell 5.1 without TLS 1.2 enabled, prefix the command with `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;`.
+On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;` inside the `-c` payload, before the `(irm ...)` call.
 
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.56.0-alpha; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.sh | bash)
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.sh | bash
 ```
 
-```powershell
-$env:VERSION = 'v0.56.0-alpha'; (irm 'https://github.com/jzombie/rust-oxdock/releases/download/v0.56.0-alpha/install.ps1') | iex
+```sh
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.ps1) | iex"
 ```
 
 </details>
+
+> [!NOTE]
+> A script fetched from the latest directory installs the
+> release it was fetched with, even when saved and run later.
 
 <details>
 <summary>Install from source (Cargo)</summary>
@@ -84,7 +88,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.56.0-alpha
+cargo install oxdock@0.57.0-alpha
 ```
 
 From a local checkout:
@@ -98,7 +102,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.56.0-alpha
+cargo add oxdock@0.57.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -2988,8 +2992,8 @@ WRITE lib.oxfile """
     MKDIR modsub
     WORKDIR modsub
     EXPORT [FUNC WHERE]
-    FUNC WHERE(): STRING {
-        LET $c: STRING = CWD()
+    FUNC WHERE(): PATH {
+        LET $c: PATH = CWD()
         RETURN $c
     }
     """
@@ -2997,8 +3001,8 @@ WRITE main.oxfile """
     IMPORT [STD, "lib.oxfile" AS LIB]
     MKDIR entry-sub
     WORKDIR entry-sub
-    LET $caller: STRING = CWD()
-    LET $callee: STRING = LIB::WHERE()
+    LET $caller: PATH = CWD()
+    LET $callee: PATH = LIB::WHERE()
     ASSERT_NE $caller $callee
     LET $base: STRING = STD::PATH_BASE($callee)
     ECHO "base \{{ $base }}"
@@ -3017,22 +3021,22 @@ ASSERT_CONTAINS $out "base modsub"
 # scope, so a guard-gated step persists.
 IMPORT [STD]
 WORKSPACE LOCAL
-LET $root: STRING = CWD()
+LET $root: PATH = CWD()
 LET $go: BOOL = true
 IF $go {
     MKDIR inner
     WORKDIR inner
 }
-LET $after_if: STRING = CWD()
+LET $after_if: PATH = CWD()
 ASSERT_EQ $root $after_if
 [bool:true] WORKDIR inner
-LET $after_guard: STRING = CWD()
+LET $after_guard: PATH = CWD()
 ASSERT_NE $root $after_guard
 MKDIR bare
 [bool:true] {
     WORKDIR bare
 }
-LET $after_bare: STRING = CWD()
+LET $after_bare: PATH = CWD()
 ASSERT_EQ $after_guard $after_bare
 ```
 
@@ -3231,7 +3235,7 @@ ASSERT_EQ $body "generated-under-workdir"
 ```oxdock
 # The block reverts to the starting directory on exit.
 IMPORT [STD]
-LET $outside: STRING = CWD()
+LET $outside: PATH = CWD()
 MKDIR project
 
 [bool:true] {
@@ -3239,7 +3243,7 @@ MKDIR project
     WRITE inner.txt inner
 }
 
-LET $back: STRING = CWD()
+LET $back: PATH = CWD()
 ASSERT_EQ $back $outside
 LET $body: STRING = READ project/inner.txt
 ASSERT_EQ $body "inner"
@@ -5014,6 +5018,21 @@ from.
 
 Workspace path, resolved against cwd and guarded against escape.
 
+Bind `PATH` when the engine will consume the value as a filesystem
+location: opening, reading, writing, probing, or feeding another
+path producer. Bind `STRING` when the value is only text to compare,
+print, interpolate, or store, including names such as a final path
+segment.
+
+Path producers (`PATH_JOIN`, `PATH_REL`, `PATH_DIR`, `CWD`) return
+`PATH`, so typed paths stay typed through composition. `PATH`
+words render their stored text verbatim at every boundary
+(templates, `STRING` demotion, `RUN` args, `ENV`): separators stay
+as constructed (native for joins, forward slashes for `PATH_REL`
+remainders and `PATH_DIR` parents), and guard resolution at the
+consuming step accepts both spellings. Binding a `PATH` word as
+`STRING` demotes it to that rendered text.
+
 ### Value type: DURATION
 
 Positive time span: `500ms`, `10s`, `2m`, `1h`; bare number means seconds.
@@ -5426,32 +5445,32 @@ ASSERT_EQ $nocoerce false
 
 ### STD::CWD
 
-Current working directory as a workspace-absolute path.
+Current working directory as an absolute `PATH`.
 
-Returns `STRING` because the result is already resolved: a `PATH`
-value is workspace-relative text awaiting guard checks at use time,
-while this directory is already checked and concrete, or absent
-entirely under a pending snapshot. Compare or display it as text.
-
-Reports the snapshot-pending sentinel when no concrete directory
-exists yet, so snapshot scripts keep working unchanged.
+The directory is already resolved and concrete, so the word is
+ready to consume: guard checks still run at the consuming step,
+and `STRING` demotion renders the stored text verbatim. Under a
+pending snapshot the word carries the snapshot-pending sentinel
+text, so snapshot scripts keep working unchanged.
 
 
-**Signature:** `STD::CWD(): STRING`
+**Signature:** `STD::CWD(): PATH`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
-**Returns:** `STRING`
+**Returns:** `PATH`
 
 **Examples:**
 
 **Example: cwd**
 
 ```oxdock
+# CWD binds PATH; demoting to STRING renders the resolved text.
 IMPORT [STD]
 WORKDIR sub
-LET $c: STRING = CWD()
-ASSERT_CONTAINS $c "sub"
+LET $c: PATH = CWD()
+LET $text: STRING = $c
+ASSERT_CONTAINS $text "sub"
 ```
 
 ### STD::DESCRIBE
@@ -6686,8 +6705,9 @@ Final segment of a path (`PATH_BASE`).
 
 Pure lexical surgery with no filesystem access: backslashes normalize
 to slashes, trailing slashes trim (root stays `/`), then the text
-after the last slash binds. Empty input fails closed. Runs in
-templates like every pure builtin.
+after the last slash binds. Empty input fails closed. Binds
+`STRING`: a final segment is a name compared as text, not a path
+to consume. Runs in templates like every pure builtin.
 
 
 **Signature:** `STD::PATH_BASE($path: STRING|PATH): STRING`
@@ -6715,29 +6735,78 @@ LET $d: STRING = PATH_BASE("some-dir/")
 ASSERT_EQ $d "some-dir"
 ```
 
+### STD::PATH_DIR
+
+Parent directory of a path (`PATH_DIR`).
+
+Pure lexical surgery with no filesystem access: backslashes normalize
+to slashes, trailing slashes trim (root stays `/`, or `C:/` on
+drive-prefixed paths), then the text before the last slash binds. A
+single segment binds `.`; the root binds itself. Empty input fails
+closed. Binds `PATH` (segments joined with forward slashes), so a
+parent stays typed for the next join, relativize, or consume step.
+Runs in templates like every pure builtin.
+
+
+**Signature:** `STD::PATH_DIR($path: STRING|PATH): PATH`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Path whose parent directory to bind.
+
+**Returns:** `PATH`
+
+**Examples:**
+
+**Example: parent directory**
+
+```oxdock
+# Parent directories bind as PATH without filesystem access.
+IMPORT [STD]
+LET $d: PATH = PATH_DIR("some-dir/sub/some-file")
+LET $expect: PATH = "some-dir/sub"
+ASSERT_EQ $d $expect
+
+# Trailing slashes trim first; a single segment binds dot.
+LET $dot: PATH = PATH_DIR("some-dir/")
+LET $dot_expect: PATH = "."
+ASSERT_EQ $dot $dot_expect
+
+# Parents compose: joining back rebuilds the deep path as a PATH.
+LET $rejoined: PATH = PATH_JOIN($d, "some-file")
+LET $deep: PATH = "some-dir/sub/some-file"
+ASSERT_EQ $rejoined $deep
+
+# Stored text renders verbatim: forward-slash parent, native join separator.
+LET $rejoined_text: STRING = $rejoined
+[family:unix] ASSERT_EQ $rejoined_text "some-dir/sub/some-file"
+[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\some-file"
+```
+
 ### STD::PATH_JOIN
 
 Join a directory and a file name with the host-native separator.
 
-Both inputs accept `STRING` or workspace `PATH` words; the result
-is a `STRING` joined with the platform separator, so installers
-never hand-roll separators in templates. No filesystem access:
-missing parents fail later at the consumer. Stays `STRING` (not
-`PATH`) on purpose: the joined value is a not-yet-validated
-destination string like `$dir` itself, and `PATH` words
-re-canonicalize to forward slashes on template expansion, which
-would undo the native join.
+Both inputs accept `STRING` or `PATH` words; the result is a
+`PATH` word carrying the native join, so typed paths stay typed
+through composition and installers never hand-roll separators.
+No filesystem access: missing parents fail later at the
+consumer. The word renders its stored text verbatim at every
+boundary (templates, `RUN` args, `ENV`): `PATH` words never
+re-canonicalize on expansion.
 
-**Signature:** `STD::PATH_JOIN($dir: STRING|PATH, $name: STRING|PATH): STRING`
+**Signature:** `STD::PATH_JOIN($dir: STRING|PATH, $name: STRING|PATH): PATH`
 
-**Contexts:** [`AST`](#context-ast) only
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$dir` (`STRING|PATH`): Directory half of the destination.
 - `$name` (`STRING|PATH`): File half of the destination.
 
-**Returns:** `STRING`
+**Returns:** `PATH`
 
 **Examples:**
 
@@ -6748,9 +6817,15 @@ would undo the native join.
 # Source `\` is one backslash at runtime; `/` works on Windows
 # too, native just reads better there.
 IMPORT [STD]
-LET $p: STRING = PATH_JOIN("some-dir", "some-file")
-[family:unix] ASSERT_EQ $p "some-dir/some-file"
-[family:windows] ASSERT_EQ $p "some-dir\some-file"
+LET $p: PATH = PATH_JOIN("some-dir", "some-file")
+LET $text: STRING = $p
+[family:unix] ASSERT_EQ $text "some-dir/some-file"
+[family:windows] ASSERT_EQ $text "some-dir\some-file"
+
+# Pure joins run inside placeholders and render native text.
+LET $msg: STRING = 'path:{{ PATH_JOIN("some-dir", "some-file") }}'
+[family:unix] ASSERT_EQ $msg "path:some-dir/some-file"
+[family:windows] ASSERT_EQ $msg "path:some-dir\some-file"
 ```
 
 ### STD::PATH_REL
@@ -6761,11 +6836,13 @@ Pure string surgery with no filesystem access: both sides normalize
 backslashes to slashes and trim trailing slashes, then `base`
 segments must prefix `path` segments on a segment boundary. Equal
 paths bind `.`; non-prefix inputs fail closed naming both sides.
-Absolute and relative shapes never mix. Runs in templates like
-every pure builtin.
+Absolute and relative shapes never mix. The remainder binds as
+`PATH` (segments joined with forward slashes), so relativized
+paths stay typed for the next join or consume step. Runs in
+templates like every pure builtin.
 
 
-**Signature:** `STD::PATH_REL($base: STRING|PATH, $path: STRING|PATH): STRING`
+**Signature:** `STD::PATH_REL($base: STRING|PATH, $path: STRING|PATH): PATH`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
@@ -6774,7 +6851,7 @@ every pure builtin.
 - `$base` (`STRING|PATH`): Base prefix segments must match.
 - `$path` (`STRING|PATH`): Path below the base to relativize.
 
-**Returns:** `STRING`
+**Returns:** `PATH`
 
 **Examples:**
 
@@ -6783,12 +6860,14 @@ every pure builtin.
 ```oxdock
 # Prefix bases strip to their remainder.
 IMPORT [STD]
-LET $r: STRING = PATH_REL("some-dir", "some-dir/some-file")
-ASSERT_EQ $r "some-file"
+LET $r: PATH = PATH_REL("some-dir", "some-dir/some-file")
+LET $expect: PATH = "some-file"
+ASSERT_EQ $r $expect
 
 # Equal paths bind dot.
-LET $dot: STRING = PATH_REL("some-dir", "some-dir")
-ASSERT_EQ $dot "."
+LET $dot: PATH = PATH_REL("some-dir", "some-dir")
+LET $dot_expect: PATH = "."
+ASSERT_EQ $dot $dot_expect
 ```
 
 ### STD::PATH_TYPE
@@ -8044,17 +8123,18 @@ ASSERT_EQ $msg "bare:archive.tar"
 Encode a script value as JSON with one trailing newline.
 
 Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, NULL, LIST, MAP) survive, anything else fails here instead
-of rendering as a silent empty.
+BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
+instead of rendering as a silent empty. PATH values encode as
+their stored text, including paths nested inside maps and lists.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
-- `$value` (`STRING|INT|FLOAT|BOOL|NULL|LIST|MAP`): Value to encode as JSON.
+- `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
 
 **Returns:** `STRING`
 
@@ -8066,6 +8146,10 @@ of rendering as a silent empty.
 IMPORT [STD]
 LET $json: STRING = TO_JSON({a: 1})
 ASSERT_EQ $json "{\"a\":1}\n"
+
+# PATH values encode as their stored text.
+LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
+ASSERT_EQ $path_json "\"some-dir/sub\"\n"
 ```
 
 ### STD::TYPES
@@ -8346,7 +8430,7 @@ WRITE "elsewhere/.keep" ""
 # Run the entry from the sibling directory. Imports resolve in
 # the entry tree, while its local write lands beside the launch.
 LET $exe: STRING = INTERPRETER()
-LET $entry: STRING = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
+LET $entry: PATH = PATH_JOIN(CWD(), "tree/scripts/release/entry.oxfile")
 WORKDIR elsewhere
 LET $out: STRING = RUN [$exe, $entry]
 WORKDIR ..
@@ -8866,8 +8950,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.56.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.56.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.57.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.57.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8879,7 +8963,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.56.0-alpha"
+    "alpha OxDock 0.57.0-alpha"
 );
 ```
 
@@ -9567,13 +9651,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.56.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.57.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.56.0-alpha",
+  version = "0.57.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

@@ -76,20 +76,19 @@ CONST $KNOWN_TARGET_OS: LIST<TRIPLE_OS> = [
   {triple: "aarch64-pc-windows-msvc", os: "windows-11-arm"}
 ]
 
-# Triples the generic installer scripts can select: the five
-# default-matrix triples plus x86_64-apple-darwin (the scripts
-# detect Intel Macs natively and prefer ARM64 under Rosetta).
-# The single owner behind the resolve-time generic target gate:
-# a release target outside this list would ship an installer
-# that cannot select its own asset, so resolve fails instead.
-CONST $GENERIC_INSTALLER_TARGETS: LIST<STRING> = [
-  "x86_64-unknown-linux-musl",
-  "aarch64-unknown-linux-musl",
-  "aarch64-apple-darwin",
-  "x86_64-apple-darwin",
-  "x86_64-pc-windows-msvc",
-  "aarch64-pc-windows-msvc"
-]
+# Publishable Cargo coordinates for the install instructions:
+# blank package (and version) when the product's package is not
+# publishable to the default registry, so no Cargo block renders.
+TYPE CARGO_INSTALL = MAP<package: STRING, version: STRING>
+
+# Resolved installer coordinates plus the release version: the
+# one record STAGE_INSTALLER_SCRIPTS reads. The installer crate
+# owns what these coordinates render (scripts and the notes
+# install section); this file only passes them through. Cargo
+# installs ride as typed pairs; STAGE_INSTALLER_SCRIPTS formats
+# them as comma-joined pkg@version pairs for the crate, blank
+# when no shipped package is publishable.
+TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>, bins?: LIST<STRING>>
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -260,6 +259,22 @@ FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
   RETURN true
 }
 
+# Release notes addendum: explicit release_notes_addendum
+# in the manifest metadata, else "". Present-but-blank fails
+# closed; composing it above the body is the generic owner's
+# (REL::PREPEND_RELEASE_NOTES_ADDENDUM).
+FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF !HAS_KEY($ox, "release_notes_addendum") {
+    RETURN ""
+  }
+  LET $addendum: STRING = $ox.release_notes_addendum
+  IF TEXT_TRIM($addendum) == "" {
+    FAIL "release_notes_addendum is set but blank: write the addendum markdown or remove the key to ship the changelog body alone"
+  }
+  RETURN $addendum
+}
+
 # Installer base URL: the single owner behind every installer
 # base check (resolve derivation, staging re-check). A base is
 # locked to one grammar, identical to the generator crate's:
@@ -414,10 +429,9 @@ FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
   RETURN "{{ $repo_url }}/releases/download"
 }
 
-# Installer product: explicit release_installer_product wins
-# (blank fails closed), else the first resolved release bin.
-# The oxdock variant only ever ships product oxdock, so any
-# other answer fails here naming the generic alternative.
+# Installer product: explicit wins (blank fails closed), else
+# first resolved release bin. Product-in-bins membership is
+# validated by oxdock-installer; the oxdock lock fails here.
 FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $variant: STRING): STRING {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
   LET $product: STRING = ""
@@ -440,25 +454,15 @@ FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $varian
   RETURN $product
 }
 
-# Generic installer target gate: every resolved target spec's
-# triple must be one the generic scripts can select
-# ($GENERIC_INSTALLER_TARGETS, the single owner above). Runs at
-# resolve so an unsupported target (a GNU Linux triple, say)
-# fails naming the supported set instead of shipping an
-# installer that 404s or refuses on that platform.
-FUNC ASSERT_GENERIC_INSTALLER_TARGETS($specs: LIST<STRING>): VOID {
+# Target triples for the installer crate's notes gate: the
+# triple half of each spec, comma-joined for one argv element.
+# Which triples the scripts can select is the crate's call.
+FUNC INSTALLER_TRIPLES($specs: LIST<STRING>): STRING {
+  LET $triples: LIST<STRING> = []
   FOR $spec: STRING IN $specs {
-    LET $triple: STRING = SPEC_TRIPLE($spec)
-    LET $supported: BOOL = false
-    FOR $known: STRING IN $GENERIC_INSTALLER_TARGETS {
-      IF $known == $triple {
-        $supported = true
-      }
-    }
-    IF !$supported {
-      FAIL "release target '{{ $triple }}' has no generic installer mapping (supported: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin, x86_64-pc-windows-msvc, aarch64-pc-windows-msvc): align release_targets with the generic installer or drop release_installer_variant"
-    }
+    LIST_APPEND $triples SPEC_TRIPLE($spec)
   }
+  RETURN TEXT_JOIN($triples, ",")
 }
 
 # Default release targets, derived from the table above: one triple
@@ -609,6 +613,107 @@ FUNC PACKAGE_BINS($packages: LIST<MAP<ANY>>, $pkg: STRING): LIST<STRING> {
     }
   }
   RETURN $names
+}
+
+# Publishable Cargo coordinates for the package producing
+# $product, matched by package name or by bin target name (the
+# product may be a renamed bin). Only packages with at least
+# one bin target can match: a library-only package named like
+# the product neither installs nor collides with the binary
+# package that actually provides it. Publishability reads the
+# `cargo metadata` publish field: absent or null means
+# publishable to the default registry, while any list means
+# publish=false (empty) or restricted registries only, neither
+# of which a bare install command serves, so both read as no
+# Cargo coordinates. No match reads blank for the same reason.
+# Two distinct packages producing one product fail closed: the
+# instructions cannot name one Cargo package for it.
+#
+# Examples:
+# RESOLVE_INSTALLER_CARGO($packages, "demo") is
+# {package: "demo", version: "1.2.3"} when package demo is
+# publishable, and {package: "", version: ""} when it is not.
+FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<MAP<ANY>>, $product: STRING): CARGO_INSTALL {
+  LET $found: STRING = ""
+  LET $version: STRING = ""
+  LET $publishable: BOOL = false
+  FOR $p: MAP<ANY> IN $packages {
+    LET $pname: STRING = $p.name
+    LET $bins: LIST<STRING> = PACKAGE_BINS($packages, $pname)
+    LET $match: BOOL = false
+    IF LEN($bins) > 0 {
+      LET $m: BOOL = $pname == $product
+      IF !$m {
+        FOR $b: STRING IN $bins {
+          IF $b == $product {
+            $m = true
+          }
+        }
+      }
+      $match = $m
+    }
+    IF $match {
+      IF $found != "" && $found != $pname {
+        FAIL "product '{{ $product }}' is produced by multiple packages ('{{ $found }}' and '{{ $pname }}'): cannot name one Cargo package for the install instructions"
+      }
+      $found = $pname
+      LET $v: STRING = $p.version
+      $version = $v
+      LET $pub_ok: BOOL = true
+      IF HAS_KEY($p, "publish") {
+        LET $pub: ANY = $p.publish
+        IF $pub == null {
+          $pub_ok = true
+        } ELSE {
+          $pub_ok = false
+        }
+      }
+      $publishable = $pub_ok
+    }
+  }
+  IF $found == "" || !$publishable {
+    RETURN {package: "", version: ""}
+  }
+  RETURN {package: $found, version: $version}
+}
+
+# Publishable Cargo coordinates for every release bin, in bin
+# order: the singular resolver per bin (same publish and bin
+# gates), skipping bins with no publishable package and
+# packages already recorded (a multi-binary package named by
+# several bins rides once, in first-seen order). A release
+# shipping several binary packages names each one, so readers
+# get a Cargo install line per shipped binary instead of
+# only the first.
+FUNC RESOLVE_INSTALLER_CARGOS($packages: LIST<MAP<ANY>>, $bins: LIST<STRING>): LIST<CARGO_INSTALL> {
+  LET $out: LIST<CARGO_INSTALL> = []
+  FOR $bin: STRING IN $bins {
+    LET $one: CARGO_INSTALL = RESOLVE_INSTALLER_CARGO($packages, $bin)
+    IF $one.package != "" {
+      LET $seen: BOOL = false
+      FOR $have: CARGO_INSTALL IN $out {
+        IF $have.package == $one.package {
+          $seen = true
+        }
+      }
+      IF !$seen {
+        LIST_APPEND $out $one
+      }
+    }
+  }
+  RETURN $out
+}
+
+# Comma-joined pkg@version pairs for the installer crate: the
+# single owner of that wire spelling, called by
+# STAGE_INSTALLER_SCRIPTS beside INSTALLER_TRIPLES. Empty
+# renders blank, the crate's sentinel for no Cargo block.
+FUNC INSTALLER_CARGO_PAIRS($installs: LIST<CARGO_INSTALL>): STRING {
+  LET $parts: LIST<STRING> = []
+  FOR $one: CARGO_INSTALL IN $installs {
+    LIST_APPEND $parts "{{ $one.package }}@{{ $one.version }}"
+  }
+  RETURN TEXT_JOIN($parts, ",")
 }
 
 # Whether bins ship at all: false when release_bins is absent from
@@ -1050,7 +1155,7 @@ FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets:
   FOR $asset: STRING IN $assets {
     LET $base: STRING = PATH_BASE($asset)
     REL::ASSERT_ASSET_NAME($base)
-    LET $dst: STRING = PATH_JOIN($out_dir, $base)
+    LET $dst: PATH = PATH_JOIN($out_dir, $base)
     LET $dst_kind: STRING = PATH_TYPE($dst)
     IF $dst_kind != "absent" {
       FAIL "first-leg asset '{{ $base }}' collides with an existing staged file in leg '{{ $leg_name }}'"
@@ -1059,13 +1164,14 @@ FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets:
   }
 }
 
-# Generated installer filenames per variant: the single owner
-# behind both the staging collision loop and the resolve-time
+# Generated installer filenames per variant (scripts plus the
+# shipped Markdown instructions): the single owner behind
+# both the staging collision loop and the resolve-time
 # disjointness gate below. Blank variant generates nothing.
 FUNC INSTALLER_NAMES($variant: STRING): LIST<STRING> {
   LET $names: LIST<STRING> = []
   IF $variant != "" {
-    $names = ["install.sh", "install.ps1"]
+    $names = ["install.sh", "install.ps1", "INSTALL.md", "installers.json"]
   }
   IF $variant == "oxdock" {
     LIST_APPEND $names "install.oxfile"
@@ -1074,7 +1180,7 @@ FUNC INSTALLER_NAMES($variant: STRING): LIST<STRING> {
 }
 
 # Resolve-time disjointness: no declared first-leg asset may
-# share a basename with a generated installer script. Fails at
+# share a basename with a generated installer file. Fails at
 # resolve naming the collision instead of dying mid-build,
 # after the first leg already compiled.
 FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): VOID {
@@ -1089,63 +1195,125 @@ FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): 
   }
 }
 
+# Isolated target dir for oxdock-installer builds: pipeline
+# checkout by default, runner temp when present.
+FUNC INSTALLER_TARGET_DIR(): STRING {
+  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
+  LET $target_dir: STRING = "{{ $pipeline }}/target/oxdock-installer-target"
+  LET $runner_tmp: STRING = "{{ env:RUNNER_TEMP }}"
+  IF $runner_tmp != "" {
+    $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
+  }
+  RETURN $target_dir
+}
+
+# Comma-joined pkg@version pairs for one installer config:
+# the single owner of that wire spelling, blank when the
+# config carries no Cargo installs. Both generation runs
+# (resolve preview and first-leg staging) format through here.
+FUNC INSTALLER_CARGO_ARG($config: INSTALLER_CONFIG): STRING {
+  LET $cargo_installs: LIST<CARGO_INSTALL> = []
+  IF HAS_KEY($config, "cargo_installs") {
+    LET $ci: LIST<CARGO_INSTALL> = $config.cargo_installs
+    $cargo_installs = $ci
+  }
+  RETURN INSTALLER_CARGO_PAIRS($cargo_installs)
+}
+
+# Comma-joined installed binary names for one installer
+# config: blank when the config carries none.
+FUNC INSTALLER_BINS_ARG($config: INSTALLER_CONFIG): STRING {
+  LET $bins: LIST<STRING> = []
+  IF HAS_KEY($config, "bins") {
+    LET $all: LIST<STRING> = $config.bins
+    $bins = $all
+  }
+  RETURN TEXT_JOIN($bins, ",")
+}
+
 # Generate the configured installer scripts (RESOLVE_INSTALLER_*)
 # on the first leg only, beside that leg's artifacts: the sweep
 # then hashes and attaches them like ordinary assets with zero
-# pipeline special cases. Generation is one cargo run of the
-# pipeline checkout's oxdock-installer crate (the single owner
-# of both variants' templates), so no installer text lives in
+# pipeline special cases. The same run writes
+# INSTALL.md into $out_dir beside the scripts:
+# staging verifies it matches the install section composed
+# into the release notes at resolve, and because staging
+# copies (never moves) it out of the leg tree, the sweep
+# attaches the original like the scripts themselves. Callers
+# should stage before building,
+# so an unselectable target fails before release binaries
+# compile.
+# Generation is one cargo run of the pipeline checkout's
+# oxdock-installer crate (the single owner of both variants'
+# templates and installer text), so no installer text lives in
 # this pipeline or in downstream copies. A blank variant stages
 # nothing; a generated basename already present in $out_dir (a
 # packed artifact or a staged first-leg asset) fails instead of
 # overwriting, mirroring STAGE_FIRST_LEG_ASSETS.
-FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $variant: STRING, $product: STRING, $latest_base: STRING, $tag_base: STRING, $version: STRING, $out_dir: STRING): VOID {
+FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING): VOID {
+  LET $variant: STRING = $config.variant
   IF $variant == "" {
     RETURN
   }
-  IF $variant != "generic" && $variant != "oxdock" {
-    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
-  }
   IF $leg_name != $first_leg_name {
     RETURN
-  }
-  ASSERT_INSTALLER_BASE($latest_base, "installer latest base")
-  ASSERT_INSTALLER_BASE($tag_base, "installer tag base")
-  ASSERT_PRODUCT_SLUG($product, "installer product")
-  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
-  IF $pipeline == "" {
-    FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the leg so oxdock-installer can build from it"
   }
   WORKSPACE SYSTEM
   MKDIR $out_dir
   LET $names: LIST<STRING> = INSTALLER_NAMES($variant)
   FOR $name: STRING IN $names {
     REL::ASSERT_ASSET_NAME($name)
-    LET $dst: STRING = PATH_JOIN($out_dir, $name)
+    LET $dst: PATH = PATH_JOIN($out_dir, $name)
     LET $dst_kind: STRING = PATH_TYPE($dst)
     IF $dst_kind != "absent" {
-      FAIL "installer script '{{ $name }}' collides with an existing staged file in leg '{{ $leg_name }}'"
+      FAIL "generated installer file '{{ $name }}' collides with an existing staged file in leg '{{ $leg_name }}'"
     }
   }
-  LET $target_dir: STRING = "{{ $pipeline }}/target/oxdock-installer-target"
-  LET $runner_tmp: STRING = "{{ env:RUNNER_TEMP }}"
-  IF $runner_tmp != "" {
-    $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
+  RUN_OXDOCK_INSTALLER($config, $specs, $out_dir, false)
+}
+
+# Single owner of the oxdock-installer invocation: file mode
+# writes into $out_dir, print mode captures stdout.
+# Literal argv only (shell form splits spaced paths); cargo
+# pairs ride as one comma-joined flag, blank when none.
+FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING, $print_instructions: BOOL): STRING {
+  LET $variant: STRING = $config.variant
+  IF $variant != "generic" && $variant != "oxdock" {
+    FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
   }
-  # Isolated generation build: run from the pipeline checkout
-  # itself so the caller's cwd toolchain and .cargo/config
-  # cannot contaminate the build (--manifest-path alone does not
-  # stop rustup or cargo walking up from cwd), into the explicit
-  # target dir above. Caller cargo/rust overrides stay unset:
-  # INHERIT_ENV above excludes them, and ENV KEY= would pass an
-  # empty value cargo and rustup reject outright, so the
-  # pipeline lockfile governs the build. Env
-  # and cwd are function-scoped and restore on return. The argv
-  # is a literal list, never a built list variable: RUN $argv
-  # lowers through the shell form and splits path elements that
-  # contain spaces, while every element here is a known scalar.
+  ASSERT_INSTALLER_BASE($config.latest_base, "installer latest base")
+  ASSERT_INSTALLER_BASE($config.tag_base, "installer tag base")
+  ASSERT_PRODUCT_SLUG($config.product, "installer product")
+  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
+  IF $pipeline == "" {
+    FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the job so oxdock-installer can build from it"
+  }
+  WORKSPACE SYSTEM
+  LET $target_dir: STRING = INSTALLER_TARGET_DIR()
+  LET $targets: STRING = INSTALLER_TRIPLES($specs)
+  LET $cargo_arg: STRING = INSTALLER_CARGO_ARG($config)
+  LET $bins_arg: STRING = INSTALLER_BINS_ARG($config)
   WORKDIR "{{ $pipeline }}"
-  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $product, "--variant", $variant, "--latest-base", $latest_base, "--tag-base", $tag_base, "--pinned-version", $version, "--out-dir", $out_dir]
+  IF $print_instructions {
+    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
+    RETURN $printed
+  }
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
+  RETURN ""
+}
+
+# Print-mode preview of the install section for resolve.
+# Blank variant renders "".
+FUNC GENERATE_INSTALL_INSTRUCTIONS($config: INSTALLER_CONFIG, $specs: LIST<STRING>): STRING {
+  LET $variant: STRING = $config.variant
+  IF $variant == "" {
+    RETURN ""
+  }
+  LET $install_section: STRING = RUN_OXDOCK_INSTALLER($config, $specs, "", true)
+  IF TEXT_TRIM($install_section) == "" {
+    FAIL "generated installer instructions are empty: refusing to compose notes without an install section"
+  }
+  RETURN $install_section
 }
 
 # Registry convergence: one dry-run probe, then the 10-round
@@ -1217,5 +1385,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_GENERIC_INSTALLER_TARGETS, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS]
-EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
+EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL]

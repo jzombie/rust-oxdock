@@ -496,11 +496,7 @@ fn sample_tag(tag: &TypeTag) -> Option<Value> {
         TypeTag::Null => Some(Value::null()),
         TypeTag::List => Some(Value::list(Vec::new())),
         TypeTag::Map => Some(Value::map(BTreeMap::new())),
-        TypeTag::Path => {
-            #[allow(clippy::disallowed_types)]
-            let path = std::path::PathBuf::from("x");
-            Some(Value::path(path))
-        }
+        TypeTag::Path => Some(super::args::path_value("x")),
         TypeTag::Duration => Some(Value::duration(std::time::Duration::from_secs(1))),
         TypeTag::Pipe => Some(Value::pipe_fresh()),
         TypeTag::Any => Some(Value::string("x".to_string())),

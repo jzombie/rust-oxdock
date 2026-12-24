@@ -25,8 +25,8 @@ use super::function_names::{
     FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT, FUNC_IS_EXEC,
     FUNC_IS_TERMINAL, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
     FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
-    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_REL, FUNC_PATH_TYPE,
-    FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
+    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_DIR, FUNC_PATH_REL,
+    FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
 };
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
@@ -38,8 +38,9 @@ use oxdock_types::{
     KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE,
     KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK,
     KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
-    KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME,
-    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value, render_structural,
+    KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, NULL_TYPE_NAME, PATH_TYPE_NAME,
+    PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value,
+    render_structural,
 };
 
 /// Structured field keys used by the constructors below.
@@ -4173,6 +4174,19 @@ pub fn std_path_base_failed(reason: &Diagnostic) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_PATH_DIR_FAILED: &str = "dsl.std.path_dir_failed";
+
+/// `PATH_DIR` failure. Takes the underlying failure.
+pub fn std_path_dir_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{FUNC_PATH_DIR}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PATH_DIR_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
 pub const KEY_DSL_STD_PATH_REL_FAILED: &str = "dsl.std.path_rel_failed";
 
 /// `PATH_REL` failure. Takes the underlying failure.
@@ -4648,7 +4662,7 @@ pub const KEY_DSL_STD_TO_JSON_UNENCODABLE: &str = "dsl.std.to_json_unencodable";
 /// name; the admit list lives here.
 pub fn std_to_json_unencodable(actual: &str) -> Diagnostic {
     let message = format!(
-        "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
+        "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {NULL_TYPE_NAME}, {PATH_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
     );
     Diagnostic::new(
         KEY_DSL_STD_TO_JSON_UNENCODABLE,
@@ -6097,6 +6111,7 @@ mod tests {
             KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
             KEY_DSL_STD_BOOL_CANNOT_COERCE,
             KEY_DSL_STD_PATH_BASE_FAILED,
+            KEY_DSL_STD_PATH_DIR_FAILED,
             KEY_DSL_STD_PATH_REL_FAILED,
             KEY_DSL_STD_SHELL_SPLIT_FAILED,
             KEY_DSL_STD_PARSE_ARGS_ARITY,
@@ -6213,8 +6228,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            369,
-            "all three hundred sixty-nine owned keys are listed"
+            370,
+            "all three hundred seventy owned keys are listed"
         );
     }
 
@@ -8714,6 +8729,12 @@ mod tests {
         assert_eq!(field(&diag, "reason"), reason_text);
         assert!(diag.source().is_none());
 
+        let diag = std_path_dir_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PATH_DIR_FAILED);
+        assert_eq!(diag.message(), format!("PATH_DIR: {reason_text}"));
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
         let diag = std_path_rel_failed(&inner);
         assert_eq!(diag.key(), KEY_DSL_STD_PATH_REL_FAILED);
         assert_eq!(diag.message(), format!("PATH_REL: {reason_text}"));
@@ -9028,7 +9049,7 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_STD_TO_JSON_UNENCODABLE);
         assert_eq!(
             diag.message(),
-            "TO_JSON cannot encode ACT values; use STRING, INT, FLOAT, BOOL, LIST, or MAP"
+            "TO_JSON cannot encode ACT values; use STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, or MAP"
         );
         assert_eq!(field(&diag, "actual"), "ACT");
         assert!(diag.source().is_none());

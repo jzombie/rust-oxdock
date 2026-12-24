@@ -68,8 +68,8 @@ pub use workspace_fs::{
     LazyGuardedTempDir, PathResolver, WorkspaceSelection, reserve_cargo_scratch,
 };
 pub use workspace_fs::{
-    SpillFile, command_path, embed_path, join_native, normalized_path, path_base, path_rel,
-    to_forward_slashes,
+    SpillFile, command_path, embed_path, join_native, normalized_path, path_base, path_dir,
+    path_rel, to_forward_slashes,
 };
 
 #[allow(clippy::disallowed_types)]

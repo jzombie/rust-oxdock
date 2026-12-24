@@ -1,0 +1,13 @@
+{
+  "targets": [
+    {
+      "name": "release-notes-credit",
+      "out": ".github/scripts/release/helpers/release-notes-credit.txt",
+      "values": ".oxdock/template/release-credit/values.json",
+      "template": ".oxdock/template/release-credit/release-notes-credit.txt.tmpl",
+      "fragments": {
+        "local": []
+      }
+    }
+  ]
+}

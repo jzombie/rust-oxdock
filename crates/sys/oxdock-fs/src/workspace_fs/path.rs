@@ -848,6 +848,38 @@ pub fn path_base(path: &str) -> DiagnosticResult<String> {
     }
 }
 
+/// Parent directory of a lexical path (`PATH_DIR`).
+/// Pure string surgery with no filesystem access: backslashes normalize
+/// to slashes, any leading root (`/` or a drive prefix like `C:/`) is
+/// kept apart, then the segments before the last one bind joined with
+/// single slashes. A single segment binds `.`; a root-only path binds
+/// the root itself. Empty input fails closed.
+pub fn path_dir(path: &str) -> DiagnosticResult<String> {
+    if path.is_empty() {
+        return Err(fs_diag::path_dir_empty());
+    }
+    let normalized = to_forward_slashes(path);
+    let bytes = normalized.as_bytes();
+    let (root, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        (Some(&normalized[..3]), &normalized[3..])
+    } else if let Some(stripped) = normalized.strip_prefix('/') {
+        (Some("/"), stripped)
+    } else {
+        (None, normalized.as_str())
+    };
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    match (root, segments.as_slice()) {
+        (Some(r), [] | [_]) => Ok(r.to_string()),
+        (Some(r), segs) => Ok(format!("{r}{}", segs[..segs.len() - 1].join("/"))),
+        (None, [] | [_]) => Ok(".".to_string()),
+        (None, segs) => Ok(segs[..segs.len() - 1].join("/")),
+    }
+}
+
 /// Lexical relativization (`PATH_REL`): remainder of `path` below `base`.
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes, trim trailing slashes (root stays `/`), split
@@ -1831,5 +1863,45 @@ mod tests {
         let lazy = LazyGuardedTempDir::new();
         let path = lazy.ensure().expect("ensure").clone();
         assert!(path.exists(), "materialized snapshot root must exist");
+    }
+
+    /// Pure string transform: safe everywhere, including Miri. Roots
+    /// stay rooted (`/` and drive prefixes like `C:/`), duplicate
+    /// slashes collapse, and a lone segment binds `.`.
+    #[test]
+    fn path_dir_keeps_roots_and_collapses_slashes() {
+        assert!(path_dir("").is_err(), "empty input fails closed");
+        for (input, expected) in [
+            ("/", "/"),
+            ("///", "/"),
+            ("\\", "/"),
+            ("/a", "/"),
+            ("/a/", "/"),
+            ("/a/b", "/a"),
+            ("C:\\", "C:/"),
+            ("C:/", "C:/"),
+            ("C:\\foo", "C:/"),
+            ("C:/foo/", "C:/"),
+            ("C:\\foo\\bar", "C:/foo"),
+            ("a", "."),
+            ("a/", "."),
+            ("a/b", "a"),
+            ("a//b//c", "a/b"),
+        ] {
+            assert_eq!(
+                path_dir(input).expect("parent directory"),
+                expected,
+                "parent of {input:?}"
+            );
+        }
+        let drive_parent = path_dir("C:/foo").expect("drive parent");
+        assert_eq!(
+            path_rel(&drive_parent, "C:/foo").expect("relativize below drive root"),
+            "foo"
+        );
+        assert_eq!(
+            path_dir(&drive_parent).expect("parent of drive root"),
+            "C:/"
+        );
     }
 }

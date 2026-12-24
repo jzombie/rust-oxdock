@@ -40,6 +40,7 @@ toml_edit.workspace = true
 [dev-dependencies]
 indoc.workspace = true
 line-ending.workspace = true
+oxdock-installer.workspace = true
 oxdock-macros.workspace = true
 oxdock-markdown-plugin.workspace = true
 oxdock-net-plugin.workspace = true

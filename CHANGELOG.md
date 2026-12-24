@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.57.0-alpha] - 2026-12-23
+
+### Added
+
+- Releases shipping installer scripts now emit `INSTALL.md` (also prepended to release notes and shown in the workflow summary) and `installers.json` (versioned index of absolute pinned/latest URLs and per-product install commands) beside `install.sh` and `install.ps1` (#433). Instructions are scoped to built targets, fail before building on unsupported targets, label commands per product, and include exact-version `cargo install --locked` commands for publishable crates.
+- `[workspace.metadata.release].release_notes_addendum` composes optional project Markdown between the install section and changelog body; a present-but-blank value fails at resolve.
+- `STD::PATH_DIR(...) -> PATH` returns a path's parent directory as a typed `PATH` (#406).
+
+### Changed
+
+- Documented Windows install commands now use a wrapped `powershell -c "..."` form that runs unchanged in Command Prompt, Bash, and PowerShell (#432).
+- [breaking] Downstream release scripts: `REL::WRITE_RELEASE_NOTES($notes)` is replaced by `REL::CREATE_RELEASE_NOTES($notes_body, $install_section)` (pass `""` when no install section is generated). The helper now writes `release-notes.sha256` beside the notes (remove separate digest steps) and appends the OxDock credit footer from the pinned pipeline checkout (`release-notes-credit.txt`), failing closed if the checkout or snippet is missing or empty.
+- [breaking] `STD::PATH_JOIN`, `STD::PATH_REL`, and `STD::CWD` now return `PATH` instead of `STRING`, and `TO_JSON` encodes `PATH` values as text including inside maps and lists (#406). Bind results as `PATH` or demote to `STRING` where scripts compare against strings or return `STRING`.
+- [breaking] Generated `install.sh` and `install.ps1` scripts bake their release base (tag directory when pinned, latest directory otherwise) and never read `VERSION` from the environment, preventing ambient exports from skewing or breaking installs. Pin a release by downloading its tag's script (pinned commands drop the `VERSION` assignment); a script saved from `latest` stays pinned to the release it was fetched with. The setup action still passes `VERSION` for `inputs.version` so pre-0.56 stubs keep pinning while newer baked stubs ignore it.
+
 ## [0.56.0-alpha] - 2026-12-22
 
 ### Added

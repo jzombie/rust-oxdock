@@ -26,7 +26,7 @@ fn shared_lib() -> &'static str {
             WORKSPACE SYSTEM
             RETURN "/work"
         }
-        FUNC OUT_DIR(): STRING {
+        FUNC OUT_DIR(): PATH {
             WORKSPACE SYSTEM
             LET $w: STRING|PATH = WORK_ROOT()
             RETURN STD::PATH_JOIN($w, ".oxdock-codebook")

@@ -139,7 +139,7 @@ jobs:
           # unless told otherwise; pin it to the workspace so the
           # staged paths below resolve. Safe here: no concurrent outer
           # cargo shares this runner job.
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
+          LET $targetdir: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
           RUN ["cargo", "build", "--release", "-p", "oxdock", "--all-features"]
@@ -155,9 +155,9 @@ jobs:
           ECHO "manifest: {{ $manifest.workspace.package.version }}"
 
           LET $p2: PIPE
-          LET $reldir: STRING = PATH_JOIN($targetdir, "release")
-          [family:unix] LET $cargo_bin: STRING = PATH_JOIN($reldir, "oxdock")
-          [family:windows] LET $cargo_bin: STRING = PATH_JOIN($reldir, "oxdock.exe")
+          LET $reldir: PATH = PATH_JOIN($targetdir, "release")
+          [family:unix] LET $cargo_bin: PATH = PATH_JOIN($reldir, "oxdock")
+          [family:windows] LET $cargo_bin: PATH = PATH_JOIN($reldir, "oxdock.exe")
           WITH_IO [stdout=$p2] RUN ["{{ $cargo_bin }}", "--version"]
           WITH_IO [stdin=$p2] READ_LINE $reported
           ASSERT_EQ $reported "oxdock {{ $manifest.workspace.package.version }}"
@@ -181,17 +181,21 @@ jobs:
           [family:windows] LET $assetbin: STRING = "oxdock.exe"
 
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           MKDIR {{ $stage }}
-          LET $stagebin: STRING = PATH_JOIN($stage, $assetbin)
+          LET $stagebin: PATH = PATH_JOIN($stage, $assetbin)
           COPY target/release/{{ $assetbin }} {{ $stagebin }}
 
           # The piped-delivery legs fetch the stubs themselves over
           # loopback, and every leg fetches the oxfile plus the executing
           # stub from the same base: the stage mirrors a real release
           # asset dir, bundled files included, since the fallbacks are gone.
-          COPY install.sh {{ $stage }}/install.sh
-          COPY install.ps1 {{ $stage }}/install.ps1
+          # Staged installers are generated pinned, matching
+          # DO_BUILD: each staged copy bakes the manifest
+          # release, so loopback legs exercise the release shape
+          # (the committed root pair stays unpinned/latest).
+          RUN ["cargo", "run", "--quiet", "--locked", "--manifest-path", "{{ env:GITHUB_WORKSPACE }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", "oxdock", "--variant", "oxdock", "--latest-base", "https://github.com/jzombie/rust-oxdock/releases/latest/download", "--tag-base", "https://github.com/jzombie/rust-oxdock/releases/download", "--pinned-version", "{{ $manifest.workspace.package.version }}", "--out-dir", "{{ $stage }}"]
+
           COPY install.oxfile {{ $stage }}/install.oxfile
 
           # Renderer product, staged like the release: the package
@@ -201,9 +205,9 @@ jobs:
           [family:unix] LET $cbin: STRING = "oxdock-render"
           [family:windows] LET $cbin: STRING = "oxdock-render.exe"
           LET $casset: STRING = "oxdock-render-{{ $target }}.tar.gz"
-          LET $cpkg: STRING = PATH_JOIN($stage, "render-pkg")
+          LET $cpkg: PATH = PATH_JOIN($stage, "render-pkg")
           MKDIR {{ $cpkg }}
-          LET $cb1: STRING = PATH_JOIN($cpkg, $cbin)
+          LET $cb1: PATH = PATH_JOIN($cpkg, $cbin)
           COPY target/release/{{ $cbin }} {{ $cb1 }}
 
           WORKDIR {{ $stage }}
@@ -266,7 +270,7 @@ jobs:
           IMPORT [STD]
           INHERIT_ENV [GITHUB_TOKEN, RUNNER_TEMP, OXDOCK_PINNED_ENGINE, OXDOCK_EXPECTED_VERSION]
           WORKSPACE SYSTEM
-          LET $sb: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "self-bootstrap")
+          LET $sb: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "self-bootstrap")
           MKDIR {{ $sb }}
           WORKDIR {{ $sb }}
 
@@ -294,9 +298,9 @@ jobs:
           # and runs under it. `$prev_engine` is the extracted file
           # itself, executed by absolute path, so junk bytes fail at
           # spawn instead of passing silently.
-          LET $prevdir: STRING = PATH_JOIN($sb, "prev")
-          [family:unix] LET $prev_engine: STRING = PATH_JOIN($prevdir, "oxdock")
-          [family:windows] LET $prev_engine: STRING = PATH_JOIN($prevdir, "oxdock.exe")
+          LET $prevdir: PATH = PATH_JOIN($sb, "prev")
+          [family:unix] LET $prev_engine: PATH = PATH_JOIN($prevdir, "oxdock")
+          [family:windows] LET $prev_engine: PATH = PATH_JOIN($prevdir, "oxdock.exe")
 
           # Previous-release artifact as test data (the engine running
           # this script stays local): the tarball below must be a real
@@ -386,13 +390,13 @@ jobs:
           binary-name: oxdock-engine
 
       # Every leg below fetches the staged branch build through the
-      # stub from loopback: VERSION stays pinned so no release API is
-      # involved, and the stub populates a cold cache from the server.
+      # stub from loopback: the explicit release base keeps the
+      # release API out, and the stub populates a cold cache from
+      # the server.
       - name: Install and run
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18731
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -400,7 +404,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -410,7 +414,7 @@ jobs:
           # Own loopback port per leg, bound to IPv4 explicitly: a server
           # lingering from an earlier leg must never fail this bind.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -424,7 +428,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -493,7 +497,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18736
           INSTALL_DIR_NIX: ${{ runner.temp }}/oxbin-render
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-render
@@ -503,14 +506,17 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
+          # Source truth for version identity: the handed-off pinned
+          # stub announces the manifest version it was baked with.
+          LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
           [family:windows] ENV INSTALL_DIR="{{ env:INSTALL_DIR_WIN }}"
           ENV OXDOCK_PRODUCT="oxdock-render"
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -522,7 +528,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock-render local-test to "
+          ASSERT_CONTAINS $o "installed oxdock-render v{{ $manifest.workspace.package.version }} to "
 
           # Placement proof: the renderer lands, and the
           # ephemeral interpreter does not. Suffix rides the platform
@@ -583,7 +589,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18734
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -591,7 +596,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -600,7 +605,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
           # Own loopback port for this leg; shared binds flake across legs.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -615,8 +620,8 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o, stderr=$e] RUN ["sh", "-c", "curl -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
           [family:windows] WITH_IO [stdout=$o, stderr=$e] RUN ["pwsh", "-NoProfile", "-Command", "curl.exe -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
-          ASSERT_CONTAINS $e "downloading oxdock local-test"
-          ASSERT_CONTAINS $o "installed oxdock local-test to "
+          ASSERT_CONTAINS $e "downloading oxdock v{{ $manifest.workspace.package.version }}"
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -640,7 +645,7 @@ jobs:
           [family:windows] LET $o2: PIPE
           [family:windows] WITH_IO [stdout=$o2, stderr=$e2] RUN ["pwsh", "-NoProfile", "-Command", "(irm http://127.0.0.1:{{ env:SMOKE_PORT }}/install.ps1) | iex"]
           [family:windows] ASSERT_CONTAINS $e2 "using cached"
-          [family:windows] ASSERT_CONTAINS $o2 "installed oxdock local-test to "
+          [family:windows] ASSERT_CONTAINS $o2 "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:windows] ASSERT_CONTAINS $o2 "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:windows] ASSERT_CONTAINS $o2 "ensure {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps is on PATH"
 
@@ -654,7 +659,7 @@ jobs:
           [family:windows] LET $o3: PIPE
           [family:windows] WITH_IO [stdout=$o3, stderr=$e3] RUN ["pwsh", "-NoProfile", "-Command", "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Restricted -Force; (irm http://127.0.0.1:{{ env:SMOKE_PORT }}/install.ps1) | iex"]
           [family:windows] ASSERT_CONTAINS $e3 "using cached"
-          [family:windows] ASSERT_CONTAINS $o3 "installed oxdock local-test to "
+          [family:windows] ASSERT_CONTAINS $o3 "installed oxdock v{{ $manifest.workspace.package.version }} to "
 
           CANCEL $srv
 
@@ -699,7 +704,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18737
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -707,7 +711,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -716,7 +720,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -731,8 +735,8 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o, stderr=$e] RUN ["sh", "-c", "curl -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
           [family:windows] WITH_IO [stdout=$o, stderr=$e] RUN ["pwsh", "-NoProfile", "-Command", "curl.exe -fsS http://127.0.0.1:{{ env:SMOKE_PORT }}/install.sh | bash"]
-          ASSERT_CONTAINS $e "downloading oxdock local-test"
-          ASSERT_CONTAINS $o "installed oxdock local-test to "
+          ASSERT_CONTAINS $e "downloading oxdock v{{ $manifest.workspace.package.version }}"
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -792,7 +796,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           # Loopback port for this leg; server, probe, and release base derive from it.
           SMOKE_PORT: 18735
           # Legs exercise the branch's own installer logic, not whatever
@@ -801,7 +804,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -810,7 +813,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -824,7 +827,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
           [family:unix] ASSERT_CONTAINS $o "to {{ env:HOME }}/.local/bin"
           [family:windows] ASSERT_CONTAINS $o "to {{ env:LOCALAPPDATA }}\\Microsoft\\WindowsApps"
           [family:unix] ASSERT_CONTAINS $o "ensure {{ env:HOME }}/.local/bin is on PATH"
@@ -882,7 +885,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           INSTALL_DIR_NIX: ${{ runner.temp }}/oxbin-ephemeral
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-ephemeral
           # Loopback port for this leg; server, probe, and release base derive from it.
@@ -893,19 +895,19 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
           [family:windows] ENV INSTALL_DIR="{{ env:INSTALL_DIR_WIN }}"
-          LET $ephtmp: STRING = PATH_JOIN(PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target"), "ephemeral-tmp")
+          LET $ephtmp: PATH = PATH_JOIN(PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target"), "ephemeral-tmp")
           [family:unix] ENV TMPDIR="{{ $ephtmp }}"
           [family:windows] ENV TMP="{{ $ephtmp }}"
           MKDIR {{ $ephtmp }}
 
           # Own loopback port for this leg; shared binds flake across legs.
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -984,13 +986,8 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-      # TODO: consolidate on exact `--version` once the newest published
-      # release supports the flag, and tighten the installed announcement
-      # assert below to the single `latest` spelling once the first
-      # release carrying the #383 bundled installers is published (until
-      # then the handed-off pre-#383 stub announces `v<version>` instead).
-      # This leg leaves VERSION unset so the
-      # stub's latest-base path executes for real; the payload is
+      # The committed root stub is the unpinned generation, so
+      # its latest-base path executes for real; the payload is
       # whatever is newest, checked via its `--help` menu against the
       # independently resolved tag above. Published everything (no
       # engine or oxfile overrides), installed to stub defaults on a
@@ -1089,7 +1086,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18733
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1097,7 +1093,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1106,7 +1102,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -1150,7 +1146,7 @@ jobs:
               [family:unix] $cacheroot = "{{ env:HOME }}/.cache/oxdock"
               [family:windows] $cacheroot = "{{ env:USERPROFILE }}/.cache/oxdock"
           }
-          WRITE {{ $cacheroot }}/local-test/{{ $asset }} "corrupt"
+          WRITE {{ $cacheroot }}/v{{ $manifest.workspace.package.version }}/{{ $asset }} "corrupt"
 
           LET $e2: PIPE
           [family:unix] WITH_IO [stderr=$e2] RUN ["bash", "./install.sh"]
@@ -1197,8 +1193,8 @@ jobs:
           source: ${{ env.OXDOCK_ENGINE_SOURCE }}
           binary-name: oxdock-engine
 
-      # Blackholed egress: with a warm cache and pinned resolution,
-      # nothing may leave the machine. The cache warms over loopback
+      # Blackholed egress: with a warm cache and the pinned staged
+      # copy, nothing may leave the machine. The cache warms over loopback
       # first; then the proxies blackhole the run and the reinstall
       # must still succeed offline. Lowercase proxy vars only: GitHub
       # treats env keys case-insensitively, so carrying both cases is
@@ -1210,7 +1206,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18738
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1218,7 +1213,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1227,15 +1222,15 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           [family:unix] RUN ["sh", "-c", "for i in $(seq 1 30); do curl -fs http://127.0.0.1:{{ env:SMOKE_PORT }}/ >/dev/null && exit 0; sleep 1; done; lsof -iTCP:{{ env:SMOKE_PORT }} -sTCP:LISTEN || true; exit 1"]
           [family:windows] RUN ["pwsh", "-NoProfile", "-Command", "for ($i=0; $i -lt 30; $i++) { curl.exe -fs http://127.0.0.1:{{ env:SMOKE_PORT }}/ | Out-Null; if ($LASTEXITCODE -eq 0) { exit 0 }; Start-Sleep -Seconds 1 }; Get-NetTCPConnection -LocalPort {{ env:SMOKE_PORT }} -ErrorAction SilentlyContinue; exit 1"]
 
           LET $p1: PIPE
-          [family:unix] WITH_IO [stderr=$p1] RUN ["bash", "./install.sh"]
-          [family:windows] WITH_IO [stderr=$p1] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
+          [family:unix] WITH_IO [stderr=$p1] RUN ["bash", "{{ $stage }}/install.sh"]
+          [family:windows] WITH_IO [stderr=$p1] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{{ $stage }}/install.ps1"]
           ASSERT_CONTAINS $p1 "downloading"
 
           CANCEL $srv
@@ -1246,8 +1241,8 @@ jobs:
           [family:windows] RUN ["pwsh", "-NoProfile", "-Command", "$null = curl.exe -fsSL --max-time 15 https://github.com; if ($LASTEXITCODE -eq 0) { exit 1 }; exit 0"]
 
           LET $p2: PIPE
-          [family:unix] WITH_IO [stderr=$p2] RUN ["bash", "./install.sh"]
-          [family:windows] WITH_IO [stderr=$p2] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
+          [family:unix] WITH_IO [stderr=$p2] RUN ["bash", "{{ $stage }}/install.sh"]
+          [family:windows] WITH_IO [stderr=$p2] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{{ $stage }}/install.ps1"]
           ASSERT_CONTAINS $p2 "using cached"
 
           # Configured shell: the stub asks users to put the install dir
@@ -1302,7 +1297,6 @@ jobs:
         shell: oxdock-engine --script {0}
         env:
           # product: always-local: installs the staged branch build.
-          VERSION: local-test
           SMOKE_PORT: 18739
           # Legs exercise the branch's own installer logic, not whatever
           # main happens to carry. Kept off the job env so the pinned
@@ -1310,7 +1304,7 @@ jobs:
           OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, VERSION, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1319,7 +1313,7 @@ jobs:
           LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 
           ENV OXDOCK_RELEASE_BASE="http://127.0.0.1:{{ env:SMOKE_PORT }}"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
           LET $srv: HANDLE<VOID> = ASYNC { RUN ["python3", "-m", "http.server", "{{ env:SMOKE_PORT }}", "--bind", "127.0.0.1", "--directory", "{{ $stage }}"] }
 
           # Bounded readiness wait in shell: the DSL has no try/retry
@@ -1340,7 +1334,7 @@ jobs:
           LET $o: PIPE
           [family:unix] WITH_IO [stdout=$o] RUN ["bash", "./install.sh"]
           [family:windows] WITH_IO [stdout=$o] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          ASSERT_CONTAINS $o "installed oxdock {{ env:VERSION }} to "
+          ASSERT_CONTAINS $o "installed oxdock v{{ $manifest.workspace.package.version }} to "
 
           LET $h1: STRING = HASH_SHA256($realgh)
           ASSERT_EQ $h1 $h0
@@ -1358,10 +1352,10 @@ jobs:
 
           # The product still installed and verifies directly; only the
           # publish stayed silent.
-          [family:unix] LET $destdir: STRING = PATH_JOIN(PATH_JOIN("{{ env:HOME }}", ".local"), "bin")
-          [family:windows] LET $destdir: STRING = PATH_JOIN(PATH_JOIN("{{ env:LOCALAPPDATA }}", "Microsoft"), "WindowsApps")
-          [family:unix] LET $dest: STRING = PATH_JOIN($destdir, "oxdock")
-          [family:windows] LET $dest: STRING = PATH_JOIN($destdir, "oxdock.exe")
+          [family:unix] LET $destdir: PATH = PATH_JOIN(PATH_JOIN("{{ env:HOME }}", ".local"), "bin")
+          [family:windows] LET $destdir: PATH = PATH_JOIN(PATH_JOIN("{{ env:LOCALAPPDATA }}", "Microsoft"), "WindowsApps")
+          [family:unix] LET $dest: PATH = PATH_JOIN($destdir, "oxdock")
+          [family:windows] LET $dest: PATH = PATH_JOIN($destdir, "oxdock.exe")
           LET $p: PIPE
           WITH_IO [stdout=$p] RUN ["{{ $dest }}", "--version"]
           WITH_IO [stdin=$p] READ_LINE $got
@@ -1376,13 +1370,13 @@ jobs:
           # answer needs no per-platform shaping. The TIMEOUT bounds
           # each prompt run so a stuck console fails loudly instead
           # of hanging the leg.
-          LET $promptdir: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxprompt-fresh")
+          LET $promptdir: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxprompt-fresh")
           LET $answer: PIPE
           WITH_IO [stdout=$answer] ECHO "{{ $promptdir }}"
           [family:unix] TIMEOUT 300s WITH_IO [tty, stdin=$answer] RUN ["bash", "./install.sh"]
           [family:windows] TIMEOUT 300s WITH_IO [tty, stdin=$answer] RUN ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\install.ps1"]
-          [family:unix] LET $promptbin: STRING = PATH_JOIN($promptdir, "oxdock")
-          [family:windows] LET $promptbin: STRING = PATH_JOIN($promptdir, "oxdock.exe")
+          [family:unix] LET $promptbin: PATH = PATH_JOIN($promptdir, "oxdock")
+          [family:windows] LET $promptbin: PATH = PATH_JOIN($promptdir, "oxdock.exe")
           LET $pkind: STRING = PATH_TYPE($promptbin)
           ASSERT_EQ $pkind "file"
           LET $pp: PIPE
@@ -1452,27 +1446,27 @@ jobs:
           [os:windows, arch:x86_64] $target = "x86_64-pc-windows-msvc"
           [os:windows, arch:aarch64] $target = "aarch64-pc-windows-msvc"
           LET $asset: STRING = "oxdock-{{ $target }}.tar.gz"
-          LET $stage: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
-          LET $work: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt")
+          LET $stage: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-stage")
+          LET $work: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt")
           MKDIR {{ $work }}
-          LET $stageasset: STRING = PATH_JOIN($stage, $asset)
+          LET $stageasset: PATH = PATH_JOIN($stage, $asset)
           UNARCHIVE {{ $stageasset }} {{ $work }}
 
-          [family:unix] LET $srcbin: STRING = PATH_JOIN($work, "oxdock")
-          [family:windows] LET $srcbin: STRING = PATH_JOIN($work, "oxdock.exe")
+          [family:unix] LET $srcbin: PATH = PATH_JOIN($work, "oxdock")
+          [family:windows] LET $srcbin: PATH = PATH_JOIN($work, "oxdock.exe")
           ENV OXDOCK_BIN="{{ $srcbin }}"
-          LET $prebuiltbindir: STRING = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt-bin")
+          LET $prebuiltbindir: PATH = PATH_JOIN("{{ env:RUNNER_TEMP }}", "oxdock-prebuilt-bin")
           ENV OXDOCK_PRODUCT="oxdock"
           ENV OXDOCK_DIR="{{ $prebuiltbindir }}"
           ENV OXDOCK_VERSION="local-test"
           ENV OXDOCK_BINARY_NAME="oxdock-prebuilt"
           ENV OXDOCK_SKIP_DOWNLOAD="1"
-          LET $oxfile: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "install.oxfile")
+          LET $oxfile: PATH = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "install.oxfile")
           RUN ["oxdock-engine", "{{ $oxfile }}"]
 
           # Placed under the derived name and published on PATH.
-          [family:unix] LET $dest: STRING = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt")
-          [family:windows] LET $dest: STRING = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt.exe")
+          [family:unix] LET $dest: PATH = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt")
+          [family:windows] LET $dest: PATH = PATH_JOIN($prebuiltbindir, "oxdock-prebuilt.exe")
           LET $kind: STRING = PATH_TYPE($dest)
           ASSERT_EQ $kind "file"
 

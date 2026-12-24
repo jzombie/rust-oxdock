@@ -531,6 +531,15 @@ pub fn path_base_empty() -> Diagnostic {
     )
 }
 
+/// Empty `PATH_DIR` input. Parameterless: the wording is fixed.
+pub fn path_dir_empty() -> Diagnostic {
+    Diagnostic::new(
+        "fs.path.dir_empty",
+        "PATH_DIR needs a non-empty path".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 /// Empty `PATH_REL` input. Parameterless: the wording is fixed.
 pub fn path_rel_empty() -> Diagnostic {
     Diagnostic::new(
@@ -1141,6 +1150,7 @@ mod tests {
             script_not_found("step.ox").key(),
             script_no_parent("step.ox").key(),
             path_base_empty().key(),
+            path_dir_empty().key(),
             path_rel_empty().key(),
             path_rel_dotdot("a", "a/b").key(),
             path_rel_mixed("a", "/b").key(),
@@ -1202,6 +1212,7 @@ mod tests {
             remove_link_no_file_name(".").key()
         );
         assert_eq!(path_base_empty().key(), path_base_empty().key());
+        assert_eq!(path_dir_empty().key(), path_dir_empty().key());
         assert_eq!(
             mock_metadata_unsupported().key(),
             mock_metadata_unsupported().key()
@@ -1390,6 +1401,10 @@ mod tests {
         assert_eq!(
             path_base_empty().message(),
             "PATH_BASE needs a non-empty path"
+        );
+        assert_eq!(
+            path_dir_empty().message(),
+            "PATH_DIR needs a non-empty path"
         );
         assert_eq!(
             path_rel_empty().message(),

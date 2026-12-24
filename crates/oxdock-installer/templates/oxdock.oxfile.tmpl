@@ -40,7 +40,7 @@ FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
             FAIL "release tarball held no binaries"
         }
         LET $bin: STRING = "{{ env:OXDOCK_BIN }}"
-        LET $primary_dest: STRING = PATH_JOIN($dir, $destname)
+        LET $primary_dest: PATH = PATH_JOIN($dir, $destname)
         INSTALL $bin $primary_dest
         RETURN
     }
@@ -49,12 +49,12 @@ FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
     LET $bin: STRING = "{{ env:OXDOCK_BIN }}"
     LET $sibdir: STRING = "{{ env:OXDOCK_SIBLING_DIR }}"
     IF $want_raw == "" {
-        LET $primary_dest: STRING = PATH_JOIN($dir, $destname)
+        LET $primary_dest: PATH = PATH_JOIN($dir, $destname)
         INSTALL $bin $primary_dest
         FOR $m: STRING IN $members {
             IF $m != $primary {
-                LET $src: STRING = PATH_JOIN($sibdir, $m)
-                LET $dst: STRING = PATH_JOIN($dir, $m)
+                LET $src: PATH = PATH_JOIN($sibdir, $m)
+                LET $dst: PATH = PATH_JOIN($dir, $m)
                 INSTALL $src $dst
             }
         }
@@ -72,11 +72,11 @@ FUNC INSTALL_SELECTED($dir: STRING, $destname: STRING): VOID {
             LET $stem: STRING = TEXT_TRIM_SUFFIX($m, ".exe")
             IF $w == $m || $w == $stem {
                 IF $m == $primary {
-                    LET $primary_dest: STRING = PATH_JOIN($dir, $destname)
+                    LET $primary_dest: PATH = PATH_JOIN($dir, $destname)
                     INSTALL $bin $primary_dest
                 } ELSE {
-                    LET $src: STRING = PATH_JOIN($sibdir, $m)
-                    LET $dst: STRING = PATH_JOIN($dir, $m)
+                    LET $src: PATH = PATH_JOIN($sibdir, $m)
+                    LET $dst: PATH = PATH_JOIN($dir, $m)
                     INSTALL $src $dst
                 }
                 $matched = true
@@ -154,7 +154,7 @@ IF $has_piped {
     # pre-prompt default while reporting the prompted dir.
     LET $filename: STRING = "{{ $stem }}"
     [family:windows] $filename = "{{ $stem }}.exe"
-    LET $dest: STRING = PATH_JOIN($dir, $filename)
+    LET $dest: PATH = PATH_JOIN($dir, $filename)
 
     # One summary block: shared indent dedents to the closing
     # baseline, the deeper detail lines keep their offset.
