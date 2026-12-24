@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - [breaking] The `oxdock-render` pipeline config default is renamed from `render.json` to `.oxdock-render.json` (#391): rename the file at the workspace root (and in copied examples), or pass the old path explicitly with `--config render.json` or `RENDER_CONFIG=render.json`. `oxdock-render --init` now scaffolds `.oxdock-render.json`, and a tree carrying only the old name fails closed naming the new default.
 
+### Fixed
+
+- Recursive script `FUNC` calls take the callee's declared return type in every position instead of widening to `ANY` (#440): direct, mutual, longer-cycle, and imported recursion in `RETURN` position need no `LET` bridge, concrete-to-union arguments pass directly for all callee origins, and `STD::PATH_JOIN` typing is position-independent. Mismatched returns that `ANY` used to mask now fail with `dsl.check.func_return_mismatch`.
+- Installer downloads retry transient HTTP statuses (408, 429, 500, 502, 503, 504) up to four attempts in `install.sh` and `install.ps1`. Stalls, resets, and other statuses still fail on first sight.
+
 ## [0.57.0-alpha] - 2026-12-23
 
 ### Added
