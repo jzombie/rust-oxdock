@@ -38,7 +38,7 @@ resolver = "2"
 
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
-version = "0.57.0-alpha"
+version = "0.58.0-alpha"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/jzombie/rust-oxdock"
@@ -78,6 +78,16 @@ publish = true
 #     changelog body in the release notes (below the install
 #     section when one ships; default none, present-but-blank
 #     fails at resolve)
+#   release_usage_commands: list of {title, command} tables;
+#     each shell command runs once at resolve on the resolve
+#     runner and its stdout is embedded under a ## Usage
+#     heading in the release notes (below the install section
+#     when one ships; the command itself is not shown; titles
+#     are arbitrary headings, not validated against
+#     release_bins; default none; a blank title or command, a
+#     newline in a title or command, a duplicate title, a
+#     failed capture, empty output, or blank
+#     RUNNER_OS/RUNNER_ARCH fails at resolve)
 #   release_publish_crates_io: cargo publish in finalize
 #     (default false; opt-in so repos never publish by accident)
 #   release_github_release: tag and GitHub Release in finalize
@@ -98,6 +108,10 @@ release_build_args = ["--all-features"]
 release_installer_variant = "oxdock"
 release_publish_crates_io = true
 release_github_release = true
+release_usage_commands = [
+    { title = "oxdock", command = "cargo run --locked -p oxdock --all-features -- -h" },
+    { title = "oxdock-render", command = "cargo run --locked -p oxdock-render --all-features -- -h" },
+]
 
 # Promotion to main (separate from the release config above): the staging
 # branch promotions originate from, the branch promotions target, and the
@@ -133,32 +147,32 @@ muxio-rpc-service-caller = "0.18.0-alpha"
 muxio-rpc-service-endpoint = "0.18.0-alpha"
 muxio-sync-rpc-client = "0.18.0-alpha"
 muxio-sync-rpc-server = "0.18.0-alpha"
-oxdock = { path = "oxdock", version = "0.57.0-alpha" }
-oxdock-binder = { path = "crates/oxdock-binder", version = "0.57.0-alpha" }
-oxdock-build = { path = "crates/oxdock-build", version = "0.57.0-alpha" }
-oxdock-cli = { path = "crates/oxdock-cli", version = "0.57.0-alpha", default-features = false }
-oxdock-core = { path = "crates/oxdock-core", version = "0.57.0-alpha" }
-oxdock-diagnostics = { path = "crates/oxdock-diagnostics", version = "0.57.0-alpha" }
-oxdock-embed = { path = "crates/oxdock-embed", version = "0.57.0-alpha" }
-oxdock-exec = { path = "crates/oxdock-exec", version = "0.57.0-alpha" }
-oxdock-fixture = { path = "crates/oxdock-fixture", version = "0.57.0-alpha" }
-oxdock-fs = { path = "crates/sys/oxdock-fs", version = "0.57.0-alpha" }
-oxdock-func-macro = { path = "crates/oxdock-func-macro", version = "0.57.0-alpha" }
-oxdock-installer = { path = "crates/oxdock-installer", version = "0.57.0-alpha" }
-oxdock-logic-tests = { path = "crates/oxdock-logic-tests", version = "0.57.0-alpha" }
-oxdock-macros = { path = "crates/oxdock-macros", version = "0.57.0-alpha" }
-oxdock-markdown-plugin = { path = "crates/plugins/oxdock-markdown-plugin", version = "0.57.0-alpha" }
-oxdock-mcp = { path = "crates/oxdock-mcp", version = "0.57.0-alpha" }
-oxdock-net-plugin = { path = "crates/plugins/oxdock-net-plugin", version = "0.57.0-alpha" }
-oxdock-parser = { path = "crates/oxdock-parser", version = "0.57.0-alpha" }
-oxdock-pipe = { path = "crates/sys/oxdock-pipe", version = "0.57.0-alpha" }
-oxdock-process = { path = "crates/sys/oxdock-process", version = "0.57.0-alpha" }
-oxdock-pty = { path = "crates/oxdock-pty", version = "0.57.0-alpha" }
-oxdock-remote-proto = { path = "crates/oxdock-remote-proto", version = "0.57.0-alpha" }
-oxdock-ssh-plugin = { path = "crates/plugins/oxdock-ssh-plugin", version = "0.57.0-alpha" }
-oxdock-sys-test-utils = { path = "crates/sys/oxdock-sys-test-utils", version = "0.57.0-alpha" }
-oxdock-types = { path = "crates/oxdock-types", version = "0.57.0-alpha" }
-oxdock-utils = { path = "crates/oxdock-utils", version = "0.57.0-alpha" }
+oxdock = { path = "oxdock", version = "0.58.0-alpha" }
+oxdock-binder = { path = "crates/oxdock-binder", version = "0.58.0-alpha" }
+oxdock-build = { path = "crates/oxdock-build", version = "0.58.0-alpha" }
+oxdock-cli = { path = "crates/oxdock-cli", version = "0.58.0-alpha", default-features = false }
+oxdock-core = { path = "crates/oxdock-core", version = "0.58.0-alpha" }
+oxdock-diagnostics = { path = "crates/oxdock-diagnostics", version = "0.58.0-alpha" }
+oxdock-embed = { path = "crates/oxdock-embed", version = "0.58.0-alpha" }
+oxdock-exec = { path = "crates/oxdock-exec", version = "0.58.0-alpha" }
+oxdock-fixture = { path = "crates/oxdock-fixture", version = "0.58.0-alpha" }
+oxdock-fs = { path = "crates/sys/oxdock-fs", version = "0.58.0-alpha" }
+oxdock-func-macro = { path = "crates/oxdock-func-macro", version = "0.58.0-alpha" }
+oxdock-installer = { path = "crates/oxdock-installer", version = "0.58.0-alpha" }
+oxdock-logic-tests = { path = "crates/oxdock-logic-tests", version = "0.58.0-alpha" }
+oxdock-macros = { path = "crates/oxdock-macros", version = "0.58.0-alpha" }
+oxdock-markdown-plugin = { path = "crates/plugins/oxdock-markdown-plugin", version = "0.58.0-alpha" }
+oxdock-mcp = { path = "crates/oxdock-mcp", version = "0.58.0-alpha" }
+oxdock-net-plugin = { path = "crates/plugins/oxdock-net-plugin", version = "0.58.0-alpha" }
+oxdock-parser = { path = "crates/oxdock-parser", version = "0.58.0-alpha" }
+oxdock-pipe = { path = "crates/sys/oxdock-pipe", version = "0.58.0-alpha" }
+oxdock-process = { path = "crates/sys/oxdock-process", version = "0.58.0-alpha" }
+oxdock-pty = { path = "crates/oxdock-pty", version = "0.58.0-alpha" }
+oxdock-remote-proto = { path = "crates/oxdock-remote-proto", version = "0.58.0-alpha" }
+oxdock-ssh-plugin = { path = "crates/plugins/oxdock-ssh-plugin", version = "0.58.0-alpha" }
+oxdock-sys-test-utils = { path = "crates/sys/oxdock-sys-test-utils", version = "0.58.0-alpha" }
+oxdock-types = { path = "crates/oxdock-types", version = "0.58.0-alpha" }
+oxdock-utils = { path = "crates/oxdock-utils", version = "0.58.0-alpha" }
 portable-pty = "0.9"
 proc-macro2 = "1.0.107"
 proptest = "1.11.0"

@@ -223,6 +223,11 @@ on:
         required: false
         default: true
         type: boolean
+      preview_release_notes:
+        description: "Preview only: run resolve, show the exact release notes, then stop (no validate, build, stage, publish, tag, or release; implies dry semantics regardless of dry_run)"
+        required: false
+        default: false
+        type: boolean
       release_oxfile:
         description: "Downstream three-phase release script (workspace-relative; empty selects OxDock's own release file)"
         required: false
@@ -254,6 +259,11 @@ on:
         description: "Dry run only (no publish, binaries, tag, or release)"
         required: false
         default: true
+        type: boolean
+      preview_release_notes:
+        description: "Preview only: run resolve, show the exact release notes, then stop (no validate, build, stage, publish, tag, or release; implies dry semantics regardless of dry_run)"
+        required: false
+        default: false
         type: boolean
       release_oxfile:
         description: "Downstream three-phase release script (workspace-relative; empty selects OxDock's own release file)"
@@ -545,10 +555,11 @@ jobs:
         env:
           RELEASE_CONFIRM: ${{ inputs.confirm_version }}
           ALLOW_EMPTY_CONFIRM: ${{ inputs.allow_empty_confirm }}
+          EFFECTIVE_DRY_RUN: ${{ inputs.dry_run || inputs.preview_release_notes }}
           RELEASE_VERSION: ${{ steps.contract.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "$RELEASE_CONFIRM" ] && [ "$ALLOW_EMPTY_CONFIRM" != "true" ]; then
+          if [ -z "$RELEASE_CONFIRM" ] && [ "$ALLOW_EMPTY_CONFIRM" != "true" ] && [ "$EFFECTIVE_DRY_RUN" != "true" ]; then
             echo "confirm_version is empty: refusing to guess the version (pass confirm_version, or allow_empty_confirm from a wrapper that accepts the resolved version)" >&2
             exit 1
           fi
@@ -569,6 +580,8 @@ jobs:
             echo "## Release notes"
             echo ""
             cat "$RUNNER_TEMP/oxdock-release/release-notes.md"
+            echo ""
+            echo "release-notes.sha256: $(cat "$RUNNER_TEMP/oxdock-release/release-notes.sha256")"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the release notes
@@ -627,8 +640,13 @@ jobs:
             echo "- assets: swept from the build legs (declared extras ride the plan above)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Preview runs stop after resolve: gating validate on the
+  # preview input skips the whole downstream chain (build needs
+  # validate; stage requires validate success), so a preview
+  # shows the exact notes resolve composed and nothing else runs.
   validate:
     name: validate
+    if: ${{ !inputs.preview_release_notes }}
     runs-on: ubuntu-latest
     needs: [resolve]
     permissions:
@@ -673,7 +691,7 @@ jobs:
       # Real publishes run from the staging branch, enforced before
       # the matrix so a wrong branch fails fast. Dry runs skip it.
       - name: Enforce staging branch for real publishes
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}
         shell: bash
         env:
           WANT_BRANCH: ${{ needs.resolve.outputs.staging_branch }}
@@ -1013,7 +1031,7 @@ jobs:
       # Dry-run preview: notes plus the exact asset list, so
       # reviewers see what a real run would ship.
       - name: Preview the release (dry run)
-        if: ${{ inputs.dry_run }}
+        if: ${{ inputs.dry_run || inputs.preview_release_notes }}
         shell: bash
         env:
           HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}

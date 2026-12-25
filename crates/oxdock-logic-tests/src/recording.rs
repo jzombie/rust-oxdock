@@ -22,10 +22,20 @@ pub enum Call {
 /// substring. `repeat` entries answer every match (registry probes
 /// re-queried each round); one-shot entries answer once, then fall
 /// through to the next match (a failed round followed by recovery).
+/// `fail` entries err the invocation instead, mimicking a real
+/// shell's non-zero exit (the step aborts like a live `RUN`).
 struct Responder {
     needle: String,
     stdout: Vec<u8>,
     repeat: bool,
+    fail: bool,
+}
+
+/// Outcome of the first-registered responder matching a script.
+enum Scripted {
+    Stdout(Vec<u8>),
+    /// Scripted failure; carries the matching needle for the message.
+    Fail(String),
 }
 
 /// Post-record argv hook: simulates file-writing or printing
@@ -58,6 +68,7 @@ impl RecordingManager {
             needle: needle.to_string(),
             stdout: stdout.as_bytes().to_vec(),
             repeat: true,
+            fail: false,
         });
     }
 
@@ -68,6 +79,19 @@ impl RecordingManager {
             needle: needle.to_string(),
             stdout: stdout.as_bytes().to_vec(),
             repeat: false,
+            fail: false,
+        });
+    }
+
+    /// Fail every shell invocation containing `needle`, mimicking a
+    /// non-zero shell exit: the engine aborts the `RUN` step exactly
+    /// as it would against a real child.
+    pub fn respond_fail(&self, needle: &str) {
+        self.responders.lock().expect("responders").push(Responder {
+            needle: needle.to_string(),
+            stdout: Vec::new(),
+            repeat: true,
+            fail: true,
         });
     }
 
@@ -79,18 +103,23 @@ impl RecordingManager {
         self.argv_hooks.lock().expect("argv_hooks").push(hook);
     }
 
-    /// First registered stdout whose needle matches `script`, consuming
+    /// First registered response whose needle matches `script`, consuming
     /// one-shot entries. `None` keeps the historical defaults.
-    fn take_response(&self, script: &str) -> Option<Vec<u8>> {
+    fn take_response(&self, script: &str) -> Option<Scripted> {
         let mut responders = self.responders.lock().expect("responders");
         let position = responders
             .iter()
             .position(|responder| script.contains(&responder.needle))?;
-        let stdout = responders[position].stdout.clone();
+        let responder = &responders[position];
+        let scripted = if responder.fail {
+            Scripted::Fail(responder.needle.clone())
+        } else {
+            Scripted::Stdout(responder.stdout.clone())
+        };
         if !responders[position].repeat {
             responders.remove(position);
         }
-        Some(stdout)
+        Some(scripted)
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -161,8 +190,19 @@ impl oxdock_process::ProcessManager for RecordingManager {
         // Scripted stdout feeds the capture sink behind `LET $x: STRING = RUN`:
         // the engine binds sink bytes, never the result value, so the
         // response must be written into the provided writer. Unmatched
-        // invocations keep the historical empty behavior.
-        let scripted = self.take_response(script);
+        // invocations keep the historical empty behavior. A scripted
+        // failure errs before any output, like a real non-zero exit.
+        let scripted = match self.take_response(script) {
+            Some(Scripted::Fail(needle)) => {
+                return Err(oxdock_diagnostics::Diagnostic::new(
+                    "test.recording.shell_failed",
+                    format!("shell command failed (scripted): {script}"),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[("needle", &needle)]),
+                ));
+            }
+            Some(Scripted::Stdout(stdout)) => Some(stdout),
+            None => None,
+        };
         match options.stdout {
             oxdock_process::CommandStdout::Capture => Ok(oxdock_process::CommandResult::Captured(
                 scripted.unwrap_or_else(|| b"deadbeef\n".to_vec()),

@@ -1,7 +1,7 @@
 // Release branch policy: pure string precedence and validation.
 // Rust extractor delegates here. Import boundary reverts
 // ENV/WORKDIR/WORKSPACE/LET.
-INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE, PIPELINE_DIR]
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE, PIPELINE_DIR, RUNNER_OS, RUNNER_ARCH, PATH]
 IMPORT [STD]
 
 # Default staging branch, the single owner for the `pre-release`
@@ -17,10 +17,11 @@ CONST $DEFAULT_STAGING_BRANCH: STRING = "pre-release"
 # pipeline checkout. Missing or empty fails closed.
 FUNC RELEASE_NOTES_CREDIT_TEXT(): STRING {
   WORKSPACE SYSTEM
-  LET $pipeline: STRING = TEXT_TRIM("{{ env:PIPELINE_DIR }}")
-  IF $pipeline == "" {
+  LET $pipeline_env: STRING = TEXT_TRIM("{{ env:PIPELINE_DIR }}")
+  IF $pipeline_env == "" {
     FAIL "PIPELINE_DIR is unset: refusing to compose release notes without the pinned pipeline checkout"
   }
+  LET $pipeline: PATH = $pipeline_env
   LET $raw_credit: STRING = READ "{{ $pipeline }}/.github/scripts/release/helpers/release-notes-credit.txt"
   LET $credit: STRING = TEXT_TRIM($raw_credit)
   IF $credit == "" {
@@ -118,49 +119,163 @@ FUNC TRIM_LEADING_NEWLINES($text: STRING): STRING {
   RETURN $trimmed
 }
 
-# Prepend an addendum above a notes body, separated by one
-# blank line. A blank addendum returns the body unchanged.
-FUNC PREPEND_RELEASE_NOTES_ADDENDUM($addendum: STRING, $body: STRING): STRING {
-  IF TEXT_TRIM($addendum) == "" {
-    RETURN $body
-  }
-  IF TEXT_TRIM($body) == "" {
-    FAIL "refusing to prepend an addendum to an empty release notes body"
-  }
-  LET $trimmed_addendum: STRING = TRIM_LEADING_NEWLINES(TRIM_TRAILING_NEWLINES($addendum))
-  LET $trimmed_body: STRING = TRIM_LEADING_NEWLINES($body)
-  RETURN """
-      {{ $trimmed_addendum }}
+# One captured usage entry: an arbitrary display title plus
+# the shell command whose stdout the notes embed. The title
+# is deliberately not coupled to any shipped bin: no rule
+# validates it against the release products or derives the
+# command from it.
+TYPE RELEASE_USAGE_COMMAND = MAP<title: STRING, command: STRING>
 
-      {{ $trimmed_body }}
-      """
+# Single owner for captured usage entry rules: trimmed,
+# single-line titles and commands, unique titles. Commands
+# stay single-line so no capture shell can truncate at a
+# newline and ship partial stdout.
+# Returns the trimmed entries: the manifest resolver hands
+# its typed entries through here and capture runs the
+# returned list, so both paths enforce identical rules in
+# this one walk instead of restating them.
+FUNC VALIDATE_RELEASE_USAGE_ENTRIES($entries: LIST<RELEASE_USAGE_COMMAND>): LIST<RELEASE_USAGE_COMMAND> {
+  LET $out: LIST<RELEASE_USAGE_COMMAND> = []
+  LET $titles: LIST<STRING> = []
+  FOR $entry: RELEASE_USAGE_COMMAND IN $entries {
+    LET $title: STRING = TEXT_TRIM($entry.title)
+    IF $title == "" {
+      FAIL "release usage entry has a blank title: name the captured usage section or remove the entry"
+    }
+    IF TEXT_MATCH($title, "[\\r\\n]") {
+      FAIL "release usage title '{{ $title }}' contains a newline: titles are single-line headings"
+    }
+    LET $command: STRING = TEXT_TRIM($entry.command)
+    IF $command == "" {
+      FAIL "release usage entry '{{ $title }}' has a blank command: give the shell command whose stdout the notes embed or remove the entry"
+    }
+    IF TEXT_MATCH($command, "[\\r\\n]") {
+      FAIL "release usage command for '{{ $title }}' contains a newline: commands are single-line shell commands"
+    }
+    FOR $seen: STRING IN $titles {
+      IF $seen == $title {
+        FAIL "duplicate release usage title '{{ $title }}': captured usage headings must be unique"
+      }
+    }
+    LIST_APPEND $titles $title
+    LIST_APPEND $out {title: $title, command: $command}
+  }
+  RETURN $out
 }
 
-# Write release-notes.md (optional install section prepended above body)
-# and its SHA256 digest to $RUNNER_TEMP/oxdock-release/.
-# Returns the final notes text.
-FUNC CREATE_RELEASE_NOTES($notes_body: STRING, $install_section: STRING): STRING {
+# Single owner for captured usage text: runs each entry's
+# command once, sequentially, on this (resolve) runner and
+# renders the `## Usage` section. Only stdout enters the
+# notes; stderr stays in the run log. Commands are
+# validated single-line above, so the Windows `cmd /C`
+# invocation below cannot truncate at a newline; Unix
+# commands run in a `set -e` subshell so an intermediate
+# failure cannot hide behind a later success: any
+# non-zero exit aborts the RUN step and fails the whole
+# capture before a partial section can ship, as do empty
+# stdout and a triple-backtick fence.
+# TODO(https://github.com/jzombie/rust-oxdock/issues/243):
+# replace the subshell with a fallible RUN returning status,
+# so a failed capture FAILs here naming the entry instead
+# of aborting at the RUN step. Module ENV stays in this
+# file, so a caller whose toolchain bootstrap augmented
+# its own module PATH passes that PATH as $path_override
+# (blank inherits this module's PATH); the Rust blocks'
+# wrapper passes theirs. Color stays out unconditionally.
+FUNC CAPTURE_RELEASE_USAGE_SECTION($entries: LIST<RELEASE_USAGE_COMMAND>, $path_override: STRING): STRING {
+  IF LEN($entries) == 0 {
+    RETURN ""
+  }
+  LET $checked: LIST<RELEASE_USAGE_COMMAND> = VALIDATE_RELEASE_USAGE_ENTRIES($entries)
   WORKSPACE SYSTEM
-  IF TEXT_TRIM($notes_body) == "" {
-    FAIL "refusing to write empty release notes"
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $runner_os: STRING = TEXT_TRIM("{{ env:RUNNER_OS }}")
+  IF $runner_os == "" {
+    FAIL "RUNNER_OS is not set: refusing to capture release usage without naming the capture runner"
+  }
+  LET $runner_arch: STRING = TEXT_TRIM("{{ env:RUNNER_ARCH }}")
+  IF $runner_arch == "" {
+    FAIL "RUNNER_ARCH is not set: refusing to capture release usage without naming the capture runner"
+  }
+  LET $effective_path: STRING = TEXT_TRIM("{{ env:PATH }}")
+  IF TEXT_TRIM($path_override) != "" {
+    $effective_path = TEXT_TRIM($path_override)
+  }
+  IF $effective_path == "" {
+    FAIL "PATH is not set: refusing to capture release usage without a resolvable command path"
+  }
+  ENV PATH="{{ $effective_path }}"
+  ENV NO_COLOR="1"
+  ENV CARGO_TERM_COLOR="never"
+  LET $section: STRING = """
+      ## Usage
+
+      <sub>Captured on {{ $runner_os }} ({{ $runner_arch }}) by the release resolve job. Platform-specific wording or wrapping may differ on other operating systems.</sub>
+      """
+  FOR $entry: RELEASE_USAGE_COMMAND IN $checked {
+    ECHO_STDERR "Capturing release usage for '{{ $entry.title }}'"
+    LET $raw: STRING = ""
+    [family:unix] {
+      LET $captured_unix: STRING = RUN """
+        (
+          set -e
+          {{ $entry.command }}
+        )
+        """
+      $raw = $captured_unix
+    }
+    [family:windows] {
+      LET $captured_windows: STRING = RUN "{{ $entry.command }}"
+      $raw = $captured_windows
+    }
+    IF TEXT_TRIM($raw) == "" {
+      FAIL "usage command for '{{ $entry.title }}' produced no output: refusing to compose an empty usage section"
+    }
+    IF CONTAINS($raw, "```") {
+      FAIL "usage command for '{{ $entry.title }}' produced a triple-backtick fence: refusing to corrupt the release notes markdown"
+    }
+    LET $output: STRING = TRIM_TRAILING_NEWLINES($raw)
+    $section = """
+        {{ $section }}
+
+        ### {{ $entry.title }}
+
+        ```text
+        {{ $output }}
+        ```
+        """
+  }
+  RETURN $section
+}
+
+# Write release-notes.md from sections appended in final
+# top-to-bottom order (install, usage, addendum, changelog),
+# plus the credit footer, and its SHA256 digest to
+# $RUNNER_TEMP/oxdock-release/. Returns the final notes
+# text. Blank sections are skipped and every seam is owned
+# here (one blank line between sections). The last section
+# is the changelog body and must be non-blank: notes without
+# it are refused instead of shipping sections alone.
+FUNC CREATE_RELEASE_NOTES($sections: LIST<STRING>): STRING {
+  WORKSPACE SYSTEM
+  LET $last: STRING = ""
+  LET $ordered: LIST<STRING> = []
+  FOR $section: STRING IN $sections {
+    $last = $section
+    IF TEXT_TRIM($section) != "" {
+      LIST_APPEND $ordered TRIM_LEADING_NEWLINES(TRIM_TRAILING_NEWLINES($section))
+    }
+  }
+  IF TEXT_TRIM($last) == "" {
+    FAIL "refusing to write empty release notes: the last section (changelog body) is empty"
   }
   LET $run_tmp: STRING = TEXT_TRIM("{{ env:RUNNER_TEMP }}")
   IF $run_tmp == "" {
     FAIL "RUNNER_TEMP is not set"
   }
-  LET $final: STRING = $notes_body
-  IF TEXT_TRIM($install_section) != "" {
-    LET $trimmed_section: STRING = TRIM_TRAILING_NEWLINES($install_section)
-    LET $trimmed_body: STRING = TRIM_LEADING_NEWLINES($notes_body)
-    $final = """
-        {{ $trimmed_section }}
-
-        {{ $trimmed_body }}
-        """
-  }
-  LET $composed: STRING = TRIM_TRAILING_NEWLINES($final)
+  LET $composed: STRING = TEXT_JOIN($ordered, "\n\n")
   LET $credit: STRING = RELEASE_NOTES_CREDIT_TEXT()
-  $final = "{{ $composed }}\n\n{{ $credit }}\n"
+  LET $final: STRING = "{{ $composed }}\n\n{{ $credit }}\n"
   LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
   LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
   IF $parent != $out {
@@ -184,4 +299,5 @@ FUNC GET_GIT_COMMIT_NOTES(): STRING {
   RETURN $trimmed
 }
 
-EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC PREPEND_RELEASE_NOTES_ADDENDUM, FUNC CREATE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]
+EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC VALIDATE_RELEASE_USAGE_ENTRIES, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC CREATE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]
+EXPORT [TYPE RELEASE_USAGE_COMMAND]

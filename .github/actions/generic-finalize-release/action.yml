@@ -57,7 +57,7 @@
 #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #       with:
 #         ref: ${{ needs.prepare.outputs.commit_sha }}
-#     - uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@v0.57.0-alpha  # or-custom-pin
+#     - uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@v0.58.0-alpha  # or-custom-pin
 #       env:
 #         YOUR_REGISTRY_TOKEN: ${{ secrets.YOUR_REGISTRY_TOKEN }}
 #       with:
@@ -83,7 +83,7 @@
 #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #       with:
 #         ref: ${{ needs.prepare.outputs.commit_sha }}
-#     - uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@v0.57.0-alpha  # or-custom-pin
+#     - uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@v0.58.0-alpha  # or-custom-pin
 #       with:
 #         version: ${{ needs.prepare.outputs.version }}
 #         staging_branch: ${{ needs.prepare.outputs.staging_branch }}

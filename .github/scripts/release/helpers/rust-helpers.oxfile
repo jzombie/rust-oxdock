@@ -25,6 +25,7 @@
 # command.
 INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN, PIPELINE_DIR]
 IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxfile" AS REL]
+IMPORT [TYPE RELEASE_USAGE_COMMAND FROM "release-helpers.oxfile"]
 
 # The cargo bin dir rides top-level PATH: a fresh `rustup` install
 # lands in `~/.cargo/bin`, and every FUNC below spawns from this
@@ -261,8 +262,8 @@ FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
 
 # Release notes addendum: explicit release_notes_addendum
 # in the manifest metadata, else "". Present-but-blank fails
-# closed; composing it above the body is the generic owner's
-# (REL::PREPEND_RELEASE_NOTES_ADDENDUM).
+# closed; composing it into the notes is the generic
+# owner's (REL::CREATE_RELEASE_NOTES).
 FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
   IF !HAS_KEY($ox, "release_notes_addendum") {
@@ -273,6 +274,55 @@ FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
     FAIL "release_notes_addendum is set but blank: write the addendum markdown or remove the key to ship the changelog body alone"
   }
   RETURN $addendum
+}
+
+# Captured usage entries: the release_usage_commands list of
+# {title, command} tables in the manifest metadata, else
+# none. Titles are arbitrary display headings and are
+# deliberately not validated against release_bins. Each
+# entry must carry exactly title and command: unknown keys
+# fail here, and the typed construction rejects non-string
+# scalars instead of coercing them. Title and command rules
+# (blank, newline, duplicate) live in the generic owner
+# (REL::VALIDATE_RELEASE_USAGE_ENTRIES), shared with capture.
+FUNC RESOLVE_RELEASE_USAGE_COMMANDS($manifest: MAP<ANY>): LIST<RELEASE_USAGE_COMMAND> {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $out: LIST<RELEASE_USAGE_COMMAND> = []
+  IF !HAS_KEY($ox, "release_usage_commands") {
+    RETURN $out
+  }
+  LET $raw: LIST<MAP<ANY>> = $ox.release_usage_commands
+  LET $index: INT = 0
+  FOR $entry: MAP<ANY> IN $raw {
+    $index = $index + 1
+    IF !HAS_KEY($entry, "title") {
+      FAIL "release_usage_commands entry {{ $index }} is missing title: name every captured usage section"
+    }
+    IF !HAS_KEY($entry, "command") {
+      FAIL "release_usage_commands entry {{ $index }} is missing command: give the shell command whose stdout the notes embed"
+    }
+    IF LEN($entry) != 2 {
+      FAIL "release_usage_commands entry {{ $index }} carries unknown keys: entries carry exactly title and command"
+    }
+    LET $typed: RELEASE_USAGE_COMMAND = {title: $entry.title, command: $entry.command}
+    LIST_APPEND $out $typed
+  }
+  RETURN REL::VALIDATE_RELEASE_USAGE_ENTRIES($out)
+}
+
+# Captured usage for Rust releases: bootstrap the toolchain
+# here, then capture through the generic owner with this
+# module's PATH as the override. Module ENV isolation keeps
+# this file's top-level cargo-bin PATH from the capture
+# owner's spawns, so the augmented PATH rides as a value
+# instead. Empty entries capture to no section without a
+# toolchain probe.
+FUNC CAPTURE_RELEASE_USAGE_SECTION($entries: LIST<RELEASE_USAGE_COMMAND>): STRING {
+  IF LEN($entries) == 0 {
+    RETURN ""
+  }
+  ENSURE_TOOLCHAIN()
+  RETURN REL::CAPTURE_RELEASE_USAGE_SECTION($entries, "{{ env:PATH }}")
 }
 
 # Installer base URL: the single owner behind every installer
@@ -1094,7 +1144,7 @@ FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID
 # checkout): packing here keeps the workspace pristine for
 # clean-tree publishers. The scratch dir is removed after
 # archiving/copying.
-FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRING, $formats: LIST<STRING>, $names: LIST<STRING>): VOID {
+FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: PATH, $formats: LIST<STRING>, $names: LIST<STRING>): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   IF LEN($names) == 0 {
@@ -1117,7 +1167,7 @@ FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRIN
     }
   }
   MKDIR $out_dir
-  LET $stage: STRING = "{{ $out_dir }}/pkg-stage"
+  LET $stage: PATH = "{{ $out_dir }}/pkg-stage"
   MKDIR $stage
   FOR $b: STRING IN $names {
     COPY "target/{{ $target }}/release/{{ $b }}{{ $exe }}" "{{ $stage }}/"
@@ -1141,7 +1191,7 @@ FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRIN
 # A basename already present in $out_dir (PACK_ARTIFACTS staged a
 # same-named artifact on this leg) fails instead of overwriting:
 # the sweep only sees cross-leg collisions, never within one leg.
-FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets: LIST<STRING>, $out_dir: STRING): VOID {
+FUNC STAGE_FIRST_LEG_ASSETS($leg_name: STRING, $first_leg_name: STRING, $assets: LIST<STRING>, $out_dir: PATH): VOID {
   IF $leg_name != $first_leg_name {
     RETURN
   }
@@ -1197,7 +1247,7 @@ FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): 
 
 # Isolated target dir for oxdock-installer builds: pipeline
 # checkout by default, runner temp when present.
-FUNC INSTALLER_TARGET_DIR(): STRING {
+FUNC INSTALLER_TARGET_DIR(): PATH {
   LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
   LET $target_dir: STRING = "{{ $pipeline }}/target/oxdock-installer-target"
   LET $runner_tmp: STRING = "{{ env:RUNNER_TEMP }}"
@@ -1250,7 +1300,7 @@ FUNC INSTALLER_BINS_ARG($config: INSTALLER_CONFIG): STRING {
 # nothing; a generated basename already present in $out_dir (a
 # packed artifact or a staged first-leg asset) fails instead of
 # overwriting, mirroring STAGE_FIRST_LEG_ASSETS.
-FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING): VOID {
+FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: PATH): VOID {
   LET $variant: STRING = $config.variant
   IF $variant == "" {
     RETURN
@@ -1276,7 +1326,7 @@ FUNC STAGE_INSTALLER_SCRIPTS($leg_name: STRING, $first_leg_name: STRING, $config
 # writes into $out_dir, print mode captures stdout.
 # Literal argv only (shell form splits spaced paths); cargo
 # pairs ride as one comma-joined flag, blank when none.
-FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: STRING, $print_instructions: BOOL): STRING {
+FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_dir: PATH, $print_instructions: BOOL): STRING {
   LET $variant: STRING = $config.variant
   IF $variant != "generic" && $variant != "oxdock" {
     FAIL "invalid installer variant '{{ $variant }}' (want generic or oxdock)"
@@ -1284,21 +1334,22 @@ FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_
   ASSERT_INSTALLER_BASE($config.latest_base, "installer latest base")
   ASSERT_INSTALLER_BASE($config.tag_base, "installer tag base")
   ASSERT_PRODUCT_SLUG($config.product, "installer product")
-  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
-  IF $pipeline == "" {
+  LET $pipeline_env: STRING = "{{ env:PIPELINE_DIR }}"
+  IF $pipeline_env == "" {
     FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the job so oxdock-installer can build from it"
   }
+  LET $pipeline: PATH = $pipeline_env
   WORKSPACE SYSTEM
-  LET $target_dir: STRING = INSTALLER_TARGET_DIR()
+  LET $target_dir: PATH = INSTALLER_TARGET_DIR()
   LET $targets: STRING = INSTALLER_TRIPLES($specs)
   LET $cargo_arg: STRING = INSTALLER_CARGO_ARG($config)
   LET $bins_arg: STRING = INSTALLER_BINS_ARG($config)
   WORKDIR "{{ $pipeline }}"
   IF $print_instructions {
-    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
+    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
     RETURN $printed
   }
-  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", $target_dir, "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", $out_dir, "--instructions-out-dir", $out_dir, "--targets", $targets]
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", "{{ $out_dir }}", "--instructions-out-dir", "{{ $out_dir }}", "--targets", $targets]
   RETURN ""
 }
 
@@ -1338,10 +1389,11 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
     [env:GITHUB_ACTIONS] {
       ECHO "::group::Publish workspace"
     }
-    LET $probedir: STRING = "{{ env:RUNNER_TEMP }}"
-    IF $probedir == "" {
-      $probedir = "/tmp"
+    LET $probedir_env: STRING = "{{ env:RUNNER_TEMP }}"
+    IF $probedir_env == "" {
+      $probedir_env = "/tmp"
     }
+    LET $probedir: PATH = $probedir_env
     LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
     LET $round: INT = 0
     LET $landed: BOOL = false
@@ -1385,5 +1437,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
 EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL]

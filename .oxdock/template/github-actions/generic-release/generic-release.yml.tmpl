@@ -3,10 +3,12 @@
     """
     The whole shared pipeline behind one reusable-workflow call:
     prepare stages the verified bundle, then finalize jobs here
-    publish it. The live job (`if: ${{ !inputs.dry_run }}`)
+    publish it. The live job (`if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}`)
     carries the caller's `release` environment gate and maps the
     publish token onto its step alone; the dry-run job
-    (`if: ${{ inputs.dry_run }}`) loads no credential. Prepare and
+    (`if: ${{ inputs.dry_run && !inputs.preview_release_notes }}`) loads no credential.
+    A preview dispatch (`preview_release_notes`) stops after
+    prepare's resolve job: neither finalize job runs. Prepare and
     dry-run narrow to `contents: read`;
     `release` has no permissions block: it inherits the caller
     job's declared map exactly: declare explicit
@@ -50,6 +52,11 @@ on:
         type: string
       dry_run:
         description: "Dry run only (no publish, binaries, tag, or release)"
+        required: false
+        default: false
+        type: boolean
+      preview_release_notes:
+        description: "Preview only: run resolve, show the exact release notes, then stop (no validate, build, stage, publish, tag, or release; implies dry semantics regardless of dry_run)"
         required: false
         default: false
         type: boolean
@@ -124,7 +131,8 @@ jobs:
     with:
       confirm_version: $\{{ inputs.confirm_version }}
       allow_empty_confirm: true
-      dry_run: $\{{ inputs.dry_run }}
+      dry_run: $\{{ inputs.dry_run || inputs.preview_release_notes }}
+      preview_release_notes: $\{{ inputs.preview_release_notes }}
       release_oxfile: $\{{ inputs.release_oxfile }}
       staging_branch: $\{{ inputs.staging_branch }}
       pipeline_ref: $\{{ inputs.pipeline_ref }}
@@ -136,7 +144,7 @@ jobs:
   # validation and an OIDC caller additionally grants
   # id-token: write through the same inheritance.
   release:
-    if: $\{{ !inputs.dry_run }}
+    if: $\{{ !inputs.dry_run && !inputs.preview_release_notes }}
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -210,9 +218,11 @@ jobs:
 
   # Dry runs exercise finalize end to end (bundle verification,
   # publish probe) with no environment gate, no write
-  # permission, and no publish token loaded.
+  # permission, and no publish token loaded. Preview dispatches
+  # skip this job too: prepare stops after resolve, so there is
+  # no bundle to verify.
   release-dry-run:
-    if: $\{{ inputs.dry_run }}
+    if: $\{{ inputs.dry_run && !inputs.preview_release_notes }}
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 30

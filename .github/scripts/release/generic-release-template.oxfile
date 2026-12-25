@@ -68,8 +68,10 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
       {{ $commit_msg }}
 
       """
-  LET $notes_body: STRING = REL::PREPEND_RELEASE_NOTES_ADDENDUM($addendum, $body)
-  REL::CREATE_RELEASE_NOTES($notes_body, "")
+  LET $sections: LIST<STRING> = []
+  LIST_APPEND $sections $addendum
+  LIST_APPEND $sections $body
+  REL::CREATE_RELEASE_NOTES($sections)
   RETURN {
     version: $version,
     staging_branch: "pre-release",
@@ -86,7 +88,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
 }
 
 # Build: HOW is one leg built.
-FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
+FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
   # CUSTOMIZE (2/3): build one leg and stage finished files.
   LET $name: STRING = $leg.name
   MKDIR $out_dir
@@ -95,7 +97,7 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: STRING): VOID {
 }
 
 # Publish: WHERE does it go.
-FUNC DO_PUBLISH($version: STRING, $artifact_dir: STRING, $dry_run: BOOL): VOID {
+FUNC DO_PUBLISH($version: STRING, $artifact_dir: PATH, $dry_run: BOOL): VOID {
   # CUSTOMIZE (3/3): publish the swept artifacts to the registry.
   IF $dry_run {
     ECHO "dry run: would publish {{ $version }} from {{ $artifact_dir }}"
