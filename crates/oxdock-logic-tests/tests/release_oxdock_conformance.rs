@@ -3737,11 +3737,7 @@ fn notes_setter_rejects_empty_text() -> Result<()> {
     let mut io = run.io.clone();
     io.set_stderr(Some(buffer.clone()));
     let err = run
-        .invoke_rel(
-            "CREATE_RELEASE_NOTES",
-            vec![list_value(&["  \n"])],
-            io,
-        )
+        .invoke_rel("CREATE_RELEASE_NOTES", vec![list_value(&["  \n"])], io)
         .expect_err("empty text must fail");
     assert!(
         err.contains("EXIT requested"),
@@ -4296,10 +4292,7 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     let run = rel_lib_harness()?;
-    run.call(
-        "CREATE_RELEASE_NOTES",
-        vec![list_value(&["Hello.\n"])],
-    )?;
+    run.call("CREATE_RELEASE_NOTES", vec![list_value(&["Hello.\n"])])?;
     assert_eq!(
         read_runner_notes(&run.root)?,
         format!("Hello.\n\n{}\n", credit_footer()),
@@ -4352,10 +4345,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
         root.join("runner-tmp")?.as_path().display().to_string(),
     );
     unset.io = io;
-    let (chain, stderr) = unset.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![list_value(&["Body.\n"])],
-    );
+    let (chain, stderr) = unset.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("PIPELINE_DIR is unset") || stderr.contains("PIPELINE_DIR is unset"),
         "unset PIPELINE_DIR fails closed naming the requirement: {chain} {stderr}"
@@ -4365,10 +4355,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
     missing
         .io
         .insert_inherit_env("PIPELINE_DIR", missing.root.as_path().display().to_string());
-    let (chain, stderr) = missing.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![list_value(&["Body.\n"])],
-    );
+    let (chain, stderr) = missing.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("release-notes-credit.txt") || stderr.contains("release-notes-credit.txt"),
         "missing credit snippet fails closed naming the file: {chain} {stderr}"
@@ -4382,10 +4369,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
             .join("pipeline/.github/scripts/release/helpers/release-notes-credit.txt")?,
         b"  \n",
     )?;
-    let (chain, stderr) = blank.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![list_value(&["Body.\n"])],
-    );
+    let (chain, stderr) = blank.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("credit snippet is empty") || stderr.contains("credit snippet is empty"),
         "blank credit snippet fails closed naming the guard: {chain} {stderr}"
@@ -4429,10 +4413,7 @@ fn rel_create_release_notes_orders_sections_and_skips_blanks() -> Result<()> {
         "digest covers the joined bytes"
     );
     for sections in [vec!["Addendum.\n", "  \n\n"], vec!["", "  \n"]] {
-        let (chain, stderr) = run.call_err(
-            "CREATE_RELEASE_NOTES",
-            vec![list_value(&sections)],
-        );
+        let (chain, stderr) = run.call_err("CREATE_RELEASE_NOTES", vec![list_value(&sections)]);
         assert!(
             chain.contains("empty") || stderr.contains("empty"),
             "blank last section fails closed instead of shipping section-only notes: {chain} {stderr}"
@@ -4454,10 +4435,7 @@ fn rust_lib_resolve_usage_commands_reads_entries_in_order() -> Result<()> {
         manifest_value(true, vec![]),
         manifest_value(
             true,
-            vec![(
-                "release_usage_commands",
-                oxdock_core::Value::list(vec![]),
-            )],
+            vec![("release_usage_commands", oxdock_core::Value::list(vec![]))],
         ),
     ] {
         let entries = run.call("RESOLVE_RELEASE_USAGE_COMMANDS", vec![manifest])?;
@@ -4511,7 +4489,10 @@ fn rust_lib_resolve_usage_commands_rejects_bad_entries() -> Result<()> {
     int_title.insert("title".to_string(), oxdock_core::Value::int(123));
     int_title.insert("command".to_string(), str_value("printf 'a\\n'"));
     let cases: Vec<(Vec<oxdock_core::Value>, &str)> = vec![
-        (vec![usage_entry_value("  ", "printf 'a\\n'")], "blank title"),
+        (
+            vec![usage_entry_value("  ", "printf 'a\\n'")],
+            "blank title",
+        ),
         (vec![usage_entry_value("Demo", "  ")], "blank command"),
         (
             vec![oxdock_core::Value::map(missing_title)],
@@ -4528,22 +4509,13 @@ fn rust_lib_resolve_usage_commands_rejects_bad_entries() -> Result<()> {
             vec![usage_entry_value("two\nlines", "printf 'a\\n'")],
             "newline",
         ),
-        (
-            vec![oxdock_core::Value::map(extra_key)],
-            "unknown",
-        ),
-        (
-            vec![oxdock_core::Value::map(int_title)],
-            "expected STRING",
-        ),
+        (vec![oxdock_core::Value::map(extra_key)], "unknown"),
+        (vec![oxdock_core::Value::map(int_title)], "expected STRING"),
     ];
     for (entries, needle) in cases {
         let manifest = manifest_value(
             true,
-            vec![(
-                "release_usage_commands",
-                oxdock_core::Value::list(entries),
-            )],
+            vec![("release_usage_commands", oxdock_core::Value::list(entries))],
         );
         let (chain, stderr) = run.call_err("RESOLVE_RELEASE_USAGE_COMMANDS", vec![manifest]);
         assert!(
@@ -4564,7 +4536,8 @@ fn rust_lib_resolve_usage_commands_rejects_bad_entries() -> Result<()> {
 fn rel_capture_usage_section_renders_titles_and_provenance() -> Result<()> {
     let run = rel_lib_harness()?;
     run.manager.respond("demo-help", "demo output line\n");
-    run.manager.respond("render-help", "render output\nsecond line\n");
+    run.manager
+        .respond("render-help", "render output\nsecond line\n");
     let section = run.call(
         "CAPTURE_RELEASE_USAGE_SECTION",
         vec![
@@ -4681,8 +4654,7 @@ fn rel_capture_usage_section_fails_closed() -> Result<()> {
             ],
         );
         assert!(
-            chain.contains("RUNNER_ARCH is not set")
-                || stderr.contains("RUNNER_ARCH is not set"),
+            chain.contains("RUNNER_ARCH is not set") || stderr.contains("RUNNER_ARCH is not set"),
             "blank runner arch fails closed naming the env var: {chain} {stderr}"
         );
     }
@@ -4718,8 +4690,7 @@ fn rel_capture_usage_section_fails_closed() -> Result<()> {
     let run = rel_lib_harness()?;
     run.manager.respond_fail("broken-help");
     run.manager.respond("empty-help", "  \n");
-    run.manager
-        .respond("fence-help", "before\n```text\nx\n");
+    run.manager.respond("fence-help", "before\n```text\nx\n");
     run.manager.respond_fail("broken-multi");
     for (command, needle) in [
         ("broken-help", "failed"),
@@ -5706,8 +5677,10 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
     run.simulate_installer_stdout("## Install\n\nFixture install section.\n");
     // The real manifest declares captured usage for both bins:
     // script each `cargo run` capture before executing.
-    run.manager
-        .respond("cargo run --locked -p oxdock --all-features", "oxdock fixture usage\n");
+    run.manager.respond(
+        "cargo run --locked -p oxdock --all-features",
+        "oxdock fixture usage\n",
+    );
     run.manager.respond(
         "cargo run --locked -p oxdock-render --all-features",
         "oxdock-render fixture usage\n",
