@@ -6,7 +6,13 @@ Three attribute macros cover the host extension points, and each derives from th
 
 `#[oxdock_enum]` turns a unit-only Rust enum into a closed OxDock string set. The macro derives `OxDockLiteralEnum` from the variant list (snake_case spellings by default, `rename_all` picks `lowercase`, `kebab-case`, or `exact`, and `#[oxdock_enum(name = "...")]` on one variant overrides its spelling). Register the set on a host module with `.with_literal_type::<TheEnum>("THE_ENUM")` for scripts to bind by name, and type parameters with `#[literal_enum]` so the generated extractor parses the word back into the enum.
 
-See the [runnable example]({{ $global.engine_example_url }}) in `oxdock-core`.
+The three spellings of one variant, each decided at its own site:
+
+- Rust variant `FastPath`: the macro converts the ident to the literal `"fast_path"` at compile time (snake_case by default, or the configured `rename_all` / per-variant spelling). Nothing infers it at runtime.
+- Registration name `MODE`: supplied verbatim to `.with_literal_type::<Mode>("MODE")`, never derived from the enum name. Scripts reference it as the type word `MODE`, which the DSL grammar requires to be ALL_UPPERCASE.
+- Script value `"fast_path"`: matched exactly against the baked-in literals, with no case folding.
+
+See the [runnable example]({{ $global.engine_example_url }}) in `oxdock-core`: it defines a closed enum set, registers it under an ALL_UPPERCASE name, and binds it from a script.
 
 
 ## Design notes

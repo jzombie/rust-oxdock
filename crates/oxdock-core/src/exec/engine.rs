@@ -1,11 +1,12 @@
-//! Fluent host-extension facade: register functions and types, run scripts.
+//! Fluent host-extension facade: register functions, types, and closed
+//! literal sets, then run scripts.
 //!
 //! Raw pipeline setup (filesystem resolver, process manager, IO, registry
 //! assembly) lives here, so downstream integrations never touch it:
 //!
 //! ```rust
 //! use oxdock_core::{DiagnosticResult, Engine, OxDockFn, OxDockType, Value};
-//! use oxdock_func_macro::{oxdock_func, oxdock_type};
+//! use oxdock_func_macro::{oxdock_enum, oxdock_func, oxdock_type};
 //! use std::fmt;
 //!
 //! /// Opaque label type.
@@ -25,25 +26,44 @@
 //!     Ok(Value::mint_heap(EngineTag::descriptor(), EngineTag("demo".into())))
 //! }
 //!
+//! /// Closed string set. The macro converts each PascalCase variant
+//! /// ident to a snake_case literal (`FastPath` becomes `"fast_path"`)
+//! /// at compile time. Nothing is inferred later: the literals are
+//! /// baked into the generated code.
+//! #[oxdock_enum]
+//! #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//! enum EngineMode {
+//!     FastPath,
+//!     SlowPath,
+//! }
+//!
 //! fn main() {
 //!     let temp = oxdock_fs::GuardedPath::tempdir().unwrap();
 //!     let root = temp.as_guarded_path().clone();
 //!     let mut engine = Engine::new();
-//!     engine.register_module(oxdock_core::HostModule {
-//!         name: "DEMO".to_string(),
-//!         funcs: vec![EngineMakeTag::registration()],
-//!         types: vec![EngineTag::descriptor()],
-//!         record_schemas: vec![],
-//!         literal_types: vec![],
-//!         states: vec![],
-//!     });
+//!     engine.register_module(
+//!         oxdock_core::HostModule {
+//!             name: "DEMO".to_string(),
+//!             funcs: vec![EngineMakeTag::registration()],
+//!             types: vec![EngineTag::descriptor()],
+//!             record_schemas: vec![],
+//!             literal_types: vec![],
+//!             states: vec![],
+//!         }
+//!         // Registered under this exact ALL_UPPERCASE name. The name
+//!         // is supplied here, not derived from the enum name.
+//!         .with_literal_type::<EngineMode>("ENGINE_MODE"),
+//!     );
+//!     // In scripts, the type word must be ALL_UPPERCASE and the
+//!     // quoted value must match a literal exactly.
 //!     let run = engine
 //!         .run_script(
 //!             &root,
-//!             "IMPORT [DEMO]\nLET $t: ENGINE_DOCTEST_TAG = ENGINE_MAKE_TAG()\n",
+//!             "IMPORT [DEMO]\nLET $t: ENGINE_DOCTEST_TAG = ENGINE_MAKE_TAG()\nLET $m: ENGINE_MODE = \"fast_path\"\n",
 //!         )
 //!         .expect("script runs");
 //!     assert!(run.bindings.contains_key("t"));
+//!     assert_eq!(run.bindings.get("m").and_then(|v| v.as_str()), Some("fast_path"));
 //! }
 //! ```
 //!
