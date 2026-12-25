@@ -26980,6 +26980,47 @@ fn template_calls_join_nested_container_args_structurally() {
 }
 
 #[test]
+fn branch_lists_unify_payload_wise_in_inline_blocks() {
+    // Regression (examples-dryrun CI): the ssh-proxy shape. An
+    // inline block whose branches return a mixed literal/templated
+    // list and an all-literal list unifies payload-wise to
+    // `LIST<STRING>` instead of failing `cannot unify
+    // LIST<STRING> and LIST<"ssh" | ...>` at dry-run.
+    let steps = parse_entry(indoc! {r#"
+        FUNC BUILD($cmd: STRING): LIST<STRING> {
+            LET $hop: LIST<STRING> = {
+                IF $cmd != "" {
+                    RETURN ["ssh", "-o", "BatchMode=yes", "orb", "{{ $cmd }}"]
+                } ELSE {
+                    RETURN ["ssh", "-o", "BatchMode=yes", "orb"]
+                }
+            }
+            RETURN $hop
+        }
+        LET $exec_argv: LIST<STRING> = BUILD("ls -la")
+        LET $shell_argv: LIST<STRING> = BUILD("")
+        ASSERT_EQ STD::LEN($exec_argv) 5
+        ASSERT_EQ $exec_argv.4 "ls -la"
+        ASSERT_EQ STD::LEN($shell_argv) 4
+        ASSERT_EQ $shell_argv.3 "orb"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("branch argv lists run");
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("branch argv lists pass dry-run validation");
+}
+
+#[test]
 fn literal_union_escaped_braces_are_literals() {
     // Audit directive 2: `"\{{foo}}"` is an escaped constant, not a
     // template. It infers the singleton set naming `"{{foo}}"` for

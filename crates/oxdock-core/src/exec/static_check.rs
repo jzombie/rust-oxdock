@@ -2275,11 +2275,15 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
 
 /// Unify two terminal types: equal stays, any `ANY` widens to `ANY`
 /// (unidirectional — `ANY` never narrows to concrete), subset-union
-/// joins yield the enclosing union, same-kind containment widens to
-/// the bare word, everything else fails naming both.
+/// joins yield the enclosing union, same-constructor containers join
+/// payload-wise, same-kind containment widens to the bare word,
+/// everything else fails naming both. `VOID` joins only `VOID`.
 fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> {
     if tags_equal(&left, &right) {
         return Ok(left);
+    }
+    if matches!(left, TypeTag::Void) || matches!(right, TypeTag::Void) {
+        return Err(check_diag::check_cannot_unify(ctx, &left, &right));
     }
     if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
         return Ok(TypeTag::Any);
@@ -2314,6 +2318,14 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
     {
         return Ok(right);
     }
+    // Same-constructor containers join payload-wise (see
+    // `unify_structural_containers`): branch lists
+    // `LIST<STRING>` (literals mixed with a templated string) and
+    // `LIST<"ssh" | ...>` (all literals) unify element-wise instead
+    // of failing at the container head.
+    if let Some(joined) = unify_structural_containers(&left, &right, ctx) {
+        return joined;
+    }
     // Same-kind containment: a shaped value IS its bare word, so mixed
     // branches widen to the general tag instead of failing. Narrowing
     // never happens here: unknown shapes never unify INTO fixed ones.
@@ -2335,6 +2347,72 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
         return Ok(TypeTag::Map);
     }
     Err(check_diag::check_cannot_unify(ctx, &left, &right))
+}
+
+/// Payload-wise join for same-constructor containers: lists, maps,
+/// and handles recurse into their payload, and records with the
+/// same field names, optionality, defaults, aliases, and openness
+/// join field by field, so `LIST<STRING>` meets
+/// `LIST<"a" | "b">` element-wise (the leaf literal rules in
+/// [`unify`] decide each payload) instead of failing at the
+/// container head. A payload failure names the enclosing pair,
+/// never the inner leaf alone. `None` when the pair shares no
+/// container shape, leaving mixed-kind widening and the loud
+/// failure to [`unify`]. Single owner for container joins,
+/// mirroring [`join_container_elements`] element inference.
+fn unify_structural_containers(
+    left: &TypeTag,
+    right: &TypeTag,
+    ctx: &str,
+) -> Option<DiagnosticResult<TypeTag>> {
+    match (left, right) {
+        (TypeTag::ListOf(a), TypeTag::ListOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::ListOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::MapOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::HandleOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::Record(a_fields, a_open), TypeTag::Record(b_fields, b_open))
+            if a_open == b_open && a_fields.len() == b_fields.len() =>
+        {
+            let mut fields: Vec<oxdock_parser::Field> = Vec::with_capacity(a_fields.len());
+            for field in a_fields.iter() {
+                let other = b_fields
+                    .iter()
+                    .find(|candidate| candidate.name == field.name)?;
+                if other.optional != field.optional
+                    || other.alias != field.alias
+                    || other.default != field.default
+                {
+                    return None;
+                }
+                match unify(field.ty.clone(), other.ty.clone(), ctx) {
+                    Ok(joined) => {
+                        let mut merged = field.clone();
+                        merged.ty = joined;
+                        fields.push(merged);
+                    }
+                    Err(_) => {
+                        return Some(Err(check_diag::check_cannot_unify(ctx, left, right)));
+                    }
+                }
+            }
+            Some(Ok(TypeTag::Record(fields.into(), *a_open)))
+        }
+        _ => None,
+    }
 }
 
 fn classify_guard(guard: Option<&GuardExpr>) -> GuardClass {
@@ -9482,6 +9560,114 @@ mod tests {
             &unify(record_literal, record_union.clone(), "t")
                 .expect("literal record into nullable string-record union"),
             &record_union
+        ));
+    }
+
+    #[test]
+    fn unify_joins_containers_payload_wise() {
+        // Branch joins recurse into containers: a mixed
+        // literal/templated list (`LIST<STRING>`) meets an
+        // all-literal list (`LIST<"ssh" | ...>`) element-wise and
+        // widens to `LIST<STRING>`, literal payloads merge, record
+        // fields join by name, and payload mismatches still fail
+        // naming the enclosing pair.
+        let lit = |members: &[&str]| {
+            TypeTag::literal_union(members.iter().map(|m| m.to_string()).collect())
+        };
+        let list_of = |inner: TypeTag| TypeTag::ListOf(std::sync::Arc::new(inner));
+        let ssh_args = list_of(lit(&["ssh", "-o", "BatchMode=yes", "orb"]));
+        assert!(tags_equal(
+            &unify(list_of(TypeTag::String), ssh_args.clone(), "t").expect("mixed meets literal"),
+            &list_of(TypeTag::String)
+        ));
+        assert!(tags_equal(
+            &unify(ssh_args.clone(), list_of(TypeTag::String), "t").expect("literal meets mixed"),
+            &list_of(TypeTag::String)
+        ));
+        assert!(tags_equal(
+            &unify(list_of(lit(&["a"])), list_of(lit(&["b"])), "t")
+                .expect("literal payloads merge"),
+            &list_of(lit(&["a", "b"]))
+        ));
+        let map_of = |inner: TypeTag| TypeTag::MapOf(std::sync::Arc::new(inner));
+        assert!(tags_equal(
+            &unify(map_of(TypeTag::String), map_of(lit(&["a"])), "t").expect("map payload widens"),
+            &map_of(TypeTag::String)
+        ));
+        let record_k = |ty: TypeTag| {
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "k".to_string(),
+                    ty,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                false,
+            )
+        };
+        assert!(tags_equal(
+            &unify(record_k(lit(&["a"])), record_k(lit(&["b"])), "t").expect("record fields merge"),
+            &record_k(lit(&["a", "b"]))
+        ));
+        assert!(tags_equal(
+            &unify(record_k(TypeTag::String), record_k(lit(&["a"])), "t")
+                .expect("record field widens"),
+            &record_k(TypeTag::String)
+        ));
+        // Payload mismatches and differing record keys fail loudly.
+        let err = unify(list_of(TypeTag::Int), list_of(TypeTag::String), "t")
+            .expect_err("int payload must not unify with string payload");
+        assert!(
+            format!("{err:#}").contains("LIST<INT>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        let record_j = |ty: TypeTag| {
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "j".to_string(),
+                    ty,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                false,
+            )
+        };
+        assert!(unify(record_k(TypeTag::Int), record_j(TypeTag::Int), "t").is_err());
+        // `HANDLE<VOID>` (join-only task) must not widen into
+        // `HANDLE<ANY>`: the `VOID` guard in `unify` runs before the
+        // `ANY` arm, so neither order unifies, and the failure names
+        // the enclosing handle pair. `VOID` with itself and a
+        // widening string payload still join.
+        let handle_of = |inner: TypeTag| TypeTag::HandleOf(std::sync::Arc::new(inner));
+        let err = unify(handle_of(TypeTag::Void), handle_of(TypeTag::Any), "t")
+            .expect_err("void handle must not widen into any handle");
+        assert!(
+            format!("{err:#}").contains("HANDLE<VOID>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        let err = unify(handle_of(TypeTag::Any), handle_of(TypeTag::Void), "t")
+            .expect_err("any handle must not absorb a void handle");
+        assert!(
+            format!("{err:#}").contains("HANDLE<VOID>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        assert!(unify(TypeTag::Void, TypeTag::Any, "t").is_err());
+        assert!(unify(TypeTag::Any, TypeTag::Void, "t").is_err());
+        assert!(tags_equal(
+            &unify(handle_of(TypeTag::Void), handle_of(TypeTag::Void), "t")
+                .expect("void handles join"),
+            &handle_of(TypeTag::Void)
+        ));
+        assert!(tags_equal(
+            &unify(handle_of(TypeTag::String), handle_of(lit(&["a"])), "t")
+                .expect("handle payload widens to string"),
+            &handle_of(TypeTag::String)
         ));
     }
 
