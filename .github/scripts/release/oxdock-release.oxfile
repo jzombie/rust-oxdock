@@ -18,7 +18,7 @@
 # writes it from RESOLVE_JSON).
 INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH, RUNNER_TEMP, PIPELINE_DIR]
 IMPORT [STD, "helpers/rust-helpers.oxfile" AS RUST, "../helpers/cargo-helpers.oxfile" AS CARGO, "helpers/release-helpers.oxfile" AS REL, "helpers/changelog-helpers.oxfile" AS CHANGELOG]
-IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE INSTALLER_VARIANT, TYPE CARGO_INSTALL FROM "helpers/rust-helpers.oxfile"]
+IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE ACTIVE_INSTALLER_VARIANT, TYPE INSTALLER_VARIANT, TYPE CARGO_INSTALL FROM "helpers/rust-helpers.oxfile"]
 IMPORT [TYPE RELEASE_USAGE_COMMAND FROM "helpers/release-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
@@ -105,7 +105,9 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   # once per entry on this resolve runner, before any leg runs.
   LET $install_section: STRING = ""
   IF $installer_variant != "" {
-    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
+    LET $variant_str: STRING = $installer_variant
+    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $variant_str
+    LET $installer_config: INSTALLER_CONFIG = {variant: $active_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
     $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
   }
   LET $usage_section: STRING = RUST::CAPTURE_RELEASE_USAGE_SECTION($usage_entries)
@@ -160,11 +162,11 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
   RUST::SETUP_TARGET($leg.target)
   LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
   # Generated installer scripts ride the first leg the same
-  # way, staged before CARGO_BUILD: STAGE_INSTALLER_SCRIPTS
-  # no-ops off the first leg and when no variant is configured,
-  # so this chain stays unconditional, and generation fails
-  # fast on an unselectable target triple instead of after the
-  # first leg already compiled release binaries.
+  # way, staged before CARGO_BUILD: the variant guard below
+  # constructs an active-only config, STAGE_INSTALLER_SCRIPTS
+  # no-ops off the first leg, and generation fails fast on an
+  # unselectable target triple instead of after the first leg
+  # already compiled release binaries.
   LET $installer_variant: INSTALLER_VARIANT = RUST::RESOLVE_INSTALLER_VARIANT($manifest)
   IF $installer_variant != "" {
     LET $installer_product: STRING = RUST::RESOLVE_INSTALLER_PRODUCT($manifest, $bins, $installer_variant)
@@ -177,7 +179,9 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
     IF RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
       $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
     }
-    LET $installer_config: INSTALLER_CONFIG = {variant: $installer_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos, bins: $bins}
+    LET $variant_str: STRING = $installer_variant
+    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $variant_str
+    LET $installer_config: INSTALLER_CONFIG = {variant: $active_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos, bins: $bins}
     RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_config, $specs, $out_dir)
   }
   RUST::CARGO_BUILD($leg.bin, $leg.target, $build_args)

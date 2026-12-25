@@ -2207,15 +2207,15 @@ fn oxdock_build_skips_cargo_block_when_crates_io_publish_is_off() -> Result<()> 
     Ok(())
 }
 
-/// The installer invocation fails closed on a blank variant:
-/// the typed config admits `""` for the no-scripts state and
-/// the stage/preview wrappers short-circuit it, so the guard
-/// inside the invocation is the backstop keeping a blank
-/// variant from ever reaching the installer CLI.
+/// The installer config fails closed on a blank variant: the
+/// config variant is `ACTIVE_INSTALLER_VARIANT`-typed, so `""`
+/// (the no-scripts sentinel) can never bind into an active
+/// config and reach the installer CLI. Callers guard the
+/// sentinel before constructing a config.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
-fn rust_lib_run_installer_rejects_blank_variant() -> Result<()> {
+fn rust_lib_generate_install_instructions_rejects_blank_variant() -> Result<()> {
     use std::collections::BTreeMap;
     let run = rust_lib_harness()?;
     let mut config = BTreeMap::new();
@@ -2230,20 +2230,17 @@ fn rust_lib_run_installer_rejects_blank_variant() -> Result<()> {
         str_value("https://example.com/tags"),
     );
     config.insert("version".to_string(), str_value("9.9.9-t"));
-    let out_dir = run.root.join("installer-out")?;
     let (err, stderr) = run.call_err(
-        "RUN_OXDOCK_INSTALLER",
+        "GENERATE_INSTALL_INSTRUCTIONS",
         vec![
             oxdock_core::Value::map(config),
             list_value(&["x86_64-unknown-linux-musl"]),
-            oxdock_core::Value::path(out_dir.as_path().to_path_buf()),
-            oxdock_core::Value::bool(false),
         ],
     );
     let rendered = format!("{err}\n{stderr}");
     assert!(
-        rendered.contains("invalid installer variant '' (want generic or oxdock)"),
-        "blank variant must fail closed at the invocation: {rendered}"
+        rendered.contains("expected one of \"generic\", \"oxdock\", got \"\""),
+        "blank variant must fail the active-set bind naming the set: {rendered}"
     );
     Ok(())
 }
@@ -2269,7 +2266,7 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 release_bins = ["demo"]
                 release_installer_variant = "plain"
             "#},
-            "expected one of \"generic\", \"oxdock\", \"\"",
+            "invalid release_installer_variant 'plain' (want generic or oxdock, or remove the key to ship no installer scripts)",
         ),
         (
             indoc::indoc! {r#"

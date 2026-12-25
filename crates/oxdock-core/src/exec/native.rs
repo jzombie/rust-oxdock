@@ -917,7 +917,8 @@ pub struct FuncParam {
 
 /// Required argument count: total params minus trailing optionals.
 /// Callers may pass any count in `required..=total`; omitted trailing
-/// MAPs fill with an empty MAP. Shared by the static arity gate and
+/// params fill with their neutral value (see
+/// `optional_neutral_value`). Shared by the static arity gate and
 /// the runtime gate so the two can never disagree.
 pub fn required_arity(params: &[FuncParam]) -> usize {
     params
@@ -927,8 +928,30 @@ pub fn required_arity(params: &[FuncParam]) -> usize {
         .fold(params.len(), |count, _| count - 1)
 }
 
-/// Fill omitted trailing optional MAP params with empty MAPs. The
-/// caller guarantees `values.len()` is within
+/// Neutral value for one omitted trailing optional param: an empty
+/// MAP when the declared type admits one (options MAPs), else `NULL`
+/// when only null verifies (optional literal enums). Single owner
+/// for the omission fill, shared by `fill_optional_args` here and
+/// mirrored by the macro-generated arity fill, so the two fills
+/// cannot drift.
+fn optional_neutral_value(param: &FuncParam) -> Value {
+    let admits = |value: &Value| {
+        param
+            .param_type
+            .as_ref()
+            .is_some_and(|tag| crate::check_value_at(tag, value, "optional fill").is_ok())
+    };
+    let empty_map = Value::map(BTreeMap::new());
+    if admits(&empty_map) || !admits(&Value::null()) {
+        empty_map
+    } else {
+        Value::null()
+    }
+}
+
+/// Fill omitted trailing optional params with their neutral values
+/// (see `optional_neutral_value`). The caller guarantees
+/// `values.len()` is within
 /// `required_arity(params)..=params.len()`; anything else is a bug,
 /// not a user error, so over- and under-counts panic loudly.
 pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<Value> {
@@ -941,7 +964,8 @@ pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<V
         "arity gate must run before fill_optional_args"
     );
     while values.len() < params.len() {
-        values.push(Value::map(BTreeMap::new()));
+        let position = values.len();
+        values.push(optional_neutral_value(&params[position]));
     }
     values
 }
@@ -3501,7 +3525,10 @@ enum MergePolicy {
 /// `fail_on_duplicate` fails naming the repeated key, so two files
 /// claiming one placeholder fail the run instead of shadowing each
 /// other. `overwrite` lets later files win, for environment overlays.
-/// Non MAP elements fail naming their position.
+/// Non MAP elements fail naming their position. The policy argument
+/// is typed by the exported `STD::MERGE_POLICY` closed set
+/// (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
+/// `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
 ///
 /// A frozen (`CONST`-derived) list or element fails instead of
 /// deriving, mirroring `MAP_SET`: `CONST` bindings never produce a
@@ -3521,7 +3548,7 @@ fn merge_maps(
     /// LIST of MAPs to merge in order.
     #[reject_frozen]
     maps: Vec<BTreeMap<String, Value>>,
-    /// Duplicate policy.
+    /// Duplicate policy (`STD::MERGE_POLICY`).
     #[literal_enum]
     policy: MergePolicy,
 ) -> DiagnosticResult<Value> {
@@ -4921,7 +4948,10 @@ enum StreamName {
 /// runner sinks, and any materialized stdin stream (only a directly
 /// inherited fd falls back to the process check). A transparent root tee
 /// still answers the session question via the process check. The name
-/// matches exactly (no case folding): anything else bails. AST-only:
+/// matches exactly (no case folding): anything else bails. The argument
+/// is typed by the exported `STD::STREAM_NAME` closed set
+/// (`"stdin" | "stdout" | "stderr"`), so scripts bind it as
+/// `LET $s: STREAM_NAME = "stdout"` and pass `$s` typed. AST-only:
 /// reads the step context like the other introspection functions.
 ///
 #[oxdock_func(returns = TypeTag::Bool)]
@@ -4936,7 +4966,7 @@ enum StreamName {
 )]
 fn is_terminal<P: ProcessManager>(
     cx: &mut StepCtx<P>,
-    /// Stream name: `stdin`, `stdout`, or `stderr` (exact match).
+    /// Stream name (`STD::STREAM_NAME`, exact match).
     #[literal_enum]
     stream_name: StreamName,
 ) -> DiagnosticResult<Value> {
@@ -6900,10 +6930,31 @@ impl<P: ProcessManager> HostModule<P> {
         self
     }
 
+    /// Start a module with empty collections: name first, then the
+    /// `funcs`/`types` fields or the chainable `with_state` /
+    /// `with_literal_type` builders. Prefer this over spelling every
+    /// collection in a struct literal.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            funcs: Vec::new(),
+            types: Vec::new(),
+            record_schemas: Vec::new(),
+            literal_types: Vec::new(),
+            states: Vec::new(),
+        }
+    }
+
     /// Export a Rust enum's closed literal set as a script-visible
     /// type under `name` (`MODULE::name` qualified, or bare after
-    /// importing the module). Chainable, like registration.
+    /// importing the module). Chainable, like registration. An enum
+    /// with no variants is a programmer error and panics, like
+    /// duplicate host type registration.
     pub fn with_literal_type<E: OxDockLiteralEnum>(mut self, name: &'static str) -> Self {
+        assert!(
+            !E::VARIANTS.is_empty(),
+            "literal type `{name}` needs at least one variant"
+        );
         self.literal_types.push(LiteralTypeEntry {
             name,
             variants: E::VARIANTS,
@@ -7014,6 +7065,14 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
         );
     }
     for entry in &module.literal_types {
+        // Hand-built entries bypass `with_literal_type`, so the
+        // closed set stays non-empty on this path too.
+        assert!(
+            !entry.variants.is_empty(),
+            "literal type `{}` in module `{}` needs at least one variant",
+            entry.name,
+            module.name
+        );
         type_env.insert_host_type(
             &module.name,
             entry.name,

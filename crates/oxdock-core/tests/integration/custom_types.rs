@@ -6,9 +6,9 @@
 
 use indoc::indoc;
 use oxdock_core::{
-    DryRunInput, Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockLiteralEnum, OxDockType,
-    RecordSchema, STD_MODULE_NAME, TypeTag, Value, compile_graph_with_fs_modules_and_entry,
-    dry_run_listing,
+    DryRunInput, Engine, EngineOutput, Field, HostModule, HostRegistration, LiteralTypeEntry,
+    OxDockFn, OxDockLiteralEnum, OxDockType, RecordSchema, STD_MODULE_NAME, TypeTag, Value,
+    compile_graph_with_fs_modules_and_entry, dry_run_listing,
 };
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, WorkspaceFs};
@@ -3343,16 +3343,25 @@ enum Mode {
     SlowPath,
 }
 
+/// Describe an optional mode: `Mode` when present, `none`
+/// when the argument is omitted or `NULL`.
+#[oxdock_func(pure, returns = TypeTag::String)]
+fn describe_mode(
+    /// Optional mode spelling.
+    #[optional]
+    #[literal_enum]
+    mode: Option<Mode>,
+) -> DiagnosticResult<Value> {
+    Ok(Value::string(match mode {
+        Some(mode) => mode.to_literal().to_string(),
+        None => "none".to_string(),
+    }))
+}
+
 fn mode_module<P: ProcessManager>() -> HostModule<P> {
-    HostModule {
-        name: "TEST".to_string(),
-        funcs: vec![],
-        types: vec![],
-        record_schemas: vec![],
-        literal_types: vec![],
-        states: vec![],
-    }
-    .with_literal_type::<Mode>("MODE")
+    let mut module = HostModule::new("TEST");
+    module.funcs = vec![DescribeMode::registration()];
+    module.with_literal_type::<Mode>("MODE")
 }
 
 fn run_with_mode_host(root: &GuardedPath, script: &str) -> DiagnosticResult<EngineOutput> {
@@ -3442,4 +3451,123 @@ fn exported_enum_registers_as_literal_type() {
         None,
     )
     .expect("dry-run validation accepts admitted enum literals");
+}
+
+#[test]
+fn exported_enum_optional_literal_param_binds() {
+    // Audit directive 6: `#[optional] #[literal_enum] mode:
+    // Option<Mode>` extracts `None` when omitted or `NULL`, the
+    // enum when present, and carries the closed set in metadata.
+    match <DescribeMode as OxDockFn<MockProcessManager>>::registration() {
+        HostRegistration::Stateful { meta, .. }
+        | HostRegistration::Pure { meta, .. }
+        | HostRegistration::Both { meta, .. } => {
+            let params = meta.params.expect("params declared");
+            assert_eq!(params.len(), 1);
+            assert_eq!(params[0].allowed, Some(Mode::VARIANTS));
+            assert!(params[0].optional, "trailing optional param");
+            let tag = params[0].param_type.clone().expect("tag declared");
+            assert!(
+                matches!(&tag, TypeTag::Union(_, members)
+                    if members.iter().any(|m| matches!(m, TypeTag::LiteralUnion(..)))
+                        && members.iter().any(|m| matches!(m, TypeTag::Null))),
+                "param tag admits the set beside NULL: {tag:?}"
+            );
+        }
+    }
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $omitted: STRING = DESCRIBE_MODE()
+            LET $present: STRING = DESCRIBE_MODE("fast-path")
+            LET $null_mode: MODE|NULL = null
+            LET $null: STRING = DESCRIBE_MODE($null_mode)
+            ASSERT_EQ $omitted "none"
+            ASSERT_EQ $present "fast-path"
+            ASSERT_EQ $null "none"
+        "#},
+    )
+    .expect("optional literal enum binds omitted, present, and null");
+
+    let err = run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $bad: STRING = DESCRIBE_MODE("bogus")
+        "#},
+    )
+    .expect_err("non-member optional literal must fail");
+    assert!(
+        diagnostic_chain_contains(&err, "\"bogus\""),
+        "failure names the bogus value: {err:#}"
+    );
+}
+
+#[test]
+fn exported_enum_inspect_names_literal_set() {
+    // Audit directive 8: `INSPECT` names the closed set for both a
+    // script-defined literal union and a host-exported one, so the
+    // sets are visible through the same introspection surface as
+    // every other declared type.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            TYPE ROLE = "full" | "prose"
+            LET $r: ROLE = "full"
+            LET $script_info: MAP<ANY> = INSPECT($r)
+            LET $script_type: STRING = $script_info.type
+            ASSERT_EQ $script_type "\"full\" | \"prose\""
+            LET $m: MODE = "fast-path"
+            LET $host_info: MAP<ANY> = INSPECT($m)
+            LET $host_type: STRING = $host_info.type
+            ASSERT_EQ $host_type "\"fast-path\" | \"slow-path\""
+        "#},
+    )
+    .expect("INSPECT names both literal sets");
+}
+
+/// Hand-written empty closed set: construction paths must refuse it
+/// loudly instead of minting a bottom type.
+#[derive(Clone, Copy)]
+struct EmptyMode;
+
+impl OxDockLiteralEnum for EmptyMode {
+    const VARIANTS: &'static [&'static str] = &[];
+
+    fn from_literal(_value: &str) -> Option<Self> {
+        None
+    }
+
+    fn to_literal(self) -> &'static str {
+        unreachable!("empty set has no literals")
+    }
+}
+
+#[test]
+#[should_panic(expected = "at least one variant")]
+fn with_literal_type_rejects_empty_enum() {
+    let _module =
+        HostModule::<MockProcessManager>::new("TEST").with_literal_type::<EmptyMode>("EMPTY");
+}
+
+#[test]
+#[should_panic(expected = "at least one variant")]
+fn hand_built_empty_literal_entry_rejects_at_registration() {
+    let mut engine = Engine::new();
+    let mut module = HostModule::new("TEST");
+    module.literal_types.push(LiteralTypeEntry {
+        name: "EMPTY",
+        variants: &[],
+    });
+    engine.register_module(module);
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let _ = engine.run_script(&root, "IMPORT [TEST]\n");
 }

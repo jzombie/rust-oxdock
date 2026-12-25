@@ -1438,7 +1438,10 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
     // Literal unions splice their members into one closed set:
     // literals beside only literals merge into a single set,
     // literals beside `STRING` are absorbed by it, and literals
-    // beside anything else fail naming the whole union.
+    // beside `NULL` (alone or with `STRING`) merge into one set
+    // inside a union, so closed sets stay nullable like every
+    // other type. Literals beside anything else fail naming the
+    // whole union.
     if flat
         .iter()
         .any(|member| matches!(member, TypeTag::LiteralUnion(..)))
@@ -1448,24 +1451,47 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
             .filter(|member| !matches!(member, TypeTag::LiteralUnion(..)))
             .cloned()
             .collect();
-        if others.is_empty() {
-            let mut literals: Vec<String> = Vec::new();
-            for member in flat.iter() {
-                if let TypeTag::LiteralUnion(_, members) = member {
-                    for literal in members.iter() {
-                        if !literals.contains(literal) {
-                            literals.push(literal.clone());
+        if others
+            .iter()
+            .all(|member| matches!(member, TypeTag::String | TypeTag::Null))
+        {
+            if others
+                .iter()
+                .any(|member| matches!(member, TypeTag::String))
+            {
+                // `STRING` absorbs the literals; `NULL` rides along.
+                flat = others;
+            } else if others.is_empty() {
+                let mut literals: Vec<String> = Vec::new();
+                for member in flat.iter() {
+                    if let TypeTag::LiteralUnion(_, members) = member {
+                        for literal in members.iter() {
+                            if !literals.contains(literal) {
+                                literals.push(literal.clone());
+                            }
                         }
                     }
                 }
+                return Ok(TypeTag::literal_union(literals));
+            } else {
+                // Only `NULL` beside the literals: merge the set,
+                // then union it with the single null member. The
+                // shared constructor owns the spelling.
+                let mut literals: Vec<String> = Vec::new();
+                for member in flat.iter() {
+                    if let TypeTag::LiteralUnion(_, members) = member {
+                        for literal in members.iter() {
+                            if !literals.contains(literal) {
+                                literals.push(literal.clone());
+                            }
+                        }
+                    }
+                }
+                return Ok(TypeTag::union(vec![
+                    TypeTag::literal_union(literals),
+                    TypeTag::Null,
+                ]));
             }
-            return Ok(TypeTag::literal_union(literals));
-        }
-        if others
-            .iter()
-            .all(|member| matches!(member, TypeTag::String))
-        {
-            flat = others;
         } else {
             // This branch runs only when a literal set is present, so
             // the mixed spelling always spaces the pipe.
@@ -1776,12 +1802,36 @@ impl TypeSnapshot {
             // inside the payload (HANDLE<INT|STRING>), never at the
             // root or beside a value type.
             TypeTag::Union(_, members) => {
+                // The literal-set law, applied to host-built tags too:
+                // a closed set inside a union may sit only beside
+                // `STRING` (which absorbs it at resolution) or `NULL`
+                // (the nullable form), never beside any other member.
+                // Hosts build unions through `TypeTag::union`, which
+                // does not normalize, so registration validates here.
+                if members
+                    .iter()
+                    .any(|member| matches!(member, TypeTag::LiteralUnion(..)))
+                    && members.iter().any(|member| {
+                        !matches!(
+                            member,
+                            TypeTag::LiteralUnion(..) | TypeTag::String | TypeTag::Null
+                        )
+                    })
+                {
+                    return Err(typing_diag::typing_mixed_literal_union(tag.name()));
+                }
                 for member in members.iter() {
                     self.check_tag_known(what, member, false)?;
                 }
             }
-            // Closed literal sets carry no nested tags to validate.
-            TypeTag::LiteralUnion(..) => {}
+            // Closed literal sets carry no nested tags to validate,
+            // but an empty set is never a known type: it names
+            // nothing and would admit vacuously.
+            TypeTag::LiteralUnion(_, members) => {
+                if members.is_empty() {
+                    return Err(typing_diag::typing_empty_union());
+                }
+            }
             // Bare words are variants and cannot be misspelled: every
             // builtin is listed so a new word kind fails here until
             // its directory rule is explicit.
@@ -2309,9 +2359,10 @@ impl<P: ProcessManager> ExecState<P> {
                         ));
                     }
                     if param.optional {
-                        // Omission fills an empty MAP, so only trailing
-                        // MAP params qualify: anything else would fill a
-                        // value the caller never chose.
+                        // Only trailing optional params qualify:
+                        // omission fills from the end, so a required
+                        // param after an optional one could never
+                        // receive its value.
                         let trails = params[position..].iter().all(|later| later.optional);
                         if !trails {
                             return Err(typing_diag::func_optional_before_required(
@@ -2319,14 +2370,18 @@ impl<P: ProcessManager> ExecState<P> {
                                 &meta.name,
                             ));
                         }
-                        // Omission fills an empty MAP, so the param type
-                        // must admit one: checked semantically (empty MAP
-                        // against the type) instead of naming admissible
-                        // constructors, so defaulted shapes and unions
-                        // qualify exactly when the fill verifies.
+                        // Omission fills a neutral value (empty MAP
+                        // or `NULL`, see `optional_neutral_value` in
+                        // the native registry), so the param type
+                        // must admit one: checked semantically
+                        // against the type instead of naming
+                        // admissible constructors, so defaulted
+                        // shapes and unions qualify exactly when a
+                        // fill verifies.
                         let fills = param.param_type.as_ref().is_some_and(|expected| {
                             check_value(expected, &Value::map(std::collections::BTreeMap::new()))
                                 .is_ok()
+                                || check_value(expected, &Value::null()).is_ok()
                         });
                         if !fills {
                             return Err(typing_diag::func_optional_without_map(
@@ -2577,20 +2632,57 @@ fn render_resolve_target<P: ProcessManager>(
             format!("{head}<{}>", rendered.join(", "))
         }
         Spelled::Union(members) => {
-            let separator = if members
-                .iter()
-                .all(|member| matches!(member, Spelled::Literal(_)))
-            {
-                " | "
-            } else {
-                "|"
-            };
-            members
-                .iter()
-                .map(|m| render_resolve_target(state, unit, m))
-                .collect::<Vec<_>>()
-                .join(separator)
+            // Adjacent literal alternatives space the pipe; every
+            // other join stays compact (`STRING|PIPE`, and the pipe
+            // beside `NULL` in a nullable set). Matches
+            // `render_spelled` in the parser, the single canonical
+            // spelling owner, so resolver targets and canonical
+            // spellings agree.
+            let mut rendered = String::new();
+            for (index, member) in members.iter().enumerate() {
+                let spaced = index > 0
+                    && matches!(member, Spelled::Literal(_))
+                    && matches!(members[index - 1], Spelled::Literal(_));
+                if index > 0 {
+                    rendered.push_str(if spaced { " | " } else { "|" });
+                }
+                rendered.push_str(&render_resolve_target(state, unit, member));
+            }
+            rendered
         }
         Spelled::Literal(literal) => render_literal_member(literal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::ExecIo;
+    use oxdock_fs::MockFs;
+    use oxdock_process::MockProcessManager;
+
+    #[test]
+    fn render_resolve_target_spaces_adjacent_literals_only() {
+        // The resolver target must spell exactly what the parser's
+        // canonical form spells: spaced pipes between adjacent
+        // literals, compact pipes beside `NULL` and type words.
+        // A drifted target keys resolution differently from the
+        // canonical spelling the same input produced.
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(MockFs::new()), ExecIo::new()).expect("state");
+        for (spelling, expected) in [
+            ("\"a\" | \"b\" | NULL", "\"a\" | \"b\"|NULL"),
+            ("\"a\"|\"b\"", "\"a\" | \"b\""),
+            ("STRING|PIPE", "STRING|PIPE"),
+            ("NULL|\"a\" | \"b\"", "NULL|\"a\" | \"b\""),
+        ] {
+            let spelled = parse_spelling(spelling).expect("spelling parses");
+            assert_eq!(
+                render_resolve_target(&state, "ENTRY", &spelled),
+                expected,
+                "{spelling}"
+            );
+            assert_eq!(canonicalize_spelling(spelling), expected, "{spelling}");
+        }
     }
 }

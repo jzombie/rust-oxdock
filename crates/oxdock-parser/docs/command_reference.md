@@ -5810,7 +5810,10 @@ bindings (script backends and OS pairs), `LET`-capture sinks, staged
 runner sinks, and any materialized stdin stream (only a directly
 inherited fd falls back to the process check). A transparent root tee
 still answers the session question via the process check. The name
-matches exactly (no case folding): anything else bails. AST-only:
+matches exactly (no case folding): anything else bails. The argument
+is typed by the exported `STD::STREAM_NAME` closed set
+(`"stdin" | "stdout" | "stderr"`), so scripts bind it as
+`LET $s: STREAM_NAME = "stdout"` and pass `$s` typed. AST-only:
 reads the step context like the other introspection functions.
 
 
@@ -5820,7 +5823,7 @@ reads the step context like the other introspection functions.
 
 **Parameters:**
 
-- `$stream_name` (`"stdin" | "stdout" | "stderr"`): Stream name: `stdin`, `stdout`, or `stderr` (exact match).
+- `$stream_name` (`"stdin" | "stdout" | "stderr"`): Stream name (`STD::STREAM_NAME`, exact match).
 
 **Returns:** `BOOL`
 
@@ -5981,7 +5984,10 @@ Merge a LIST of MAPs in order under one duplicate policy.
 `fail_on_duplicate` fails naming the repeated key, so two files
 claiming one placeholder fail the run instead of shadowing each
 other. `overwrite` lets later files win, for environment overlays.
-Non MAP elements fail naming their position.
+Non MAP elements fail naming their position. The policy argument
+is typed by the exported `STD::MERGE_POLICY` closed set
+(`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
+`LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
 
 A frozen (`CONST`-derived) list or element fails instead of
 deriving, mirroring `MAP_SET`: `CONST` bindings never produce a
@@ -5995,7 +6001,7 @@ mutable map.
 **Parameters:**
 
 - `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
-- `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy.
+- `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy (`STD::MERGE_POLICY`).
 
 **Returns:** `MAP<ANY>`
 

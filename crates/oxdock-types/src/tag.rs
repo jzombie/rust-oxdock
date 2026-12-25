@@ -250,8 +250,15 @@ impl TypeTag {
     /// for the spelling: the resolve path and static literal
     /// inference share it. Duplicate members collapse here
     /// (first-seen order), so every caller compares equal sets
-    /// equally; a single member stays a singleton set.
+    /// equally; a single member stays a singleton set. An empty set
+    /// panics: it would name nothing, admit nothing vacuously, and
+    /// render an empty spelling, so construction fails loud on the
+    /// programmer error instead of minting a bottom type.
     pub fn literal_union(members: Vec<String>) -> TypeTag {
+        assert!(
+            !members.is_empty(),
+            "literal_union needs at least one member"
+        );
         let mut unique: Vec<String> = Vec::with_capacity(members.len());
         for member in members {
             if !unique.contains(&member) {
@@ -275,6 +282,21 @@ impl TypeTag {
         match self {
             TypeTag::LiteralUnion(_, members) => Some(members),
             _ => None,
+        }
+    }
+
+    /// Whether the tag is a closed string set, or a union carrying
+    /// one beside other members (the nullable form `ROLE|NULL` a
+    /// `Option<E>` parameter builds). Single owner for the shape
+    /// test, so doc rendering and sidecar checks never restate the
+    /// pattern for one spelling and drift on the other.
+    pub fn has_literal_union(&self) -> bool {
+        match self {
+            TypeTag::LiteralUnion(..) => true,
+            TypeTag::Union(_, members) => members
+                .iter()
+                .any(|member| matches!(member, TypeTag::LiteralUnion(..))),
+            _ => false,
         }
     }
 

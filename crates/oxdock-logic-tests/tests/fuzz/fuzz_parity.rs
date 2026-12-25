@@ -575,6 +575,51 @@ fn has_invalid_prefixed_literal(s: &str) -> bool {
     false
 }
 
+/// One literal-union member value for parity generation: the empty
+/// string, escaped quotes/backslashes, spelling delimiters, and
+/// generated runs over the same alphabet. Values stay raw here;
+/// rendering escapes them canonically through the shared owner.
+fn arb_literal_member() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just("a\"b".to_string()),
+        Just("c\\d".to_string()),
+        Just("x|y".to_string()),
+        Just("a<b>:c,d".to_string()),
+        "[a-z][a-z0-9_ -]*",
+        prop::collection::vec(
+            prop_oneof![
+                "[a-z0-9]",
+                Just(" ".to_string()),
+                Just("|".to_string()),
+                Just("<".to_string()),
+                Just(">".to_string()),
+                Just(":".to_string()),
+                Just(",".to_string()),
+                Just("\"".to_string()),
+                Just("\\".to_string()),
+            ],
+            0..=6,
+        )
+        .prop_map(|chars| chars.concat()),
+    ]
+}
+
+/// One to three literal members for a generated closed set.
+fn arb_literal_members() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(arb_literal_member(), 1..=3)
+}
+
+/// Canonical spaced spelling of a generated closed set, through
+/// the single quoted-member renderer.
+fn literal_union_spelling(members: &[String]) -> String {
+    members
+        .iter()
+        .map(|member| oxdock_parser::render_literal_member(member))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn arb_step_kind() -> impl Strategy<Value = StepKind> {
     prop_oneof![
         prop::collection::vec("[A-Z_][A-Z0-9_]*", 1..3).prop_map(|keys| StepKind::InheritEnv {
@@ -726,13 +771,9 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
                 Just("LIST<MAP>".to_string()),
                 Just("MAP<name: STRING>".to_string()),
                 Just("LIST<PERSON>".to_string()),
-                prop::collection::vec("[a-z][a-z0-9_ -]*", 1..=3).prop_map(|members| {
-                    members
-                        .iter()
-                        .map(|member| format!("\"{member}\""))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                }),
+                arb_literal_members().prop_map(|members| literal_union_spelling(&members)),
+                arb_literal_members()
+                    .prop_map(|members| format!("MAP<k: {}>", literal_union_spelling(&members))),
             ]
         )
             .prop_map(|(name, target)| StepKind::TypeAlias { name, target }),
@@ -766,6 +807,28 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
                     decl_type: "INT".to_string(),
                     is_const: false,
                     rhs: oxdock_parser::BindRhs::Expr(Expr::Literal(Value::int(i as i64))),
+                }
+            }),
+            // Literal-union annotation on LET: the declared set
+            // spells through the shared renderer and the bound
+            // literal is a display-safe member of it.
+            ("[a-z][a-zA-Z0-9_]*", arb_literal_members()).prop_map(|(var, members)| {
+                // The bound literal renders through `Value`'s naive
+                // quoting, so pick the first display-safe member
+                // (no quotes, backslashes, or template openers);
+                // the empty string keeps the shape when none is.
+                let first = members
+                    .iter()
+                    .find(|member| {
+                        !member.contains(['"', '\\', '\n', '\r', '\t']) && !member.contains("{{")
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                StepKind::Bind {
+                    var,
+                    decl_type: literal_union_spelling(&members),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(Expr::Literal(Value::string(first))),
                 }
             }),
             ("[a-z][a-zA-Z0-9_]*", any::<bool>()).prop_map(|(var, b)| {
@@ -891,6 +954,22 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
             body,
             docs: None,
         }),
+        // Literal-union annotation on a FUNC parameter: same
+        // generated set spelling as the LET and TYPE positions.
+        ("FUZZ[A-Z0-9_]*", arb_body(), arb_literal_members()).prop_map(|(name, body, members)| {
+            StepKind::FuncDef {
+                name,
+                params: vec![SpelledParam {
+                    name: "coverage".to_string(),
+                    type_spelling: literal_union_spelling(&members),
+                    optional: false,
+                }],
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body,
+                docs: None,
+            }
+        },),
         arb_command_body().prop_map(|body| StepKind::Timeout {
             duration: Arg::String("10s".to_string(), false),
             body,

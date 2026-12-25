@@ -120,21 +120,23 @@ pub fn render_spelled(spelled: &Spelled) -> String {
         Spelled::Named(name) => name.clone(),
         Spelled::Literal(literal) => render_literal_member(literal),
         Spelled::Union(members) => {
-            // Literal alternatives space the pipe; type unions stay
-            // compact (`STRING|PIPE`).
-            let separator = if members
-                .iter()
-                .all(|member| matches!(member, Spelled::Literal(_)))
-            {
-                " | "
-            } else {
-                "|"
-            };
-            members
-                .iter()
-                .map(render_spelled)
-                .collect::<Vec<_>>()
-                .join(separator)
+            // Adjacent literal alternatives space the pipe; every
+            // other join stays compact (`STRING|PIPE`, and the pipe
+            // beside `NULL` in a nullable set). This matches the
+            // tag constructor's spelling, where a merged literal
+            // set renders spaced inside the compact union join, so
+            // rendered tags and canonical spellings agree.
+            let mut rendered = String::new();
+            for (index, member) in members.iter().enumerate() {
+                let spaced = index > 0
+                    && matches!(member, Spelled::Literal(_))
+                    && matches!(members[index - 1], Spelled::Literal(_));
+                if index > 0 {
+                    rendered.push_str(if spaced { " | " } else { "|" });
+                }
+                rendered.push_str(&render_spelled(member));
+            }
+            rendered
         }
         Spelled::Generic {
             name,
@@ -1167,6 +1169,34 @@ mod tests {
             tag.literal_members(),
             Some(["a".to_string(), "b".to_string()].as_slice())
         );
+        // A nullable set (`"a" | "b"` beside `NULL`, the shape
+        // `finish_union` builds for `ROLE|NULL`) renders one union
+        // spelling that reparses and canonicalizes to itself, and
+        // admits both members and null while rejecting the rest.
+        let nullable = TypeTag::union(vec![tag.clone(), TypeTag::Null]);
+        assert_eq!(canonicalize_spelling(nullable.name()), nullable.name());
+        assert!(check_value(&nullable, &Value::string("a".to_string())).is_ok());
+        assert!(check_value(&nullable, &Value::null()).is_ok());
+        assert!(check_value(&nullable, &Value::string("c".to_string())).is_err());
+        assert!(check_value(&nullable, &Value::int(1)).is_err());
+        // The shared shape test sees the set bare and nullable
+        // alike, and nothing else: doc rendering and sidecar
+        // checks gate on this one owner instead of restating the
+        // pattern per spelling.
+        assert!(tag.has_literal_union());
+        assert!(nullable.has_literal_union());
+        assert!(!TypeTag::String.has_literal_union());
+        assert!(!TypeTag::union(vec![TypeTag::String, TypeTag::Null]).has_literal_union());
+        assert!(!TypeTag::Null.has_literal_union());
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one member")]
+    fn literal_union_rejects_empty_set() {
+        // Audit directive 4: an empty set names nothing, renders an
+        // empty spelling, and admits vacuously, so construction
+        // fails loud on the programmer error.
+        let _ = TypeTag::literal_union(Vec::new());
     }
 
     #[test]

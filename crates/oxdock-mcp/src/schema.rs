@@ -134,6 +134,12 @@ pub fn schema_for_tag(tag: &TypeTag) -> DiagnosticResult<Value> {
             Ok(Value::Object(map))
         }
         TypeTag::LiteralUnion(_, members) => {
+            // An empty set would emit `"enum": []`, which JSON Schema
+            // forbids (`enum` needs at least one value). Construction
+            // already panics on empty; this refuses hand-built tags.
+            if members.is_empty() {
+                return Err(mcp_diag::schema_opaque_type("empty literal union"));
+            }
             let mut map = Map::new();
             map.insert(SCHEMA_TYPE.to_string(), Value::String("string".to_string()));
             map.insert(
@@ -200,8 +206,9 @@ pub fn is_json_compatible(tag: &TypeTag) -> bool {
         | TypeTag::Map
         | TypeTag::Any
         | TypeTag::Handle
-        | TypeTag::HandleOf(_)
-        | TypeTag::LiteralUnion(..) => true,
+        | TypeTag::HandleOf(_) => true,
+        // An empty hand-built set projects to no valid schema.
+        TypeTag::LiteralUnion(_, members) => !members.is_empty(),
         TypeTag::ListOf(element) => is_json_compatible(element),
         TypeTag::MapOf(values) => is_json_compatible(values),
         TypeTag::Record(fields, _) => fields.iter().all(|field| is_json_compatible(&field.ty)),
@@ -213,5 +220,26 @@ pub fn is_json_compatible(tag: &TypeTag) -> bool {
         | TypeTag::Semaphore
         | TypeTag::Permit
         | TypeTag::Custom(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_literal_union_never_renders_an_empty_enum() {
+        // Audit directive 4: JSON Schema forbids `"enum": []`, so a
+        // hand-built empty set is refused outright instead of
+        // emitting an invalid schema.
+        let empty_members: std::sync::Arc<[String]> = std::sync::Arc::from([]);
+        let empty = TypeTag::LiteralUnion(std::sync::Arc::from(""), empty_members);
+        assert!(schema_for_tag(&empty).is_err());
+        assert!(!is_json_compatible(&empty));
+        // The admitted twin still renders its members as the enum.
+        let set = TypeTag::literal_union(vec!["a".to_string()]);
+        let schema = schema_for_tag(&set).expect("non-empty set renders");
+        assert_eq!(schema["enum"][0], Value::String("a".to_string()));
+        assert!(is_json_compatible(&set));
     }
 }

@@ -264,6 +264,11 @@ enum ParamKind {
     /// word back through the same trait, so metadata, checking, and
     /// the body value share one source.
     LiteralEnum(Box<Type>),
+    /// Optional closed string set (`#[optional] #[literal_enum]` on
+    /// an `Option<E>` parameter): the tag is the enum's literal
+    /// union beside `NULL`, an omitted or `NULL` word extracts to
+    /// `None`, and a present word parses through the same trait.
+    LiteralEnumOption(Box<Type>),
 }
 
 /// One `#[record(...)]` entry (`name[?]: TYPE`): a fixed field of a
@@ -451,6 +456,12 @@ impl ParamKind {
             ParamKind::String => quote! { Some(::oxdock_core::TypeTag::String) },
             ParamKind::LiteralEnum(ty) => quote! {
                 Some(<#ty as ::oxdock_core::OxDockLiteralEnum>::literal_union_tag())
+            },
+            ParamKind::LiteralEnumOption(ty) => quote! {
+                Some(::oxdock_core::TypeTag::union(vec![
+                    <#ty as ::oxdock_core::OxDockLiteralEnum>::literal_union_tag(),
+                    ::oxdock_core::TypeTag::Null,
+                ]))
             },
             ParamKind::Int => quote! { Some(::oxdock_core::TypeTag::Int) },
             ParamKind::Float => quote! { Some(::oxdock_core::TypeTag::Float) },
@@ -675,6 +686,36 @@ impl ParamKind {
                     ),
                 }
             },
+            ParamKind::LiteralEnumOption(ty) => quote! {
+                {
+                    let __oxdock_v = __oxdock_values.next().expect("arity checked above");
+                    if __oxdock_v.is_null() {
+                        None
+                    } else {
+                        match __oxdock_v.as_str() {
+                            Some(s) => {
+                                match <#ty as ::oxdock_core::OxDockLiteralEnum>::from_literal(s) {
+                                    Some(__oxdock_enum) => Some(__oxdock_enum),
+                                    None => return Err(
+                                        ::oxdock_core::exec::diagnostics::func_arg_must_be_one_of(
+                                            #dsl_name,
+                                            stringify!(#param),
+                                            <#ty as ::oxdock_core::OxDockLiteralEnum>::VARIANTS,
+                                            s,
+                                        ),
+                                    ),
+                                }
+                            }
+                            None => return Err(
+                                ::oxdock_core::exec::diagnostics::func_arg_must_be_string(
+                                    #dsl_name,
+                                    stringify!(#param),
+                                ),
+                            ),
+                        }
+                    }
+                }
+            },
             ParamKind::Int => quote! {
                 {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
@@ -891,6 +932,64 @@ impl ParamKind {
             },
         }
     }
+}
+
+/// Whether `ty` spells a bare (argument-less, unqualified) path
+/// naming a candidate enum type: the only shape whose
+/// `OxDockLiteralEnum` impl the `#[literal_enum]` extractor can
+/// target. Builtin parameter types (`String`, `i64`, `Value`,
+/// containers) never qualify.
+fn is_bare_enum_path(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    if path.qself.is_some() {
+        return false;
+    }
+    let Some(last) = path.path.segments.last() else {
+        return false;
+    };
+    if !last.arguments.is_empty() {
+        return false;
+    }
+    !matches!(
+        last.ident.to_string().as_str(),
+        "Value"
+            | "String"
+            | "i64"
+            | "f64"
+            | "bool"
+            | "PipeHandle"
+            | "HandleValue"
+            | "Vec"
+            | "BTreeMap"
+            | "Arc"
+            | "Option"
+    )
+}
+
+/// Classify a `#[literal_enum]` parameter type before the generic
+/// parameter grammar runs: a bare enum path, or `Option<E>` over
+/// one. Anything else (`i64`, `bool`, `Value`, `Vec<E>`,
+/// `BTreeMap<...>`, references) is `None`, and the caller fails
+/// with a macro diagnostic instead of emitting trait projections
+/// against a type that cannot implement the trait.
+fn literal_enum_param_kind(ty: &Type) -> Option<ParamKind> {
+    if let Type::Path(path) = ty
+        && path.qself.is_none()
+        && let Some(last) = path.path.segments.last()
+        && last.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+        && args.args.len() == 1
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+        && is_bare_enum_path(inner)
+    {
+        return Some(ParamKind::LiteralEnumOption(Box::new(inner.clone())));
+    }
+    if is_bare_enum_path(ty) {
+        return Some(ParamKind::LiteralEnum(Box::new(ty.clone())));
+    }
+    None
 }
 
 fn param_kind(ty: &Type) -> syn::Result<ParamKind> {
@@ -1491,26 +1590,43 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                 literal_enum = true;
             }
         }
-        let mut kind = param_kind(&typed.ty)?;
-        if literal_enum {
-            if union_members.is_some()
+        // `#[literal_enum]` classifies first: `Option<E>` is not a
+        // supported generic in the plain grammar, and accepting any
+        // other type here would emit `<T as OxDockLiteralEnum>`
+        // projections rustc rejects with no macro diagnostic.
+        let mut kind = if literal_enum {
+            if reject_frozen
+                || union_members.is_some()
                 || allowed.is_some()
                 || options.is_some()
                 || record_fields.is_some()
             {
                 return Err(syn::Error::new_spanned(
                     &typed.ty,
-                    "`#[literal_enum]` stands alone: no `#[union(...)]`, `#[values(...)]`, `#[options(...)]`, or `#[record(...)]` on the same parameter",
+                    "`#[literal_enum]` stands alone: no `#[union(...)]`, `#[values(...)]`, `#[options(...)]`, `#[record(...)]`, or `#[reject_frozen]` on the same parameter",
                 ));
             }
-            if matches!(kind, ParamKind::String) {
-                return Err(syn::Error::new_spanned(
-                    &typed.ty,
-                    "`#[literal_enum]` needs an enum parameter implementing OxDockLiteralEnum, not String",
-                ));
+            match literal_enum_param_kind(&typed.ty) {
+                Some(kind @ ParamKind::LiteralEnum(_)) => {
+                    if omittable {
+                        return Err(syn::Error::new_spanned(
+                            &typed.ty,
+                            "`#[optional]` with `#[literal_enum]` needs an `Option<E>` parameter: omission yields `None`",
+                        ));
+                    }
+                    kind
+                }
+                Some(kind @ ParamKind::LiteralEnumOption(_)) => kind,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        &typed.ty,
+                        "`#[literal_enum]` needs an enum parameter implementing OxDockLiteralEnum (a bare enum type, or `Option<E>`), not this type",
+                    ));
+                }
             }
-            kind = ParamKind::LiteralEnum(typed.ty.clone());
-        }
+        } else {
+            param_kind(&typed.ty)?
+        };
         if let Some(fields) = record_fields {
             if union_members.is_some() || allowed.is_some() || options.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -1572,10 +1688,10 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                 "`#[reject_frozen]` needs a MAP, LIST, or Value parameter; frozen buffers only exist on containers",
             ));
         }
-        if omittable && options.is_none() {
+        if omittable && options.is_none() && !matches!(kind, ParamKind::LiteralEnumOption(_)) {
             return Err(syn::Error::new_spanned(
                 &typed.ty,
-                "`#[optional]` needs `#[options(...)]` on the same parameter: only options MAPs may be omitted",
+                "`#[optional]` needs `#[options(...)]` on the same parameter (only options MAPs and `Option<E>` literal enums may be omitted)",
             ));
         }
         // Per-parameter `///` docs ride the parameter itself: no
@@ -1675,15 +1791,21 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
         };
         let is_optional = p.optional;
         let param_docs = LitStr::new(&p.docs, proc_macro2::Span::call_site());
-        let allowed = match &p.allowed {
-            Some(values) => {
+        let allowed = match (&p.allowed, &p.kind) {
+            (Some(values), _) => {
                 let lits: Vec<LitStr> = values
                     .iter()
                     .map(|value| LitStr::new(value, proc_macro2::Span::call_site()))
                     .collect();
                 quote! { Some(&[#(#lits),*]) }
             }
-            None => quote! { None },
+            // `#[literal_enum]` parameters carry the same closed-set
+            // metadata as `#[values(...)]`, read from the trait's
+            // `VARIANTS` so the two spellings stay uniform.
+            (None, ParamKind::LiteralEnum(ty) | ParamKind::LiteralEnumOption(ty)) => quote! {
+                Some(<#ty as ::oxdock_core::OxDockLiteralEnum>::VARIANTS)
+            },
+            (None, _) => quote! { None },
         };
         let options_meta = match &p.options {
             Some(specs) => {
@@ -1814,6 +1936,26 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
     // below names the same range `fill_optional_args` enforces for
     // hand-built entries.
     let required = arity - params.iter().rev().take_while(|p| p.optional).count();
+    // Per-trailing-parameter fillers, in declaration order: options
+    // MAPs fill `{}`, optional literal enums fill `NULL` (their
+    // extractor reads it as `None`).
+    let fill_code: Vec<TokenStream2> = params
+        .iter()
+        .enumerate()
+        .skip(required)
+        .map(|(pos, p)| {
+            let filler = if matches!(p.kind, ParamKind::LiteralEnumOption(_)) {
+                quote! { ::oxdock_core::Value::null() }
+            } else {
+                quote! { ::oxdock_core::Value::map(::std::collections::BTreeMap::new()) }
+            };
+            quote! {
+                if __oxdock_values.len() == #pos {
+                    __oxdock_values.push(#filler);
+                }
+            }
+        })
+        .collect();
     let arity_check = if required == arity {
         quote! {
             if __oxdock_values.len() != #arity {
@@ -1838,14 +1980,10 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                     ),
                 );
             }
-            // Only trailing options MAPs can be missing (expansion
-            // enforced above), so every gap fills `{}` exactly.
+            // Only trailing optionals can be missing (expansion
+            // enforced above), so every gap fills its neutral value.
             let mut __oxdock_values = __oxdock_values;
-            while __oxdock_values.len() < #arity {
-                __oxdock_values.push(::oxdock_core::Value::map(
-                    ::std::collections::BTreeMap::new(),
-                ));
-            }
+            #(#fill_code)*
         }
     };
 
@@ -2014,8 +2152,16 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
 
 /// `#[oxdock_type]` implementation. See the crate docs for the contract.
 fn expand_oxdock_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream2> {
-    let options = syn::parse::<EnumOptions>(attr)?;
-    let mut target = syn::parse::<syn::ItemEnum>(item)?;
+    expand_oxdock_enum_inner(TokenStream2::from(attr), TokenStream2::from(item))
+}
+
+/// Token-stream-generic core of [`expand_oxdock_enum`]: the entry
+/// point above converts the compiler's streams, tests drive this
+/// core with `proc_macro2` streams (which, unlike
+/// `proc_macro::TokenStream`, can be built outside macro expansion).
+fn expand_oxdock_enum_inner(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
+    let options = syn::parse2::<EnumOptions>(attr)?;
+    let mut target = syn::parse2::<syn::ItemEnum>(item)?;
     if !target.generics.params.is_empty() || target.generics.where_clause.is_some() {
         return Err(syn::Error::new_spanned(
             &target.ident,
@@ -2042,6 +2188,12 @@ fn expand_oxdock_enum(attr: TokenStream, item: TokenStream) -> syn::Result<Token
         while index < variant.attrs.len() {
             if variant.attrs[index].path().is_ident("oxdock_enum") {
                 let attr = variant.attrs.remove(index);
+                if override_name.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &attr,
+                        "duplicate `#[oxdock_enum(name = \"...\")]` on one variant",
+                    ));
+                }
                 override_name = Some(attr.parse_args::<VariantNameArg>()?.name);
             } else {
                 index += 1;
@@ -2139,6 +2291,7 @@ struct EnumOptions {
 impl Parse for EnumOptions {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut rename_all = RenameAll::SnakeCase;
+        let mut seen_rename_all = false;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             if key != "rename_all" {
@@ -2147,6 +2300,13 @@ impl Parse for EnumOptions {
                     "unknown oxdock_enum option; expected rename_all",
                 ));
             }
+            if seen_rename_all {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "duplicate oxdock_enum rename_all option",
+                ));
+            }
+            seen_rename_all = true;
             input.parse::<Token![=]>()?;
             let value: LitStr = input.parse()?;
             rename_all = match value.value().as_str() {
@@ -2643,5 +2803,120 @@ mod tests {
         );
         assert_eq!(rename_variant("FastPath", RenameAll::Lowercase), "fastpath");
         assert_eq!(rename_variant("FastPath", RenameAll::Exact), "FastPath");
+    }
+
+    #[test]
+    fn literal_enum_param_kind_accepts_bare_and_option_only() {
+        // Audit directive 6: only a bare enum path (or `Option<E>`
+        // over one) classifies; every builtin and container shape
+        // is rejected so the caller can fail with a diagnostic.
+        let kind_of = |spelling: &str| -> Option<ParamKind> {
+            let ty: Type = syn::parse_str(spelling).expect("type parses");
+            literal_enum_param_kind(&ty)
+        };
+        assert!(matches!(kind_of("Mode"), Some(ParamKind::LiteralEnum(_))));
+        assert!(matches!(
+            kind_of("crate::Mode"),
+            Some(ParamKind::LiteralEnum(_))
+        ));
+        assert!(matches!(
+            kind_of("Option<Mode>"),
+            Some(ParamKind::LiteralEnumOption(_))
+        ));
+        for bad in [
+            "String",
+            "i64",
+            "f64",
+            "bool",
+            "Value",
+            "Vec<Mode>",
+            "BTreeMap<String, Value>",
+            "Option<i64>",
+            "Option<Vec<Mode>>",
+            "&Mode",
+        ] {
+            assert!(kind_of(bad).is_none(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn oxdock_enum_rejects_duplicate_options() {
+        // Audit directive 6: duplicates fail loudly instead of the
+        // last spelling silently winning.
+        assert!(
+            syn::parse_str::<EnumOptions>(
+                "rename_all = \"snake_case\", rename_all = \"kebab-case\""
+            )
+            .is_err(),
+            "duplicate rename_all must fail"
+        );
+        let dup = expand_oxdock_enum_inner(
+            quote! {},
+            quote! {
+                enum E {
+                    #[oxdock_enum(name = "a")]
+                    #[oxdock_enum(name = "b")]
+                    V,
+                }
+            },
+        );
+        assert!(dup.is_err(), "duplicate variant name must fail: {dup:?}");
+        assert!(
+            expand_oxdock_enum_inner(
+                quote! {},
+                quote! {
+                    enum E {
+                        #[oxdock_enum(name = "a")]
+                        V,
+                    }
+                },
+            )
+            .is_ok(),
+            "single variant override still parses"
+        );
+    }
+
+    #[test]
+    fn literal_enum_expansion_rejects_non_enum_params() {
+        // Audit directive 6: `#[literal_enum]` on `i64` or `Vec<E>`
+        // is a macro diagnostic, never `<T as OxDockLiteralEnum>`
+        // projections rustc cannot compile.
+        let expand = |tokens: proc_macro2::TokenStream| {
+            let func: ItemFn = syn::parse2(tokens).expect("fn parses");
+            // SAFETY of pure path: no StepCtx, params classify first.
+            expand_func(
+                FuncOptions {
+                    pure: true,
+                    ..FuncOptions::default()
+                },
+                func,
+            )
+        };
+        for bad in [
+            quote! { fn f(#[literal_enum] x: i64) -> DiagnosticResult<Value> { todo!() } },
+            quote! { fn f(#[literal_enum] x: Vec<Mode>) -> DiagnosticResult<Value> { todo!() } },
+            quote! { fn f(#[literal_enum] x: String) -> DiagnosticResult<Value> { todo!() } },
+            quote! { fn f(#[reject_frozen] #[literal_enum] x: Mode) -> DiagnosticResult<Value> { todo!() } },
+            quote! { fn f(#[optional] #[literal_enum] x: Mode) -> DiagnosticResult<Value> { todo!() } },
+        ] {
+            let err = expand(bad).expect_err("bad literal_enum param must fail expansion");
+            assert!(
+                err.to_string().contains("literal_enum")
+                    || err.to_string().contains("reject_frozen")
+                    || err.to_string().contains("optional"),
+                "diagnostic must name the attribute: {err}"
+            );
+        }
+        // `Option<E>` with `#[optional]` expands: NULL extracts to
+        // `None`, and the closed set rides the metadata.
+        let ok = expand(
+            quote! { fn f(#[optional] #[literal_enum] x: Option<Mode>) -> DiagnosticResult<Value> { todo!() } },
+        )
+        .expect("optional literal enum expands");
+        let rendered = ok.to_string();
+        assert!(
+            rendered.contains("is_null") && rendered.contains("VARIANTS"),
+            "option extractor and allowed metadata must be emitted: {rendered}"
+        );
     }
 }
