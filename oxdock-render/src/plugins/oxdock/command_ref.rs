@@ -3,7 +3,9 @@ use oxdock_core::{ArgType, CommandMeta, Example, all_metadata, all_structural_me
 use oxdock_core::{FuncMeta, FuncParam, TypeDescriptor, TypeTag, builtin_function_metas};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_markdown_plugin::markdown::escape_table_cell;
-use oxdock_parser::{KEY_PATH_SEPARATOR_CHAR, MathOp, STD_MODULE_NAME, sigil_qualified};
+use oxdock_parser::{
+    KEY_PATH_SEPARATOR_CHAR, MathOp, STD_MODULE_NAME, render_literal_member, sigil_qualified,
+};
 use std::collections::HashSet;
 
 use crate::diagnostics as render_diag;
@@ -414,10 +416,11 @@ pub(crate) fn render_body() -> DiagnosticResult<String> {
 /// Render one function signature from its derived metadata:
 /// `NAME($param: TYPE, ...): RET`. Every parameter renders its
 /// type (bare `Value` is `ANY`, never a hole); absent return types
-/// render no arrow. Closed `#[values]` sets render after the type
-/// (`$policy: STRING = "a" | "b"`), quoted because callers pass
-/// strings and the extractor matches string literals. Generated from
-/// the same tokens as the extractor check. Options-bearing `MAP`
+/// render no arrow. Closed `#[values]` sets declare literal-union
+/// tags, so the type itself spells the set; a bare tag carrying a
+/// sidecar `allowed` set renders it after the type instead
+/// (`$policy: STRING = "a" | "b"`). Generated from the same tokens
+/// as the extractor check. Options-bearing `MAP`
 /// parameters render their known keys in record form
 /// (`MAP<timeout?: DURATION>`), the same grammar record returns use.
 /// Render one closed `#[values]` set: quoted alternation
@@ -427,7 +430,7 @@ pub(crate) fn render_body() -> DiagnosticResult<String> {
 fn render_allowed(values: &[&str]) -> String {
     values
         .iter()
-        .map(|value| format!("\"{value}\""))
+        .map(|value| render_literal_member(value))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -442,10 +445,12 @@ fn render_signature(meta: &FuncMeta) -> String {
             let name = render_param_name(param);
             let rendered = render_param_type(param);
             match param.param_type.as_ref().zip(param.allowed.as_ref()) {
-                Some((_, values)) => {
+                // A literal-union tag already spells the set: the
+                // `allowed` suffix would restate it.
+                Some((tag, values)) if tag.literal_members().is_none() => {
                     format!("{name}: {} = {}", rendered, render_allowed(values))
                 }
-                None => format!("{name}: {rendered}"),
+                _ => format!("{name}: {rendered}"),
             }
         })
         .collect::<Vec<_>>()
@@ -519,7 +524,15 @@ fn render_parameters(meta: &FuncMeta) -> String {
     let mut bullets = Vec::new();
     for param in params {
         let mut cell = render_param_type(param);
-        if let Some(values) = param.allowed.as_ref() {
+        // Literal-union tags already spell the set; the suffix
+        // stays only for bare tags carrying a sidecar `allowed`.
+        if let Some(values) = param.allowed.as_ref()
+            && param
+                .param_type
+                .as_ref()
+                .and_then(TypeTag::literal_members)
+                .is_none()
+        {
             cell.push_str(&format!(" = {}", render_allowed(values)));
         }
         let mut bullet = format!("- `{}` (`{cell}`)", render_param_name(param));
@@ -755,6 +768,8 @@ fn tag_mentions(tag: &TypeTag, descriptor: &TypeDescriptor) -> bool {
         | TypeTag::Path
         | TypeTag::Semaphore
         | TypeTag::Permit
+        // Literal sets carry plain strings, never descriptors.
+        | TypeTag::LiteralUnion(..)
         | TypeTag::Any => false,
     }
 }

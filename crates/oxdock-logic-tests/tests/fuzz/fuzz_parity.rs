@@ -726,6 +726,13 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
                 Just("LIST<MAP>".to_string()),
                 Just("MAP<name: STRING>".to_string()),
                 Just("LIST<PERSON>".to_string()),
+                prop::collection::vec("[a-z][a-z0-9_ -]*", 1..=3).prop_map(|members| {
+                    members
+                        .iter()
+                        .map(|member| format!("\"{member}\""))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                }),
             ]
         )
             .prop_map(|(name, target)| StepKind::TypeAlias { name, target }),
@@ -2077,6 +2084,9 @@ proptest! {
                 "MAP<name: STRING, age?: INT>",
                 "STRING|PIPE",
                 "LIST<STRING|PIPE>",
+                "\"full\"|\"prose\"",
+                "LIST<\"a\"|\"b\">",
+                "\"only\"",
             ]),
             1..=3,
         ),
@@ -2154,6 +2164,47 @@ proptest! {
             &parsed[0],
             &v2d[0],
             &format!("string/backend mismatch: {s}"),
+        );
+    }
+}
+
+proptest! {
+    /// Literal-union spellings (#342): quoted members may carry
+    /// spaces, spelling punctuation, quotes, and backslashes
+    /// (escaped canonically), canonicalization joins them with one
+    /// space around the pipe, the canonical form is a fixed point,
+    /// and membership checks admit exactly the drawn members.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "requires real TokenStream/proc-macro parsing to validate API parity"
+    )]
+    fn fuzz_literal_union_spelling_and_membership(
+        members in prop::collection::vec("[a-zA-Z0-9_ |<>:,\"\\\\-]*", 1..=4),
+        probe in "[a-zA-Z0-9_ |<>:,\"\\\\-]*",
+    ) {
+        let quoted = |member: &str| oxdock_parser::render_literal_member(member);
+        let spaced = members.iter().map(|m| quoted(m)).collect::<Vec<_>>().join("|");
+        let joined = members.iter().map(|m| quoted(m)).collect::<Vec<_>>().join(" | ");
+        prop_assert_eq!(oxdock_parser::canonicalize_spelling(&spaced), joined.clone());
+        prop_assert_eq!(oxdock_parser::canonicalize_spelling(&joined), joined.clone());
+        let parsed = oxdock_parser::parse_spelling(&spaced).expect("literal union parses");
+        match members.len() {
+            1 => prop_assert_eq!(
+                parsed,
+                oxdock_parser::Spelled::Literal(members[0].clone())
+            ),
+            _ => prop_assert_eq!(
+                parsed,
+                oxdock_parser::Spelled::Union(
+                    members.iter().cloned().map(oxdock_parser::Spelled::Literal).collect()
+                )
+            ),
+        }
+        let tag = oxdock_parser::TypeTag::literal_union(members.clone());
+        prop_assert_eq!(
+            oxdock_parser::check_value(&tag, &oxdock_parser::Value::string(probe.clone())).is_ok(),
+            members.contains(&probe)
         );
     }
 }

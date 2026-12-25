@@ -4,13 +4,13 @@ use std::sync::Arc;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::to_forward_slashes;
 use oxdock_fs::{GuardedPath, WorkspaceSelection};
-use oxdock_func_macro::oxdock_func;
+use oxdock_func_macro::{oxdock_enum, oxdock_func};
 use oxdock_parser::value::HandleValue;
 use oxdock_parser::{
     Field, GuardExpr, KEYWORD_CONST, KEYWORD_EXPORT, KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IMPORT,
-    KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
-    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name, guards_overlap, qualify,
-    render_structural, split_qualified, strip_sigil,
+    KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, OxDockLiteralEnum,
+    SCRIPT_MODULE_NAME, STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name,
+    guards_overlap, qualify, render_structural, split_qualified, strip_sigil,
 };
 use oxdock_pipe::PipeHandle;
 use oxdock_process::{CommandStdin, DefaultProcessManager, ProcessManager};
@@ -3487,6 +3487,15 @@ fn type_of(
     super::args::type_of_from_value(value)
 }
 
+/// Duplicate policy for `MERGE_MAPS`, shared with scripts as the
+/// `STD::MERGE_POLICY` literal-union type.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergePolicy {
+    FailOnDuplicate,
+    Overwrite,
+}
+
 /// Merge a LIST of MAPs in order under one duplicate policy.
 ///
 /// `fail_on_duplicate` fails naming the repeated key, so two files
@@ -3513,12 +3522,12 @@ fn merge_maps(
     #[reject_frozen]
     maps: Vec<BTreeMap<String, Value>>,
     /// Duplicate policy.
-    #[values("fail_on_duplicate", "overwrite")]
-    policy: String,
+    #[literal_enum]
+    policy: MergePolicy,
 ) -> DiagnosticResult<Value> {
     super::args::merge_maps_from_value(
         Value::list(maps.into_iter().map(Value::map).collect()),
-        policy,
+        policy.to_literal().to_string(),
     )
 }
 
@@ -3578,6 +3587,17 @@ pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
         name: COMPILE_INFO_TYPE_NAME,
         fields: compile_info_fields(),
     }]
+}
+
+/// `STD` literal-union types seeded into every run's type directory
+/// (`TypeSnapshot::new`), beside the record schemas above: scripts
+/// bind them by name (`LET $p: MERGE_POLICY = "overwrite"`), and the
+/// enums behind them type the matching builtin parameters.
+pub(super) fn std_literal_types() -> [(&'static str, &'static [&'static str]); 2] {
+    [
+        ("MERGE_POLICY", MergePolicy::LITERALS),
+        ("STREAM_NAME", StreamName::LITERALS),
+    ]
 }
 
 /// Field table for the `COMPILE_INFO` result record. Shared by
@@ -4881,6 +4901,16 @@ fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     Ok(Value::bool(main))
 }
 
+/// Stream queried by `IS_TERMINAL`, shared with scripts as the
+/// `STD::STREAM_NAME` literal-union type.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamName {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
 /// Report whether a standard stream is a terminal.
 ///
 /// `IS_TERMINAL("stdin")`, `IS_TERMINAL("stdout")`, or `IS_TERMINAL("stderr")`
@@ -4907,12 +4937,12 @@ fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
 fn is_terminal<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Stream name: `stdin`, `stdout`, or `stderr` (exact match).
-    #[values("stdin", "stdout", "stderr")]
-    stream_name: String,
+    #[literal_enum]
+    stream_name: StreamName,
 ) -> DiagnosticResult<Value> {
     use std::io::IsTerminal;
-    let terminal = match stream_name.as_str() {
-        "stdin" => {
+    let terminal = match stream_name {
+        StreamName::Stdin => {
             // A script-pipe backend is definitive; Null is /dev/null.
             // Only a directly inherited fd answers the process check: a
             // materialized Stream is always a binding (staged input,
@@ -4929,7 +4959,7 @@ fn is_terminal<P: ProcessManager>(
                 }
             }
         }
-        "stdout" => {
+        StreamName::Stdout => {
             if cx.out_pipe.is_some() {
                 // WITH_IO script-pipe binding: never a terminal.
                 false
@@ -4957,7 +4987,7 @@ fn is_terminal<P: ProcessManager>(
                 }
             }
         }
-        "stderr" => {
+        StreamName::Stderr => {
             if cx.state.io.stderr().is_some() {
                 // Staged runner sink: diverted, never a terminal.
                 false
@@ -4973,9 +5003,6 @@ fn is_terminal<P: ProcessManager>(
                     Some(StreamHandle::Stream(_)) => false,
                 }
             }
-        }
-        _ => {
-            return Err(std_diag::std_is_terminal_expected(&stream_name));
         }
     };
     Ok(Value::bool(terminal))
@@ -6795,6 +6822,16 @@ pub struct RecordSchema {
     pub fields: std::sync::Arc<[Field]>,
 }
 
+/// One closed string set exported as a script-visible type: the
+/// module name plus this entry name resolve to the literal union
+/// over `variants` (typically an `OxDockLiteralEnum` enum's
+/// `VARIANTS`, registered through `HostModule::with_literal_type`).
+#[derive(Clone)]
+pub struct LiteralTypeEntry {
+    pub name: &'static str,
+    pub variants: &'static [&'static str],
+}
+
 /// One host library: functions and types registered under a single module
 /// name. `Engine::register_module` stages these; runs expose them as
 /// `MODULE::NAME` calls with `MODULE` provenance on every entry.
@@ -6804,6 +6841,7 @@ pub struct HostModule<P: ProcessManager> {
     pub funcs: Vec<HostRegistration<P>>,
     pub types: Vec<&'static TypeDescriptor>,
     pub record_schemas: Vec<RecordSchema>,
+    pub literal_types: Vec<LiteralTypeEntry>,
     /// Shared module state (endpoint registries and the like), stashed
     /// at registration and reachable from bodies through
     /// `StepCtx::module_state`. Lets every entry stay `#[oxdock_func]`:
@@ -6858,6 +6896,17 @@ impl<P: ProcessManager> HostModule<P> {
         self.states.push(ModuleState {
             id: std::any::TypeId::of::<T>(),
             state,
+        });
+        self
+    }
+
+    /// Export a Rust enum's closed literal set as a script-visible
+    /// type under `name` (`MODULE::name` qualified, or bare after
+    /// importing the module). Chainable, like registration.
+    pub fn with_literal_type<E: OxDockLiteralEnum>(mut self, name: &'static str) -> Self {
+        self.literal_types.push(LiteralTypeEntry {
+            name,
+            variants: E::VARIANTS,
         });
         self
     }
@@ -6962,6 +7011,19 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
             &module.name,
             schema.name,
             TypeTag::Record(schema.fields.clone(), false),
+        );
+    }
+    for entry in &module.literal_types {
+        type_env.insert_host_type(
+            &module.name,
+            entry.name,
+            TypeTag::literal_union(
+                entry
+                    .variants
+                    .iter()
+                    .map(|variant| (*variant).to_string())
+                    .collect(),
+            ),
         );
     }
     for state in &module.states {

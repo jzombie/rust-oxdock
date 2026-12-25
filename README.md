@@ -1439,6 +1439,30 @@ LET $a: INT = $q.age
 
 **Expected error:** `unknown field`
 
+**Example: literal union admits members**
+
+```oxdock
+# A literal union pins a closed string set at the call site.
+TYPE ROLE = "full" | "prose"
+LET $r: ROLE = "prose"
+ASSERT_EQ $r "prose"
+
+# Plain string values decide by membership at runtime.
+LET $s: STRING = "full"
+LET $back: ROLE = $s
+ASSERT_EQ $back "full"
+```
+
+**Example: literal union rejects non-members**
+
+```oxdock expect_error:"bogus"
+# A literal outside the set fails type checking.
+TYPE ROLE = "full" | "prose"
+LET $r: ROLE = "bogus"
+```
+
+**Expected error:** `bogus`
+
 **Example: bool coercion**
 
 ```oxdock
@@ -6379,13 +6403,13 @@ matches exactly (no case folding): anything else bails. AST-only:
 reads the step context like the other introspection functions.
 
 
-**Signature:** `STD::IS_TERMINAL($stream_name: STRING = "stdin" | "stdout" | "stderr"): BOOL`
+**Signature:** `STD::IS_TERMINAL($stream_name: "stdin" | "stdout" | "stderr"): BOOL`
 
 **Contexts:** [`AST`](#context-ast) only
 
 **Parameters:**
 
-- `$stream_name` (`STRING = "stdin" | "stdout" | "stderr"`): Stream name: `stdin`, `stdout`, or `stderr` (exact match).
+- `$stream_name` (`"stdin" | "stdout" | "stderr"`): Stream name: `stdin`, `stdout`, or `stderr` (exact match).
 
 **Returns:** `BOOL`
 
@@ -6553,14 +6577,14 @@ deriving, mirroring `MAP_SET`: `CONST` bindings never produce a
 mutable map.
 
 
-**Signature:** `STD::MERGE_MAPS($maps: LIST<MAP<ANY>>, $policy: STRING = "fail_on_duplicate" | "overwrite"): MAP<ANY>`
+**Signature:** `STD::MERGE_MAPS($maps: LIST<MAP<ANY>>, $policy: "fail_on_duplicate" | "overwrite"): MAP<ANY>`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
-- `$policy` (`STRING = "fail_on_duplicate" | "overwrite"`): Duplicate policy.
+- `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy.
 
 **Returns:** `MAP<ANY>`
 

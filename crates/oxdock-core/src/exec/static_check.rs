@@ -2087,6 +2087,11 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
                         .any(|other| structural_tags_equal(member, other))
                 })
         }
+        (TypeTag::LiteralUnion(_, a_members), TypeTag::LiteralUnion(_, b_members)) => {
+            a_members.len() == b_members.len()
+                && a_members.iter().all(|member| b_members.contains(member))
+                && b_members.iter().all(|member| a_members.contains(member))
+        }
         _ => false,
     }
 }
@@ -2098,6 +2103,12 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
 fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
     match other {
         TypeTag::Union(_, om) => om.iter().all(|m| members.iter().any(|s| tags_equal(s, m))),
+        TypeTag::LiteralUnion(_, subset) => members.iter().any(|s| {
+            tags_equal(s, other)
+                || matches!(s, TypeTag::String)
+                || matches!(s.literal_members(), Some(superset)
+                    if subset.iter().all(|member| superset.contains(member)))
+        }),
         _ => members.iter().any(|s| tags_equal(s, other)),
     }
 }
@@ -2113,6 +2124,24 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
         return Ok(());
     }
     if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
+        return Ok(());
+    }
+    // Closed literal sets admit only subsets: a singleton literal
+    // fits the set naming it, a wider set never fits a narrower
+    // one, and any literal set widens to `STRING`. A plain `STRING`
+    // actual never satisfies a set here: membership is a value
+    // question the runtime walk decides, so exact positions fail
+    // it loudly instead of guessing.
+    if let (TypeTag::LiteralUnion(_, subset), TypeTag::LiteralUnion(_, superset)) =
+        (actual, expected)
+    {
+        return if subset.iter().all(|member| superset.contains(member)) {
+            Ok(())
+        } else {
+            Err(exact_mismatch(ctx, expected, actual))
+        };
+    }
+    if matches!(expected, TypeTag::String) && matches!(actual, TypeTag::LiteralUnion(..)) {
         return Ok(());
     }
     if let TypeTag::Union(_, a_members) = actual {
@@ -2240,6 +2269,22 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
     }
     if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
         return Ok(TypeTag::Any);
+    }
+    // Literal-set joins merge members (branch literals widen to the
+    // set naming both), and any literal set widens to `STRING`.
+    if let (Some(a_members), Some(b_members)) = (left.literal_members(), right.literal_members()) {
+        let mut merged: Vec<String> = a_members.to_vec();
+        for member in b_members {
+            if !merged.contains(member) {
+                merged.push(member.clone());
+            }
+        }
+        return Ok(TypeTag::literal_union(merged));
+    }
+    if matches!(left, TypeTag::String) && matches!(right, TypeTag::LiteralUnion(..))
+        || matches!(right, TypeTag::String) && matches!(left, TypeTag::LiteralUnion(..))
+    {
+        return Ok(TypeTag::String);
     }
     // Subset-union joins: a member (or sub-union) joining its own
     // union yields the enclosing union. Partially overlapping or
@@ -4597,7 +4642,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             &template_arg_ctx(scope, &qualified, &param.name),
                         )?;
                     }
+                    // Literal-union param tags already checked the
+                    // literal above through `check_arg`; the sidecar
+                    // re-check covers bare tags carrying `allowed`.
                     if let Some(allowed) = param.allowed
+                        && !matches!(param.param_type, Some(TypeTag::LiteralUnion(..)))
                         && let Some(s) = self.template_arg_literal(trimmed)
                         && !allowed.contains(&s.as_str())
                     {
@@ -6977,6 +7026,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             | TypeTag::Custom(_)
                             | TypeTag::MapOf(_)
                             | TypeTag::Record(..)
+                            | TypeTag::LiteralUnion(..)
                             | TypeTag::Union(..) => {
                                 return Err(check_diag::check_list_not_list(
                                     idx + 1,
@@ -7995,9 +8045,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             let (pname, ptype, _) = expected;
             let pat = call_arg_ctx(at, display, pname);
             self.check_arg(ptype, (*actual).clone(), &pat)?;
+            // Literal-union param tags already checked the literal
+            // above through `check_arg`; the sidecar re-check covers
+            // bare tags carrying `allowed`.
             if let Some(host_list) = host_params.as_deref()
                 && let Some(param) = host_list.get(position)
                 && let Some(allowed) = param.allowed
+                && !matches!(ptype, TypeTag::LiteralUnion(..))
                 && let Some(Some(text)) = literals.get(position)
                 && !allowed.contains(text)
             {
@@ -8009,8 +8063,21 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 }
 
 /// Map a literal word to its tag via the script vocabulary; custom
-/// words (opaque handles) widen to `ANY`.
+/// words (opaque handles) widen to `ANY`. Plain string literals
+/// infer their singleton literal set, so closed-set positions
+/// (`"full"` into `ROLE`, record fields, call arguments) check by
+/// membership statically; templated strings expand at runtime and
+/// keep the plain `STRING` tag.
 fn literal_tag(value: &Value) -> TypeTag {
+    if let Some(text) = value.as_str()
+        && !text.contains("{{")
+    {
+        // Literal values arrive raw; the runtime value decodes the
+        // DSL escapes once, so the singleton names that value.
+        let mut decoded = String::with_capacity(text.len());
+        oxdock_parser::template::push_unescaped_template_text(&mut decoded, text);
+        return TypeTag::literal_union(vec![decoded]);
+    }
     TypeTag::builtin(value.type_name()).unwrap_or(TypeTag::Any)
 }
 
@@ -8161,6 +8228,23 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let Some(first) = tags.first() else {
             return Ok(StaticTy::Ty(TypeTag::List));
         };
+        // All-literal elements merge into one literal set: string
+        // literals infer singleton sets, so `["a", "b"]` shapes as
+        // `LIST<"a" | "b">` instead of degrading to bare `LIST`, and
+        // set-typed slots check every element statically.
+        if tags.iter().all(|tag| tag.literal_members().is_some()) {
+            let mut merged: Vec<String> = Vec::new();
+            for tag in tags.iter() {
+                for member in tag.literal_members().expect("checked above") {
+                    if !merged.contains(member) {
+                        merged.push(member.clone());
+                    }
+                }
+            }
+            return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                TypeTag::literal_union(merged),
+            ))));
+        }
         if matches!(first, TypeTag::Any) || !tags.iter().all(|tag| tags_equal(first, tag)) {
             if tags.iter().all(is_maplike) || tags.iter().all(is_listlike) {
                 // Preserve every element shape: deduplicate order-free
@@ -9134,6 +9218,21 @@ mod tests {
         let partial = TypeTag::union(vec![TypeTag::String, TypeTag::Bool]);
         assert!(unify(union.clone(), partial.clone(), "t").is_err());
         assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
+        // A literal set joining a union carrying `STRING` yields the
+        // union: the string member covers the whole set.
+        let literal = TypeTag::literal_union(vec!["a".to_string(), "b".to_string()]);
+        assert!(tags_equal(
+            &unify(union.clone(), literal.clone(), "t").expect("literal into string union"),
+            &union
+        ));
+        assert!(tags_equal(
+            &unify(literal.clone(), union.clone(), "t").expect("literal into string union"),
+            &union
+        ));
+        // Without a `STRING` member the same join still fails loudly.
+        let int_union = TypeTag::union(vec![TypeTag::Int, TypeTag::Bool]);
+        assert!(unify(int_union.clone(), literal.clone(), "t").is_err());
+        assert!(unify(literal.clone(), int_union, "t").is_err());
     }
 
     /// Single source of truth for test coverage of every TypeTag
@@ -9185,6 +9284,7 @@ mod tests {
                     TypeTag::Custom(_) => {},
                     TypeTag::Record(..) => {},
                     TypeTag::Union(..) => {},
+                    TypeTag::LiteralUnion(..) => {},
                 }
             }
         };
@@ -9206,13 +9306,16 @@ mod tests {
                 false,
             ),
             "Union" => TypeTag::union(vec![TypeTag::Int, TypeTag::String]),
-            _ => unreachable!("tag_coverage special must name Custom, Record, or Union"),
+            "LiteralUnion" => TypeTag::literal_union(vec!["x".to_string()]),
+            _ => unreachable!(
+                "tag_coverage special must name Custom, Record, Union, or LiteralUnion"
+            ),
         }
     }
     tag_coverage! {
         units: [String, Int, Float, Bool, Null, List, Map, Pipe, Handle, Void, Duration, Path, Semaphore, Permit, Any],
         shaped: [HandleOf(String, Int, Void, Any), ListOf(Int), MapOf(String)],
-        special: [Custom, Record, Union]
+        special: [Custom, Record, Union, LiteralUnion]
     }
 
     /// Tag universe for the subtyping laws: the full constructor
@@ -9439,6 +9542,12 @@ mod tests {
                 ]
                 .into(),
             ),
+            // Literal sets for the subtyping laws: singleton and pair
+            // sets widen to `STRING`, narrow inside wider sets, and
+            // nest inside containers like any sibling shape.
+            TypeTag::literal_union(vec!["a".to_string()]),
+            TypeTag::literal_union(vec!["a".to_string(), "b".to_string()]),
+            TypeTag::ListOf(Arc::new(TypeTag::literal_union(vec!["a".to_string()]))),
         ]);
         universe
     }

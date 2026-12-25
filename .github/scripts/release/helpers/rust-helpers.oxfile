@@ -52,6 +52,11 @@ IMPORT [TYPE RELEASE_USAGE_COMMAND FROM "release-helpers.oxfile"]
 # build phase.
 TYPE RELEASE_LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
 
+# Installer generation modes plus "" for no scripts: the closed
+# set owns the spelling check at every typed bind, so an unknown
+# variant fails naming the admitted spellings.
+TYPE INSTALLER_VARIANT = "generic" | "oxdock" | ""
+
 # Resolve answer: version, staging branch, GitHub-release toggle,
 # legs, the crates.io publish toggle echo (absent reads false at
 # the contract gate; it only gates the wrapper's crates.io OIDC
@@ -61,7 +66,7 @@ TYPE RELEASE_LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, ex
 # binding; absent reads as none/off at the contract gate. A typo
 # like staging_brach or a leg missing a field fails at bind time,
 # before the contract gate runs.
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, publish_crates_io?: BOOL, first_leg_assets?: LIST<STRING>, installer_variant?: STRING, installer_product?: STRING, installer_latest_base?: STRING, installer_tag_base?: STRING>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, github_release: BOOL, legs: LIST<RELEASE_LEG>, publish_crates_io?: BOOL, first_leg_assets?: LIST<STRING>, installer_variant?: INSTALLER_VARIANT, installer_product?: STRING, installer_latest_base?: STRING, installer_tag_base?: STRING>
 
 # Known runner OS per well-known triple, the single owner behind
 # the default matrix. One row per triple; custom triples skip this
@@ -89,7 +94,7 @@ TYPE CARGO_INSTALL = MAP<package: STRING, version: STRING>
 # installs ride as typed pairs; STAGE_INSTALLER_SCRIPTS formats
 # them as comma-joined pkg@version pairs for the crate, blank
 # when no shipped package is publishable.
-TYPE INSTALLER_CONFIG = MAP<variant: STRING, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>, bins?: LIST<STRING>>
+TYPE INSTALLER_CONFIG = MAP<variant: INSTALLER_VARIANT, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>, bins?: LIST<STRING>>
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -350,9 +355,10 @@ FUNC ASSERT_INSTALLER_BASE($value: STRING, $what: STRING): VOID {
 # Installer variant: explicit release_installer_variant in the
 # manifest metadata, else off (""). generic ships the plain
 # downstream fetcher pair; oxdock ships OxDock's engine-coupled
-# trio. Anything else fails here naming the two spellings, so a
-# typo can never silently disable generation.
-FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): STRING {
+# trio. Anything else fails the typed bind below naming the
+# admitted spellings, so a typo can never silently disable
+# generation.
+FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): INSTALLER_VARIANT {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
   IF !HAS_KEY($ox, "release_installer_variant") {
     RETURN ""
@@ -362,10 +368,8 @@ FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): STRING {
   IF $variant == "" {
     FAIL "release_installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
   }
-  IF $variant != "generic" && $variant != "oxdock" {
-    FAIL "invalid release_installer_variant '{{ $variant }}' (want generic or oxdock)"
-  }
-  RETURN $variant
+  LET $typed: INSTALLER_VARIANT = $variant
+  RETURN $typed
 }
 
 # Manifest repository string: [workspace.package] repository,
@@ -819,6 +823,10 @@ FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STR
   RETURN $parts
 }
 
+# Artifact formats the pipeline packs: the closed set owns the
+# spelling check in the resolve loop below.
+TYPE ARTIFACT_FORMAT = "tarball" | "raw"
+
 # Artifact formats: explicit override wins, else the manifest
 # release_artifacts list, else tarball. Blank override counts as
 # unset; an explicitly empty manifest list fails closed when
@@ -850,12 +858,7 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
     RETURN ["tarball"]
   }
   LET $seen: LIST<STRING> = []
-  FOR $ft: STRING IN TEXT_FIELDS($raw) {
-    IF $ft != "tarball" {
-      IF $ft != "raw" {
-        FAIL "unknown artifact format {{ $ft }} (want tarball and/or raw)"
-      }
-    }
+  FOR $ft: ARTIFACT_FORMAT IN TEXT_FIELDS($raw) {
     LET $dup: BOOL = false
     FOR $fs: STRING IN $seen {
       IF $fs == $ft {
@@ -1437,5 +1440,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
-EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE CARGO_INSTALL]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS, FUNC RUN_OXDOCK_INSTALLER]
+EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE INSTALLER_VARIANT, TYPE ARTIFACT_FORMAT, TYPE CARGO_INSTALL]

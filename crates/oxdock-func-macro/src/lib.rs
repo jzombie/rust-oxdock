@@ -41,6 +41,20 @@ pub fn oxdock_type(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+/// Share a Rust enum with OxDock as a closed string set. See the
+/// crate docs for the full contract: `#[oxdock_enum]` on a unit-only
+/// enum derives `OxDockLiteralEnum` (variant spellings by
+/// `rename_all`, snake_case by default), so the enum can register
+/// as a script-visible literal-union type on its host module and
+/// type `#[literal_enum]` host parameters.
+#[proc_macro_attribute]
+pub fn oxdock_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand_oxdock_enum(attr, item) {
+        Ok(expanded) => expanded.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// Mint a compile-time deferred sentinel framing with a random nonce.
 ///
 /// Takes one string literal tag naming the deferred operation namespace
@@ -181,7 +195,8 @@ fn parse_returns(value: syn::Expr) -> syn::Result<syn::Expr> {
 /// A DSL-facing parameter: binding identifier, mapped type info, an
 /// optional closed value set, and optional options keys. `allowed`
 /// comes from a `#[values(...)]` attribute and is valid only on
-/// `String` parameters; `options` comes from `#[options(...)]` and is
+/// `String` parameters, where it also declares the parameter's
+/// literal-union tag; `options` comes from `#[options(...)]` and is
 /// valid only on `MAP` parameters: the same token list feeds the
 /// metadata, so the documented set cannot rot apart from the check.
 /// `reject_frozen` comes from `#[reject_frozen]` and is valid only on
@@ -243,6 +258,12 @@ enum ParamKind {
     /// and `check_value_at` rejects missing and extra fields before
     /// the body reads them directly.
     Record(Vec<RecordField>),
+    /// Closed string set backed by a Rust enum
+    /// (`#[literal_enum]` on an `OxDockLiteralEnum` parameter): the
+    /// tag is the enum's literal union and the extractor parses the
+    /// word back through the same trait, so metadata, checking, and
+    /// the body value share one source.
+    LiteralEnum(Box<Type>),
 }
 
 /// One `#[record(...)]` entry (`name[?]: TYPE`): a fixed field of a
@@ -428,6 +449,9 @@ impl ParamKind {
             // so the tag is vacuously honest instead of a bare hole.
             ParamKind::Value => quote! { Some(::oxdock_core::TypeTag::Any) },
             ParamKind::String => quote! { Some(::oxdock_core::TypeTag::String) },
+            ParamKind::LiteralEnum(ty) => quote! {
+                Some(<#ty as ::oxdock_core::OxDockLiteralEnum>::literal_union_tag())
+            },
             ParamKind::Int => quote! { Some(::oxdock_core::TypeTag::Int) },
             ParamKind::Float => quote! { Some(::oxdock_core::TypeTag::Float) },
             ParamKind::Bool => quote! { Some(::oxdock_core::TypeTag::Bool) },
@@ -630,6 +654,27 @@ impl ParamKind {
                     }
                 }
             }
+            ParamKind::LiteralEnum(ty) => quote! {
+                match __oxdock_values.next().expect("arity checked above").as_str() {
+                    Some(s) => match <#ty as ::oxdock_core::OxDockLiteralEnum>::from_literal(s) {
+                        Some(__oxdock_enum) => __oxdock_enum,
+                        None => return Err(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_one_of(
+                                #dsl_name,
+                                stringify!(#param),
+                                <#ty as ::oxdock_core::OxDockLiteralEnum>::VARIANTS,
+                                s,
+                            ),
+                        ),
+                    },
+                    None => return Err(
+                        ::oxdock_core::exec::diagnostics::func_arg_must_be_string(
+                            #dsl_name,
+                            stringify!(#param),
+                        ),
+                    ),
+                }
+            },
             ParamKind::Int => quote! {
                 {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
@@ -1396,6 +1441,7 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
         let mut record_fields: Option<Vec<RecordField>> = None;
         let mut reject_frozen = false;
         let mut omittable = false;
+        let mut literal_enum = false;
         for attr in &typed.attrs {
             if attr.path().is_ident("values") {
                 let parsed = attr.parse_args_with(
@@ -1438,9 +1484,33 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                     syn::Error::new_spanned(attr, "`#[reject_frozen]` takes no arguments")
                 })?;
                 reject_frozen = true;
+            } else if attr.path().is_ident("literal_enum") {
+                attr.meta.require_path_only().map_err(|_| {
+                    syn::Error::new_spanned(attr, "`#[literal_enum]` takes no arguments")
+                })?;
+                literal_enum = true;
             }
         }
         let mut kind = param_kind(&typed.ty)?;
+        if literal_enum {
+            if union_members.is_some()
+                || allowed.is_some()
+                || options.is_some()
+                || record_fields.is_some()
+            {
+                return Err(syn::Error::new_spanned(
+                    &typed.ty,
+                    "`#[literal_enum]` stands alone: no `#[union(...)]`, `#[values(...)]`, `#[options(...)]`, or `#[record(...)]` on the same parameter",
+                ));
+            }
+            if matches!(kind, ParamKind::String) {
+                return Err(syn::Error::new_spanned(
+                    &typed.ty,
+                    "`#[literal_enum]` needs an enum parameter implementing OxDockLiteralEnum, not String",
+                ));
+            }
+            kind = ParamKind::LiteralEnum(typed.ty.clone());
+        }
         if let Some(fields) = record_fields {
             if union_members.is_some() || allowed.is_some() || options.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -1535,7 +1605,7 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
         ));
     }
     // `#[values(...)]`, `#[options(...)]`, `#[union(...)]`,
-    // `#[record(...)]`, `#[reject_frozen]`, `#[optional]`, and per-parameter `///` docs
+    // `#[record(...)]`, `#[reject_frozen]`, `#[literal_enum]`, `#[optional]`, and per-parameter `///` docs
     // are macro input, not real attributes: strip them so the
     // re-emitted function compiles (`doc` is not a legal parameter
     // attribute for rustc) without unknown-attribute errors. The
@@ -1550,6 +1620,7 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                     && !attr.path().is_ident("union")
                     && !attr.path().is_ident("record")
                     && !attr.path().is_ident("reject_frozen")
+                    && !attr.path().is_ident("literal_enum")
                     && !attr.path().is_ident("optional")
                     && !attr.path().is_ident("doc")
             });
@@ -1585,6 +1656,20 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
         // entry. The extractor still enforces MAP below.
         let kind = if p.options.is_some() {
             quote! { Some(::oxdock_core::TypeTag::Map) }
+        } else if let Some(values) = &p.allowed {
+            // A closed value set declares its literal union, so
+            // metadata, static checking, and MCP schemas all read
+            // the set from the tag itself.
+            let lits: Vec<TokenStream2> = values
+                .iter()
+                .map(|value| {
+                    let lit = LitStr::new(value, proc_macro2::Span::call_site());
+                    quote! { #lit.to_string() }
+                })
+                .collect();
+            quote! {
+                Some(::oxdock_core::TypeTag::literal_union(vec![#(#lits),*]))
+            }
         } else {
             p.kind.type_path()
         };
@@ -1928,6 +2013,198 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
 }
 
 /// `#[oxdock_type]` implementation. See the crate docs for the contract.
+fn expand_oxdock_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream2> {
+    let options = syn::parse::<EnumOptions>(attr)?;
+    let mut target = syn::parse::<syn::ItemEnum>(item)?;
+    if !target.generics.params.is_empty() || target.generics.where_clause.is_some() {
+        return Err(syn::Error::new_spanned(
+            &target.ident,
+            "oxdock_enum does not support generic enums",
+        ));
+    }
+    if target.variants.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &target.ident,
+            "oxdock_enum needs at least one variant",
+        ));
+    }
+    let mut spellings: Vec<(syn::Ident, String)> = Vec::with_capacity(target.variants.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for variant in target.variants.iter_mut() {
+        if !matches!(variant.fields, syn::Fields::Unit) {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                "oxdock_enum supports unit variants only",
+            ));
+        }
+        let mut override_name: Option<String> = None;
+        let mut index = 0;
+        while index < variant.attrs.len() {
+            if variant.attrs[index].path().is_ident("oxdock_enum") {
+                let attr = variant.attrs.remove(index);
+                override_name = Some(attr.parse_args::<VariantNameArg>()?.name);
+            } else {
+                index += 1;
+            }
+        }
+        let spelling = override_name
+            .unwrap_or_else(|| rename_variant(&variant.ident.to_string(), options.rename_all));
+        if spelling.is_empty() {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                "oxdock_enum variant spelling must not be empty",
+            ));
+        }
+        if !seen.insert(spelling.clone()) {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                format!("oxdock_enum duplicate literal `{spelling}`"),
+            ));
+        }
+        spellings.push((variant.ident.clone(), spelling));
+    }
+    let enum_ident = target.ident.clone();
+    let lits: Vec<LitStr> = spellings
+        .iter()
+        .map(|(_, spelling)| LitStr::new(spelling, proc_macro2::Span::call_site()))
+        .collect();
+    let variants: Vec<&syn::Ident> = spellings.iter().map(|(ident, _)| ident).collect();
+    Ok(quote! {
+        #target
+
+        impl ::oxdock_core::OxDockLiteralEnum for #enum_ident {
+            const VARIANTS: &'static [&'static str] = &[#(#lits),*];
+
+            fn from_literal(value: &str) -> Option<Self> {
+                match value {
+                    #(#lits => Some(Self::#variants),)*
+                    _ => None,
+                }
+            }
+
+            fn to_literal(self) -> &'static str {
+                match self {
+                    #(Self::#variants => #lits,)*
+                }
+            }
+        }
+
+        impl #enum_ident {
+            /// Admitted OxDock literals, one per variant.
+            pub const LITERALS: &'static [&'static str] =
+                <Self as ::oxdock_core::OxDockLiteralEnum>::VARIANTS;
+
+            /// The closed-set OxDock type naming exactly `LITERALS`.
+            pub fn oxdock_type_tag() -> ::oxdock_core::TypeTag {
+                <Self as ::oxdock_core::OxDockLiteralEnum>::literal_union_tag()
+            }
+        }
+    })
+}
+
+/// Per-variant spelling override (`#[oxdock_enum(name = "...")]`).
+struct VariantNameArg {
+    name: String,
+}
+
+impl Parse for VariantNameArg {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        if key != "name" {
+            return Err(syn::Error::new(
+                key.span(),
+                "oxdock_enum variant option must be name = \"...\"",
+            ));
+        }
+        input.parse::<Token![=]>()?;
+        let value: LitStr = input.parse()?;
+        Ok(VariantNameArg {
+            name: value.value(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameAll {
+    SnakeCase,
+    Lowercase,
+    KebabCase,
+    Exact,
+}
+
+struct EnumOptions {
+    rename_all: RenameAll,
+}
+
+impl Parse for EnumOptions {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut rename_all = RenameAll::SnakeCase;
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            if key != "rename_all" {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "unknown oxdock_enum option; expected rename_all",
+                ));
+            }
+            input.parse::<Token![=]>()?;
+            let value: LitStr = input.parse()?;
+            rename_all = match value.value().as_str() {
+                "snake_case" => RenameAll::SnakeCase,
+                "lowercase" => RenameAll::Lowercase,
+                "kebab-case" => RenameAll::KebabCase,
+                "exact" => RenameAll::Exact,
+                other => {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        format!(
+                            "unknown oxdock_enum rename_all `{other}`; expected snake_case, lowercase, kebab-case, or exact"
+                        ),
+                    ));
+                }
+            };
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(EnumOptions { rename_all })
+    }
+}
+
+/// Spell one variant under a rename rule. `snake_case` splits
+/// capitals the way Rust identifiers read (`FailOnDuplicate` becomes
+/// `fail_on_duplicate`, acronym runs stay one word).
+fn rename_variant(ident: &str, rule: RenameAll) -> String {
+    match rule {
+        RenameAll::Exact => ident.to_string(),
+        RenameAll::Lowercase => ident.to_ascii_lowercase(),
+        RenameAll::KebabCase => to_snake_case(ident).replace('_', "-"),
+        RenameAll::SnakeCase => to_snake_case(ident),
+    }
+}
+
+fn to_snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (idx, ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev = idx.checked_sub(1).map(|prev_idx| chars[prev_idx]);
+            let next = chars.get(idx + 1);
+            let boundary = idx > 0
+                && (matches!(prev, Some(p) if p.is_ascii_lowercase() || p.is_ascii_digit())
+                    || (matches!(prev, Some(p) if p.is_ascii_uppercase())
+                        && matches!(next, Some(n) if n.is_ascii_lowercase())));
+            if boundary {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
 fn expand_oxdock_type(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream2> {
     let options = syn::parse::<TypeOptions>(attr)?;
     let target = syn::parse::<syn::ItemStruct>(item)?;
@@ -2340,5 +2617,31 @@ mod tests {
         ));
         assert!(shape_of("BTreeMap<String, i64>").is_none());
         assert!(shape_of("BTreeMap<Int, Value>").is_none());
+    }
+
+    #[test]
+    fn variant_rename_rules_spell_closed_sets() {
+        // `#[oxdock_enum]` spelling rules: snake_case splits
+        // capitals (acronym runs stay one word), kebab-case swaps
+        // the separator, lowercase flattens, exact passes through.
+        assert_eq!(
+            rename_variant("FailOnDuplicate", RenameAll::SnakeCase),
+            "fail_on_duplicate"
+        );
+        assert_eq!(rename_variant("Stdin", RenameAll::SnakeCase), "stdin");
+        assert_eq!(
+            rename_variant("HTTPServer", RenameAll::SnakeCase),
+            "http_server"
+        );
+        assert_eq!(
+            rename_variant("XMLParser2", RenameAll::SnakeCase),
+            "xml_parser2"
+        );
+        assert_eq!(
+            rename_variant("FastPath", RenameAll::KebabCase),
+            "fast-path"
+        );
+        assert_eq!(rename_variant("FastPath", RenameAll::Lowercase), "fastpath");
+        assert_eq!(rename_variant("FastPath", RenameAll::Exact), "FastPath");
     }
 }

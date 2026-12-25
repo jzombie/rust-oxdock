@@ -11,7 +11,7 @@ pub use oxdock_types::tag::{
     Field, HANDLE_TYPE_NAME, INT_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME,
     MAX_GENERIC_DEPTH, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, REST_MARKER,
     SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, check_value, check_value_at,
-    render_default_value, render_structural,
+    render_default_value, render_literal_member, render_structural,
 };
 pub use oxdock_types::union_tag;
 
@@ -20,7 +20,8 @@ use oxdock_types::{MODULE_SEPARATOR, Value};
 
 use crate::diagnostics as dsl_diag;
 
-/// One parsed type spelling: a bare name, a generic application
+/// One parsed type spelling: a bare name, a double-quoted string
+/// literal (one member of a literal union), a generic application
 /// with positional (`LIST<MAP>`) or named (`MAP<name: STRING>`)
 /// arguments, or a union (`STRING|PIPE`) of sibling shapes. A named
 /// field with a `?` suffix is optional
@@ -32,6 +33,11 @@ use crate::diagnostics as dsl_diag;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spelled {
     Named(String),
+    /// One double-quoted string literal: a member of a literal union
+    /// (`"full" | "prose"`), or a singleton set on its own. Resolution
+    /// owns the rule that literal members only union with literals
+    /// or `STRING`.
+    Literal(String),
     Generic {
         name: String,
         args: Vec<SpelledField>,
@@ -56,7 +62,7 @@ pub struct SpelledField {
 
 /// One field default literal (`= 2`, `= "hi"`): integers, floats
 /// (stored as bits, since floats are not `Eq`), booleans, and
-/// double-quoted strings with no escapes. Plain data by design:
+/// double-quoted strings using the DSL string escapes. Plain data by design:
 /// resolution materializes the Value and checks it against the
 /// field type, so an ill-typed default fails naming the alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +90,7 @@ impl SpelledDefault {
     /// decimal point), strings double-quoted.
     pub fn render(&self) -> String {
         match self {
-            SpelledDefault::Str(s) => format!("\"{s}\""),
+            SpelledDefault::Str(s) => render_literal_member(s),
             SpelledDefault::Int(n) => format!("{n}"),
             SpelledDefault::Float(bits) => format!("{:?}", f64::from_bits(*bits)),
             SpelledDefault::Bool(b) => format!("{b}"),
@@ -112,11 +118,24 @@ pub fn canonicalize_spelling(s: &str) -> String {
 pub fn render_spelled(spelled: &Spelled) -> String {
     match spelled {
         Spelled::Named(name) => name.clone(),
-        Spelled::Union(members) => members
-            .iter()
-            .map(render_spelled)
-            .collect::<Vec<_>>()
-            .join("|"),
+        Spelled::Literal(literal) => render_literal_member(literal),
+        Spelled::Union(members) => {
+            // Literal alternatives space the pipe; type unions stay
+            // compact (`STRING|PIPE`).
+            let separator = if members
+                .iter()
+                .all(|member| matches!(member, Spelled::Literal(_)))
+            {
+                " | "
+            } else {
+                "|"
+            };
+            members
+                .iter()
+                .map(render_spelled)
+                .collect::<Vec<_>>()
+                .join(separator)
+        }
         Spelled::Generic {
             name,
             args,
@@ -192,14 +211,24 @@ fn is_spelling_word_char(ch: char) -> bool {
 /// regions keep their bytes verbatim, everything else drops gaps,
 /// except a [`WS_SENTINEL`] is left where whitespace separated two
 /// word characters so later stages still see the boundary.
-/// No escapes: a quote always toggles, so a default string cannot
-/// contain one (parse fails loudly instead of misreading).
+/// Escape pairs inside quotes are atomic (`\"` never toggles), so a
+/// quoted member containing a quote or backslash survives stripping
+/// byte for byte until the literal parser decodes it.
 fn strip_spelling_whitespace(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut quoted = false;
     let mut pending_space = false;
     let mut prev_word = false;
-    for ch in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted && ch == '\\' {
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            prev_word = false;
+            continue;
+        }
         if ch == '"' {
             pending_space = false;
             out.push(ch);
@@ -250,6 +279,18 @@ fn parse_spelled_shape(text: &str, depth: usize) -> Result<(Spelled, &str), Diag
     let Some((_, first)) = chars.next() else {
         return Err(dsl_diag::spelling_expected_type_name());
     };
+    // String literal member: the shared default-literal parser owns
+    // the quoted shape, so union tails and generic arguments read
+    // literals exactly like field defaults do.
+    if first == '"' {
+        let (lit, rest) = parse_spelled_literal(text)?;
+        return match lit {
+            SpelledDefault::Str(member) => Ok((Spelled::Literal(member), rest)),
+            _ => Err(dsl_diag::spelling_expected_literal(
+                &decode_spelling_fragment(text),
+            )),
+        };
+    }
     if !first.is_ascii_uppercase() {
         return Err(dsl_diag::spelling_expected_uppercase(&first.to_string()));
     }
@@ -473,7 +514,7 @@ fn parse_spelled_alias(text: &str) -> Result<(Option<String>, &str), Diagnostic>
 
 /// Optional `= literal` default after a field type: integers
 /// (optional `-`), decimals, `true`/`false`, or a double-quoted
-/// string with no escapes. No `=` means no default. Anything else
+/// string with DSL escapes. No `=` means no default. Anything else
 /// fails naming the position, so malformed defaults never parse as
 /// a longer type.
 fn parse_spelled_default(text: &str) -> Result<(Option<SpelledDefault>, &str), Diagnostic> {
@@ -487,20 +528,35 @@ fn parse_spelled_default(text: &str) -> Result<(Option<SpelledDefault>, &str), D
 /// One default literal: the single owner for default spellings, so
 /// resolution and rendering agree on what parses. Trailing boundary
 /// checks belong to the caller: anything but `,` or `>` after the
-/// literal fails there naming the remainder.
+/// literal fails there naming the remainder. Quoted bodies decode
+/// through the DSL template unescaper (the runtime flavor), the
+/// exact inverse of [`render_literal_member`], so every rendered
+/// spelling reparses to the member it names.
 fn parse_spelled_literal(text: &str) -> Result<(SpelledDefault, &str), Diagnostic> {
     if let Some(after) = text.strip_prefix('"') {
-        match after.find('"') {
-            Some(end) => {
-                let (body, rest) = after.split_at(end);
-                return Ok((SpelledDefault::Str(body.to_string()), &rest[1..]));
-            }
-            None => {
-                return Err(dsl_diag::spelling_unterminated_string(
-                    &decode_spelling_fragment(text),
-                ));
+        // Scan the raw body first: escape pairs stay intact so the
+        // shared unescaper below owns every decode rule.
+        let mut raw = String::new();
+        let mut chars = after.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    let mut body = String::with_capacity(raw.len());
+                    crate::template::push_unescaped_template_text(&mut body, &raw);
+                    return Ok((SpelledDefault::Str(body), &after[idx + 1..]));
+                }
+                '\\' => {
+                    raw.push(ch);
+                    if let Some((_, next)) = chars.next() {
+                        raw.push(next);
+                    }
+                }
+                _ => raw.push(ch),
             }
         }
+        return Err(dsl_diag::spelling_unterminated_string(
+            &decode_spelling_fragment(text),
+        ));
     }
     if let Some(rest) = text.strip_prefix("true") {
         return Ok((SpelledDefault::Bool(true), rest));
@@ -1001,6 +1057,115 @@ mod tests {
         assert_eq!(
             render_structural(&TypeTag::MapOf(Arc::new(TypeTag::Any))),
             "MAP<ANY>"
+        );
+    }
+
+    #[test]
+    fn literal_union_spellings_parse_and_render() {
+        // #342: literal members parse like sibling shapes, spacing
+        // outside quotes canonicalizes to one space around the
+        // pipe, and quoted bytes (spaces, pipes) ride through
+        // verbatim.
+        assert_eq!(
+            parse_spelling("\"full\"|\"prose\"").expect("parses"),
+            Spelled::Union(vec![
+                Spelled::Literal("full".to_string()),
+                Spelled::Literal("prose".to_string()),
+            ])
+        );
+        assert_eq!(
+            canonicalize_spelling("\"full\"|\"prose\"|\"structure\""),
+            "\"full\" | \"prose\" | \"structure\""
+        );
+        assert_eq!(
+            parse_spelling("\"only\"").expect("singleton parses"),
+            Spelled::Literal("only".to_string())
+        );
+        assert_eq!(canonicalize_spelling("\"only\""), "\"only\"");
+        assert_eq!(
+            canonicalize_spelling("\"hello world\"|\"a|b\""),
+            "\"hello world\" | \"a|b\""
+        );
+        // Escaped members round-trip: quotes, backslashes, and
+        // control escapes decode on parse and re-escape canonically.
+        assert_eq!(
+            parse_spelling("\"a\\\"b\"|\"c\\\\d\"|\"e\\nf\"").expect("escaped parses"),
+            Spelled::Union(vec![
+                Spelled::Literal("a\"b".to_string()),
+                Spelled::Literal("c\\d".to_string()),
+                Spelled::Literal("e\nf".to_string()),
+            ])
+        );
+        assert_eq!(
+            canonicalize_spelling("\"a\\\"b\"|\"c\\\\d\"|\"e\\nf\""),
+            "\"a\\\"b\" | \"c\\\\d\" | \"e\\nf\""
+        );
+        assert_eq!(
+            canonicalize_spelling("MAP<x: STRING = \"a\\\"b\">"),
+            "MAP<x: STRING = \"a\\\"b\">"
+        );
+        // Literal unions nest inside generics like any sibling shape.
+        assert_eq!(
+            canonicalize_spelling("MAP< role : \"a\"|\"b\" >"),
+            "MAP<role: \"a\" | \"b\">"
+        );
+        assert_eq!(
+            canonicalize_spelling("LIST<\"a\"|\"b\">"),
+            "LIST<\"a\" | \"b\">"
+        );
+        // Canonical forms are fixed points.
+        for canonical in [
+            "\"full\" | \"prose\"",
+            "\"only\"",
+            "\"hello world\" | \"a|b\"",
+            "MAP<role: \"a\" | \"b\">",
+        ] {
+            assert_eq!(canonicalize_spelling(canonical), canonical, "{canonical}");
+        }
+        // Unterminated members fail loudly at the spelling parser.
+        assert!(parse_spelling("\"full|\"prose\"").is_err());
+        assert!(parse_spelling("\"full\"|").is_err());
+    }
+
+    #[test]
+    fn literal_union_checks_membership() {
+        // #342: admitted literals pass; non-members and non-strings
+        // fail with the closed-set key naming the set and value.
+        let tag = TypeTag::literal_union(vec!["full".to_string(), "prose".to_string()]);
+        assert_eq!(render_structural(&tag), "\"full\" | \"prose\"");
+        assert_eq!(tag.name(), "\"full\" | \"prose\"");
+        assert_eq!(
+            tag.literal_members(),
+            Some(["full".to_string(), "prose".to_string()].as_slice())
+        );
+        assert!(check_value(&tag, &Value::string("full".to_string())).is_ok());
+        assert!(check_value(&tag, &Value::string("prose".to_string())).is_ok());
+        let err = check_value(&tag, &Value::string("bogus".to_string()))
+            .expect_err("non-member must fail");
+        assert_eq!(err.key(), "dsl.type.literal_not_allowed");
+        assert!(
+            format!("{err:#}").contains("expected one of \"full\", \"prose\", got \"bogus\""),
+            "{err:#}"
+        );
+        let err = check_value(&tag, &Value::int(1)).expect_err("non-string must fail");
+        assert_eq!(err.key(), "dsl.type.literal_not_allowed");
+        assert!(format!("{err:#}").contains("got INT"), "{err:#}");
+        // Singleton sets admit exactly their one member.
+        let tag = TypeTag::literal_union(vec!["only".to_string()]);
+        assert!(check_value(&tag, &Value::string("only".to_string())).is_ok());
+        assert!(check_value(&tag, &Value::string("other".to_string())).is_err());
+        // Construction deduplicates members (first-seen order), so
+        // direct callers naming one set twice compare equal.
+        let tag = TypeTag::literal_union(vec![
+            "a".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+        ]);
+        assert_eq!(tag.name(), "\"a\" | \"b\"");
+        assert_eq!(
+            tag.literal_members(),
+            Some(["a".to_string(), "b".to_string()].as_slice())
         );
     }
 

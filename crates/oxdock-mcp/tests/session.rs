@@ -853,6 +853,7 @@ fn nested_host_module_import_serves_as_tool() {
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     };
     let fs = MockFs::new();
@@ -883,4 +884,66 @@ fn nested_host_module_import_serves_as_tool() {
     .expect("nested host import resolves under mcp");
     let out = session.call("TOOL", vec![]).expect("call");
     assert_eq!(out.value.as_str(), Some("hi"));
+}
+
+#[test]
+fn literal_union_params_render_enum_and_reject_bogus_calls() {
+    // #342 + enum export: a DSL literal union and a host-exported
+    // enum type (`STD::MERGE_POLICY`) both render as string enums
+    // in `tools/list`, admitted calls run, and a bogus value fails
+    // naming the admitted set.
+    use oxdock_mcp::build_tool_table;
+    use std::collections::HashMap;
+
+    let mut session = init_session(indoc! {r#"
+        IMPORT [STD]
+        TYPE ROLE = "full" | "prose"
+        FUNC ASK($role: ROLE, $policy: MERGE_POLICY): STRING {
+            RETURN $policy
+        }
+        EXPORT ASK
+    "#});
+    let metas = session.tool_metas().expect("metas");
+    let table = build_tool_table(metas, &HashMap::new()).expect("table serves");
+    let ask = table
+        .iter()
+        .find(|tool| tool.name == "ASK")
+        .expect("ASK tool serves");
+    assert_eq!(
+        ask.input_schema["properties"]["role"],
+        serde_json::json!({"type": "string", "enum": ["full", "prose"]}),
+        "DSL literal union renders as enum: {}",
+        ask.input_schema
+    );
+    assert_eq!(
+        ask.input_schema["properties"]["policy"]["enum"],
+        serde_json::json!(["fail_on_duplicate", "overwrite"]),
+        "host enum type renders as enum: {}",
+        ask.input_schema
+    );
+
+    let out = session
+        .call(
+            "ASK",
+            vec![
+                Value::string("prose".to_string()),
+                Value::string("overwrite".to_string()),
+            ],
+        )
+        .expect("admitted literals call");
+    assert_eq!(out.value.as_str(), Some("overwrite"));
+
+    let err = session
+        .call(
+            "ASK",
+            vec![
+                Value::string("bogus".to_string()),
+                Value::string("overwrite".to_string()),
+            ],
+        )
+        .expect_err("non-member literal must fail the call");
+    assert!(
+        format!("{err:#}").contains("expected one of \"full\", \"prose\", got \"bogus\""),
+        "call refusal names the set: {err:#}"
+    );
 }

@@ -237,6 +237,7 @@ pub fn module<P: ProcessManager>() -> HostModule<P> {
         funcs: vec![Defer::registration(), ExpandDeferred::registration()],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     }
 }

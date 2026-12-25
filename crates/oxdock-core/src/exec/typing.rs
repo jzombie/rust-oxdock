@@ -20,8 +20,8 @@ use std::collections::{HashMap, HashSet};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{
     MAX_GENERIC_DEPTH, MODULE_SEPARATOR, REST_MARKER, SCRIPT_MODULE_NAME, Spelled, SpelledField,
-    Step, StepKind, canonicalize_spelling, parse_spelling, qualify, render_structural,
-    split_qualified,
+    Step, StepKind, canonicalize_spelling, parse_spelling, qualify, render_literal_member,
+    render_structural, split_qualified,
 };
 use oxdock_process::ProcessManager;
 
@@ -132,6 +132,11 @@ pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
             xs.len() == ys.len()
                 && xs.iter().all(|x| ys.iter().any(|y| tags_equal(x, y)))
                 && ys.iter().all(|y| xs.iter().any(|x| tags_equal(x, y)))
+        }
+        (TypeTag::LiteralUnion(_, xs), TypeTag::LiteralUnion(_, ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().all(|x| ys.contains(x))
+                && ys.iter().all(|y| xs.contains(y))
         }
         (TypeTag::String, TypeTag::String)
         | (TypeTag::Int, TypeTag::Int)
@@ -321,6 +326,11 @@ pub(crate) fn plan_coercion_for(
         (TypeTag::String, TypeTag::Bool) => Some(CoercionOp::StringToBool),
         (TypeTag::String, TypeTag::Duration) => Some(CoercionOp::StringToDuration),
         (TypeTag::String, TypeTag::Path) => Some(CoercionOp::StringToPath),
+        // Literal sets are strings at runtime: the same scalar
+        // conversions decide by value, exactly like `STRING`.
+        (TypeTag::LiteralUnion(..), TypeTag::Bool) => Some(CoercionOp::StringToBool),
+        (TypeTag::LiteralUnion(..), TypeTag::Duration) => Some(CoercionOp::StringToDuration),
+        (TypeTag::LiteralUnion(..), TypeTag::Path) => Some(CoercionOp::StringToPath),
         (TypeTag::Int, TypeTag::String) => Some(CoercionOp::IntToString),
         (TypeTag::Int, TypeTag::Float) => Some(CoercionOp::IntToFloat),
         (TypeTag::Int, TypeTag::Bool) => Some(CoercionOp::IntToBool),
@@ -328,6 +338,19 @@ pub(crate) fn plan_coercion_for(
         (TypeTag::Bool, TypeTag::String) => Some(CoercionOp::BoolToString),
         (TypeTag::Duration, TypeTag::String) => Some(CoercionOp::DurationToString),
         (TypeTag::Path, TypeTag::String) => Some(CoercionOp::PathToString),
+        // Closed string sets: a `STRING` word decides by value at
+        // runtime (`VerifyShape` re-checks membership), a literal
+        // set widens to `STRING` by identity, and a subset set
+        // widens to a superset set by identity. The reverse
+        // widening never plans: `STRING` into a set decides by
+        // value, never by shape.
+        (TypeTag::String, TypeTag::LiteralUnion(..)) => Some(CoercionOp::VerifyShape),
+        (TypeTag::LiteralUnion(..), TypeTag::String) => Some(CoercionOp::Identity),
+        (TypeTag::LiteralUnion(_, subset), TypeTag::LiteralUnion(_, superset))
+            if subset.iter().all(|member| superset.contains(member)) =>
+        {
+            Some(CoercionOp::Identity)
+        }
         (TypeTag::ListOf(_), TypeTag::List)
         | (TypeTag::Record(..), TypeTag::Map)
         | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
@@ -866,7 +889,7 @@ impl TypeSnapshot {
             local_aliases,
             defining_aliases,
         };
-        if canonical.contains('<') || canonical.contains('|') {
+        if canonical.contains('<') || canonical.contains('|') || canonical.starts_with('"') {
             let spelled = parse_spelling(&canonical)?;
             return resolve_spelled_shared(&mut scope, unit, &spelled, 0);
         }
@@ -1240,6 +1263,7 @@ pub(super) fn resolve_spelled_shared<L: SpelledLookup>(
     }
     match spelled {
         Spelled::Named(name) => resolve_leaf_shared(lookup, unit, name, depth),
+        Spelled::Literal(member) => Ok(TypeTag::literal_union(vec![member.clone()])),
         Spelled::Generic {
             name,
             args,
@@ -1410,6 +1434,48 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
     // `ANY` absorbs the set: admitting everything is `ANY`.
     if flat.iter().any(|member| matches!(member, TypeTag::Any)) {
         return Ok(TypeTag::Any);
+    }
+    // Literal unions splice their members into one closed set:
+    // literals beside only literals merge into a single set,
+    // literals beside `STRING` are absorbed by it, and literals
+    // beside anything else fail naming the whole union.
+    if flat
+        .iter()
+        .any(|member| matches!(member, TypeTag::LiteralUnion(..)))
+    {
+        let others: Vec<TypeTag> = flat
+            .iter()
+            .filter(|member| !matches!(member, TypeTag::LiteralUnion(..)))
+            .cloned()
+            .collect();
+        if others.is_empty() {
+            let mut literals: Vec<String> = Vec::new();
+            for member in flat.iter() {
+                if let TypeTag::LiteralUnion(_, members) = member {
+                    for literal in members.iter() {
+                        if !literals.contains(literal) {
+                            literals.push(literal.clone());
+                        }
+                    }
+                }
+            }
+            return Ok(TypeTag::literal_union(literals));
+        }
+        if others
+            .iter()
+            .all(|member| matches!(member, TypeTag::String))
+        {
+            flat = others;
+        } else {
+            // This branch runs only when a literal set is present, so
+            // the mixed spelling always spaces the pipe.
+            let spelling = flat
+                .iter()
+                .map(render_structural)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(typing_diag::typing_mixed_literal_union(&spelling));
+        }
     }
     // Full (not just consecutive) deduplication: order-free
     // comparisons make every permutation behave identically.
@@ -1714,6 +1780,8 @@ impl TypeSnapshot {
                     self.check_tag_known(what, member, false)?;
                 }
             }
+            // Closed literal sets carry no nested tags to validate.
+            TypeTag::LiteralUnion(..) => {}
             // Bare words are variants and cannot be misspelled: every
             // builtin is listed so a new word kind fails here until
             // its directory rule is explicit.
@@ -2424,6 +2492,8 @@ impl<P: ProcessManager> SpelledGate<'_, P> {
                 }
                 Ok(())
             }
+            // Literal members name no leaf: nothing harvests.
+            Spelled::Literal(_) => Ok(()),
         }
     }
 }
@@ -2506,10 +2576,21 @@ fn render_resolve_target<P: ProcessManager>(
             }
             format!("{head}<{}>", rendered.join(", "))
         }
-        Spelled::Union(members) => members
-            .iter()
-            .map(|m| render_resolve_target(state, unit, m))
-            .collect::<Vec<_>>()
-            .join("|"),
+        Spelled::Union(members) => {
+            let separator = if members
+                .iter()
+                .all(|member| matches!(member, Spelled::Literal(_)))
+            {
+                " | "
+            } else {
+                "|"
+            };
+            members
+                .iter()
+                .map(|m| render_resolve_target(state, unit, m))
+                .collect::<Vec<_>>()
+                .join(separator)
+        }
+        Spelled::Literal(literal) => render_literal_member(literal),
     }
 }

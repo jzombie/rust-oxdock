@@ -3510,7 +3510,7 @@ fn is_terminal_rejects_unknown_streams() {
     let err = run_script(&root, script).expect_err("unknown stream must fail");
     assert!(
         err.to_string()
-            .contains("must be one of: stdin, stdout, stderr"),
+            .contains("expected `\"stdin\" | \"stdout\" | \"stderr\"`, got `\"usb0\"`"),
         "{err}"
     );
 }
@@ -3528,7 +3528,7 @@ fn is_terminal_rejects_wrong_case() {
     let err = run_script(&root, script).expect_err("wrong case must fail");
     assert!(
         err.to_string()
-            .contains("must be one of: stdin, stdout, stderr"),
+            .contains("expected `\"stdin\" | \"stdout\" | \"stderr\"`, got `\"STDOUT\"`"),
         "{err}"
     );
 }
@@ -5258,7 +5258,7 @@ fn func_mismatched_branch_types_fail_naming_site() {
     let text = err.to_string();
     assert!(text.contains("declares INT"), "{text}");
     assert!(text.contains("line 5"), "{text}");
-    assert!(text.contains("yields STRING"), "{text}");
+    assert!(text.contains("yields \"one\""), "{text}");
 }
 
 #[test]
@@ -6019,7 +6019,7 @@ fn func_wrong_return_type_names_function_expected_and_site() {
     let text = err.to_string();
     assert!(text.contains("declares INT"), "{text}");
     assert!(text.contains("line 2"), "{text}");
-    assert!(text.contains("yields STRING"), "{text}");
+    assert!(text.contains("yields \"nope\""), "{text}");
 }
 
 #[test]

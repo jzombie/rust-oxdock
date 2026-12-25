@@ -34,6 +34,7 @@
 //!         funcs: vec![EngineMakeTag::registration()],
 //!         types: vec![EngineTag::descriptor()],
 //!         record_schemas: vec![],
+//!         literal_types: vec![],
 //!         states: vec![],
 //!     });
 //!     let run = engine

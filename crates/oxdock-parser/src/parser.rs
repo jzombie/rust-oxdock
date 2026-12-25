@@ -4676,7 +4676,8 @@ fn skip_type_nl(toks: &[Tok], mut p: usize) -> usize {
 }
 
 /// Maximal `type_tag` match over toks (non-atomic: gaps free
-/// everywhere): atoms with `<>` args, `|` unions, `name?:` fields,
+/// everywhere): atoms with `<>` args, double-quoted string literal
+/// atoms, `|` unions, `name?:` fields,
 /// one `= literal` default tail per field, and a trailing `...`
 /// extra-key marker where a field would start.
 /// Returns the exclusive end index, or `None` on shape miss.
@@ -4693,6 +4694,14 @@ fn parse_type_shape(toks: &[Tok], pos: usize) -> Option<usize> {
 
 fn parse_type_atom(toks: &[Tok], pos: usize) -> Option<usize> {
     let pos = skip_type_nl(toks, pos);
+    // Double-quoted string literal member (`"full"`): one atom of a
+    // literal union, spelled exactly like the resolution spelling.
+    if matches!(
+        toks.get(pos).map(|t| &t.kind),
+        Some(TokKind::Str { quote: '"', .. })
+    ) {
+        return Some(pos + 1);
+    }
     match toks.get(pos).map(|t| &t.kind) {
         Some(TokKind::Word(w)) if is_upper_ident(w) => {}
         _ => return None,

@@ -149,6 +149,15 @@ fn schema_nesting_projects() {
     .expect("union schema");
     assert_eq!(union["anyOf"][0]["type"], "string");
     assert_eq!(union["anyOf"][1]["type"], "integer");
+
+    // #342: literal unions render as string enums, nested included.
+    let literals = TypeTag::literal_union(vec!["full".to_string(), "prose".to_string()]);
+    assert!(is_json_compatible(&literals));
+    let schema = schema_for_tag(&literals).expect("literal union schema");
+    assert_eq!(schema["type"], "string");
+    assert_eq!(schema["enum"], json!(["full", "prose"]));
+    let nested = schema_for_tag(&TypeTag::ListOf(Arc::new(literals))).expect("nested schema");
+    assert_eq!(nested["items"]["enum"], json!(["full", "prose"]));
 }
 
 #[test]

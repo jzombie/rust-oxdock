@@ -379,6 +379,22 @@ pub fn typing_empty_union() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_TYPING_MIXED_LITERAL_UNION: &str = "dsl.typing.mixed_literal_union";
+
+/// Literal union mixed with a non-string type. Takes the rendered
+/// union spelling: string literals may only union with other string
+/// literals or `STRING`, which absorbs them.
+pub fn typing_mixed_literal_union(spelling: &str) -> Diagnostic {
+    let message = format!(
+        "literal values in `{spelling}` may only union with string literals or `{STRING_TYPE_NAME}`"
+    );
+    Diagnostic::new(
+        KEY_DSL_TYPING_MIXED_LITERAL_UNION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TYPE, spelling)]),
+    )
+}
+
 pub const KEY_DSL_ALIAS_ALREADY_DEFINED: &str = "dsl.alias.already_defined";
 
 /// Alias name already defined as an alias.

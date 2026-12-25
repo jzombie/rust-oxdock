@@ -24,6 +24,7 @@ const SCHEMA_REQUIRED: &str = "required";
 const SCHEMA_ADDITIONAL_PROPERTIES: &str = "additionalProperties";
 const SCHEMA_ITEMS: &str = "items";
 const SCHEMA_ANY_OF: &str = "anyOf";
+const SCHEMA_ENUM: &str = "enum";
 const SCHEMA_MINIMUM: &str = "minimum";
 
 /// JSON-compatible leaves. Anything else fails validation naming the type.
@@ -132,6 +133,20 @@ pub fn schema_for_tag(tag: &TypeTag) -> DiagnosticResult<Value> {
             map.insert(SCHEMA_ANY_OF.to_string(), Value::Array(variants));
             Ok(Value::Object(map))
         }
+        TypeTag::LiteralUnion(_, members) => {
+            let mut map = Map::new();
+            map.insert(SCHEMA_TYPE.to_string(), Value::String("string".to_string()));
+            map.insert(
+                SCHEMA_ENUM.to_string(),
+                Value::Array(
+                    members
+                        .iter()
+                        .map(|member| Value::String(member.clone()))
+                        .collect(),
+                ),
+            );
+            Ok(Value::Object(map))
+        }
         TypeTag::Pipe
         | TypeTag::Void
         | TypeTag::Duration
@@ -166,6 +181,7 @@ fn tag_name(tag: &TypeTag) -> String {
         // included, instead of restating the format here.
         TypeTag::ListOf(_) | TypeTag::MapOf(_) | TypeTag::Record(..) => render_structural(tag),
         TypeTag::Union(spelling, _) => spelling.to_string(),
+        TypeTag::LiteralUnion(spelling, _) => spelling.to_string(),
     }
 }
 
@@ -184,7 +200,8 @@ pub fn is_json_compatible(tag: &TypeTag) -> bool {
         | TypeTag::Map
         | TypeTag::Any
         | TypeTag::Handle
-        | TypeTag::HandleOf(_) => true,
+        | TypeTag::HandleOf(_)
+        | TypeTag::LiteralUnion(..) => true,
         TypeTag::ListOf(element) => is_json_compatible(element),
         TypeTag::MapOf(values) => is_json_compatible(values),
         TypeTag::Record(fields, _) => fields.iter().all(|field| is_json_compatible(&field.ty)),

@@ -4,19 +4,22 @@ Host export attribute macros for OxDock DSL native and host functions and types.
 
 > Part of the [OxDock](https://github.com/jzombie/rust-oxdock) workspace.
 
-Two attribute macros cover the two host extension points, and both derive from the annotated item plus its doc comments with no registration boilerplate.
+Three attribute macros cover the host extension points, and each derives from the annotated item plus its doc comments with no registration boilerplate.
 
 `#[oxdock_func]` turns a Rust function into a DSL callable. The macro derives a registration marker (the UpperCamelCase of the function name) implementing `OxDockFn`; group markers into a `HostModule` for `Engine::register_module`. `#[oxdock_func(pure)]` selects context free functions, which run on both the AST and the compiled RPN math paths. Plain `#[oxdock_func]` selects stateful functions taking `cx: &mut StepCtx<P>` first. The DSL name defaults to the uppercased Rust name and the declared return type comes from `returns = TypeTag::...`. Every builtin dogfoods the same derivation.
 
 `#[oxdock_type]` turns a Rust struct into a DSL payload type with one canonical descriptor singleton. The default heap mode stores the value behind an exclusively owned thin pointer. `shared` stores it in a reference counted buffer, so cloning bumps a count instead of copying and mutation detaches first. `inline` stores `Copy` scalars fitting in 64 bits directly in the word with zero allocation. Hosts mint words with `Value::mint_heap`, `Value::mint_heap_shared`, or `Value::mint_inline`, and read them back with `Value::read_heap`, `Value::read_heap_mut`, or `Value::read_inline`.
+
+`#[oxdock_enum]` turns a unit-only Rust enum into a closed OxDock string set. The macro derives `OxDockLiteralEnum` from the variant list (snake_case spellings by default, `rename_all` picks `lowercase`, `kebab-case`, or `exact`, and `#[oxdock_enum(name = "...")]` on one variant overrides its spelling). Register the set on a host module with `.with_literal_type::<TheEnum>("THE_ENUM")` for scripts to bind by name, and type parameters with `#[literal_enum]` so the generated extractor parses the word back into the enum.
 
 See the [runnable example](https://github.com/jzombie/rust-oxdock/blob/main/crates/oxdock-core/src/exec/engine.rs) in `oxdock-core`.
 
 
 ## Design notes
 
-Host export macros for DSL native and host functions (`#[oxdock_func]`)
-and host-defined types (`#[oxdock_type]`).
+Host export macros for DSL native and host functions (`#[oxdock_func]`),
+host-defined types (`#[oxdock_type]`), and closed enum sets
+(`#[oxdock_enum]`).
 
 Writing a registry entry by hand means a `FuncMeta` literal, an arity
 check, and `Vec<Value>` unpacking per function. The attribute macro
@@ -78,7 +81,9 @@ paths, so using crates need it as a direct dependency.
 Types map to DSL parameters as follows: `String` accepts STRING only;
 `i64` accepts `Int` only (convert explicitly with `INT()`); `f64`
 accepts finite `Float` and `Int`; `bool` accepts `Bool` and
-`"true"`/`"false"` strings; `Value` accepts anything. Converters
+`"true"`/`"false"` strings; `Value` accepts anything; an
+`OxDockLiteralEnum` parameter marked `#[literal_enum]` accepts the
+enum's literal set and arrives in the body as the enum. Converters
 (`INT()`, `FLOAT()`) widen their own inputs through `#[union]`;
 consumers stay strict. Arity failures report
 `{NAME}() expects {n} argument(s), got {m}`.
