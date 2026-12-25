@@ -5271,7 +5271,7 @@ fn collect_spelling_deps(
                 push_import_any(out, sites);
             }
         }
-        oxdock_parser::Spelled::Generic { name, args } => {
+        oxdock_parser::Spelled::Generic { name, args, .. } => {
             if let Some((alias, base)) = name.split_once(oxdock_types::MODULE_SEPARATOR) {
                 let expected = resolve_nested(
                     state,
@@ -8583,18 +8583,25 @@ mod tests {
         use super::super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective};
         use super::super::state::TypeSnapshot;
         let mut snapshot = TypeSnapshot::new();
-        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        snapshot.insert_host_type(
+            "MOD_A",
+            "TAG",
+            TypeTag::Record(std::sync::Arc::from([]), false),
+        );
         snapshot.insert_host_type(
             "MOD_B",
             "TAG",
-            TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
-                name: "x".to_string(),
-                ty: TypeTag::String,
-                docs: "",
-                optional: false,
-                default: None,
-                alias: None,
-            }])),
+            TypeTag::Record(
+                std::sync::Arc::from([oxdock_parser::Field {
+                    name: "x".to_string(),
+                    ty: TypeTag::String,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]),
+                false,
+            ),
         );
         let directives = vec![
             SitedDirective {
@@ -8646,8 +8653,16 @@ mod tests {
         assert!(!names.iter().any(|i| i == "TAG"));
         // Same-shape duplicates collapse to one bare name.
         let mut snapshot = TypeSnapshot::new();
-        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
-        snapshot.insert_host_type("MOD_B", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        snapshot.insert_host_type(
+            "MOD_A",
+            "TAG",
+            TypeTag::Record(std::sync::Arc::from([]), false),
+        );
+        snapshot.insert_host_type(
+            "MOD_B",
+            "TAG",
+            TypeTag::Record(std::sync::Arc::from([]), false),
+        );
         let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
         assert!(names.iter().any(|i| i == "TAG"));
     }
@@ -8661,7 +8676,11 @@ mod tests {
         use super::super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective};
         use super::super::state::TypeSnapshot;
         let mut snapshot = TypeSnapshot::new();
-        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        snapshot.insert_host_type(
+            "MOD_A",
+            "TAG",
+            TypeTag::Record(std::sync::Arc::from([]), false),
+        );
         let directives = vec![
             SitedDirective {
                 unit: UnitId::ENTRY,

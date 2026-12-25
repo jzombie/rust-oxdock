@@ -304,7 +304,7 @@ fn truthy_tag_accepted(tag: &TypeTag) -> bool {
         | TypeTag::Duration
         | TypeTag::Path
         | TypeTag::ListOf(_)
-        | TypeTag::Record(_)
+        | TypeTag::Record(..)
         | TypeTag::MapOf(_) => true,
         TypeTag::Union(_, members) => members.iter().all(truthy_tag_accepted),
         _ => false,

@@ -278,7 +278,7 @@ fn record_tag(fields: &[RecordField]) -> TokenStream2 {
         })
         .collect();
     quote! {
-        ::oxdock_core::TypeTag::Record(::std::sync::Arc::from([#(#entries),*]))
+        ::oxdock_core::TypeTag::Record(::std::sync::Arc::from([#(#entries),*]), false)
     }
 }
 

@@ -680,6 +680,10 @@ FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
 in the same scope frame is a redeclaration error; mutate with
 `$var = <expr>`.
 
+A trailing `...` in a record shape opens it: only the listed
+fields are pinned, `?` fields may be absent, and extra keys
+pass unchecked but cannot be read through the shape.
+
 Variables are usable in templates (`{{ $var }}`), guards, and
 expressions. With `ASYNC`, spawns a background task and stores its
 handle (see ASYNC). The `$` sigil on the name is mandatory.
@@ -821,6 +825,30 @@ ASSERT_CONTAINS $items "b"
 LET $count: INT = 42
 ASSERT_EQ $count 42
 ```
+
+**Example: open record admits extra keys**
+
+```oxdock
+# An open record pins only the listed fields and admits extra keys.
+LET $p: MAP<name: STRING, nick?: STRING, ...> = {name: "ada", age: 36, admin: true}
+ASSERT_EQ $p.name "ada"
+
+# A TYPE alias carries the trailing marker into every declaration form.
+TYPE PERSON = MAP<name: STRING, ...>
+LET $q: PERSON = {name: "bo", age: 4}
+ASSERT_EQ $q.name "bo"
+```
+
+**Example: open record rejects unpinned reads**
+
+```oxdock expect_error:"unknown field"
+# An unpinned key cannot be read through an open shape, even when present in the map.
+TYPE PERSON = MAP<name: STRING, ...>
+LET $q: PERSON = {name: "bo", age: 4}
+LET $a: INT = $q.age
+```
+
+**Expected error:** `unknown field`
 
 **Example: bool coercion**
 

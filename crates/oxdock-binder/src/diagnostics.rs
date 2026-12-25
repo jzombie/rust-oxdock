@@ -11,8 +11,8 @@ use oxdock_types::{
     ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
     KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
     KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
-    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, TypeTag,
-    VOID_TYPE_NAME, render_structural,
+    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, REST_MARKER,
+    STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 /// Structured field keys used by the constructors below.
 const FIELD_ACTUAL: &str = "actual";
@@ -323,6 +323,35 @@ pub fn typing_map_bare(head: &str) -> Diagnostic {
         KEY_DSL_TYPING_MAP_BARE,
         message,
         Diagnostic::make_fields(&[(FIELD_HEAD, head)]),
+    )
+}
+
+pub const KEY_DSL_TYPING_REST_HEAD: &str = "dsl.typing.rest_head";
+
+/// The `...` extra-key marker on a head that is not a named-field
+/// `MAP` record. Takes the head name.
+pub fn typing_rest_head(head: &str) -> Diagnostic {
+    let message = format!(
+        "`{REST_MARKER}` is only allowed trailing named `{MAP_TYPE_NAME}` record fields (`{MAP_TYPE_NAME}<name: {STRING_TYPE_NAME}, {REST_MARKER}>`); `{head}` takes no `{REST_MARKER}` marker"
+    );
+    Diagnostic::new(
+        KEY_DSL_TYPING_REST_HEAD,
+        message,
+        Diagnostic::make_fields(&[(FIELD_HEAD, head)]),
+    )
+}
+
+pub const KEY_DSL_TYPING_REST_NO_FIELDS: &str = "dsl.typing.rest_no_fields";
+
+/// The `...` marker with no pinned field before it (`MAP<...>`).
+pub fn typing_rest_no_fields() -> Diagnostic {
+    let message = format!(
+        "`{REST_MARKER}` needs at least one named `{MAP_TYPE_NAME}` field (`{MAP_TYPE_NAME}<name: {STRING_TYPE_NAME}, {REST_MARKER}>`); use `{MAP_TYPE_NAME}<{ANY_TYPE_NAME}>` for an unchecked map"
+    );
+    Diagnostic::new(
+        KEY_DSL_TYPING_REST_NO_FIELDS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_HEAD, MAP_TYPE_NAME)]),
     )
 }
 
@@ -2225,6 +2254,24 @@ mod tests {
             "`MAP` fields require `name: TYPE`; `h` takes no bare arguments"
         );
         assert_eq!(field(&diag, "head"), "h");
+        assert!(diag.source().is_none());
+
+        let diag = typing_rest_head("LIST");
+        assert_eq!(diag.key(), KEY_DSL_TYPING_REST_HEAD);
+        assert_eq!(
+            diag.message(),
+            "`...` is only allowed trailing named `MAP` record fields (`MAP<name: STRING, ...>`); `LIST` takes no `...` marker"
+        );
+        assert_eq!(field(&diag, "head"), "LIST");
+        assert!(diag.source().is_none());
+
+        let diag = typing_rest_no_fields();
+        assert_eq!(diag.key(), KEY_DSL_TYPING_REST_NO_FIELDS);
+        assert_eq!(
+            diag.message(),
+            "`...` needs at least one named `MAP` field (`MAP<name: STRING, ...>`); use `MAP<ANY>` for an unchecked map"
+        );
+        assert_eq!(field(&diag, "head"), "MAP");
         assert!(diag.source().is_none());
 
         let diag = typing_default_mismatch("f", "INT");

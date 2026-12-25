@@ -1850,7 +1850,7 @@ impl TypeSnapshot {
             std_types.types.insert(
                 schema.name.to_string(),
                 RegisteredType {
-                    tag: TypeTag::Record(schema.fields),
+                    tag: TypeTag::Record(schema.fields, false),
                 },
             );
         }

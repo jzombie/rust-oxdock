@@ -1136,7 +1136,7 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
         TypeTag::Float => Ok(Value::float(0.0)),
         TypeTag::List | TypeTag::ListOf(_) => Ok(Value::list(Vec::new())),
         TypeTag::Map | TypeTag::MapOf(_) => Ok(Value::map(BTreeMap::new())),
-        TypeTag::Record(fields)
+        TypeTag::Record(fields, _)
             if fields
                 .iter()
                 .all(|field| field.optional || field.default.is_some()) =>
@@ -3679,7 +3679,7 @@ fn compile_info_fields() -> Arc<[Field]> {
 /// the target links the C runtime statically. Scripts assert
 /// compilation flags on the running binary itself instead of
 /// probing the artifact from outside.
-#[oxdock_func(pure, returns = TypeTag::Record(compile_info_fields()))]
+#[oxdock_func(pure, returns = TypeTag::Record(compile_info_fields(), false))]
 #[example(
     name = "compile-info",
     code = r###"
@@ -3876,26 +3876,29 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                     options: None,
                     optional: false,
                 }]),
-                returns: Some(TypeTag::Record(Arc::from([
-                    Field {
-                        name: "flags".to_string(),
-                        ty: TypeTag::Map,
-                        docs: "Flags coerced to `TYPE FLAGS`.",
-                        optional: false,
-                        default: None,
+                returns: Some(TypeTag::Record(
+                    Arc::from([
+                        Field {
+                            name: "flags".to_string(),
+                            ty: TypeTag::Map,
+                            docs: "Flags coerced to `TYPE FLAGS`.",
+                            optional: false,
+                            default: None,
 
-                        alias: None,
-                    },
-                    Field {
-                        name: "positionals".to_string(),
-                        ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
-                        docs: "Trailing values and entries after the first double dash. Omitted when empty.",
-                        optional: true,
-                        default: None,
+                            alias: None,
+                        },
+                        Field {
+                            name: "positionals".to_string(),
+                            ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+                            docs: "Trailing values and entries after the first double dash. Omitted when empty.",
+                            optional: true,
+                            default: None,
 
-                        alias: None,
-                    },
-                ]))),
+                            alias: None,
+                        },
+                    ]),
+                    false,
+                )),
                 rpn: true,
                 summary: "Parse an argv tail against TYPE FLAGS.",
                 docs: "Consumes a `LIST<STRING>` with the `lexopt` tokenizer and coerces flags through `TYPE FLAGS`. See the function reference for the coercion and omission rules.",
@@ -4243,9 +4246,14 @@ fn resolve_flags_specs<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResu
         .state
         .resolve_tag_for_unit(&unit, name)
         .map_err(|err| std_diag::std_parse_args_schema_type(name, &err))?;
-    let TypeTag::Record(fields) = tag else {
+    let TypeTag::Record(fields, allow_extra) = tag else {
         return Err(std_diag::std_parse_args_schema_shape(name));
     };
+    // An open FLAGS schema would promise tolerance for undeclared
+    // flags this consumer cannot honor: fail closed naming the shape.
+    if allow_extra {
+        return Err(std_diag::std_parse_args_schema_shape(name));
+    }
     let mut specs = BTreeMap::new();
     for field in fields.iter() {
         let target = match field.ty {
@@ -4462,7 +4470,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
         optional: false,
         default: None,
 
-        alias: None,}]))
+        alias: None,}]), false)
     summary = "Describe one function by qualified name."
 )]
 #[example(
@@ -4635,7 +4643,7 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     optional: false,
     default: None,
 
-    alias: None,}])))]
+    alias: None,}]), false))]
 #[example(
     name = "describe",
     code = r###"
@@ -4693,7 +4701,7 @@ fn type_describe<P: ProcessManager>(
             && (cx.state.is_live_local_alias(&unit, &name)
                 || (cx.state.alias_target_for_unit(&unit, &name).is_some()
                     && !cx.state.is_host_harvest_for_unit(&unit, &name)));
-        if let TypeTag::Record(_) = &tag
+        if let TypeTag::Record(..) = &tag
             && is_schema_identifier(&name)
             && !is_script_alias
         {
@@ -5027,7 +5035,7 @@ fn semaphore_new<P: ProcessManager>(
     optional: true,
     default: None,
 
-    alias: None,}])))]
+    alias: None,}]), false))]
 #[example(
     name = "acquire",
     code = r###"
@@ -6623,7 +6631,7 @@ fn task_poll_result_fields() -> Arc<[Field]> {
 /// and `stderr_tail` carry bounded output with `truncated_bytes`
 /// counting dropped head bytes. Finished tasks add `exit_code`;
 /// clean finishes add `result`, failed ones add `error` instead.
-#[oxdock_func(returns = TypeTag::Record(task_poll_result_fields()))]
+#[oxdock_func(returns = TypeTag::Record(task_poll_result_fields(), false))]
 #[example(
     name = "running poll",
     code = r###"
@@ -6953,7 +6961,7 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
         type_env.insert_host_type(
             &module.name,
             schema.name,
-            TypeTag::Record(schema.fields.clone()),
+            TypeTag::Record(schema.fields.clone(), false),
         );
     }
     for state in &module.states {
@@ -7199,7 +7207,7 @@ mod tests {
             .and_then(|module| module.types.get(COMPILE_INFO_TYPE_NAME))
             .expect("STD seeds the COMPILE_INFO record type");
         assert!(
-            matches!(&registered.tag, TypeTag::Record(seeded) if seeded.len() == fields.len()),
+            matches!(&registered.tag, TypeTag::Record(seeded, false) if seeded.len() == fields.len()),
             "seeded COMPILE_INFO type must carry the builtin schema: {:?}",
             registered.tag
         );

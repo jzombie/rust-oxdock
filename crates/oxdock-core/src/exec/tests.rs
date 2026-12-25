@@ -5663,7 +5663,7 @@ fn resolve_tag_for_unit_accepts_optional_fields() {
         )
         .expect("optional field resolves");
     match &tag {
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             assert_eq!(fields.len(), 2);
             assert!(!fields[0].optional);
             assert!(fields[1].optional);
@@ -5678,6 +5678,295 @@ fn resolve_tag_for_unit_accepts_optional_fields() {
         super::typing::tags_equal(&tag, &again),
         "identical spellings build equal tags"
     );
+}
+
+/// Run one script text through compile and execution, returning the
+/// first failure from either stage so static and runtime rejections
+/// assert through one door.
+fn run_script_outcome(script: &str) -> Result<(), oxdock_diagnostics::Diagnostic> {
+    let steps = crate::parse_script(script).expect("script parses");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps)?;
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn resolve_tag_for_unit_accepts_open_records() {
+    // The trailing `...` resolves into the open flag on the record,
+    // renders back identically, composes with `?` optionals and
+    // nesting, and never equals its closed twin.
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let tag = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP<name: STRING, nick?: STRING, ...>",
+        )
+        .expect("open record resolves");
+    match &tag {
+        TypeTag::Record(fields, allow_extra) => {
+            assert!(*allow_extra);
+            assert_eq!(fields.len(), 2);
+            assert!(!fields[0].optional);
+            assert!(fields[1].optional);
+        }
+        other => panic!("expected record, got {other:?}"),
+    }
+    assert!(tag.allows_extra_fields());
+    assert_eq!(
+        oxdock_parser::render_structural(&tag),
+        "MAP<name: STRING, nick?: STRING, ...>"
+    );
+    let again = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP< name : STRING , nick ? : STRING , ... >",
+        )
+        .expect("spaced open record resolves");
+    assert!(
+        super::typing::tags_equal(&tag, &again),
+        "identical open spellings build equal tags"
+    );
+    let closed = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP<name: STRING, nick?: STRING>",
+        )
+        .expect("closed twin resolves");
+    assert!(!closed.allows_extra_fields());
+    assert!(
+        !super::typing::tags_equal(&tag, &closed),
+        "open and closed twins differ"
+    );
+    let nested = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MAP<name: STRING, ...>>")
+        .expect("nested open record resolves");
+    assert_eq!(
+        oxdock_parser::render_structural(&nested),
+        "LIST<MAP<name: STRING, ...>>"
+    );
+}
+
+#[test]
+fn resolve_tag_for_unit_rejects_misplaced_rest_marker() {
+    // The marker parses on any head but resolves only trailing named
+    // MAP record fields with at least one pinned field. Every other
+    // placement fails keyed, alias hops included.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    for bad in ["LIST<INT, ...>", "HANDLE<INT, ...>", "MAP<ANY, ...>"] {
+        let err = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, bad)
+            .expect_err("misplaced marker must fail");
+        assert_eq!(
+            err.key(),
+            super::diagnostics::KEY_DSL_TYPING_REST_HEAD,
+            "{bad}: {err:#}"
+        );
+        assert!(format!("{err:#}").contains("`...`"), "{bad}: {err:#}");
+    }
+    let err = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<...>")
+        .expect_err("fieldless marker must fail");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_TYPING_REST_NO_FIELDS,
+        "{err:#}"
+    );
+    let err = try_build_test_tables(
+        &mut state,
+        HashMap::from([("BADREST".to_string(), "LIST<INT, ...>".to_string())]),
+    )
+    .expect_err("alias marker must fail");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_TYPING_REST_HEAD,
+        "{err:#}"
+    );
+}
+
+#[test]
+fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
+    // Accepted side: superset maps bind to open shapes (inline,
+    // through a TYPE alias, and from a closed value), `?` optionals
+    // stay omittable, and the alias describes with the marker intact.
+    for script in [
+        indoc! {r#"
+            LET $x: MAP<name: STRING, nick?: STRING, ...> = {"name": "ada", "age": 36, "admin": true}
+            ASSERT_EQ $x.name "ada"
+        "#},
+        indoc! {r#"
+            TYPE PERSON = MAP<name: STRING, ...>
+            LET $p: PERSON = {"name": "ada", "age": 36}
+            ASSERT_EQ $p.name "ada"
+        "#},
+        indoc! {r#"
+            LET $a: MAP<name: STRING> = {"name": "ada"}
+            LET $b: MAP<name: STRING, ...> = $a
+            ASSERT_EQ $b.name "ada"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            TYPE P = MAP<name: STRING, ...>
+            LET $d: MAP<ANY> = TYPE_DESCRIBE("P")
+            ASSERT_EQ $d.summary "Script type alias for MAP<name: STRING, ...>."
+        "#},
+    ] {
+        run_script_outcome(script).unwrap_or_else(|err| panic!("open script must pass: {err:#}"));
+    }
+    // Rejected side: missing or mistyped pinned fields fail exactly
+    // like closed records, unpinned keys are never readable through
+    // the shape, and an open value never satisfies a closed shape.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"age": 36}
+            "#},
+            "name",
+        ),
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"name": 7, "age": 36}
+            "#},
+            "name",
+        ),
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+                ASSERT_EQ $x.age 36
+            "#},
+            "age",
+        ),
+        (
+            indoc! {r#"
+                LET $a: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+                LET $b: MAP<name: STRING> = $a
+            "#},
+            "MAP<name: STRING>",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE FLAGS = MAP<h: BOOL, ...>
+                LET $p: MAP<ANY> = PARSE_ARGS(["--h"])
+            "#},
+            "PARSE_ARGS",
+        ),
+    ] {
+        let err = run_script_outcome(script).expect_err("script must fail closed, never degrade");
+        assert!(
+            format!("{err:#}").contains(needle),
+            "error must name {needle:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn open_record_rejects_unpinned_key_read() {
+    // An extra key may ride along in the underlying map, but reading
+    // it through the open shape fails statically with the keyed
+    // unknown-field diagnostic. Pinning the field makes the same
+    // read legal.
+    let err = run_script_outcome(indoc! {r#"
+        TYPE PERSON = MAP<name: STRING, ...>
+        LET $q: PERSON = {name: "bo", age: 4}
+        LET $a: INT = $q.age
+    "#})
+    .expect_err("unpinned key read must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FIELD);
+    assert!(
+        format!("{err:#}").contains("unknown field `age`"),
+        "error must name the unpinned field: {err:#}"
+    );
+
+    run_script_outcome(indoc! {r#"
+        TYPE PERSON = MAP<name: STRING, age: INT, ...>
+        LET $q: PERSON = {name: "bo", age: 4}
+        ASSERT_EQ $q.age 4
+    "#})
+    .expect("pinned key read must pass");
+}
+
+#[test]
+fn open_record_return_into_unpinned_optional_fails_statically() {
+    // An open actual may carry the unpinned key with any runtime
+    // type, so it never satisfies an optional field pinned at a
+    // concrete type under a zero-conversion RETURN plan. The
+    // adjacent legal shape pins that field at `ANY` and passes.
+    let bad = parse_entry(indoc! {r#"
+        FUNC F($x: MAP<a: INT, ...>): MAP<a: INT, b?: STRING, ...> {
+            RETURN $x
+        }
+        LET $in: MAP<a: INT, ...> = {"a": 1}
+        LET $out: MAP<a: INT, b?: STRING, ...> = F($in)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad)
+        .expect_err("open into unpinned concrete optional must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+
+    run_script_outcome(indoc! {r#"
+        FUNC G($x: MAP<a: INT, ...>): MAP<a: INT, b?: ANY, ...> {
+            RETURN $x
+        }
+        LET $in: MAP<a: INT, ...> = {"a": 1, "b": 999}
+        LET $out: MAP<a: INT, b?: ANY, ...> = G($in)
+        ASSERT_EQ $out.a 1
+    "#})
+    .expect("open into unpinned ANY optional must pass");
+}
+
+#[test]
+fn open_record_return_into_map_any_is_identity() {
+    // Every unchecked extra key already satisfies `ANY`, so an open
+    // record widens into `MAP<ANY>` with zero conversion at RETURN.
+    // A concrete element type still needs the runtime walk, which
+    // RETURN cannot run, so it fails keyed instead.
+    run_script_outcome(indoc! {r#"
+        FUNC F($x: MAP<name: STRING, ...>): MAP<ANY> {
+            RETURN $x
+        }
+        LET $in: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+        LET $out: MAP<ANY> = F($in)
+        ASSERT_EQ $out.name "ada"
+    "#})
+    .expect("open into MAP<ANY> must pass");
+
+    let bad = parse_entry(indoc! {r#"
+        FUNC G($x: MAP<name: STRING, ...>): MAP<STRING> {
+            RETURN $x
+        }
+        LET $in: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+        LET $out: MAP<STRING> = G($in)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad)
+        .expect_err("open into MAP<STRING> at RETURN must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
 }
 
 #[test]
@@ -6292,14 +6581,14 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
         .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<flags: FLAGS>")
         .expect("second scope resolves");
     fn flag_fields(tag: &TypeTag) -> Vec<String> {
-        let TypeTag::Record(fields) = tag else {
+        let TypeTag::Record(fields, _) = tag else {
             panic!("expected outer record, got {tag:?}");
         };
         let flags = fields
             .iter()
             .find(|field| field.name == "flags")
             .expect("flags field");
-        let TypeTag::Record(inner) = &flags.ty else {
+        let TypeTag::Record(inner, _) = &flags.ty else {
             panic!("FLAGS must resolve to a record, got {:?}", flags.ty);
         };
         let mut names: Vec<String> = inner.iter().map(|field| field.name.clone()).collect();
@@ -15185,7 +15474,7 @@ fn alias_revert_never_serves_stale_tags() {
         let TypeTag::ListOf(element) = tag else {
             panic!("expected LIST, got {tag:?}");
         };
-        let TypeTag::Record(fields) = element.as_ref() else {
+        let TypeTag::Record(fields, _) = element.as_ref() else {
             panic!("expected record element, got {element:?}");
         };
         let field = fields
@@ -19027,9 +19316,11 @@ fn sited_host_type_harvest_resolves_when_executed() {
             default: None,
             alias: None,
         }]);
-    state
-        .type_env
-        .insert_host_type("HOST_X", "HTYPE", oxdock_parser::TypeTag::Record(fields));
+    state.type_env.insert_host_type(
+        "HOST_X",
+        "HTYPE",
+        oxdock_parser::TypeTag::Record(fields, false),
+    );
     state
         .module_table
         .modules
@@ -19089,14 +19380,17 @@ fn sited_host_type_harvest_resolves_when_executed() {
     cold.type_env.insert_host_type(
         "HOST_X",
         "HTYPE",
-        oxdock_parser::TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
-            name: "x".to_string(),
-            ty: oxdock_parser::TypeTag::Int,
-            docs: "",
-            optional: false,
-            default: None,
-            alias: None,
-        }])),
+        oxdock_parser::TypeTag::Record(
+            std::sync::Arc::from([oxdock_parser::Field {
+                name: "x".to_string(),
+                ty: oxdock_parser::TypeTag::Int,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }]),
+            false,
+        ),
     );
     cold.module_table.modules.insert("HOST_X".to_string(), None);
     let guarded = parse_entry(indoc! {r#"
@@ -27090,12 +27384,12 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         .insert(
             "BTYPE".to_string(),
             super::state::RegisteredType {
-                tag: TypeTag::Record(fields.clone()),
+                tag: TypeTag::Record(fields.clone(), false),
             },
         );
     state
         .type_env
-        .insert_host_type("STD", "GTYPE", TypeTag::Record(fields.clone()));
+        .insert_host_type("STD", "GTYPE", TypeTag::Record(fields.clone(), false));
     assert!(
         state
             .type_env
