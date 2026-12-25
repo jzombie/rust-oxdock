@@ -144,7 +144,7 @@ fn read_repo(path: &str) -> Result<String> {
 }
 
 /// The render post-hook regenerates the committed root
-/// installers: `render.json` declares it, and both scripts
+/// installers: `.oxdock-render.json` declares it, and both scripts
 /// parse. The regeneration itself lives outside
 /// `oxdock-render` (hook script plus `--call` wrapper over
 /// the shared pipeline resolvers), so generic render runs in
@@ -152,13 +152,13 @@ fn read_repo(path: &str) -> Result<String> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads render.json and hook scripts from the repository checkout layout"
+    ignore = "reads .oxdock-render.json and hook scripts from the repository checkout layout"
 )]
 fn render_hook_regenerates_root_installers() -> Result<()> {
-    let config = read_repo("render.json")?;
+    let config = read_repo(".oxdock-render.json")?;
     assert!(
         config.contains(".github/scripts/internal/render-root-installers.oxfile"),
-        "render.json post hook regenerates root installers"
+        ".oxdock-render.json post hook regenerates root installers"
     );
     let hook = read_repo(".github/scripts/internal/render-root-installers.oxfile")?;
     oxdock_core::parse_script(&hook).context("render hook failed to parse")?;
@@ -2353,9 +2353,11 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
 /// `release-dry-run` exercises the same finalize action with
 /// `dry_run: "true"` but carries `contents: read`, no
 /// environment, and no token, so a trial can never load a
-/// credential. Concurrency queues the two modes separately.
-/// The job conditions stay mode-driven (`inputs.dry_run`),
-/// never ref-driven: gating `release` on
+/// credential. Concurrency queues the modes separately, with
+/// preview dispatches in their own group. The job conditions
+/// stay mode-driven (`inputs.dry_run` plus
+/// `inputs.preview_release_notes`, which skips both finalize
+/// jobs), never ref-driven: gating `release` on
 /// `github.ref == 'refs/heads/main'` would block every real
 /// publish dispatched from the resolved staging branch
 /// (`pre-release` here, a downstream caller's configured
@@ -2377,8 +2379,10 @@ fn release_caller_splits_live_and_dry_run_finalize() -> Result<()> {
     let workflow = ".github/workflows/oxdock-release.yml";
     let text = read_repo(workflow)?;
     assert!(
-        text.contains("group: release-${{ inputs.dry_run && 'dry-run' || 'live' }}"),
-        "{workflow} concurrency must queue dry runs and live publishes in separate groups"
+        text.contains(
+            "group: release-${{ inputs.preview_release_notes && 'preview' || inputs.dry_run && 'dry-run' || 'live' }}"
+        ),
+        "{workflow} concurrency must queue previews, dry runs, and live publishes in separate groups"
     );
     assert!(
         text.contains("cancel-in-progress: false"),
@@ -2405,7 +2409,7 @@ fn release_caller_splits_live_and_dry_run_finalize() -> Result<()> {
     let dry = workflow_job_block(&text, "release-dry-run")
         .context("release.yml must declare the release-dry-run job")?;
     for pin in [
-        "if: ${{ !inputs.dry_run }}",
+        "if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}",
         "environment: release",
         "contents: write",
         "dry_run: \"false\"",
@@ -2417,7 +2421,7 @@ fn release_caller_splits_live_and_dry_run_finalize() -> Result<()> {
         );
     }
     for pin in [
-        "if: ${{ inputs.dry_run }}",
+        "if: ${{ inputs.dry_run && !inputs.preview_release_notes }}",
         "contents: read",
         "dry_run: \"true\"",
     ] {
@@ -2437,6 +2441,273 @@ fn release_caller_splits_live_and_dry_run_finalize() -> Result<()> {
             .count(),
         1,
         "{workflow} must map the crates.io token exactly once, on the live finalize step"
+    );
+    Ok(())
+}
+
+/// Captured usage and preview dispatch are wired through
+/// every layer exactly once: the manifest key and both bin
+/// entries in this repo's Cargo.toml, the resolver in the
+/// Rust blocks, the capture owner and the single creation
+/// owner in the release helpers, the append sequence in
+/// DO_RESOLVE, and the `preview_release_notes` input declared
+/// and forwarded at the caller, the generic wrapper (source
+/// template and rendered workflow alike), and prepare (both
+/// triggers), with prepare's validate gate collapsing the
+/// downstream chain and the resolve summary pinning the
+/// notes digest beside the exact notes bytes. Dropping any
+/// layer must fail here, not on release day.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads release scripts and workflows from the repository checkout layout"
+)]
+fn release_usage_capture_and_preview_wiring() -> Result<()> {
+    let manifest = read_repo("Cargo.toml")?;
+    for needle in [
+        "release_usage_commands",
+        "{ title = \"oxdock\", command = \"cargo run --locked -p oxdock --all-features -- -h\" }",
+        "{ title = \"oxdock-render\", command = \"cargo run --locked -p oxdock-render --all-features -- -h\" }",
+    ] {
+        assert!(
+            manifest.contains(needle),
+            "this repo's Cargo.toml must declare its captured usage entries: {needle}"
+        );
+    }
+    let rust_helpers = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
+    let rel_helpers = read_repo(".github/scripts/release/helpers/release-helpers.oxfile")?;
+    let own = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
+    let template = read_repo(".github/scripts/release/generic-release-template.oxfile")?;
+    let finalize = read_repo(".github/scripts/internal/gha-finalize.oxfile")?;
+    for (text, needle, what) in [
+        (
+            &rust_helpers,
+            "FUNC RESOLVE_RELEASE_USAGE_COMMANDS",
+            "the Rust blocks must resolve the manifest usage entries",
+        ),
+        (
+            &rel_helpers,
+            "FUNC VALIDATE_RELEASE_USAGE_ENTRIES",
+            "the release helpers must own the shared usage entry rules",
+        ),
+        (
+            &rel_helpers,
+            "FUNC CAPTURE_RELEASE_USAGE_SECTION($entries: LIST<RELEASE_USAGE_COMMAND>, $path_override: STRING)",
+            "the release helpers must own usage capture behind an explicit PATH override",
+        ),
+        (
+            &rust_helpers,
+            "FUNC CAPTURE_RELEASE_USAGE_SECTION($entries: LIST<RELEASE_USAGE_COMMAND>): STRING",
+            "the Rust blocks must wrap capture with the toolchain bootstrap",
+        ),
+        (
+            &rust_helpers,
+            "REL::CAPTURE_RELEASE_USAGE_SECTION($entries, \"{{ env:PATH }}\")",
+            "the Rust wrapper must pass its cargo-augmented PATH across the module boundary",
+        ),
+        (
+            &rel_helpers,
+            "FUNC CREATE_RELEASE_NOTES($sections: LIST<STRING>)",
+            "the release helpers must own composition from the appended section list",
+        ),
+        (
+            &own,
+            "RUST::RESOLVE_RELEASE_USAGE_COMMANDS",
+            "DO_RESOLVE must resolve the usage entries",
+        ),
+        (
+            &own,
+            "RUST::CAPTURE_RELEASE_USAGE_SECTION($usage_entries)",
+            "DO_RESOLVE must capture the usage section through the Rust wrapper (toolchain plus PATH)",
+        ),
+        (
+            &own,
+            "FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH)",
+            "DO_BUILD must take its output directory as PATH",
+        ),
+        (
+            &own,
+            "FUNC DO_PUBLISH($version: STRING, $artifact_dir: PATH, $dry_run: BOOL)",
+            "DO_PUBLISH must take its artifact directory as PATH",
+        ),
+        (
+            &template,
+            "FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH)",
+            "the generic template must take its output directory as PATH",
+        ),
+        (
+            &template,
+            "FUNC DO_PUBLISH($version: STRING, $artifact_dir: PATH, $dry_run: BOOL)",
+            "the generic template must take its artifact directory as PATH",
+        ),
+        (
+            &own,
+            "LIST_APPEND $sections $install_section",
+            "DO_RESOLVE must append the install section first",
+        ),
+        (
+            &own,
+            "LIST_APPEND $sections $usage_section",
+            "DO_RESOLVE must append usage above the addendum and changelog",
+        ),
+        (
+            &own,
+            "LIST_APPEND $sections $addendum",
+            "DO_RESOLVE must append the addendum above the changelog",
+        ),
+        (
+            &own,
+            "LIST_APPEND $sections CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version)",
+            "DO_RESOLVE must append the changelog body last",
+        ),
+        (
+            &own,
+            "REL::CREATE_RELEASE_NOTES($sections)",
+            "DO_RESOLVE must compose through the single creation owner",
+        ),
+        (
+            &template,
+            "LIST_APPEND $sections $addendum",
+            "the generic template must append its addendum first",
+        ),
+        (
+            &template,
+            "LIST_APPEND $sections $body",
+            "the generic template must append its body last",
+        ),
+        (
+            &template,
+            "REL::CREATE_RELEASE_NOTES($sections)",
+            "the generic template must compose through the same creation owner",
+        ),
+        (
+            &finalize,
+            "FUNC VERIFY_BUNDLE($staging_dir: PATH, $artifact_dir: PATH, $want_artifacts: BOOL)",
+            "finalize bundle verification must take its directories as PATH",
+        ),
+        (
+            &finalize,
+            "FUNC CREATE_RELEASE($version: STRING, $want_artifacts: BOOL, $staging_dir: PATH)",
+            "finalize release creation must take its staging directory as PATH",
+        ),
+    ] {
+        assert!(text.contains(needle), "{what}: {needle}");
+    }
+    for (text, what) in [
+        (&rel_helpers, "release-helpers.oxfile"),
+        (&own, "oxdock-release.oxfile"),
+        (&template, "generic-release-template.oxfile"),
+    ] {
+        for banned in ["PREPEND_RELEASE_NOTES_ADDENDUM", "PREPEND_NOTES_SECTION"] {
+            assert!(
+                !text.contains(banned),
+                "{what} must not keep a prepend-style join ({banned}): sections append in final order"
+            );
+        }
+    }
+    let append_order = [
+        "LIST_APPEND $sections $install_section",
+        "LIST_APPEND $sections $usage_section",
+        "LIST_APPEND $sections $addendum",
+        "LIST_APPEND $sections CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version)",
+    ];
+    let positions: Vec<usize> = append_order
+        .iter()
+        .map(|needle| own.find(needle).expect("append needle pinned above"))
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "DO_RESOLVE must append sections in final top-to-bottom order: {positions:?}"
+    );
+
+    let caller = read_repo(".github/workflows/oxdock-release.yml")?;
+    let generic = read_repo(".github/workflows/generic-release.yml")?;
+    let generic_template =
+        read_repo(".oxdock/template/github-actions/generic-release/generic-release.yml.tmpl")?;
+    let prepare = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    for (text, needle, what) in [
+        (
+            &caller,
+            "preview_release_notes:\n        description: \"Preview only:",
+            "the caller dispatch must declare the preview input",
+        ),
+        (
+            &caller,
+            "preview_release_notes: ${{ inputs.preview_release_notes }}",
+            "the caller must forward preview into prepare",
+        ),
+        (
+            &caller,
+            "dry_run: ${{ inputs.dry_run || inputs.preview_release_notes }}",
+            "the caller must fold preview into the dry_run prepare receives",
+        ),
+        (
+            &caller,
+            "if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}",
+            "the live finalize job must skip preview dispatches",
+        ),
+        (
+            &caller,
+            "if: ${{ inputs.dry_run && !inputs.preview_release_notes }}",
+            "the dry finalize job must skip preview dispatches",
+        ),
+        (
+            &generic,
+            "preview_release_notes: ${{ inputs.preview_release_notes }}",
+            "the generic wrapper must forward preview into prepare",
+        ),
+        (
+            &generic,
+            "dry_run: ${{ inputs.dry_run || inputs.preview_release_notes }}",
+            "the generic wrapper must fold preview into the dry_run prepare receives",
+        ),
+        (
+            &generic_template,
+            "preview_release_notes: $\\{{ inputs.preview_release_notes }}",
+            "the generic wrapper template must forward preview into prepare",
+        ),
+        (
+            &generic_template,
+            "dry_run: $\\{{ inputs.dry_run || inputs.preview_release_notes }}",
+            "the generic wrapper template must fold preview into the dry_run prepare receives",
+        ),
+        (
+            &generic_template,
+            "if: $\\{{ !inputs.dry_run && !inputs.preview_release_notes }}",
+            "the template live finalize job must skip preview dispatches",
+        ),
+        (
+            &generic_template,
+            "if: $\\{{ inputs.dry_run && !inputs.preview_release_notes }}",
+            "the template dry finalize job must skip preview dispatches",
+        ),
+        (
+            &prepare,
+            "if: ${{ !inputs.preview_release_notes }}",
+            "prepare must gate validate (and so the whole downstream chain) on preview",
+        ),
+        (
+            &prepare,
+            "EFFECTIVE_DRY_RUN: ${{ inputs.dry_run || inputs.preview_release_notes }}",
+            "prepare resolve must fold preview into its effective dry-run condition",
+        ),
+        (
+            &prepare,
+            "if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}",
+            "prepare validate must enforce the staging branch only outside effective dry runs",
+        ),
+        (
+            &prepare,
+            "release-notes.sha256: $(cat \"$RUNNER_TEMP/oxdock-release/release-notes.sha256\")",
+            "the resolve summary must pin the digest beside the exact notes bytes",
+        ),
+    ] {
+        assert!(text.contains(needle), "{what}: {needle}");
+    }
+    assert_eq!(
+        prepare.matches("preview_release_notes:").count(),
+        2,
+        "prepare must declare the preview input on both workflow_dispatch and workflow_call"
     );
     Ok(())
 }

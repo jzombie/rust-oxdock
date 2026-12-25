@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.57.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.58.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -65,11 +65,11 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.sh | bash
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.58.0-alpha/install.sh | bash
 ```
 
 ```sh
-powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.57.0-alpha/install.ps1) | iex"
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.58.0-alpha/install.ps1) | iex"
 ```
 
 </details>
@@ -88,7 +88,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.57.0-alpha
+cargo install oxdock@0.58.0-alpha
 ```
 
 From a local checkout:
@@ -102,7 +102,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.57.0-alpha
+cargo add oxdock@0.58.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -1269,6 +1269,10 @@ FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
 in the same scope frame is a redeclaration error; mutate with
 `$var = <expr>`.
 
+A trailing `...` in a record shape opens it: only the listed
+fields are pinned, `?` fields may be absent, and extra keys
+pass unchecked but cannot be read through the shape.
+
 Variables are usable in templates (`{{ $var }}`), guards, and
 expressions. With `ASYNC`, spawns a background task and stores its
 handle (see ASYNC). The `$` sigil on the name is mandatory.
@@ -1410,6 +1414,30 @@ ASSERT_CONTAINS $items "b"
 LET $count: INT = 42
 ASSERT_EQ $count 42
 ```
+
+**Example: open record admits extra keys**
+
+```oxdock
+# An open record pins only the listed fields and admits extra keys.
+LET $p: MAP<name: STRING, nick?: STRING, ...> = {name: "ada", age: 36, admin: true}
+ASSERT_EQ $p.name "ada"
+
+# A TYPE alias carries the trailing marker into every declaration form.
+TYPE PERSON = MAP<name: STRING, ...>
+LET $q: PERSON = {name: "bo", age: 4}
+ASSERT_EQ $q.name "bo"
+```
+
+**Example: open record rejects unpinned reads**
+
+```oxdock expect_error:"unknown field"
+# An unpinned key cannot be read through an open shape, even when present in the map.
+TYPE PERSON = MAP<name: STRING, ...>
+LET $q: PERSON = {name: "bo", age: 4}
+LET $a: INT = $q.age
+```
+
+**Expected error:** `unknown field`
 
 **Example: bool coercion**
 
@@ -2468,10 +2496,31 @@ FUNC definition is scoped to its block and reverts on exit. Names share
 one namespace with native and host-registered functions, which a FUNC
 may never shadow.
 
-Functions resolve like variables: a name is visible from its
-definition line, so recursion works but mutual recursion does
-not (the second name does not exist while the first body
-lowers). Calls name their module (`STD::GLOB(...)`) unless
+Top-level functions can be called from anywhere in
+the file, in any order. A function may call itself.
+It may call a function defined later. Two or more
+functions may call each other in a circle. This
+works in RETURN too: `RETURN OTHER(...)` is fine.
+The call is checked against the type OTHER
+declares. If the circle declares different return
+types, the check fails at the RETURN that does
+not fit, with `dsl.check.func_return_mismatch`.
+
+Imported functions work the same way inside their
+own file.
+
+A function defined inside a block is different.
+Code in the block can call it. But its body cannot
+call itself or another function defined in the
+block. That call fails the check with
+`unknown function`, before the script runs.
+Define recursive functions at the top level, not
+in a block.
+
+Calls can nest 64 deep. Deeper recursion fails
+with `recursion depth limit exceeded in FUNC NAME`.
+
+Calls name their module (`STD::GLOB(...)`) unless
 imported; see IMPORT.
 
 Invoke any function with one syntax: `NAME(...)` as a statement
@@ -2612,6 +2661,176 @@ LET $got: STRING = DRAIN($p)
 ASSERT_EQ $got "payload"
 ```
 
+**Example: recursion in RETURN position**
+
+```oxdock
+# Direct self-recursion: the tail call takes the declared BOOL.
+FUNC DOWN($n: INT): BOOL {
+  IF $n == 0 {
+    RETURN true
+  }
+  RETURN DOWN($n - 1)
+}
+
+# Branching recursion in arithmetic needs no LET bridge.
+FUNC FIB($n: INT): INT {
+  IF $n < 2 {
+    RETURN $n
+  }
+  RETURN FIB($n - 1) + FIB($n - 2)
+}
+
+# Linear recursion keeps the factored call in the product.
+FUNC FACT($n: INT): INT {
+  IF $n == 0 {
+    RETURN 1
+  }
+  RETURN $n * FACT($n - 1)
+}
+
+LET $down: BOOL = DOWN(3)
+ASSERT_EQ $down true
+LET $fib: INT = FIB(10)
+ASSERT_EQ $fib 55
+LET $fact: INT = FACT(5)
+ASSERT_EQ $fact 120
+```
+
+**Example: mutual recursion in RETURN position**
+
+```oxdock
+# Mutual recursion: neither body binds through LET first.
+FUNC IS_EVEN($n: INT): BOOL {
+  IF $n == 0 {
+    RETURN true
+  }
+  RETURN IS_ODD($n - 1)
+}
+
+# IS_ODD is just the negation of IS_EVEN.
+FUNC IS_ODD($n: INT): BOOL {
+  RETURN !IS_EVEN($n)
+}
+
+# Both directions run with the calls directly in RETURN.
+LET $e: BOOL = IS_EVEN(4)
+ASSERT_EQ $e true
+LET $o: BOOL = IS_ODD(4)
+ASSERT_EQ $o false
+```
+
+**Example: forward references and longer cycles**
+
+```oxdock
+# Forward reference: CALLER names CALLEE before its definition.
+FUNC CALLER(): STRING {
+  RETURN CALLEE()
+}
+
+FUNC CALLEE(): STRING {
+  RETURN "forward-ok"
+}
+
+# Longer cycle: MOD0 calls MOD1, MOD1 calls MOD2, MOD2 calls MOD0.
+FUNC MOD0($n: INT): INT {
+  IF $n == 0 {
+    RETURN 0
+  }
+  RETURN MOD1($n - 1)
+}
+
+FUNC MOD1($n: INT): INT {
+  IF $n == 0 {
+    RETURN 1
+  }
+  RETURN MOD2($n - 1)
+}
+
+FUNC MOD2($n: INT): INT {
+  IF $n == 0 {
+    RETURN 2
+  }
+  RETURN MOD0($n - 1)
+}
+
+LET $c: STRING = CALLER()
+ASSERT_EQ $c "forward-ok"
+LET $m: INT = MOD0(7)
+ASSERT_EQ $m 1
+```
+
+**Example: recursion with a union return**
+
+```oxdock
+IMPORT [STD]
+
+# The recursive call keeps the declared STRING|PATH return.
+FUNC UP($n: INT): STRING|PATH {
+  IF $n == 0 {
+    RETURN "."
+  }
+  RETURN UP($n - 1)
+}
+
+# The union result feeds PATH_JOIN directly, no LET bridge.
+LET $joined: STRING = STD::PATH_JOIN(UP(2), "x")
+LET $expected: STRING = STD::PATH_JOIN(".", "x")
+ASSERT_EQ $joined $expected
+```
+
+**Example: recursion depth limit**
+
+```oxdock expect_error:"recursion depth limit exceeded in FUNC BOOM"
+# Unbounded recursion fails loudly at the depth budget.
+FUNC BOOM(): INT {
+  RETURN BOOM()
+}
+
+LET $x: INT = BOOM()
+```
+
+**Expected error:** `recursion depth limit exceeded in FUNC BOOM`
+
+**Example: mismatched cycle declarations fail**
+
+```oxdock expect_error:"declares BOOL but RETURN at line 5 yields STRING"
+FUNC IS_EVEN($n: INT): BOOL {
+  IF $n == 0 {
+    RETURN true
+  }
+  RETURN IS_ODD($n - 1)
+}
+
+FUNC IS_ODD($n: INT): STRING {
+  IF $n == 0 {
+    RETURN "odd"
+  }
+  RETURN IS_EVEN($n - 1)
+}
+
+LET $e: BOOL = IS_EVEN(4)
+```
+
+**Expected error:** `declares BOOL but RETURN at line 5 yields STRING`
+
+**Example: block-local recursion boundary**
+
+~~~oxdock expect_error:"unknown function `SCRIPT::DOWN2`"
+# A block-local body cannot call itself: hoist recursive
+# functions to the top level instead.
+IF true {
+  FUNC DOWN2($n: INT): BOOL {
+    IF $n == 0 {
+      RETURN true
+    }
+    RETURN DOWN2($n - 1)
+  }
+  LET $b: BOOL = DOWN2(2)
+}
+~~~
+
+**Expected error:** `` unknown function `SCRIPT::DOWN2` ``
+
 
 ### RETURN
 
@@ -2623,6 +2842,30 @@ Ends the nearest enclosing boundary with a value: a function
 call, an `ASYNC` task (bound by `LET $out: STRING = AWAIT $t`), or an
 inline `LET` block. Bare `RETURN` with no expression yields
 `""`.
+
+RETURN checks the value against the declared
+return type before the function runs.
+
+`STRING` and `PATH` both hold text. Either one
+fits where the other is declared. So a function
+that declares `STRING` may return
+`STD::PATH_JOIN(...)`, which produces a `PATH`.
+
+Unions work the same way here as in arguments.
+Every part of the value type must fit. `STRING|PATH`
+fits `STRING`. `INT|BOOL` does not fit `INT`.
+
+RETURN converts between `STRING` and `PATH` to
+match the declared type. A `PATH` result from a
+`STRING` function arrives as `STRING`. A `STRING`
+result from a `PATH` function is checked as a
+path and arrives as `PATH`. No other conversion
+happens at RETURN. Numbers and booleans are
+converted when bound with `LET` or passed as
+arguments, not when returned. If the value does
+not fit, the check fails with
+`dsl.check.func_return_mismatch` and names the
+line.
 
 Falling off the end without RETURN yields "". RETURN with no
 enclosing boundary (including at top level) is an error; use
@@ -2647,6 +2890,22 @@ ASSERT_EQ $res "yes"
 # Fallthrough without RETURN yields its own value.
 LET $no: STRING = PICK(false)
 ASSERT_EQ $no "no"
+```
+
+**Example: PATH result returned as STRING**
+
+```oxdock
+IMPORT [STD]
+
+# PATH_JOIN yields PATH, and PATH fits a STRING return:
+# both carry text, so no LET bridge is needed.
+FUNC JOINED(): STRING {
+  RETURN STD::PATH_JOIN(".", "x")
+}
+
+LET $got: STRING = JOINED()
+LET $expected: STRING = STD::PATH_JOIN(".", "x")
+ASSERT_EQ $got $expected
 ```
 
 
@@ -8950,8 +9209,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.57.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.57.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.58.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.58.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8963,7 +9222,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.57.0-alpha"
+    "alpha OxDock 0.58.0-alpha"
 );
 ```
 
@@ -9651,13 +9910,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.57.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.58.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.57.0-alpha",
+  version = "0.58.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

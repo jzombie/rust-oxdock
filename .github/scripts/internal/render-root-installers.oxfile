@@ -1,5 +1,5 @@
 # Post-render hook: regenerate committed root installer copies
-# from the root manifest. Opt-in via this repo's render.json only;
+# from the root manifest. Opt-in via this repo's .oxdock-render.json only;
 # oxdock-render itself stays installer-agnostic.
 IMPORT [STD]
 INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION, HOME, USERPROFILE, PATH, CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR]

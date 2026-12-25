@@ -175,6 +175,21 @@ pub fn spelling_expected_delimiter(got: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_SPELLING_REST_NOT_TRAILING: &str = "dsl.spelling.rest_not_trailing";
+
+/// The `...` extra-key marker outside the trailing position. Takes
+/// the decoded remainder after the marker.
+pub fn spelling_rest_not_trailing(got: &str) -> Diagnostic {
+    let message = format!(
+        "the `...` marker must be the last entry in a type spelling, found {got:?} after it"
+    );
+    Diagnostic::new(
+        KEY_DSL_SPELLING_REST_NOT_TRAILING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FOUND, got)]),
+    )
+}
+
 pub const KEY_DSL_SPELLING_UNTERMINATED_STRING: &str = "dsl.spelling.unterminated_string";
 
 /// Unterminated quoted string default.

@@ -26,7 +26,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if opts.init {
-        // Scaffold a template render.json in --root (else the cwd)
+        // Scaffold a template .oxdock-render.json in --root (else the cwd)
         // and stop: never overwrite an existing file.
         // `--config`/`--print-child` with `--init` already failed in
         // `parse_options`, so there is nothing to silently ignore.
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
             .to_path_buf(),
     };
     // Edge default lives in the options layer so the DSL never names
-    // a filename: the flag wins, otherwise `run` requires render.json.
+    // a filename: the flag wins, otherwise `run` requires .oxdock-render.json.
     // No process-global mutation: options travel by value.
     run_with_options(
         &repo_root,

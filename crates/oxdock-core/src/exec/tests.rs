@@ -5663,7 +5663,7 @@ fn resolve_tag_for_unit_accepts_optional_fields() {
         )
         .expect("optional field resolves");
     match &tag {
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             assert_eq!(fields.len(), 2);
             assert!(!fields[0].optional);
             assert!(fields[1].optional);
@@ -5678,6 +5678,295 @@ fn resolve_tag_for_unit_accepts_optional_fields() {
         super::typing::tags_equal(&tag, &again),
         "identical spellings build equal tags"
     );
+}
+
+/// Run one script text through compile and execution, returning the
+/// first failure from either stage so static and runtime rejections
+/// assert through one door.
+fn run_script_outcome(script: &str) -> Result<(), oxdock_diagnostics::Diagnostic> {
+    let steps = crate::parse_script(script).expect("script parses");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps)?;
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn resolve_tag_for_unit_accepts_open_records() {
+    // The trailing `...` resolves into the open flag on the record,
+    // renders back identically, composes with `?` optionals and
+    // nesting, and never equals its closed twin.
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let tag = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP<name: STRING, nick?: STRING, ...>",
+        )
+        .expect("open record resolves");
+    match &tag {
+        TypeTag::Record(fields, allow_extra) => {
+            assert!(*allow_extra);
+            assert_eq!(fields.len(), 2);
+            assert!(!fields[0].optional);
+            assert!(fields[1].optional);
+        }
+        other => panic!("expected record, got {other:?}"),
+    }
+    assert!(tag.allows_extra_fields());
+    assert_eq!(
+        oxdock_parser::render_structural(&tag),
+        "MAP<name: STRING, nick?: STRING, ...>"
+    );
+    let again = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP< name : STRING , nick ? : STRING , ... >",
+        )
+        .expect("spaced open record resolves");
+    assert!(
+        super::typing::tags_equal(&tag, &again),
+        "identical open spellings build equal tags"
+    );
+    let closed = state
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP<name: STRING, nick?: STRING>",
+        )
+        .expect("closed twin resolves");
+    assert!(!closed.allows_extra_fields());
+    assert!(
+        !super::typing::tags_equal(&tag, &closed),
+        "open and closed twins differ"
+    );
+    let nested = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MAP<name: STRING, ...>>")
+        .expect("nested open record resolves");
+    assert_eq!(
+        oxdock_parser::render_structural(&nested),
+        "LIST<MAP<name: STRING, ...>>"
+    );
+}
+
+#[test]
+fn resolve_tag_for_unit_rejects_misplaced_rest_marker() {
+    // The marker parses on any head but resolves only trailing named
+    // MAP record fields with at least one pinned field. Every other
+    // placement fails keyed, alias hops included.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    for bad in ["LIST<INT, ...>", "HANDLE<INT, ...>", "MAP<ANY, ...>"] {
+        let err = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, bad)
+            .expect_err("misplaced marker must fail");
+        assert_eq!(
+            err.key(),
+            super::diagnostics::KEY_DSL_TYPING_REST_HEAD,
+            "{bad}: {err:#}"
+        );
+        assert!(format!("{err:#}").contains("`...`"), "{bad}: {err:#}");
+    }
+    let err = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<...>")
+        .expect_err("fieldless marker must fail");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_TYPING_REST_NO_FIELDS,
+        "{err:#}"
+    );
+    let err = try_build_test_tables(
+        &mut state,
+        HashMap::from([("BADREST".to_string(), "LIST<INT, ...>".to_string())]),
+    )
+    .expect_err("alias marker must fail");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_TYPING_REST_HEAD,
+        "{err:#}"
+    );
+}
+
+#[test]
+fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
+    // Accepted side: superset maps bind to open shapes (inline,
+    // through a TYPE alias, and from a closed value), `?` optionals
+    // stay omittable, and the alias describes with the marker intact.
+    for script in [
+        indoc! {r#"
+            LET $x: MAP<name: STRING, nick?: STRING, ...> = {"name": "ada", "age": 36, "admin": true}
+            ASSERT_EQ $x.name "ada"
+        "#},
+        indoc! {r#"
+            TYPE PERSON = MAP<name: STRING, ...>
+            LET $p: PERSON = {"name": "ada", "age": 36}
+            ASSERT_EQ $p.name "ada"
+        "#},
+        indoc! {r#"
+            LET $a: MAP<name: STRING> = {"name": "ada"}
+            LET $b: MAP<name: STRING, ...> = $a
+            ASSERT_EQ $b.name "ada"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            TYPE P = MAP<name: STRING, ...>
+            LET $d: MAP<ANY> = TYPE_DESCRIBE("P")
+            ASSERT_EQ $d.summary "Script type alias for MAP<name: STRING, ...>."
+        "#},
+    ] {
+        run_script_outcome(script).unwrap_or_else(|err| panic!("open script must pass: {err:#}"));
+    }
+    // Rejected side: missing or mistyped pinned fields fail exactly
+    // like closed records, unpinned keys are never readable through
+    // the shape, and an open value never satisfies a closed shape.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"age": 36}
+            "#},
+            "name",
+        ),
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"name": 7, "age": 36}
+            "#},
+            "name",
+        ),
+        (
+            indoc! {r#"
+                LET $x: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+                ASSERT_EQ $x.age 36
+            "#},
+            "age",
+        ),
+        (
+            indoc! {r#"
+                LET $a: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+                LET $b: MAP<name: STRING> = $a
+            "#},
+            "MAP<name: STRING>",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE FLAGS = MAP<h: BOOL, ...>
+                LET $p: MAP<ANY> = PARSE_ARGS(["--h"])
+            "#},
+            "PARSE_ARGS",
+        ),
+    ] {
+        let err = run_script_outcome(script).expect_err("script must fail closed, never degrade");
+        assert!(
+            format!("{err:#}").contains(needle),
+            "error must name {needle:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn open_record_rejects_unpinned_key_read() {
+    // An extra key may ride along in the underlying map, but reading
+    // it through the open shape fails statically with the keyed
+    // unknown-field diagnostic. Pinning the field makes the same
+    // read legal.
+    let err = run_script_outcome(indoc! {r#"
+        TYPE PERSON = MAP<name: STRING, ...>
+        LET $q: PERSON = {name: "bo", age: 4}
+        LET $a: INT = $q.age
+    "#})
+    .expect_err("unpinned key read must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FIELD);
+    assert!(
+        format!("{err:#}").contains("unknown field `age`"),
+        "error must name the unpinned field: {err:#}"
+    );
+
+    run_script_outcome(indoc! {r#"
+        TYPE PERSON = MAP<name: STRING, age: INT, ...>
+        LET $q: PERSON = {name: "bo", age: 4}
+        ASSERT_EQ $q.age 4
+    "#})
+    .expect("pinned key read must pass");
+}
+
+#[test]
+fn open_record_return_into_unpinned_optional_fails_statically() {
+    // An open actual may carry the unpinned key with any runtime
+    // type, so it never satisfies an optional field pinned at a
+    // concrete type under a zero-conversion RETURN plan. The
+    // adjacent legal shape pins that field at `ANY` and passes.
+    let bad = parse_entry(indoc! {r#"
+        FUNC F($x: MAP<a: INT, ...>): MAP<a: INT, b?: STRING, ...> {
+            RETURN $x
+        }
+        LET $in: MAP<a: INT, ...> = {"a": 1}
+        LET $out: MAP<a: INT, b?: STRING, ...> = F($in)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad)
+        .expect_err("open into unpinned concrete optional must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+
+    run_script_outcome(indoc! {r#"
+        FUNC G($x: MAP<a: INT, ...>): MAP<a: INT, b?: ANY, ...> {
+            RETURN $x
+        }
+        LET $in: MAP<a: INT, ...> = {"a": 1, "b": 999}
+        LET $out: MAP<a: INT, b?: ANY, ...> = G($in)
+        ASSERT_EQ $out.a 1
+    "#})
+    .expect("open into unpinned ANY optional must pass");
+}
+
+#[test]
+fn open_record_return_into_map_any_is_identity() {
+    // Every unchecked extra key already satisfies `ANY`, so an open
+    // record widens into `MAP<ANY>` with zero conversion at RETURN.
+    // A concrete element type still needs the runtime walk, which
+    // RETURN cannot run, so it fails keyed instead.
+    run_script_outcome(indoc! {r#"
+        FUNC F($x: MAP<name: STRING, ...>): MAP<ANY> {
+            RETURN $x
+        }
+        LET $in: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+        LET $out: MAP<ANY> = F($in)
+        ASSERT_EQ $out.name "ada"
+    "#})
+    .expect("open into MAP<ANY> must pass");
+
+    let bad = parse_entry(indoc! {r#"
+        FUNC G($x: MAP<name: STRING, ...>): MAP<STRING> {
+            RETURN $x
+        }
+        LET $in: MAP<name: STRING, ...> = {"name": "ada", "age": 36}
+        LET $out: MAP<STRING> = G($in)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad)
+        .expect_err("open into MAP<STRING> at RETURN must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
 }
 
 #[test]
@@ -6292,14 +6581,14 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
         .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<flags: FLAGS>")
         .expect("second scope resolves");
     fn flag_fields(tag: &TypeTag) -> Vec<String> {
-        let TypeTag::Record(fields) = tag else {
+        let TypeTag::Record(fields, _) = tag else {
             panic!("expected outer record, got {tag:?}");
         };
         let flags = fields
             .iter()
             .find(|field| field.name == "flags")
             .expect("flags field");
-        let TypeTag::Record(inner) = &flags.ty else {
+        let TypeTag::Record(inner, _) = &flags.ty else {
             panic!("FLAGS must resolve to a record, got {:?}", flags.ty);
         };
         let mut names: Vec<String> = inner.iter().map(|field| field.name.clone()).collect();
@@ -15185,7 +15474,7 @@ fn alias_revert_never_serves_stale_tags() {
         let TypeTag::ListOf(element) = tag else {
             panic!("expected LIST, got {tag:?}");
         };
-        let TypeTag::Record(fields) = element.as_ref() else {
+        let TypeTag::Record(fields, _) = element.as_ref() else {
             panic!("expected record element, got {element:?}");
         };
         let field = fields
@@ -19027,9 +19316,11 @@ fn sited_host_type_harvest_resolves_when_executed() {
             default: None,
             alias: None,
         }]);
-    state
-        .type_env
-        .insert_host_type("HOST_X", "HTYPE", oxdock_parser::TypeTag::Record(fields));
+    state.type_env.insert_host_type(
+        "HOST_X",
+        "HTYPE",
+        oxdock_parser::TypeTag::Record(fields, false),
+    );
     state
         .module_table
         .modules
@@ -19089,14 +19380,17 @@ fn sited_host_type_harvest_resolves_when_executed() {
     cold.type_env.insert_host_type(
         "HOST_X",
         "HTYPE",
-        oxdock_parser::TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
-            name: "x".to_string(),
-            ty: oxdock_parser::TypeTag::Int,
-            docs: "",
-            optional: false,
-            default: None,
-            alias: None,
-        }])),
+        oxdock_parser::TypeTag::Record(
+            std::sync::Arc::from([oxdock_parser::Field {
+                name: "x".to_string(),
+                ty: oxdock_parser::TypeTag::Int,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }]),
+            false,
+        ),
     );
     cold.module_table.modules.insert("HOST_X".to_string(), None);
     let guarded = parse_entry(indoc! {r#"
@@ -22047,6 +22341,637 @@ fn entry_alias_imported_after_call_stays_invisible_in_callee() {
         format!("{err:#}").contains("LIB::FOO"),
         "callee must fail on the truncated alias, got: {err:#}"
     );
+}
+
+#[test]
+fn mutual_return_recursion_passes_closure_validation() {
+    // #440 repro 1 at the static gate: the cycle breaks with each
+    // callee's declared BOOL, so both RETURNs check clean.
+    let steps = parse_entry(indoc! {r#"
+        FUNC IS_EVEN($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN true
+            }
+            RETURN IS_ODD($n - 1)
+        }
+        FUNC IS_ODD($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN false
+            }
+            RETURN IS_EVEN($n - 1)
+        }
+        LET $e: BOOL = IS_EVEN(4)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps).expect("agreeing mutual cycle must pass");
+}
+
+#[test]
+fn mismatched_mutual_cycle_fails_func_return_mismatch() {
+    // Declared types disagree across the cycle (BOOL returning a
+    // STRING callee): breaking the cycle with declared types must
+    // not mask the mismatch behind ANY (#440).
+    let steps = parse_entry(indoc! {r#"
+        FUNC IS_EVEN($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN true
+            }
+            RETURN IS_ODD($n - 1)
+        }
+        FUNC IS_ODD($n: INT): STRING {
+            IF $n == 0 {
+                RETURN "odd"
+            }
+            RETURN IS_EVEN($n - 1)
+        }
+        LET $e: BOOL = IS_EVEN(4)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("mismatched cycle must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("declares BOOL but RETURN at line 5 yields STRING"),
+        "mismatch must name the site, got: {err:#}"
+    );
+}
+
+#[test]
+fn recursive_wrong_base_branch_still_fails_func_return_mismatch() {
+    // The cycle break must not mask a concrete wrong-type base
+    // branch: STRING into a BOOL declaration fails at its site.
+    let steps = parse_entry(indoc! {r#"
+        FUNC DOWN($n: INT): BOOL {
+            IF $n == 0 {
+                RETURN "yes"
+            }
+            RETURN DOWN($n - 1)
+        }
+        LET $b: BOOL = DOWN(2)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("wrong base branch must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("declares BOOL but RETURN at line 3 yields STRING"),
+        "mismatch must name the base branch, got: {err:#}"
+    );
+}
+
+#[test]
+fn union_to_concrete_rejected_keyed_in_argument_and_return() {
+    // INT|BOOL into INT: one answer in both positions, each with
+    // its keyed diagnostic (#440). The adjacent legal shape
+    // (STRING|PATH into STRING) passes in both positions, pinned
+    // by the integration tests.
+    let via_arg = parse_entry(indoc! {r#"
+        FUNC MAYBE($c: BOOL): INT|BOOL {
+            IF $c {
+                RETURN 1
+            }
+            RETURN true
+        }
+        FUNC NEEDS($x: INT): INT {
+            RETURN $x
+        }
+        LET $v: INT = NEEDS(MAYBE(true))
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &via_arg)
+        .expect_err("union into concrete argument must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("expected `INT`, got `INT|BOOL`"),
+        "argument mismatch must name the full union, got: {err:#}"
+    );
+    let via_return = parse_entry(indoc! {r#"
+        FUNC MAYBE($c: BOOL): INT|BOOL {
+            IF $c {
+                RETURN 1
+            }
+            RETURN true
+        }
+        FUNC WRAP(): INT {
+            RETURN MAYBE(true)
+        }
+        LET $v: INT = WRAP()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &via_return)
+        .expect_err("union into concrete RETURN must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+}
+
+#[test]
+fn text_family_return_passes_closure_validation() {
+    // PATH_JOIN yields PATH in RETURN position exactly as in LET
+    // and argument positions: STRING and PATH are one text family
+    // for declared-return admission (#440 repro B).
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC WRAP(): STRING {
+            RETURN STD::PATH_JOIN(".", "x")
+        }
+        LET $v: STRING = WRAP()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("PATH result returned as STRING must pass");
+}
+
+#[test]
+fn list_text_return_fails_func_return_mismatch() {
+    // Container interiors are identity-only under the shared
+    // owner: LIST<PATH> into LIST<STRING> at RETURN fails keyed,
+    // naming both shapes. The adjacent scalar text return passes
+    // (text_family_return_passes_closure_validation).
+    let steps = parse_entry(indoc! {r#"
+        FUNC F($lp: LIST<PATH>): LIST<STRING> {
+            RETURN $lp
+        }
+        LET $lp: LIST<PATH> = []
+        LET $ss: LIST<STRING> = F($lp)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("list element conversion must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("declares LIST<STRING> but RETURN at line 2 yields LIST<PATH>"),
+        "mismatch must name both shapes, got: {err:#}"
+    );
+}
+
+#[test]
+fn block_local_self_call_fails_unknown_function_statically() {
+    // The sealed definition jail applies statically: a
+    // block-local body calling itself (even in a dead branch
+    // collection skipped) fails keyed unknown-function before
+    // runtime, never a widened ANY mismatch. The adjacent legal
+    // shape, a top-level self-call, passes (mutual/direct tests).
+    let steps = parse_entry(indoc! {r#"
+        IF false {
+            FUNC DOWN2($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN true
+                }
+                RETURN DOWN2($n - 1)
+            }
+            LET $b: BOOL = DOWN2(2)
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("sealed self-call must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
+    assert!(
+        format!("{err:#}").contains("unknown function `SCRIPT::DOWN2`"),
+        "sealed call must name the callee, got: {err:#}"
+    );
+}
+
+#[test]
+fn union_return_arm_order_never_changes_admission() {
+    // Expected-union planning is policy-filtered: a `STRING`
+    // RETURN into `BOOL|PATH` plans the text arm, never the
+    // disallowed `StringToBool` arm, in either written order.
+    let steps = parse_entry(indoc! {r#"
+        FUNC F(): BOOL|PATH {
+            RETURN "./y"
+        }
+        FUNC G(): PATH|BOOL {
+            RETURN "./y"
+        }
+        LET $u: BOOL|PATH = F()
+        LET $v: PATH|BOOL = G()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("both union arm orders must pass RETURN admission");
+}
+
+#[test]
+fn vague_union_function_arguments_check_by_member_keyed() {
+    // Function results nested into vague union parameters check by
+    // member under the shared owner: `INT`/`NULL` results enter
+    // `INT|NULL` and `HANDLE<INT>` enters `HANDLE<ANY>`-bearing
+    // unions in argument and `RETURN` positions alike, while a
+    // `STRING` result, a `HANDLE<VOID>` result (bare-handle member
+    // excludes the void payload), and an `ANY` result each fail
+    // keyed instead of widening through the union label.
+    let legal = parse_entry(indoc! {r#"
+        FUNC INT_RET(): INT { RETURN 42 }
+        FUNC NULL_RET(): NULL { RETURN null }
+        FUNC HANDLE_RET(): HANDLE<INT> {
+            LET $t: HANDLE<INT> = ASYNC { RETURN 1 }
+            RETURN $t
+        }
+        FUNC TAKE_INT_NULL($v: INT|NULL): STRING { RETURN "ok" }
+        FUNC TAKE_NULL_HANDLE($v: NULL|HANDLE<ANY>): STRING { RETURN "ok" }
+        FUNC WRAP(): INT|NULL { RETURN INT_RET() }
+        LET $a: STRING = TAKE_INT_NULL(INT_RET())
+        LET $b: STRING = TAKE_INT_NULL(NULL_RET())
+        LET $c: STRING = TAKE_NULL_HANDLE(HANDLE_RET())
+        LET $d: STRING = TAKE_NULL_HANDLE(NULL_RET())
+        LET $e: INT|NULL = WRAP()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &legal)
+        .expect("member results must pass vague union admission");
+
+    let bad_string = parse_entry(indoc! {r#"
+        FUNC STR_RET(): STRING { RETURN "s" }
+        FUNC TAKE($v: INT|NULL): STRING { RETURN "ok" }
+        LET $a: STRING = TAKE(STR_RET())
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad_string)
+        .expect_err("string result must not enter INT|NULL");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("expected `INT|NULL`, got `STRING`"),
+        "mismatch must name expected and actual members, got: {err:#}"
+    );
+
+    let bad_void_handle = parse_entry(indoc! {r#"
+        FUNC VOID_HANDLE_RET(): HANDLE<VOID> {
+            LET $t: HANDLE<VOID> = ASYNC { ECHO "x" }
+            RETURN $t
+        }
+        FUNC TAKE($v: INT|HANDLE<ANY>): STRING { RETURN "ok" }
+        LET $a: STRING = TAKE(VOID_HANDLE_RET())
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad_void_handle)
+        .expect_err("void-payload handle must not enter HANDLE<ANY>");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("expected `INT|HANDLE<ANY>`, got `HANDLE<VOID>`"),
+        "mismatch must name the void payload exclusion, got: {err:#}"
+    );
+
+    let bad_any = parse_entry(indoc! {r#"
+        FUNC ANY_RET(): ANY { RETURN 1 }
+        FUNC TAKE($v: INT|NULL): STRING { RETURN "ok" }
+        LET $a: STRING = TAKE(ANY_RET())
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &bad_any)
+        .expect_err("ANY result must not widen into a vague union");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_ANY_INTO_CONCRETE);
+}
+
+#[test]
+fn record_default_return_rejected_keyed() {
+    // Zero-conversion presence: an optional actual field never
+    // satisfies a defaulted required expected field at `RETURN`,
+    // because the identity plan materializes no default. The
+    // adjacent legal shapes pass: a required actual field into
+    // the same defaulted return, and the optional actual into a
+    // defaulted `LET` (which fills defaults at bind time).
+    let steps = parse_entry(indoc! {r#"
+        FUNC F($r: MAP<x?: INT>): MAP<x: INT = 5> {
+            RETURN $r
+        }
+        LET $m: MAP<x?: INT> = {x: 1}
+        LET $out: MAP<x: INT = 5> = F($m)
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("optional into defaulted RETURN must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("yields MAP<x?: INT>"),
+        "mismatch must name the yielded shape, got: {err:#}"
+    );
+    let legal = parse_entry(indoc! {r#"
+        FUNC F($r: MAP<x: INT>): MAP<x: INT = 5> {
+            RETURN $r
+        }
+        LET $m: MAP<x: INT> = {x: 1}
+        LET $out: MAP<x: INT = 5> = F($m)
+        LET $opt: MAP<x?: INT> = {x: 2}
+        LET $filled: MAP<x: INT = 5> = $opt
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &legal)
+        .expect("required actual and LET default fill must pass");
+}
+
+#[test]
+fn dead_block_forward_sibling_fails_unknown_function() {
+    // A block-local body cannot call a forward sibling defined
+    // later in the same block, dead branch or not: the sealed
+    // jail snapshot covers every sealed-only name in the unit,
+    // not only definitions the walk already passed.
+    let steps = parse_entry(indoc! {r#"
+        IF false {
+            FUNC B(): STRING {
+                RETURN A()
+            }
+            FUNC A(): STRING {
+                RETURN "a"
+            }
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("forward sibling call in a dead block must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
+    assert!(
+        format!("{err:#}").contains("unknown function `SCRIPT::A`"),
+        "sealed call must name the callee, got: {err:#}"
+    );
+}
+
+#[test]
+fn dead_block_call_after_block_fails_unknown_function() {
+    // A call after the block that defined a block-local `FUNC`
+    // fails closure validation keyed unknown-function: the name
+    // is recorded guard-blind as sealed-only in its unit, so the
+    // call never widens to `ANY`. Steps are hand-built because
+    // the parser gate rejects this spelling at parse time; the
+    // macro and direct-API paths reach validation directly and
+    // must agree. The adjacent legal shape (same-block call)
+    // passes in the block-local boundary tests.
+    let func_def = oxdock_parser::Step {
+        guard: None,
+        kind: StepKind::FuncDef {
+            name: "LOCAL".to_string(),
+            params: Vec::new(),
+            return_type: "VOID".to_string(),
+            is_async: false,
+            body: Vec::new(),
+            docs: None,
+        },
+        scope: oxdock_parser::ScopeMarkers::NONE,
+        line: 2,
+        col: 3,
+    };
+    let steps = vec![
+        oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::If {
+                cond: Box::new(Expr::Literal(oxdock_parser::Value::bool(false))),
+                then_body: vec![func_def.clone()],
+                else_ifs: Vec::new(),
+                else_body: None,
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 1,
+            col: 1,
+        },
+        oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Call {
+                name: "SCRIPT::LOCAL".to_string(),
+                args: Vec::new(),
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 4,
+            col: 1,
+        },
+    ];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("call after the defining block must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
+    assert!(
+        format!("{err:#}").contains("unknown function `SCRIPT::LOCAL`"),
+        "sealed call must name the callee, got: {err:#}"
+    );
+    // Guard-dead twin: collection skips the definition entirely,
+    // so only the guard-blind visibility record knows the name.
+    let dead_guard = oxdock_parser::GuardExpr::Predicate(oxdock_parser::Guard::Attr {
+        ns: oxdock_parser::Ns::Bool,
+        key: None,
+        val: Some("false".to_string()),
+    });
+    let mut guarded_def = func_def;
+    guarded_def.guard = Some(dead_guard);
+    let steps = vec![
+        guarded_def,
+        oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Call {
+                name: "SCRIPT::LOCAL".to_string(),
+                args: Vec::new(),
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 3,
+            col: 1,
+        },
+    ];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("call to a guard-dead definition must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
+}
+
+#[test]
+fn block_local_shadow_never_aliases_top_level_return() {
+    // A block-local `FUNC` never clobbers the same-named top-level
+    // definition: a block-local caller returning the shadowed name
+    // observes the top-level `INT` return (top-level functions stay
+    // out of the sealed jail), so a `STRING` declaration fails at
+    // the `RETURN` keyed, and a post-block `LET` observes the
+    // top-level shape too. The adjacent legal shapes pass: the
+    // same caller declared `INT`, and a post-block `INT` bind.
+    let caller = parse_entry(indoc! {r#"
+        FUNC SUB(): INT {
+            RETURN 1
+        }
+        IF true {
+            FUNC SUB(): STRING {
+                RETURN "local"
+            }
+            FUNC CALLER(): STRING {
+                RETURN SUB()
+            }
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &caller)
+        .expect_err("shadowed caller must observe the top-level INT return");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("declares STRING but RETURN")
+            && format!("{err:#}").contains("yields INT"),
+        "mismatch must name both shapes, got: {err:#}"
+    );
+
+    let post_block = parse_entry(indoc! {r#"
+        FUNC F(): INT {
+            RETURN 1
+        }
+        IF true {
+            FUNC F(): LIST<STRING> {
+                RETURN ["x"]
+            }
+        }
+        LET $bad: LIST<STRING> = F()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &post_block)
+        .expect_err("post-block call must observe the top-level INT return");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    assert!(
+        format!("{err:#}").contains("expected `LIST<STRING>`, got `INT`"),
+        "mismatch must name the top-level shape, got: {err:#}"
+    );
+
+    let legal = parse_entry(indoc! {r#"
+        FUNC SUB(): INT {
+            RETURN 1
+        }
+        IF true {
+            FUNC SUB(): STRING {
+                RETURN "local"
+            }
+            FUNC CALLER(): INT {
+                RETURN SUB()
+            }
+            LET $in_block: INT = CALLER()
+        }
+        LET $good: INT = SUB()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &legal)
+        .expect("top-level return observations must pass");
+}
+
+#[test]
+fn sequential_sibling_blocks_keep_distinct_local_returns() {
+    // Two sibling blocks defining same-named block-local functions
+    // with distinct returns never alias one memoized return: each
+    // block's same-block call observes its own definition. The
+    // cross-typed twin (first block's shape demanded in the second
+    // block) fails keyed.
+    let legal = parse_entry(indoc! {r#"
+        IF true {
+            FUNC LOCAL(): INT {
+                RETURN 1
+            }
+            LET $a: INT = LOCAL()
+        }
+        IF true {
+            FUNC LOCAL(): LIST<STRING> {
+                RETURN ["x"]
+            }
+            LET $b: LIST<STRING> = LOCAL()
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &legal)
+        .expect("each sibling block must observe its own LOCAL return");
+
+    let crossed = parse_entry(indoc! {r#"
+        IF true {
+            FUNC LOCAL(): INT {
+                RETURN 1
+            }
+            LET $a: INT = LOCAL()
+        }
+        IF true {
+            FUNC LOCAL(): LIST<STRING> {
+                RETURN ["x"]
+            }
+            LET $b: INT = LOCAL()
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &crossed)
+        .expect_err("second block must not alias the first block's INT return");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+}
+
+#[test]
+fn counted_validation_rejects_block_local_self_call() {
+    // The single-file counted pass enforces the same sealed jail
+    // as the closure pass: a block-local self-call fails keyed
+    // unknown-function there too, never a widened `ANY` mismatch.
+    // The adjacent legal shape, a top-level definition called from
+    // the top level, passes (top-level recursion legality is pinned
+    // by the closure-pass mutual/direct tests; the counted pass has
+    // no home index for body self-resolution).
+    let steps = parse_entry(indoc! {r#"
+        IF false {
+            FUNC DOWN2($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN true
+                }
+                RETURN DOWN2($n - 1)
+            }
+            LET $b: BOOL = DOWN2(2)
+        }
+    "#});
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let err = super::static_check::validate_script_types_counted(&steps, &state)
+        .expect_err("counted pass must seal the block-local self-call");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
+    assert!(
+        format!("{err:#}").contains("unknown function `SCRIPT::DOWN2`"),
+        "sealed call must name the callee, got: {err:#}"
+    );
+
+    let legal = parse_entry(indoc! {r#"
+        FUNC ONE(): INT {
+            RETURN 1
+        }
+        LET $b: INT = ONE()
+    "#});
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    super::static_check::validate_script_types_counted(&legal, &state)
+        .expect("top-level definition called at top level must pass");
 }
 
 #[test]
@@ -26459,12 +27384,12 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         .insert(
             "BTYPE".to_string(),
             super::state::RegisteredType {
-                tag: TypeTag::Record(fields.clone()),
+                tag: TypeTag::Record(fields.clone(), false),
             },
         );
     state
         .type_env
-        .insert_host_type("STD", "GTYPE", TypeTag::Record(fields.clone()));
+        .insert_host_type("STD", "GTYPE", TypeTag::Record(fields.clone(), false));
     assert!(
         state
             .type_env

@@ -349,6 +349,9 @@ fn oxdock_harness(manifest: &str) -> Result<OxdockRun> {
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("STAGING_BRANCH", "");
+    io.insert_inherit_env("RUNNER_OS", "Linux");
+    io.insert_inherit_env("RUNNER_ARCH", "X64");
+    io.insert_inherit_env("PATH", "/usr/bin:/bin");
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let runner_tmp = root.join("runner-tmp")?.as_path().display().to_string();
     io.insert_inherit_env("RUNNER_TEMP", runner_tmp);
@@ -772,6 +775,9 @@ fn rel_lib_harness() -> Result<LibRun> {
         "PIPELINE_DIR",
         root.join("pipeline")?.as_path().display().to_string(),
     );
+    io.insert_inherit_env("RUNNER_OS", "Linux");
+    io.insert_inherit_env("RUNNER_ARCH", "X64");
+    io.insert_inherit_env("PATH", "/usr/bin:/bin");
     Ok(LibRun {
         _temp: temp,
         root,
@@ -902,6 +908,14 @@ fn str_value(s: &str) -> oxdock_core::Value {
 
 fn list_value(items: &[&str]) -> oxdock_core::Value {
     oxdock_core::Value::list(items.iter().map(|s| str_value(s)).collect())
+}
+
+fn usage_entry_value(title: &str, command: &str) -> oxdock_core::Value {
+    use std::collections::BTreeMap;
+    let mut entry = BTreeMap::new();
+    entry.insert("title".to_string(), str_value(title));
+    entry.insert("command".to_string(), str_value(command));
+    oxdock_core::Value::map(entry)
 }
 
 /// Forward slashes for engine inputs that GLOB or exact path
@@ -2578,6 +2592,88 @@ fn oxdock_resolve_composes_install_addendum_and_changelog_in_order() -> Result<(
     Ok(())
 }
 
+/// Four-way composition: install section first, then the
+/// captured usage section, then the addendum, then the
+/// changelog body, then the credit footer. Each usage command
+/// runs exactly once at resolve and its text never enters
+/// the notes; the digest pins the composed bytes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_composes_install_usage_addendum_and_changelog_in_order() -> Result<()> {
+    let manifest = indoc::indoc! {r#"
+        [workspace]
+        [workspace.package]
+        version = "9.9.9-t"
+        repository = "https://github.com/acme/demo"
+
+        [workspace.metadata.release]
+        release_bins = ["demo"]
+        release_installer_variant = "generic"
+        release_notes_addendum = "Addendum line."
+        release_usage_commands = [
+          {title = "Demo Tool", command = "demo-help"},
+        ]
+    "#};
+    let run = oxdock_harness(manifest)?;
+    let cfg = oxdock_installer::InstallerConfig {
+        latest_base: "https://github.com/acme/demo/releases/latest/download".to_string(),
+        tag_base: "https://github.com/acme/demo/releases/download".to_string(),
+        product: "demo".to_string(),
+        variant: oxdock_installer::Variant::Generic,
+        pinned_version: Some("9.9.9-t".to_string()),
+        cargo_installs: vec![],
+        bins: vec!["demo".to_string()],
+    };
+    let install_md =
+        cfg.render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])?;
+    run.simulate_installer_stdout(&install_md);
+    run.manager.respond("demo-help", "demo usage output\n");
+    run.execute()?;
+    let notes = read_runner_notes(&run.root)?;
+    let want_tail = indoc::indoc! {r#"
+        ## Usage
+
+        <sub>Captured on Linux (X64) by the release resolve job. Platform-specific wording or wrapping may differ on other operating systems.</sub>
+
+        ### Demo Tool
+
+        ```text
+        demo usage output
+        ```
+
+        Addendum line.
+
+        ## [9.9.9-t] - 2026-12-15
+
+        ### Added
+
+        - Thing.
+
+        __CREDIT_FOOTER__
+    "#}
+    .replace("__CREDIT_FOOTER__", &credit_footer());
+    let want = format!("{}\n\n{}", install_md.trim_end_matches('\n'), want_tail);
+    assert_eq!(notes, want);
+    assert!(
+        !notes.contains("demo-help"),
+        "the usage command itself never enters the notes: {notes}"
+    );
+    assert_eq!(
+        read_runner_digest(&run.root)?.trim(),
+        sha256_hex(notes.as_bytes()),
+        "owner pins the digest over exactly the composed bytes"
+    );
+    let captures = run
+        .manager
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Shell(script) if script.contains("demo-help")))
+        .count();
+    assert_eq!(captures, 1, "the usage command ran exactly once at resolve");
+    Ok(())
+}
+
 /// A present-but-blank release_notes_addendum fails resolve
 /// closed, naming the key, instead of shipping empty notes.
 #[test]
@@ -3641,11 +3737,7 @@ fn notes_setter_rejects_empty_text() -> Result<()> {
     let mut io = run.io.clone();
     io.set_stderr(Some(buffer.clone()));
     let err = run
-        .invoke_rel(
-            "CREATE_RELEASE_NOTES",
-            vec![str_value("  \n"), str_value("")],
-            io,
-        )
+        .invoke_rel("CREATE_RELEASE_NOTES", vec![list_value(&["  \n"])], io)
         .expect_err("empty text must fail");
     assert!(
         err.contains("EXIT requested"),
@@ -4200,14 +4292,11 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     let run = rel_lib_harness()?;
-    run.call(
-        "CREATE_RELEASE_NOTES",
-        vec![str_value("Hello.\n"), str_value("")],
-    )?;
+    run.call("CREATE_RELEASE_NOTES", vec![list_value(&["Hello.\n"])])?;
     assert_eq!(
         read_runner_notes(&run.root)?,
         format!("Hello.\n\n{}\n", credit_footer()),
-        "empty install writes the body plus the credit footer"
+        "a lone section writes the body plus the credit footer"
     );
     assert_eq!(
         read_runner_digest(&run.root)?.trim(),
@@ -4216,7 +4305,7 @@ fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     );
     run.call(
         "CREATE_RELEASE_NOTES",
-        vec![str_value("Changelog body.\n\n"), str_value("Extra note.")],
+        vec![list_value(&["Extra note.", "Changelog body.\n\n"])],
     )?;
     assert_eq!(
         read_runner_notes(&run.root)?,
@@ -4231,11 +4320,11 @@ fn rel_create_release_notes_writes_fixed_path() -> Result<()> {
     for body in ["  \n", ""] {
         let (_, stderr) = run.call_err(
             "CREATE_RELEASE_NOTES",
-            vec![str_value(body), str_value("Extra note.")],
+            vec![list_value(&["Extra note.", body])],
         );
         assert!(
             stderr.contains("empty"),
-            "empty body fails closed even with a section: {stderr}"
+            "empty last section fails closed even with a section above it: {stderr}"
         );
     }
     Ok(())
@@ -4256,10 +4345,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
         root.join("runner-tmp")?.as_path().display().to_string(),
     );
     unset.io = io;
-    let (chain, stderr) = unset.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![str_value("Body.\n"), str_value("")],
-    );
+    let (chain, stderr) = unset.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("PIPELINE_DIR is unset") || stderr.contains("PIPELINE_DIR is unset"),
         "unset PIPELINE_DIR fails closed naming the requirement: {chain} {stderr}"
@@ -4269,10 +4355,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
     missing
         .io
         .insert_inherit_env("PIPELINE_DIR", missing.root.as_path().display().to_string());
-    let (chain, stderr) = missing.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![str_value("Body.\n"), str_value("")],
-    );
+    let (chain, stderr) = missing.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("release-notes-credit.txt") || stderr.contains("release-notes-credit.txt"),
         "missing credit snippet fails closed naming the file: {chain} {stderr}"
@@ -4286,10 +4369,7 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
             .join("pipeline/.github/scripts/release/helpers/release-notes-credit.txt")?,
         b"  \n",
     )?;
-    let (chain, stderr) = blank.call_err(
-        "CREATE_RELEASE_NOTES",
-        vec![str_value("Body.\n"), str_value("")],
-    );
+    let (chain, stderr) = blank.call_err("CREATE_RELEASE_NOTES", vec![list_value(&["Body.\n"])]);
     assert!(
         chain.contains("credit snippet is empty") || stderr.contains("credit snippet is empty"),
         "blank credit snippet fails closed naming the guard: {chain} {stderr}"
@@ -4297,51 +4377,375 @@ fn rel_create_release_notes_fails_closed_without_credit() -> Result<()> {
     Ok(())
 }
 
-/// PREPEND_RELEASE_NOTES_ADDENDUM composes the addendum above
-/// the body after one blank line; a blank addendum returns
-/// the body byte-identical.
+/// CREATE_RELEASE_NOTES joins the appended sections in
+/// list order (final top-to-bottom), one blank line at each
+/// seam, skipping blank sections entirely: callers append
+/// install, usage, and addendum above the changelog body as
+/// necessary without conditional plumbing. A blank last
+/// section (the changelog body) fails closed instead of
+/// shipping section-only notes.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn rel_prepend_release_notes_addendum_composes_above_body() -> Result<()> {
+fn rel_create_release_notes_orders_sections_and_skips_blanks() -> Result<()> {
     let run = rel_lib_harness()?;
-    for blank in ["", "  \n"] {
-        let composed = run.call(
-            "PREPEND_RELEASE_NOTES_ADDENDUM",
-            vec![str_value(blank), str_value("Body.\n")],
-        )?;
-        assert_eq!(
-            composed,
-            serde_json::json!("Body.\n"),
-            "blank addendum leaves the body unchanged"
+    run.call(
+        "CREATE_RELEASE_NOTES",
+        vec![list_value(&[
+            "Install.\n",
+            "",
+            "Usage.\n",
+            "\nAddendum.\n\n",
+            "\nBody.\n",
+        ])],
+    )?;
+    let want = format!(
+        "Install.\n\nUsage.\n\nAddendum.\n\nBody.\n\n{}\n",
+        credit_footer()
+    );
+    assert_eq!(
+        read_runner_notes(&run.root)?,
+        want,
+        "sections join in list order with blanks skipped, one blank line per seam"
+    );
+    assert_eq!(
+        read_runner_digest(&run.root)?.trim(),
+        sha256_hex(want.as_bytes()),
+        "digest covers the joined bytes"
+    );
+    for sections in [vec!["Addendum.\n", "  \n\n"], vec!["", "  \n"]] {
+        let (chain, stderr) = run.call_err("CREATE_RELEASE_NOTES", vec![list_value(&sections)]);
+        assert!(
+            chain.contains("empty") || stderr.contains("empty"),
+            "blank last section fails closed instead of shipping section-only notes: {chain} {stderr}"
         );
     }
-    let composed = run.call(
-        "PREPEND_RELEASE_NOTES_ADDENDUM",
-        vec![str_value("\nAddendum.\n\n"), str_value("\nBody.\n")],
+    Ok(())
+}
+
+/// RESOLVE_RELEASE_USAGE_COMMANDS reads the declared
+/// {title, command} entries in order with titles unvalidated
+/// against release_bins (an arbitrary heading, and a second
+/// entry for a shipped bin, both pass); absent key and empty
+/// list both resolve to no entries.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_usage_commands_reads_entries_in_order() -> Result<()> {
+    let run = rust_lib_harness()?;
+    for manifest in [
+        manifest_value(true, vec![]),
+        manifest_value(
+            true,
+            vec![("release_usage_commands", oxdock_core::Value::list(vec![]))],
+        ),
+    ] {
+        let entries = run.call("RESOLVE_RELEASE_USAGE_COMMANDS", vec![manifest])?;
+        assert_eq!(
+            entries,
+            serde_json::json!([]),
+            "absent or empty usage commands resolve to none"
+        );
+    }
+    let manifest = manifest_value(
+        true,
+        vec![
+            ("release_bins", list_value(&["demo"])),
+            (
+                "release_usage_commands",
+                oxdock_core::Value::list(vec![
+                    usage_entry_value("Not A Bin", "printf 'a\\n'"),
+                    usage_entry_value("demo", "printf 'b\\n'"),
+                ]),
+            ),
+        ],
+    );
+    let entries = run.call("RESOLVE_RELEASE_USAGE_COMMANDS", vec![manifest])?;
+    assert_eq!(
+        entries,
+        serde_json::json!([
+            {"title": "Not A Bin", "command": "printf 'a\\n'"},
+            {"title": "demo", "command": "printf 'b\\n'"},
+        ]),
+        "entries keep declaration order and arbitrary titles"
+    );
+    Ok(())
+}
+
+/// Blank titles, blank commands, missing fields, duplicate
+/// titles, newline titles, unknown keys, and non-string
+/// fields each fail resolve naming the entry instead of
+/// shipping a half-declared usage section.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_resolve_usage_commands_rejects_bad_entries() -> Result<()> {
+    use std::collections::BTreeMap;
+    let run = rust_lib_harness()?;
+    let mut missing_title = BTreeMap::new();
+    missing_title.insert("command".to_string(), str_value("printf 'a\\n'"));
+    let mut extra_key = BTreeMap::new();
+    extra_key.insert("title".to_string(), str_value("Demo"));
+    extra_key.insert("command".to_string(), str_value("printf 'a\\n'"));
+    extra_key.insert("extra".to_string(), str_value("nope"));
+    let mut int_title = BTreeMap::new();
+    int_title.insert("title".to_string(), oxdock_core::Value::int(123));
+    int_title.insert("command".to_string(), str_value("printf 'a\\n'"));
+    let cases: Vec<(Vec<oxdock_core::Value>, &str)> = vec![
+        (
+            vec![usage_entry_value("  ", "printf 'a\\n'")],
+            "blank title",
+        ),
+        (vec![usage_entry_value("Demo", "  ")], "blank command"),
+        (
+            vec![oxdock_core::Value::map(missing_title)],
+            "missing title",
+        ),
+        (
+            vec![
+                usage_entry_value("Demo", "printf 'a\\n'"),
+                usage_entry_value("Demo", "printf 'b\\n'"),
+            ],
+            "duplicate",
+        ),
+        (
+            vec![usage_entry_value("two\nlines", "printf 'a\\n'")],
+            "newline",
+        ),
+        (vec![oxdock_core::Value::map(extra_key)], "unknown"),
+        (vec![oxdock_core::Value::map(int_title)], "expected STRING"),
+    ];
+    for (entries, needle) in cases {
+        let manifest = manifest_value(
+            true,
+            vec![("release_usage_commands", oxdock_core::Value::list(entries))],
+        );
+        let (chain, stderr) = run.call_err("RESOLVE_RELEASE_USAGE_COMMANDS", vec![manifest]);
+        assert!(
+            chain.contains(needle) || stderr.contains(needle),
+            "bad usage entry must fail closed naming {needle}: {chain} {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// CAPTURE_RELEASE_USAGE_SECTION runs each command once and
+/// renders one `## Usage` section: the provenance `<sub>`
+/// naming the runner OS/arch, then a `### <title>` fenced
+/// block per entry holding exactly its stdout. The command
+/// strings never appear in the section.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rel_capture_usage_section_renders_titles_and_provenance() -> Result<()> {
+    let run = rel_lib_harness()?;
+    run.manager.respond("demo-help", "demo output line\n");
+    run.manager
+        .respond("render-help", "render output\nsecond line\n");
+    let section = run.call(
+        "CAPTURE_RELEASE_USAGE_SECTION",
+        vec![
+            oxdock_core::Value::list(vec![
+                usage_entry_value("Demo Tool", "demo-help # trailing comment"),
+                usage_entry_value("demo", "render-help"),
+            ]),
+            str_value(""),
+        ],
     )?;
     let want = indoc::indoc! {r#"
-        Addendum.
+        ## Usage
 
-        Body.
+        <sub>Captured on Linux (X64) by the release resolve job. Platform-specific wording or wrapping may differ on other operating systems.</sub>
+
+        ### Demo Tool
+
+        ```text
+        demo output line
+        ```
+
+        ### demo
+
+        ```text
+        render output
+        second line
+        ```
     "#};
-    assert_eq!(composed, serde_json::json!(want));
-    let composed = run.call(
-        "PREPEND_RELEASE_NOTES_ADDENDUM",
-        vec![str_value(""), str_value("  \n\n")],
+    assert_eq!(section, serde_json::json!(want.trim_end_matches('\n')));
+    let section = section.as_str().context("usage section must be text")?;
+    assert!(
+        !section.contains("demo-help")
+            && !section.contains("render-help")
+            && !section.contains("trailing comment"),
+        "command strings stay out of the notes: {section}"
+    );
+    let calls: Vec<String> = run
+        .manager
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::Shell(script) if script.contains("-help") => Some(script.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "each entry captures exactly once, in order: {calls:?}"
+    );
+    Ok(())
+}
+
+/// Empty entries capture to no section without reading the
+/// runner env at all; a failed capture aborts at its RUN
+/// step (the entry title rides the preceding stderr line;
+/// see the #243 TODO in the capture owner), empty output
+/// and a triple-backtick fence fail naming the entry, and
+/// a missing runner OS, arch, or PATH fails naming the env
+/// var instead of guessing a platform, while a non-blank
+/// `$path_override` rescues an empty PATH. The runner-env
+/// cases pin every inherit key capture reads (blank in
+/// `bare` below) so ambient CI runner variables cannot
+/// leak through the engine's `std::env` fallback.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rel_capture_usage_section_fails_closed() -> Result<()> {
+    let mut bare = {
+        let mut run = rel_lib_harness()?;
+        let root = run.root.clone();
+        let mut io = ExecIo::new();
+        io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+        io.insert_inherit_env(
+            "RUNNER_TEMP",
+            root.join("runner-tmp")?.as_path().display().to_string(),
+        );
+        io.insert_inherit_env(
+            "PIPELINE_DIR",
+            root.join("pipeline")?.as_path().display().to_string(),
+        );
+        io.insert_inherit_env("RUNNER_OS", "");
+        io.insert_inherit_env("RUNNER_ARCH", "");
+        io.insert_inherit_env("PATH", "");
+        run.io = io;
+        run
+    };
+    let section = bare.call(
+        "CAPTURE_RELEASE_USAGE_SECTION",
+        vec![oxdock_core::Value::list(vec![]), str_value("")],
     )?;
     assert_eq!(
-        composed,
-        serde_json::json!("  \n\n"),
-        "blank addendum returns even a blank body untouched for the creation owner to refuse"
+        section,
+        serde_json::json!(""),
+        "no entries means no section and no runner env read"
     );
-    let (chain, stderr) = run.call_err(
-        "PREPEND_RELEASE_NOTES_ADDENDUM",
-        vec![str_value("Addendum.\n"), str_value("  \n\n")],
+    let (chain, stderr) = bare.call_err(
+        "CAPTURE_RELEASE_USAGE_SECTION",
+        vec![
+            oxdock_core::Value::list(vec![usage_entry_value("Demo", "demo-help")]),
+            str_value(""),
+        ],
     );
     assert!(
-        chain.contains("empty release notes body") || stderr.contains("empty release notes body"),
-        "addendum over a blank body fails closed instead of shipping addendum-only notes: {chain} {stderr}"
+        chain.contains("RUNNER_OS is not set") || stderr.contains("RUNNER_OS is not set"),
+        "blank runner OS fails closed naming the env var: {chain} {stderr}"
     );
+    bare.io.insert_inherit_env("RUNNER_OS", "Linux");
+    {
+        let (chain, stderr) = bare.call_err(
+            "CAPTURE_RELEASE_USAGE_SECTION",
+            vec![
+                oxdock_core::Value::list(vec![usage_entry_value("Demo", "demo-help")]),
+                str_value(""),
+            ],
+        );
+        assert!(
+            chain.contains("RUNNER_ARCH is not set") || stderr.contains("RUNNER_ARCH is not set"),
+            "blank runner arch fails closed naming the env var: {chain} {stderr}"
+        );
+    }
+    bare.io.insert_inherit_env("RUNNER_ARCH", "X64");
+    bare.io.insert_inherit_env("PATH", "");
+    {
+        let (chain, stderr) = bare.call_err(
+            "CAPTURE_RELEASE_USAGE_SECTION",
+            vec![
+                oxdock_core::Value::list(vec![usage_entry_value("Demo", "demo-help")]),
+                str_value(""),
+            ],
+        );
+        assert!(
+            chain.contains("PATH is not set") || stderr.contains("PATH is not set"),
+            "blank PATH with no override fails closed naming the env var: {chain} {stderr}"
+        );
+    }
+    bare.manager.respond("demo-help", "demo output\n");
+    let section = bare.call(
+        "CAPTURE_RELEASE_USAGE_SECTION",
+        vec![
+            oxdock_core::Value::list(vec![usage_entry_value("Demo", "demo-help")]),
+            str_value("/custom/cargo/bin"),
+        ],
+    )?;
+    let section = section.as_str().context("usage section must be text")?;
+    assert!(
+        section.contains("Captured on Linux (X64)") && section.contains("demo output"),
+        "a non-blank path override rescues an empty PATH: {section}"
+    );
+
+    let run = rel_lib_harness()?;
+    run.manager.respond_fail("broken-help");
+    run.manager.respond("empty-help", "  \n");
+    run.manager.respond("fence-help", "before\n```text\nx\n");
+    run.manager.respond_fail("broken-multi");
+    for (command, needle) in [
+        ("broken-help", "failed"),
+        ("empty-help", "no output"),
+        ("fence-help", "triple-backtick"),
+        ("broken-multi; printf later", "failed"),
+    ] {
+        let (chain, stderr) = run.call_err(
+            "CAPTURE_RELEASE_USAGE_SECTION",
+            vec![
+                oxdock_core::Value::list(vec![usage_entry_value("Demo", command)]),
+                str_value(""),
+            ],
+        );
+        assert!(
+            (chain.contains(needle) || stderr.contains(needle))
+                && (chain.contains("Demo") || stderr.contains("Demo")),
+            "{command} capture must fail closed naming the entry and {needle}: {chain} {stderr}"
+        );
+    }
+    // Direct capture callers get the same entry rules the
+    // manifest resolver enforces (the one validator): blank
+    // or newline titles, blank or newline commands, and
+    // duplicate titles fail before any shell runs instead
+    // of corrupting the notes, truncating at a newline, or
+    // surfacing as raw shell syntax errors.
+    let bad_entries: Vec<(Vec<oxdock_core::Value>, &str)> = vec![
+        (vec![usage_entry_value("  ", "demo-help")], "blank title"),
+        (vec![usage_entry_value("Demo", "  ")], "blank command"),
+        (
+            vec![usage_entry_value("two\nlines", "demo-help")],
+            "newline",
+        ),
+        (
+            vec![usage_entry_value("Demo", "demo-help\nrender-help")],
+            "contains a newline",
+        ),
+        (
+            vec![
+                usage_entry_value("Demo", "demo-help"),
+                usage_entry_value(" Demo ", "render-help"),
+            ],
+            "duplicate",
+        ),
+    ];
+    for (entries, needle) in bad_entries {
+        let (chain, stderr) = run.call_err(
+            "CAPTURE_RELEASE_USAGE_SECTION",
+            vec![oxdock_core::Value::list(entries), str_value("")],
+        );
+        assert!(
+            chain.contains(needle) || stderr.contains(needle),
+            "bad entry must fail closed naming {needle} before capture: {chain} {stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -4642,12 +5046,16 @@ impl NotesRun {
     }
 
     /// Compose final notes through the single creation owner:
-    /// the harness supplies the two parts, the DSL func owns
-    /// the join, the write, and the digest.
+    /// the harness appends install above changelog in final
+    /// order, the DSL func owns the join, the write, and the
+    /// digest.
     fn create(&self, changelog: &str, install: &str) -> Result<String> {
         self.invoke_rel(
             "CREATE_RELEASE_NOTES",
-            vec![str_value(changelog), str_value(install)],
+            vec![oxdock_core::Value::list(vec![
+                str_value(install),
+                str_value(changelog),
+            ])],
             self.io.clone(),
         )
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?;
@@ -5267,6 +5675,16 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
         .to_string(),
     );
     run.simulate_installer_stdout("## Install\n\nFixture install section.\n");
+    // The real manifest declares captured usage for both bins:
+    // script each `cargo run` capture before executing.
+    run.manager.respond(
+        "cargo run --locked -p oxdock --all-features",
+        "oxdock fixture usage\n",
+    );
+    run.manager.respond(
+        "cargo run --locked -p oxdock-render --all-features",
+        "oxdock-render fixture usage\n",
+    );
     let plan = run.execute()?;
     let version = plan
         .get("version")
@@ -5304,6 +5722,21 @@ fn oxdock_resolve_against_real_manifest() -> Result<()> {
         names,
         expected.iter().map(String::as_str).collect::<Vec<_>>(),
         "real manifest must resolve 10 product-target legs in order"
+    );
+    let notes = read_runner_notes(&run.root)?;
+    for needle in [
+        "## Usage\n\n<sub>Captured on Linux (X64) by the release resolve job.",
+        "### oxdock\n\n```text\noxdock fixture usage\n```",
+        "### oxdock-render\n\n```text\noxdock-render fixture usage\n```",
+    ] {
+        assert!(
+            notes.contains(needle),
+            "real-manifest resolve must compose the captured usage section: {needle}"
+        );
+    }
+    assert!(
+        !notes.contains("cargo run"),
+        "usage commands stay out of the notes: {notes}"
     );
     Ok(())
 }

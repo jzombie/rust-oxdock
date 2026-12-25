@@ -118,10 +118,29 @@ fn schema_nesting_projects() {
             },
         ]
         .into(),
+        false,
     ))
     .expect("record schema");
     assert_eq!(record["type"], "object");
     assert_eq!(record["required"], json!(["name"]));
+    assert_eq!(record["additionalProperties"], json!(false));
+
+    // An open record (trailing `...`) projects extras as admitted.
+    let open = schema_for_tag(&TypeTag::Record(
+        vec![oxdock_parser::Field {
+            name: "name".to_string(),
+            ty: TypeTag::String,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }]
+        .into(),
+        true,
+    ))
+    .expect("open record schema");
+    assert_eq!(open["required"], json!(["name"]));
+    assert_eq!(open["additionalProperties"], json!(true));
 
     let union = schema_for_tag(&TypeTag::Union(
         "STRING|INT".into(),

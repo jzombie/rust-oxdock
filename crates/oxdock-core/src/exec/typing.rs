@@ -19,8 +19,9 @@ use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{
-    MAX_GENERIC_DEPTH, MODULE_SEPARATOR, SCRIPT_MODULE_NAME, Spelled, SpelledField, Step, StepKind,
-    canonicalize_spelling, parse_spelling, qualify, render_structural, split_qualified,
+    MAX_GENERIC_DEPTH, MODULE_SEPARATOR, REST_MARKER, SCRIPT_MODULE_NAME, Spelled, SpelledField,
+    Step, StepKind, canonicalize_spelling, parse_spelling, qualify, render_structural,
+    split_qualified,
 };
 use oxdock_process::ProcessManager;
 
@@ -43,7 +44,7 @@ pub(super) fn tag_nesting_depth(tag: &TypeTag) -> usize {
         TypeTag::ListOf(inner) | TypeTag::MapOf(inner) | TypeTag::HandleOf(inner) => {
             1 + tag_nesting_depth(inner)
         }
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             fields
                 .iter()
                 .map(|f| tag_nesting_depth(&f.ty))
@@ -121,7 +122,9 @@ pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
     }
     match (a, b) {
         (TypeTag::Custom(x), TypeTag::Custom(y)) => std::ptr::eq(*x, *y),
-        (TypeTag::Record(f1), TypeTag::Record(f2)) => record_fields_equal(f1, f2),
+        (TypeTag::Record(f1, open1), TypeTag::Record(f2, open2)) => {
+            open1 == open2 && record_fields_equal(f1, f2)
+        }
         (TypeTag::ListOf(x), TypeTag::ListOf(y))
         | (TypeTag::MapOf(x), TypeTag::MapOf(y))
         | (TypeTag::HandleOf(x), TypeTag::HandleOf(y)) => tags_equal(x, y),
@@ -169,6 +172,36 @@ pub(crate) enum CoercionOp {
     PathToString,
 }
 
+/// Which runtime conversions a position may perform. Static
+/// admission and the runtime boundary share one policy value, so
+/// a position never accepts a pair its runtime does not execute.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoercionPolicy {
+    /// Zero-conversion structural match only (container interiors).
+    IdentityOnly,
+    /// Identity plus `STRING`/`PATH` normalization (`RETURN` in
+    /// `FUNC` bodies and `ASYNC` tasks, whose runtime exits apply
+    /// exactly those ops).
+    TextNormalizing,
+    /// Full bind/argument coercion (`LET`, call arguments, `AWAIT`).
+    BindOrArg,
+}
+
+impl CoercionOp {
+    pub(crate) fn allowed_in(self, policy: CoercionPolicy) -> bool {
+        match policy {
+            CoercionPolicy::IdentityOnly => matches!(self, Self::Identity),
+            CoercionPolicy::TextNormalizing => {
+                matches!(
+                    self,
+                    Self::Identity | Self::StringToPath | Self::PathToString
+                )
+            }
+            CoercionPolicy::BindOrArg => true,
+        }
+    }
+}
+
 /// Bundled inputs for [`plan_coercion`]: the flowing tag and the
 /// declared slot. One struct so call sites never restate the pair.
 pub(crate) struct CoercionPlanInput<'a> {
@@ -176,25 +209,115 @@ pub(crate) struct CoercionPlanInput<'a> {
     pub(crate) expected: &'a TypeTag,
 }
 
-/// Single owner for scalar coercion admission. Returns the op when
-/// the pair converts by value, `None` otherwise. Covers exact
-/// identity, `ANY` target, the scalar pairs the runtime executor
-/// applies, and bare-into-shaped narrowing through `VerifyShape`.
-/// `VOID` never plans on either side: it carries no runtime value.
-/// Unions, handles, and same-constructor shapes stay with their
-/// owners; they report `None` here and their own checks admit them
-/// downstream.
+/// Whether the pair plans as zero-conversion identity. Container
+/// interiors recurse through here, so an element conversion (for
+/// example `PATH` into `LIST<STRING>`) never plans as identity.
+fn plan_identity(actual: &TypeTag, expected: &TypeTag) -> bool {
+    can_coerce_static(actual, expected, CoercionPolicy::IdentityOnly)
+}
+
+/// Record-to-record identity: every expected field is present with
+/// an identity-planned type (or is optional), and no extra fields
+/// unless the expected record is open (trailing `...`). An open
+/// actual never satisfies a closed expected: its runtime value may
+/// carry extra keys the closed shape would reject. Presence is
+/// zero-conversion: an optional actual field satisfies only an
+/// optional expected field, and a missing actual field satisfies
+/// only an optional expected field. A missing field against an open
+/// actual is not guaranteed absent at runtime (an extra key may
+/// carry it with any type), so it satisfies only an optional field
+/// whose type admits `ANY`. Defaults never materialize under
+/// an identity plan (the runtime `RETURN` exit applies no record
+/// fill), so a defaulted expected field admits neither an absent nor
+/// an optional actual field here; `LET` and argument positions admit
+/// defaulted fields through `check_exact` plus the bind-time default
+/// fill instead.
+fn record_identity(
+    actual: &[oxdock_parser::Field],
+    actual_open: bool,
+    expected: &[oxdock_parser::Field],
+    expected_open: bool,
+) -> bool {
+    expected
+        .iter()
+        .all(|ef| match actual.iter().find(|af| af.name == ef.name) {
+            Some(af) => plan_identity(&af.ty, &ef.ty) && (ef.optional || !af.optional),
+            None => ef.optional && (!actual_open || plan_identity(&TypeTag::Any, &ef.ty)),
+        })
+        && (expected_open
+            || (!actual_open
+                && actual
+                    .iter()
+                    .all(|af| expected.iter().any(|ef| ef.name == af.name))))
+}
+
+/// Single owner for coercion admission, static and runtime. Returns
+/// the op the runtime executor applies for the pair, `None` when no
+/// conversion exists. Covers zero-conversion structural identity
+/// (exact tags, `ANY` target, same-constructor containers whose
+/// interiors plan as identity, shaped-into-bare widening, and the
+/// handle payload rules), the scalar pairs the executor applies,
+/// bare-into-shaped narrowing through `VerifyShape`, and expected
+/// unions (an identity arm wins over a converting arm, so a value
+/// keeps its active variant inside `STRING|PATH`). `VOID` plans
+/// only against `VOID`. An actual-side union never reaches here at
+/// runtime (a runtime word carries one tag); static callers
+/// distribute through [`can_coerce_static`]. Every op admits under
+/// the full bind/argument policy: position-restricted callers go
+/// through [`plan_coercion_for`].
 pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp> {
-    if matches!(input.actual, TypeTag::Void) || matches!(input.expected, TypeTag::Void) {
-        return None;
+    plan_coercion_for(input, CoercionPolicy::BindOrArg)
+}
+
+/// [`plan_coercion`] under a position policy: expected-union arm
+/// selection ignores arms whose op the policy disallows, so arm
+/// order never changes admission (`STRING` into `BOOL|PATH` plans
+/// `StringToPath` under `TextNormalizing`, never the disallowed
+/// `StringToBool`). Non-union pairs plan exactly like
+/// [`plan_coercion`]; callers still gate the result with
+/// [`CoercionOp::allowed_in`].
+pub(crate) fn plan_coercion_for(
+    input: &CoercionPlanInput<'_>,
+    policy: CoercionPolicy,
+) -> Option<CoercionOp> {
+    let actual = input.actual;
+    let expected = input.expected;
+    if matches!(actual, TypeTag::Void) || matches!(expected, TypeTag::Void) {
+        return if matches!(actual, TypeTag::Void) && matches!(expected, TypeTag::Void) {
+            Some(CoercionOp::Identity)
+        } else {
+            None
+        };
     }
-    if matches!(input.expected, TypeTag::Any) {
+    if matches!(expected, TypeTag::Any) {
         return Some(CoercionOp::Identity);
     }
-    if tags_equal(input.actual, input.expected) {
+    if tags_equal(actual, expected) {
         return Some(CoercionOp::Identity);
     }
-    match (input.actual, input.expected) {
+    if let TypeTag::Union(_, arms) = expected {
+        let mut converting: Option<CoercionOp> = None;
+        for arm in arms.iter() {
+            match plan_coercion_for(
+                &CoercionPlanInput {
+                    actual,
+                    expected: arm,
+                },
+                policy,
+            ) {
+                // `Identity` is allowed in every policy, so an
+                // identity arm still wins outright; a converting
+                // arm latches only when this position may run it.
+                Some(CoercionOp::Identity) => return Some(CoercionOp::Identity),
+                Some(op) if op.allowed_in(policy) => {
+                    converting.get_or_insert(op);
+                }
+                _ => {}
+            }
+        }
+        return converting;
+    }
+    match (actual, expected) {
         (TypeTag::String, TypeTag::Bool) => Some(CoercionOp::StringToBool),
         (TypeTag::String, TypeTag::Duration) => Some(CoercionOp::StringToDuration),
         (TypeTag::String, TypeTag::Path) => Some(CoercionOp::StringToPath),
@@ -206,13 +329,63 @@ pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp>
         (TypeTag::Duration, TypeTag::String) => Some(CoercionOp::DurationToString),
         (TypeTag::Path, TypeTag::String) => Some(CoercionOp::PathToString),
         (TypeTag::ListOf(_), TypeTag::List)
-        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::Record(..), TypeTag::Map)
         | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
         (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
             Some(CoercionOp::VerifyShape)
         }
+        (TypeTag::ListOf(a), TypeTag::ListOf(e)) if plan_identity(a, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e)) if plan_identity(a, e) => Some(CoercionOp::Identity),
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) if plan_identity(a, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::HandleOf(a), TypeTag::Handle) if plan_identity(a, &TypeTag::Any) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::Handle, TypeTag::HandleOf(e)) if plan_identity(&TypeTag::Any, e) => {
+            Some(CoercionOp::Identity)
+        }
+        (TypeTag::Record(a_fields, a_open), TypeTag::MapOf(e)) => {
+            if !a_fields.iter().all(|field| plan_identity(&field.ty, e)) {
+                None
+            } else if *a_open && !plan_identity(&TypeTag::Any, e) {
+                // Extra keys are unchecked by the open shape, so only
+                // the runtime walk can verify them against `e`. An
+                // `ANY` element admits every unchecked key, so the
+                // widening is zero-conversion identity.
+                Some(CoercionOp::VerifyShape)
+            } else {
+                Some(CoercionOp::Identity)
+            }
+        }
+        (TypeTag::Record(a_fields, a_open), TypeTag::Record(e_fields, e_open)) => {
+            record_identity(a_fields, *a_open, e_fields, *e_open).then_some(CoercionOp::Identity)
+        }
         _ => None,
     }
+}
+
+/// Static admission over [`plan_coercion_for`] under a position
+/// policy. Static expressions can carry a union actual where a
+/// runtime word never does, so union actuals distribute here:
+/// every member must admit under the policy. Expected unions
+/// resolve inside `plan_coercion_for` under the same policy
+/// (identity arm first, disallowed converting arms ignored), so
+/// static admission and the runtime boundary plan identically.
+pub(crate) fn can_coerce_static(
+    actual: &TypeTag,
+    expected: &TypeTag,
+    policy: CoercionPolicy,
+) -> bool {
+    if let TypeTag::Union(_, members) = actual {
+        return members
+            .iter()
+            .all(|member| can_coerce_static(member, expected, policy));
+    }
+    plan_coercion_for(&CoercionPlanInput { actual, expected }, policy)
+        .is_some_and(|op| op.allowed_in(policy))
 }
 
 /// Single owner for qualified-match collapse: 0 matches unknown, 1 shape
@@ -505,7 +678,7 @@ impl TypeSnapshot {
                     .types
                     .iter()
                     .filter_map(|(name, entry)| match &entry.tag {
-                        TypeTag::Record(_) => Some(name.clone()),
+                        TypeTag::Record(..) => Some(name.clone()),
                         _ => None,
                     })
                     .collect()
@@ -962,7 +1135,7 @@ impl TypeSnapshot {
             if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
                 return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
             }
-            if matches!(tag, TypeTag::Record(_)) {
+            if matches!(tag, TypeTag::Record(..)) {
                 self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             }
             return Ok(tag);
@@ -972,7 +1145,7 @@ impl TypeSnapshot {
         // for table-less units exactly as for table-covered ones.
         // Qualified spellings are handled by the caller, never here.
         if let Some(tag) = self.bare_builtin_host_schema(name) {
-            if matches!(tag, TypeTag::Record(_)) {
+            if matches!(tag, TypeTag::Record(..)) {
                 self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             }
             return Ok(tag);
@@ -1067,7 +1240,11 @@ pub(super) fn resolve_spelled_shared<L: SpelledLookup>(
     }
     match spelled {
         Spelled::Named(name) => resolve_leaf_shared(lookup, unit, name, depth),
-        Spelled::Generic { name, args } => build_generic_shared(lookup, unit, name, args, depth),
+        Spelled::Generic {
+            name,
+            args,
+            allow_extra,
+        } => build_generic_shared(lookup, unit, name, args, *allow_extra, depth),
         Spelled::Union(members) => {
             let mut out = Vec::with_capacity(members.len());
             for member in members {
@@ -1082,12 +1259,15 @@ pub(super) fn resolve_spelled_shared<L: SpelledLookup>(
 /// build builtins and never strip `ALIAS` blindly; non-container
 /// heads resolve to name the real problem then fail `no_args`;
 /// `LIST`/`HANDLE`/homogeneous-`MAP` build directly, record forms
-/// build field-wise with shared duplicate/alias checks.
+/// build field-wise with shared duplicate/alias checks. The trailing
+/// `...` marker (`allow_extra`) rides only named `MAP` records with
+/// at least one pinned field; every other head fails naming the rule.
 fn build_generic_shared<L: SpelledLookup>(
     lookup: &mut L,
     unit: &str,
     name: &str,
     args: &[SpelledField],
+    allow_extra: bool,
     depth: usize,
 ) -> DiagnosticResult<TypeTag> {
     if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
@@ -1109,6 +1289,9 @@ fn build_generic_shared<L: SpelledLookup>(
         return Err(typing_diag::typing_no_args(name));
     }
     if name == HANDLE_TYPE_NAME {
+        if allow_extra {
+            return Err(typing_diag::typing_rest_head(name));
+        }
         let [
             SpelledField {
                 name: None,
@@ -1123,6 +1306,9 @@ fn build_generic_shared<L: SpelledLookup>(
         return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
     }
     if name == LIST_TYPE_NAME {
+        if allow_extra {
+            return Err(typing_diag::typing_rest_head(name));
+        }
         let [
             SpelledField {
                 name: None,
@@ -1144,8 +1330,14 @@ fn build_generic_shared<L: SpelledLookup>(
         },
     ] = args
     {
+        if allow_extra {
+            return Err(typing_diag::typing_rest_head(name));
+        }
         let value_tag = resolve_spelled_shared(lookup, unit, inner, depth + 1)?;
         return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
+    }
+    if allow_extra && args.is_empty() {
+        return Err(typing_diag::typing_rest_no_fields());
     }
     let mut fields = Vec::with_capacity(args.len());
     for arg in args {
@@ -1190,7 +1382,7 @@ fn build_generic_shared<L: SpelledLookup>(
             }
         }
     }
-    Ok(TypeTag::Record(std::sync::Arc::from(fields)))
+    Ok(TypeTag::Record(std::sync::Arc::from(fields), allow_extra))
 }
 
 /// `TargetScope` is the frozen leaf adapter: `TypeSnapshot` plus
@@ -1507,7 +1699,7 @@ impl TypeSnapshot {
             TypeTag::ListOf(element) => self.check_tag_known(what, element, false)?,
             TypeTag::HandleOf(payload) => self.check_tag_known(what, payload, true)?,
             TypeTag::MapOf(values) => self.check_tag_known(what, values, false)?,
-            TypeTag::Record(fields) => {
+            TypeTag::Record(fields, _) => {
                 for field in fields.iter() {
                     self.check_tag_known(what, &field.ty, false)?;
                 }
@@ -2208,7 +2400,11 @@ impl<P: ProcessManager> SpelledGate<'_, P> {
                     self.check_bare(leaf)
                 }
             }
-            Spelled::Generic { name: head, args } => {
+            Spelled::Generic {
+                name: head,
+                args,
+                allow_extra: _,
+            } => {
                 if let Some((alias, base)) = split_qualified(head) {
                     self.check_qualified(alias, base)?;
                 } else if head != LIST_TYPE_NAME
@@ -2270,7 +2466,11 @@ fn render_resolve_target<P: ProcessManager>(
             }
             _ => leaf.clone(),
         },
-        Spelled::Generic { name: head, args } => {
+        Spelled::Generic {
+            name: head,
+            args,
+            allow_extra,
+        } => {
             let head = match split_qualified(head) {
                 Some((alias, base))
                     if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
@@ -2279,7 +2479,7 @@ fn render_resolve_target<P: ProcessManager>(
                 }
                 _ => head.clone(),
             };
-            let rendered: Vec<String> = args
+            let mut rendered: Vec<String> = args
                 .iter()
                 .map(|field| match &field.name {
                     Some(field_name) => format!(
@@ -2301,6 +2501,9 @@ fn render_resolve_target<P: ProcessManager>(
                     None => render_resolve_target(state, unit, &field.ty),
                 })
                 .collect();
+            if *allow_extra {
+                rendered.push(REST_MARKER.to_string());
+            }
             format!("{head}<{}>", rendered.join(", "))
         }
         Spelled::Union(members) => members

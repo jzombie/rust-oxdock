@@ -13,7 +13,9 @@ use super::diagnostics as args_diag;
 use super::state::ExecState;
 use super::steps::StepCtx;
 use super::type_binder::BoundExpr;
-use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
+use super::typing::{
+    CoercionOp, CoercionPlanInput, CoercionPolicy, plan_coercion, plan_coercion_for,
+};
 
 /// Strict return-slot check for host functions: the value a host body
 /// hands back must satisfy its declared `returns` tag exactly. Shape
@@ -80,7 +82,7 @@ fn fill_record_defaults(expected: &TypeTag, value: &Value) -> Value {
 
 fn fill_record(expected: &TypeTag, value: &Value) -> Option<Value> {
     match expected {
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             let map = value.as_map()?;
             let mut out: Option<BTreeMap<String, Value>> = None;
             for field in fields.iter() {
@@ -173,8 +175,10 @@ pub(crate) fn apply_coercion(input: &CoercionApplyInput<'_>) -> DiagnosticResult
             None => Err(mismatch()),
         },
         CoercionOp::StringToPath => match input.value.as_str() {
-            Some(s) => Ok(path_value(s.trim())),
-            None => Err(mismatch()),
+            // A NUL byte can never name a filesystem path, so the
+            // conversion refuses it instead of minting a dead word.
+            Some(s) if !s.contains('\0') => Ok(path_value(s.trim())),
+            _ => Err(mismatch()),
         },
         CoercionOp::IntToString => match input.value.as_i64() {
             Some(n) => Ok(Value::string(n.to_string())),
@@ -233,7 +237,7 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     if let Err(err) = oxdock_parser::check_value(expected, &value) {
         if matches!(
             expected,
-            TypeTag::ListOf(_) | TypeTag::Record(_) | TypeTag::MapOf(_)
+            TypeTag::ListOf(_) | TypeTag::Record(..) | TypeTag::MapOf(_)
         ) {
             return Err(args_diag::coerce_check_failed(&err));
         }
@@ -288,6 +292,47 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
         }
     }
     coerce_scalar(&value, expected)
+}
+
+/// Runtime `RETURN` exit for script functions: normalize a text
+/// result to the declared slot. A value that already satisfies the
+/// declaration passes untouched (a `STRING|PATH` declaration keeps
+/// the active variant); a `PATH` word leaving a `STRING` function
+/// and a `STRING` word leaving a `PATH` function run the planned
+/// text op. Everything else also passes untouched: static checking
+/// already rejected non-text mismatches, and this exit adds no new
+/// admission. Pairs with the static `TextNormalizing` policy in
+/// `can_coerce_static`, which runs the same policy-filtered plan
+/// (`plan_coercion_for`), so expected-union arm order never picks
+/// a disallowed conversion over the text arm.
+pub(crate) fn coerce_return_value(value: Value, declared: &TypeTag) -> DiagnosticResult<Value> {
+    if oxdock_parser::check_value(declared, &value).is_ok() {
+        return Ok(value);
+    }
+    let actual = if value.as_path().is_some() {
+        TypeTag::Path
+    } else if value.as_str().is_some() {
+        TypeTag::String
+    } else {
+        return Ok(value);
+    };
+    match plan_coercion_for(
+        &CoercionPlanInput {
+            actual: &actual,
+            expected: declared,
+        },
+        CoercionPolicy::TextNormalizing,
+    ) {
+        Some(op) if op.allowed_in(CoercionPolicy::TextNormalizing) => {
+            apply_coercion(&CoercionApplyInput {
+                operation: op,
+                value: &value,
+                expected: declared,
+                context: "return coercion",
+            })
+        }
+        _ => Ok(value),
+    }
 }
 
 /// Scalar cross-coercions between numeric, boolean, duration, path, and
@@ -3723,6 +3768,41 @@ mod tests {
             let coerced = coerce_value(case.value.clone(), &case.expected).expect("runtime agrees");
             assert_eq!(applied, coerced, "apply must match coercion");
         }
+        // Only the STRING/PATH pair is text-normalizing. RETURN
+        // positions accept exactly these planned ops, and the
+        // runtime return exit applies them (can_coerce_static runs
+        // this same owner under the TextNormalizing policy).
+        for (actual, expected) in [
+            (TypeTag::String, TypeTag::Path),
+            (TypeTag::Path, TypeTag::String),
+        ] {
+            let op = plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &expected,
+            })
+            .expect("text pair must plan");
+            assert!(
+                op.allowed_in(CoercionPolicy::TextNormalizing),
+                "text pair must be text-normalizing"
+            );
+            assert!(
+                !op.allowed_in(CoercionPolicy::IdentityOnly),
+                "text pair converts, so it is not identity"
+            );
+        }
+        let int_to_string = plan_coercion(&CoercionPlanInput {
+            actual: &TypeTag::Int,
+            expected: &TypeTag::String,
+        })
+        .expect("int to string must plan");
+        assert!(
+            !int_to_string.allowed_in(CoercionPolicy::TextNormalizing),
+            "scalar conversions never run at RETURN"
+        );
+        assert!(
+            int_to_string.allowed_in(CoercionPolicy::BindOrArg),
+            "scalar conversions run at binds and arguments"
+        );
         // Value-dependent refusals plan but fail at runtime with the
         // same mismatch key as direct coercion.
         for (value, expected) in [
@@ -3814,12 +3894,19 @@ mod tests {
             }),
             Some(CoercionOp::VerifyShape)
         );
-        // `VOID` carries no runtime value, so it never plans on
-        // either side, even against itself or `ANY`.
+        // `VOID` plans only against itself, as identity: it carries
+        // no runtime value to convert, in or out, not even `ANY`.
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &TypeTag::Void,
+                expected: &TypeTag::Void,
+            }),
+            Some(CoercionOp::Identity)
+        );
         for (actual, expected) in [
             (TypeTag::Void, TypeTag::Any),
-            (TypeTag::Void, TypeTag::Void),
             (TypeTag::Int, TypeTag::Void),
+            (TypeTag::String, TypeTag::Void),
         ] {
             assert!(
                 plan_coercion(&CoercionPlanInput {
@@ -3827,9 +3914,81 @@ mod tests {
                     expected: &expected,
                 })
                 .is_none(),
-                "void must never plan"
+                "void must never convert"
             );
         }
+    }
+
+    #[test]
+    fn return_coercion_normalizes_text_and_rejects_nul_paths() {
+        use std::sync::Arc;
+        // PATH word leaving a STRING function becomes a STRING word.
+        let path =
+            coerce_value(Value::string("./x".to_string()), &TypeTag::Path).expect("string to path");
+        let normalized =
+            coerce_return_value(path, &TypeTag::String).expect("path result normalizes at return");
+        assert_eq!(normalized.as_str(), Some("./x"));
+        assert!(normalized.as_path().is_none());
+        // STRING word leaving a PATH function becomes a PATH word.
+        let normalized = coerce_return_value(Value::string("./y".to_string()), &TypeTag::Path)
+            .expect("string result normalizes at return");
+        assert!(normalized.as_str().is_none());
+        assert!(normalized.as_path().is_some());
+        // A union declaration preserves the active variant: no
+        // conversion runs when the word already satisfies it.
+        let union = TypeTag::union(vec![TypeTag::String, TypeTag::Path]);
+        let kept = coerce_return_value(Value::string("./z".to_string()), &union)
+            .expect("string already fits the union");
+        assert_eq!(kept.as_str(), Some("./z"));
+        // A NUL byte can never name a path: StringToPath refuses.
+        let err = coerce_return_value(Value::string("a\0b".to_string()), &TypeTag::Path)
+            .expect_err("nul path text must fail");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        // Container interiors convert nothing at any policy below
+        // BindOrArg identity: LIST<PATH> never plans into
+        // LIST<STRING>, while scalar text still plans.
+        assert!(!crate::exec::typing::can_coerce_static(
+            &TypeTag::ListOf(Arc::new(TypeTag::Path)),
+            &TypeTag::ListOf(Arc::new(TypeTag::String)),
+            CoercionPolicy::TextNormalizing,
+        ));
+        assert!(crate::exec::typing::can_coerce_static(
+            &TypeTag::Path,
+            &TypeTag::String,
+            CoercionPolicy::TextNormalizing,
+        ));
+        // Expected-union arm order never changes the plan: a
+        // disallowed converting arm (`StringToBool`,
+        // `StringToDuration`) must not shadow the text arm, in
+        // either order, statically or at the runtime exit.
+        for arms in [
+            vec![TypeTag::Bool, TypeTag::Path],
+            vec![TypeTag::Path, TypeTag::Bool],
+            vec![TypeTag::Duration, TypeTag::Path],
+            vec![TypeTag::Path, TypeTag::Duration],
+        ] {
+            let expected = TypeTag::union(arms);
+            assert!(crate::exec::typing::can_coerce_static(
+                &TypeTag::String,
+                &expected,
+                CoercionPolicy::TextNormalizing,
+            ));
+            let got = coerce_return_value(Value::string("./y".to_string()), &expected)
+                .expect("string result normalizes into the union text arm");
+            assert_eq!(
+                got.as_path().map(|p| p.to_string_lossy().into_owned()),
+                Some("./y".to_string())
+            );
+            assert!(got.as_str().is_none());
+        }
+        // No text arm, no admission: the disallowed arms alone
+        // never plan under TextNormalizing.
+        let no_text = TypeTag::union(vec![TypeTag::Bool, TypeTag::Duration]);
+        assert!(!crate::exec::typing::can_coerce_static(
+            &TypeTag::String,
+            &no_text,
+            CoercionPolicy::TextNormalizing,
+        ));
     }
 
     #[test]

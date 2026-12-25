@@ -16,7 +16,9 @@
 # after prepare), and read-and-write workflow permissions for
 # direct dispatches.
 #
-# The finalize jobs split on `inputs.dry_run` only, never on
+# The finalize jobs split on `inputs.dry_run` (and
+# `inputs.preview_release_notes`, which skips both finalize
+# jobs: a preview stops after prepare's resolve) only, never on
 # `github.ref`. Real publishes dispatch from the resolved staging
 # branch (default `pre-release`), so a `main` ref gate here would
 # block them. Branch correctness is enforced inside prepare and
@@ -37,6 +39,11 @@ on:
         required: false
         default: true
         type: boolean
+      preview_release_notes:
+        description: "Preview only: run resolve, show the exact release notes, then stop (no validate, build, stage, publish, tag, or release; implies dry semantics regardless of dry_run)"
+        required: false
+        default: false
+        type: boolean
       staging_branch:
         description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
         required: false
@@ -47,9 +54,10 @@ on:
 # never race on crates.io publication, tagging, or GitHub
 # Release creation, and dry runs queue separately from live
 # publishes so a trial can never head-of-line block (or be
-# replaced by) a real release.
+# replaced by) a real release. Previews queue in their own
+# group for the same reason.
 concurrency:
-  group: release-${{ inputs.dry_run && 'dry-run' || 'live' }}
+  group: release-${{ inputs.preview_release_notes && 'preview' || inputs.dry_run && 'dry-run' || 'live' }}
   cancel-in-progress: false
 
 # The default token stays read-only for the whole workflow.
@@ -66,7 +74,8 @@ jobs:
     uses: ./.github/workflows/generic-prepare-release.yml
     with:
       confirm_version: ${{ inputs.confirm_version }}
-      dry_run: ${{ inputs.dry_run }}
+      dry_run: ${{ inputs.dry_run || inputs.preview_release_notes }}
+      preview_release_notes: ${{ inputs.preview_release_notes }}
       release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
       staging_branch: ${{ inputs.staging_branch }}
 
@@ -74,7 +83,7 @@ jobs:
   # environment or loads the publish token. The token is scoped
   # to the finalize step alone, never to the whole job.
   release:
-    if: ${{ !inputs.dry_run }}
+    if: ${{ !inputs.dry_run && !inputs.preview_release_notes }}
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -106,7 +115,7 @@ jobs:
   # verification, publish probe) with no environment gate, no
   # write permission, and no publish token loaded.
   release-dry-run:
-    if: ${{ inputs.dry_run }}
+    if: ${{ inputs.dry_run && !inputs.preview_release_notes }}
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 30

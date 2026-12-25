@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.58.0-alpha] - 2026-12-25
+
+### Added
+
+- Automatically generated `## Usage` section in release notes (#453): during resolve, the pipeline executes each `release_usage_commands` entry (`{title, command}` in `[workspace.metadata.release]`) and embeds its output in the notes (`### <title>` per entry, below the install section). No key means no section; invalid entries or failed captures fail resolve.
+- Preview-only release dispatch (#453): `preview_release_notes` generates the exact release notes in a resolve-only run and shows them in the run summary, publishing nothing regardless of `dry_run`.
+- Record shapes can end with `...` to allow extra fields (#254). Example: `MAP<name: STRING, ...>`. The listed fields still must be present and correctly typed, and `?` fields stay optional. Extra fields are accepted but cannot be read through the shape. Without `...`, extra fields are rejected, as before. MCP schemas report the open form as `additionalProperties: true`. Rust note: `TypeTag::Record` now takes a second `bool` for this rule. Use `false` for a closed record.
+
+### Changed
+
+- [breaking] Downstream release scripts: `REL::PREPEND_RELEASE_NOTES_ADDENDUM($addendum, $body)` is removed and `REL::CREATE_RELEASE_NOTES($notes_body, $install_section)` now takes `REL::CREATE_RELEASE_NOTES($sections: LIST<STRING>)`: build the section list in final top-to-bottom order (install, usage, addendum, changelog last), appending blanks freely (they are skipped), and let the one composition owner join, credit, write, and digest. The last section is the changelog body and must be non-blank. `REL::CAPTURE_RELEASE_USAGE_SECTION` takes a second `$path_override` argument (blank inherits the module `PATH`; Rust scripts should call `RUST::CAPTURE_RELEASE_USAGE_SECTION($entries)`, which bootstraps the toolchain and passes the cargo-augmented `PATH`), and pipeline directory parameters (`DO_BUILD` `$out_dir`, `DO_PUBLISH` `$artifact_dir`, and the `RUST::*` staging helpers) are typed `PATH` instead of `STRING`: workflow callers pass the same strings and the engine binds them, but custom scripts must declare the `PATH` types. Update custom release scripts when updating the pinned pipeline.
+- [breaking] The `oxdock-render` pipeline config default is renamed from `render.json` to `.oxdock-render.json` (#391): rename the file at the workspace root (and in copied examples), or pass the old path explicitly with `--config render.json` or `RENDER_CONFIG=render.json`. `oxdock-render --init` now scaffolds `.oxdock-render.json`, and a tree carrying only the old name fails closed naming the new default.
+
+### Fixed
+
+- Recursive script `FUNC` calls take the callee's declared return type in every position instead of widening to `ANY` (#440): direct, mutual, longer-cycle, and imported recursion in `RETURN` position need no `LET` bridge, concrete-to-union arguments pass directly for all callee origins, and `STD::PATH_JOIN` typing is position-independent. Mismatched returns that `ANY` used to mask now fail with `dsl.check.func_return_mismatch`.
+
 ## [0.57.0-alpha] - 2026-12-23
 
 ### Added

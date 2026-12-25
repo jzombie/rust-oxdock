@@ -1846,3 +1846,97 @@ fn guarded_func_seals_live_definition_jail() {
         "live guarded definition jail wins, got {got}"
     );
 }
+
+#[test]
+fn imported_mutual_recursion_in_return_position() {
+    // Module-owned mutual recursion in direct RETURN position: the
+    // cycle breaks with the declared BOOL inside the library file,
+    // exactly like same-file recursion (#440 comment matrix 7).
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "parity.oxdock",
+        indoc! {r#"
+            EXPORT [FUNC IS_EVEN, FUNC IS_ODD]
+
+            FUNC IS_EVEN($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN true
+                }
+                RETURN IS_ODD($n - 1)
+            }
+
+            FUNC IS_ODD($n: INT): BOOL {
+                IF $n == 0 {
+                    RETURN false
+                }
+                RETURN IS_EVEN($n - 1)
+            }
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [[FUNC IS_EVEN, FUNC IS_ODD FROM "parity.oxdock"]]
+                LET $e: BOOL = IS_EVEN(4)
+                LET $o: BOOL = IS_ODD(5)
+                ASSERT_EQ $e true
+                ASSERT_EQ $o true
+            "#},
+        )
+        .expect("imported mutual RETURN recursion runs");
+}
+
+#[test]
+fn imported_union_results_flow_directly_in_every_position() {
+    // Declared union typing is origin-blind (#440 matrix): an
+    // imported STRING|PATH result feeds the builtin union
+    // parameter directly, and local STRING results nest into an
+    // imported union-parameter FUNC inside RETURN.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            IMPORT [STD]
+            EXPORT [FUNC MAYBE, FUNC JOIN2]
+
+            FUNC MAYBE(): STRING|PATH {
+                RETURN "/x"
+            }
+
+            FUNC JOIN2($a: STRING|PATH, $b: STRING|PATH): STRING {
+                LET $x: STRING = STD::PATH_JOIN($a, $b)
+                RETURN $x
+            }
+        "#},
+    );
+    let out = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [[FUNC MAYBE, FUNC JOIN2 FROM "lib.oxdock"]]
+
+                FUNC WORK_ROOT(): STRING {
+                    RETURN "."
+                }
+
+                FUNC WRAP(): STRING {
+                    RETURN JOIN2(WORK_ROOT(), "x")
+                }
+
+                LET $joined: STRING = STD::PATH_JOIN(MAYBE(), "x")
+                LET $expected: STRING = STD::PATH_JOIN("/x", "x")
+                ASSERT_EQ $joined $expected
+                LET $wrapped: STRING = WRAP()
+                LET $expected2: STRING = STD::PATH_JOIN(".", "x")
+                ASSERT_EQ $wrapped $expected2
+            "#},
+        )
+        .expect("imported union results flow directly");
+    let _ = out;
+}

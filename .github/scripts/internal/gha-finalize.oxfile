@@ -29,9 +29,10 @@ WORKSPACE SYSTEM
 # list with no blanks or duplicates, every swept name present as a
 # file whose bytes match SHA256SUMS, exact two-way set parity
 # between the list and the checksums, and no extra files on disk.
-# The staging dir rides as STRING (env-sourced, under RUNNER_TEMP
-# outside GITHUB_WORKSPACE); derived bundle paths bind PATH.
-FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts: BOOL): VOID {
+# The staging and artifact dirs ride as PATH (env-sourced,
+# under RUNNER_TEMP outside GITHUB_WORKSPACE); derived
+# bundle paths join from them.
+FUNC VERIFY_BUNDLE($staging_dir: PATH, $artifact_dir: PATH, $want_artifacts: BOOL): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   LET $notes: PATH = PATH_JOIN($staging_dir, "release-notes.md")
@@ -258,13 +259,13 @@ FUNC CONFIRM_TAG_IDENTITY($version: STRING): VOID {
 # fetch it alongside. The attach set is re-validated here name by
 # name (no globbing, no duplicates): notes-only runs attach
 # nothing and artifact runs attach exactly the swept set. The
-# staging dir rides as STRING (RUNNER_TEMP lives outside
-# GITHUB_WORKSPACE); derived paths bind PATH. Tag and version ride
+# staging dir rides as PATH (RUNNER_TEMP lives outside
+# GITHUB_WORKSPACE); derived paths join from it. Tag and version ride
 # to the shells through ENV only, never through interpolation, so bundle
 # bytes and paths with spaces stay exact; the attach loop reads
 # the validated list file instead of an interpolated argv list
 # (the DSL has no argv spread).
-FUNC CREATE_RELEASE($version: STRING, $want_artifacts: BOOL, $staging_dir: STRING): VOID {
+FUNC CREATE_RELEASE($version: STRING, $want_artifacts: BOOL, $staging_dir: PATH): VOID {
   REL::ASSERT_RELEASE_VERSION($version)
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
