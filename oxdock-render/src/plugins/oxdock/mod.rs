@@ -343,7 +343,7 @@ mod tests {
             match tag {
                 TypeTag::Custom(descriptor) => out.push(descriptor.name),
                 TypeTag::ListOf(element) => leaves(element, out),
-                TypeTag::Record(fields) => {
+                TypeTag::Record(fields, _) => {
                     for field in fields.iter() {
                         leaves(&field.ty, out);
                     }

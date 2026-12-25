@@ -4257,6 +4257,10 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 in the same scope frame is a redeclaration error; mutate with
                 `$var = <expr>`.
 
+                A trailing `...` in a record shape opens it: only the listed
+                fields are pinned, `?` fields may be absent, and extra keys
+                pass unchecked but cannot be read through the shape.
+
                 Variables are usable in templates (`{{ $var }}`), guards, and
                 expressions. With `ASYNC`, spawns a background task and stores its
                 handle (see ASYNC). The `$` sigil on the name is mandatory.
@@ -4399,6 +4403,30 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 LET $count: INT = 42
                 ASSERT_EQ $count 42
+            "#},
+                },
+                Example {
+                    name: "open record admits extra keys",
+                    fence_meta: None,
+                    code: indoc! {r#"
+                # An open record pins only the listed fields and admits extra keys.
+                LET $p: MAP<name: STRING, nick?: STRING, ...> = {name: "ada", age: 36, admin: true}
+                ASSERT_EQ $p.name "ada"
+
+                # A TYPE alias carries the trailing marker into every declaration form.
+                TYPE PERSON = MAP<name: STRING, ...>
+                LET $q: PERSON = {name: "bo", age: 4}
+                ASSERT_EQ $q.name "bo"
+            "#},
+                },
+                Example {
+                    name: "open record rejects unpinned reads",
+                    fence_meta: Some("expect_error:\"unknown field\""),
+                    code: indoc! {r#"
+                # An unpinned key cannot be read through an open shape, even when present in the map.
+                TYPE PERSON = MAP<name: STRING, ...>
+                LET $q: PERSON = {name: "bo", age: 4}
+                LET $a: INT = $q.age
             "#},
                 },
                 Example {

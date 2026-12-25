@@ -9,9 +9,9 @@
 pub use oxdock_types::tag::{
     ALIAS_KEYWORD, ANY_TAG, ANY_TYPE_NAME, BOOL_TYPE_NAME, DURATION_TYPE_NAME, FLOAT_TYPE_NAME,
     Field, HANDLE_TYPE_NAME, INT_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME,
-    MAX_GENERIC_DEPTH, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME,
-    STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, check_value, check_value_at, render_default_value,
-    render_structural,
+    MAX_GENERIC_DEPTH, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, REST_MARKER,
+    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, check_value, check_value_at,
+    render_default_value, render_structural,
 };
 pub use oxdock_types::union_tag;
 
@@ -24,15 +24,18 @@ use crate::diagnostics as dsl_diag;
 /// with positional (`LIST<MAP>`) or named (`MAP<name: STRING>`)
 /// arguments, or a union (`STRING|PIPE`) of sibling shapes. A named
 /// field with a `?` suffix is optional
-/// (`MAP<permit?: PERMIT>`). Arity and shape enforce at resolution,
-/// never here: `LIST<A, B>` and `STRING<INT>` parse and fail later
-/// naming the rule each breaks.
+/// (`MAP<permit?: PERMIT>`), and a trailing `...` argument permits
+/// extra record fields (`MAP<name: STRING, ...>`): `allow_extra`
+/// records the marker, and resolution decides which heads may carry
+/// it. Arity and shape enforce at resolution, never here: `LIST<A, B>`
+/// and `STRING<INT>` parse and fail later naming the rule each breaks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spelled {
     Named(String),
     Generic {
         name: String,
         args: Vec<SpelledField>,
+        allow_extra: bool,
     },
     Union(Vec<Spelled>),
 }
@@ -114,8 +117,12 @@ pub fn render_spelled(spelled: &Spelled) -> String {
             .map(render_spelled)
             .collect::<Vec<_>>()
             .join("|"),
-        Spelled::Generic { name, args } => {
-            let rendered: Vec<String> = args
+        Spelled::Generic {
+            name,
+            args,
+            allow_extra,
+        } => {
+            let mut rendered: Vec<String> = args
                 .iter()
                 .map(|field| match &field.name {
                     Some(field_name) => format!(
@@ -137,6 +144,9 @@ pub fn render_spelled(spelled: &Spelled) -> String {
                     None => render_spelled(&field.ty),
                 })
                 .collect();
+            if *allow_extra {
+                rendered.push(REST_MARKER.to_string());
+            }
             format!("{name}<{}>", rendered.join(", "))
         }
     }
@@ -284,7 +294,23 @@ fn parse_spelled_shape(text: &str, depth: usize) -> Result<(Spelled, &str), Diag
     }
     rest = &rest[1..];
     let mut args = Vec::new();
+    let mut allow_extra = false;
     loop {
+        // Trailing `...` marker: where a field would start, the marker
+        // claims the rest of the spelling. Anything but `>` after it
+        // fails here naming the rule (the spelling parser owns the
+        // marker position, like duplicate `ALIAS` below); which heads
+        // may carry it enforces at resolution.
+        if let Some(after_rest) = rest.strip_prefix(REST_MARKER) {
+            allow_extra = true;
+            if let Some(tail) = after_rest.strip_prefix('>') {
+                rest = tail;
+                break;
+            }
+            return Err(dsl_diag::spelling_rest_not_trailing(
+                &decode_spelling_fragment(after_rest),
+            ));
+        }
         let (field_name, optional, after_name) = parse_spelled_field_name(rest);
         let (arg, after_arg) = parse_spelled_one(after_name, depth + 1)?;
         let (alias, after_alias) = parse_spelled_alias(after_arg)?;
@@ -322,7 +348,14 @@ fn parse_spelled_shape(text: &str, depth: usize) -> Result<(Spelled, &str), Diag
             &decode_spelling_fragment(rest),
         ));
     }
-    Ok((Spelled::Generic { name, args }, rest))
+    Ok((
+        Spelled::Generic {
+            name,
+            args,
+            allow_extra,
+        },
+        rest,
+    ))
 }
 
 /// Peek for a second `ALIAS name` after a first alias: returns the
@@ -594,7 +627,7 @@ mod tests {
                 alias: None,
             },
         ]);
-        let tag = TypeTag::Record(fields);
+        let tag = TypeTag::Record(fields, false);
         let good = map(&[("a", Value::string("x".to_string())), ("b", Value::int(1))]);
         assert!(check_value(&tag, &good).is_ok());
         let missing = map(&[("a", Value::string("x".to_string()))]);
@@ -612,6 +645,62 @@ mod tests {
             ("b", Value::string("nope".to_string())),
         ]);
         assert!(check_value(&tag, &mistyped).is_err());
+    }
+
+    #[test]
+    fn record_open_allows_extra_fields_and_keeps_optional_rules() {
+        // The trailing `...` marker permits extra keys unchecked while
+        // pinned rules stay exact: required fields must be present and
+        // well-typed, optional fields validate only when present.
+        let field = |name: &str, ty: TypeTag, optional: bool| Field {
+            name: name.to_string(),
+            ty,
+            docs: "",
+            optional,
+            default: None,
+            alias: None,
+        };
+        let tag = TypeTag::Record(
+            Arc::from([
+                field("a", TypeTag::String, false),
+                field("b", TypeTag::Int, true),
+            ]),
+            true,
+        );
+        assert!(tag.allows_extra_fields());
+        assert_eq!(render_structural(&tag), "MAP<a: STRING, b?: INT, ...>");
+        let exact = map(&[("a", Value::string("x".to_string()))]);
+        assert!(check_value(&tag, &exact).is_ok(), "pinned only must pass");
+        let extra = map(&[
+            ("a", Value::string("x".to_string())),
+            ("b", Value::int(1)),
+            ("c", Value::int(2)),
+            ("d", Value::bool(true)),
+        ]);
+        assert!(
+            check_value(&tag, &extra).is_ok(),
+            "extras must pass: {extra:?}"
+        );
+        let missing_required = map(&[("b", Value::int(1)), ("c", Value::int(2))]);
+        let err = check_value(&tag, &missing_required).expect_err("missing must fail");
+        assert!(format!("{err:#}").contains('a'), "names the field: {err:#}");
+        let mistyped_pinned = map(&[("a", Value::int(1)), ("c", Value::int(2))]);
+        assert!(check_value(&tag, &mistyped_pinned).is_err());
+        let mistyped_optional = map(&[
+            ("a", Value::string("x".to_string())),
+            ("b", Value::string("nope".to_string())),
+        ]);
+        assert!(check_value(&tag, &mistyped_optional).is_err());
+        // The closed twin with identical fields still rejects extras.
+        let closed = TypeTag::Record(
+            Arc::from([
+                field("a", TypeTag::String, false),
+                field("b", TypeTag::Int, true),
+            ]),
+            false,
+        );
+        assert!(!closed.allows_extra_fields());
+        assert!(check_value(&closed, &extra).is_err());
     }
 
     #[test]
@@ -638,7 +727,7 @@ mod tests {
                 alias: None,
             },
         ]);
-        let tag = TypeTag::Record(fields);
+        let tag = TypeTag::Record(fields, false);
         let full = map(&[
             ("held", Value::int(1)),
             ("permit", Value::string("p".to_string())),
@@ -699,6 +788,7 @@ mod tests {
 
                     alias: None,
                 }],
+                allow_extra: false,
             }
         );
         assert_eq!(
@@ -713,6 +803,7 @@ mod tests {
 
                     alias: None,
                 }],
+                allow_extra: false,
             }
         );
         // Arity violations parse; resolution rejects them naming
@@ -737,12 +828,53 @@ mod tests {
 
                     alias: None,
                 }],
+                allow_extra: false,
             }
         );
         assert_eq!(
             canonicalize_spelling("MAP<permit ? : PERMIT>"),
             "MAP<permit?: PERMIT>"
         );
+    }
+
+    #[test]
+    fn open_record_spelling_parses_and_renders() {
+        // A trailing `...` parses into the flag, canonicalizes with
+        // spacing unified, and renders back identically. `?` optionals
+        // compose with it, and heads that reject the marker at
+        // resolution still parse here (resolution owns head rules).
+        assert_eq!(
+            parse_spelling("MAP<name: STRING, ...>").expect("parses"),
+            Spelled::Generic {
+                name: "MAP".to_string(),
+                args: vec![SpelledField {
+                    name: Some("name".to_string()),
+                    optional: false,
+                    ty: Spelled::Named("STRING".to_string()),
+                    default: None,
+
+                    alias: None,
+                }],
+                allow_extra: true,
+            }
+        );
+        assert_eq!(
+            canonicalize_spelling("MAP< name : STRING , ... >"),
+            "MAP<name: STRING, ...>"
+        );
+        assert_eq!(
+            canonicalize_spelling("MAP<permit?: PERMIT, ...>"),
+            "MAP<permit?: PERMIT, ...>"
+        );
+        assert_eq!(canonicalize_spelling("MAP<...>"), "MAP<...>");
+        assert_eq!(canonicalize_spelling("LIST<INT, ...>"), "LIST<INT, ...>");
+        // A non-trailing marker fails at parse naming the rule: the
+        // spelling parser owns the marker position.
+        let err = parse_spelling("MAP<name: STRING, ..., age: INT>")
+            .expect_err("non-trailing marker must fail");
+        assert_eq!(err.key(), dsl_diag::KEY_DSL_SPELLING_REST_NOT_TRAILING);
+        assert!(err.message().contains("`...`"), "{err}");
+        assert!(err.message().contains("last"), "{err}");
     }
 
     #[test]
@@ -809,15 +941,18 @@ mod tests {
             }
         }
         // Rendered tags agree with rendered spellings on defaults.
-        let tag = TypeTag::Record(Arc::from([Field {
-            name: "retries".to_string(),
-            ty: TypeTag::Int,
-            docs: "",
-            optional: false,
-            default: Some(Value::int(2)),
+        let tag = TypeTag::Record(
+            Arc::from([Field {
+                name: "retries".to_string(),
+                ty: TypeTag::Int,
+                docs: "",
+                optional: false,
+                default: Some(Value::int(2)),
 
-            alias: None,
-        }]));
+                alias: None,
+            }]),
+            false,
+        );
         assert_eq!(
             render_structural(&tag),
             "MAP<retries: INT = 2>",
@@ -859,6 +994,7 @@ mod tests {
 
                     alias: None,
                 }],
+                allow_extra: false,
             }
         );
         assert_eq!(canonicalize_spelling("MAP< ANY >"), "MAP<ANY>");
@@ -940,7 +1076,7 @@ mod tests {
 
             alias: None,
         }]);
-        let record = TypeTag::Record(fields);
+        let record = TypeTag::Record(fields, false);
         let list = TypeTag::ListOf(Arc::new(record));
         assert_eq!(render_structural(&list), "LIST<MAP<name: STRING>>");
         assert_eq!(render_structural(&TypeTag::Int), "INT");

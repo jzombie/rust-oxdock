@@ -865,7 +865,7 @@ fn wants_json_arg(tag: &TypeTag) -> bool {
         | TypeTag::Map
         | TypeTag::ListOf(_)
         | TypeTag::MapOf(_)
-        | TypeTag::Record(_) => true,
+        | TypeTag::Record(..) => true,
         TypeTag::Union(_, members) => members.iter().any(wants_json_arg),
         _ => false,
     }

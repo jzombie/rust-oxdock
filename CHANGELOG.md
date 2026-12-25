@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Automatically generated `## Usage` section in release notes (#453): during resolve, the pipeline executes each `release_usage_commands` entry (`{title, command}` in `[workspace.metadata.release]`) and embeds its output in the notes (`### <title>` per entry, below the install section). No key means no section; invalid entries or failed captures fail resolve.
 - Preview-only release dispatch (#453): `preview_release_notes` generates the exact release notes in a resolve-only run and shows them in the run summary, publishing nothing regardless of `dry_run`.
+- Record shapes can end with `...` to allow extra fields (#254). Example: `MAP<name: STRING, ...>`. The listed fields still must be present and correctly typed, and `?` fields stay optional. Extra fields are accepted but cannot be read through the shape. Without `...`, extra fields are rejected, as before. MCP schemas report the open form as `additionalProperties: true`. Rust note: `TypeTag::Record` now takes a second `bool` for this rule. Use `false` for a closed record.
 
 ### Changed
 

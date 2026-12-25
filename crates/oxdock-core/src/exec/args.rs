@@ -82,7 +82,7 @@ fn fill_record_defaults(expected: &TypeTag, value: &Value) -> Value {
 
 fn fill_record(expected: &TypeTag, value: &Value) -> Option<Value> {
     match expected {
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             let map = value.as_map()?;
             let mut out: Option<BTreeMap<String, Value>> = None;
             for field in fields.iter() {
@@ -237,7 +237,7 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     if let Err(err) = oxdock_parser::check_value(expected, &value) {
         if matches!(
             expected,
-            TypeTag::ListOf(_) | TypeTag::Record(_) | TypeTag::MapOf(_)
+            TypeTag::ListOf(_) | TypeTag::Record(..) | TypeTag::MapOf(_)
         ) {
             return Err(args_diag::coerce_check_failed(&err));
         }

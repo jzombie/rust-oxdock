@@ -111,3 +111,63 @@ fn func_params_accept_multiline_lists() {
         other => panic!("expected FuncDef, got {other:?}"),
     }
 }
+
+#[test]
+fn open_record_spellings_parse_verbatim() {
+    // The trailing `...` marker survives declaration parsing in every
+    // spelling position, with `?` optionals composing beside it.
+    assert_eq!(
+        decl_of("LET $x: MAP<name: STRING, ...> = {}\n"),
+        "MAP<name: STRING, ...>"
+    );
+    assert_eq!(
+        decl_of("LET $x: MAP<name: STRING, nick?: STRING, ...> = {}\n"),
+        "MAP<name: STRING, nick?: STRING, ...>"
+    );
+    assert_eq!(
+        decl_of("LET $x: LIST<MAP<name: STRING, ...>> = []\n"),
+        "LIST<MAP<name: STRING, ...>>"
+    );
+    assert_eq!(
+        decl_of("TYPE P = MAP<name: STRING, ...>\n"),
+        "MAP<name: STRING, ...>"
+    );
+}
+
+#[test]
+fn open_record_type_alias_round_trips() {
+    let steps = parse_script("TYPE PERSON = MAP<name: STRING, ...>\n", mock_lower).expect("parses");
+    assert_eq!(steps.len(), 1);
+    match &steps[0].kind {
+        StepKind::TypeAlias { name, target } => {
+            assert_eq!(name, "PERSON");
+            assert_eq!(target, "MAP<name: STRING, ...>");
+        }
+        other => panic!("expected TypeAlias, got {other:?}"),
+    }
+    let rendered = steps[0].to_string();
+    assert_eq!(rendered, "TYPE PERSON = MAP<name: STRING, ...>");
+    let reparsed = parse_script(&rendered, mock_lower).expect("round-trip parses");
+    assert_eq!(reparsed[0].kind, steps[0].kind);
+}
+
+#[test]
+fn open_record_func_params_parse() {
+    let steps = parse_script(
+        "FUNC F($p: MAP<name: STRING, ...>): MAP<name: STRING, ...> {\nRETURN $p\n}\n",
+        mock_lower,
+    )
+    .expect("parses");
+    match &steps[0].kind {
+        StepKind::FuncDef {
+            params,
+            return_type,
+            ..
+        } => {
+            assert_eq!(params.len(), 1);
+            assert_eq!(params[0].type_spelling, "MAP<name: STRING, ...>");
+            assert_eq!(return_type, "MAP<name: STRING, ...>");
+        }
+        other => panic!("expected FuncDef, got {other:?}"),
+    }
+}
