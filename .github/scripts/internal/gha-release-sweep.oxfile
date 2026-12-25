@@ -18,14 +18,16 @@ IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL]
 
 WORKSPACE SYSTEM
 
-LET $by_leg: STRING = TEXT_TRIM("{{ env:BY_LEG_DIR }}")
-IF $by_leg == "" {
+LET $by_leg_env: STRING = TEXT_TRIM("{{ env:BY_LEG_DIR }}")
+IF $by_leg_env == "" {
   FAIL "BY_LEG_DIR is empty: the pipeline must set the per-leg staging directory"
 }
-LET $art_dir: STRING = TEXT_TRIM("{{ env:ARTIFACT_DIR }}")
-IF $art_dir == "" {
+LET $by_leg: PATH = $by_leg_env
+LET $art_dir_env: STRING = TEXT_TRIM("{{ env:ARTIFACT_DIR }}")
+IF $art_dir_env == "" {
   FAIL "ARTIFACT_DIR is empty: the pipeline must set the per-leg artifact directory"
 }
+LET $art_dir: PATH = $art_dir_env
 LET $sweep_list: STRING = TEXT_TRIM("{{ env:SWEEP_LIST }}")
 IF $sweep_list == "" {
   FAIL "SWEEP_LIST is empty: the pipeline must set the swept-assets list path"
@@ -95,7 +97,7 @@ FOR $entry: STRING IN $all {
 LET $seen: LIST<STRING> = []
 FOR $leg: MAP<ANY> IN $legs {
   LET $lname: STRING = $leg.name
-  LET $ldir: STRING = "{{ $by_leg }}/leg-{{ $lname }}"
+  LET $ldir: PATH = "{{ $by_leg }}/leg-{{ $lname }}"
   LET $ldir_base: STRING = PATH_BASE($ldir)
   LET $ldir_type: STRING = PATH_TYPE($ldir)
   IF $ldir_type != "dir" {
