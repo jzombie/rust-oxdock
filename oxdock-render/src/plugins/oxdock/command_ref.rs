@@ -560,7 +560,7 @@ fn render_parameters(meta: &FuncMeta) -> String {
 /// returns document every property, unknown shapes render bare.
 fn render_returns(returns: &TypeTag) -> String {
     let mut out = format!("**Returns:** `{}`", render_tag(returns));
-    if let TypeTag::Record(fields) = returns {
+    if let TypeTag::Record(fields, _) = returns {
         out.push('\n');
         for field in fields.iter() {
             out.push_str(&format!(
@@ -735,7 +735,7 @@ fn tag_mentions(tag: &TypeTag, descriptor: &TypeDescriptor) -> bool {
         TypeTag::ListOf(inner) | TypeTag::MapOf(inner) | TypeTag::HandleOf(inner) => {
             tag_mentions(inner, descriptor)
         }
-        TypeTag::Record(fields) => fields
+        TypeTag::Record(fields, _) => fields
             .iter()
             .any(|field| tag_mentions(&field.ty, descriptor)),
         TypeTag::Union(_, members) => members
@@ -831,15 +831,18 @@ mod tests {
         let string_path = oxdock_parser::union_tag!(String, Path);
         let list_union = TypeTag::ListOf(Arc::new(oxdock_parser::union_tag!(Int, String)));
         let map_union = TypeTag::MapOf(Arc::new(oxdock_parser::union_tag!(Int, String)));
-        let record_union = TypeTag::Record(Arc::from([Field {
-            name: "target".to_string(),
-            ty: string_path.clone(),
-            docs: "",
-            optional: false,
-            default: None,
+        let record_union = TypeTag::Record(
+            Arc::from([Field {
+                name: "target".to_string(),
+                ty: string_path.clone(),
+                docs: "",
+                optional: false,
+                default: None,
 
-            alias: None,
-        }]));
+                alias: None,
+            }]),
+            false,
+        );
         for tag in [&string_path, &list_union, &map_union, &record_union] {
             assert_eq!(
                 render_tag(tag),

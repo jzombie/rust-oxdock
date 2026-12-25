@@ -46,10 +46,11 @@ pub struct Field {
     /// field; fields synthesized from inline spellings carry none.
     pub docs: &'static str,
     /// Optional fields (`MAP<permit?: PERMIT>`) may be absent: missing
-    /// optional keys pass, missing required keys fail, extra keys
-    /// always fail. A default (`MAP<retries: INT = 2>`) fills when
-    /// absent: defaults satisfy every binding check, and readers
-    /// never observe the hole.
+    /// optional keys pass, missing required keys fail. Extra keys fail
+    /// unless the record carries the trailing `...` marker
+    /// (`MAP<name: STRING, ...>`), which permits them unchecked. A
+    /// default (`MAP<retries: INT = 2>`) fills when absent: defaults
+    /// satisfy every binding check, and readers never observe the hole.
     pub optional: bool,
     /// Fill value for absent fields (`None` when the shape carries
     /// none). Materialized where the alias resolves and checked
@@ -96,7 +97,12 @@ pub enum TypeTag {
     Any,
     Custom(&'static TypeDescriptor),
     ListOf(Arc<TypeTag>),
-    Record(Arc<[Field]>),
+    /// Pinned field table plus the extra-key rule: `false` is a closed
+    /// record (unknown keys fail), `true` is an open record spelled
+    /// with a trailing `...` (`MAP<name: STRING, ...>`), where extra
+    /// keys pass unchecked. The flag is part of the shape: closed and
+    /// open records with identical fields are different tags.
+    Record(Arc<[Field]>, bool),
     MapOf(Arc<TypeTag>),
     /// Admission set over existing words (`STRING|PIPE`): values stay
     /// whatever words the members name, so no word reader changes.
@@ -173,6 +179,12 @@ pub const PERMIT_TYPE_NAME: &str = "PERMIT";
 /// spelling and shape matching compare against this instead of a
 /// literal, so the keyword lives once beside the tags it modifies.
 pub const ALIAS_KEYWORD: &str = "ALIAS";
+
+/// The canonical source spelling of the trailing extra-key marker
+/// (`MAP<name: STRING, ...>`): parsers and renderers compare and emit
+/// against this instead of a literal, so the marker lives once beside
+/// the tags it modifies.
+pub const REST_MARKER: &str = "...";
 impl std::fmt::Debug for TypeTag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -182,8 +194,11 @@ impl std::fmt::Debug for TypeTag {
             TypeTag::ListOf(element) => write!(f, "ListOf({element:?})"),
             TypeTag::HandleOf(inner) => write!(f, "HandleOf({inner:?})"),
             TypeTag::MapOf(values) => write!(f, "MapOf({values:?})"),
-            TypeTag::Record(fields) => {
-                let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+            TypeTag::Record(fields, allow_extra) => {
+                let mut names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+                if *allow_extra {
+                    names.push(REST_MARKER);
+                }
                 write!(f, "Record({})", names.join(", "))
             }
             // Unions render their stored spelling, like shaped tags
@@ -246,7 +261,7 @@ impl TypeTag {
             TypeTag::Custom(descriptor) => descriptor.name,
             TypeTag::ListOf(_) => LIST_TYPE_NAME,
             TypeTag::MapOf(_) => MAP_TYPE_NAME,
-            TypeTag::Record(_) => MAP_TYPE_NAME,
+            TypeTag::Record(_, _) => MAP_TYPE_NAME,
         }
     }
 
@@ -280,7 +295,7 @@ impl TypeTag {
     /// structure can never silently leak into (or out of) another tag.
     pub fn fields(&self) -> Option<&[Field]> {
         match self {
-            TypeTag::Record(fields) => Some(fields),
+            TypeTag::Record(fields, _) => Some(fields),
             TypeTag::String
             | TypeTag::Int
             | TypeTag::Float
@@ -303,6 +318,15 @@ impl TypeTag {
             | TypeTag::Union(..) => None,
         }
     }
+
+    /// Whether this tag is an open record (trailing `...`): extra keys
+    /// pass unchecked. Closed records and every non-record tag return
+    /// `false`. Single owner for the flag question, so consumers
+    /// projecting shapes (JSON Schema, flag schemas) never restate the
+    /// pattern.
+    pub fn allows_extra_fields(&self) -> bool {
+        matches!(self, TypeTag::Record(_, true))
+    }
 }
 
 /// Render one tag structurally: shaped tags name their contents
@@ -314,8 +338,8 @@ pub fn render_structural(tag: &TypeTag) -> String {
         TypeTag::ListOf(inner) => format!("{LIST_TYPE_NAME}<{}>", render_structural(inner)),
         TypeTag::HandleOf(inner) => format!("{HANDLE_TYPE_NAME}<{}>", render_structural(inner)),
         TypeTag::MapOf(values) => format!("{MAP_TYPE_NAME}<{}>", render_structural(values)),
-        TypeTag::Record(fields) => {
-            let field_list = fields
+        TypeTag::Record(fields, allow_extra) => {
+            let mut rendered: Vec<String> = fields
                 .iter()
                 .map(|field| {
                     format!(
@@ -335,9 +359,11 @@ pub fn render_structural(tag: &TypeTag) -> String {
                             .unwrap_or_default(),
                     )
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{MAP_TYPE_NAME}<{field_list}>")
+                .collect();
+            if *allow_extra {
+                rendered.push(REST_MARKER.to_string());
+            }
+            format!("{MAP_TYPE_NAME}<{}>", rendered.join(", "))
         }
         tag => tag.name().to_string(),
     }
@@ -367,10 +393,13 @@ pub fn render_default_value(value: &Value) -> String {
 }
 
 /// Check a value against a tag, failing naming the expected shape and
-/// the offending path. Records reject missing AND extra fields: a
-/// schema is a lock, not a hint. Fields with defaults count as
-/// satisfied when absent (every binding site fills them before
-/// verifying), so the lock holds without restating it per call site.
+/// the offending path. Closed records reject missing AND extra
+/// fields: a schema is a lock, not a hint. Open records (trailing
+/// `...`) keep the missing and mistyped rejections and skip only the
+/// unknown-field rejection: extra keys pass unchecked. Fields with
+/// defaults count as satisfied when absent (every binding site fills
+/// them before verifying), so the lock holds without restating it per
+/// call site.
 pub fn check_value(tag: &TypeTag, value: &Value) -> DiagnosticResult<()> {
     check_value_at(tag, value, VAR_SIGIL)
 }
@@ -442,7 +471,7 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticRes
                 value.type_name(),
             )),
         },
-        TypeTag::Record(fields) => match value.as_map() {
+        TypeTag::Record(fields, allow_extra) => match value.as_map() {
             Some(map) => {
                 for field in fields.iter() {
                     match map.get(field.name.as_str()) {
@@ -463,13 +492,17 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticRes
                         }
                     }
                 }
-                for key in map.keys() {
-                    if !fields.iter().any(|field| field.name == *key) {
-                        return Err(dsl_diag::record_unknown_field(
-                            path,
-                            key,
-                            &field_list(fields),
-                        ));
+                // Open records skip only this rejection: pinned fields
+                // above already checked missing and mistyped keys.
+                if !*allow_extra {
+                    for key in map.keys() {
+                        if !fields.iter().any(|field| field.name == *key) {
+                            return Err(dsl_diag::record_unknown_field(
+                                path,
+                                key,
+                                &field_list(fields),
+                            ));
+                        }
                     }
                 }
                 Ok(())

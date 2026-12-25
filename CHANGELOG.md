@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- Record shapes can end with `...` to allow extra fields (#254). Example: `MAP<name: STRING, ...>`. The listed fields still must be present and correctly typed, and `?` fields stay optional. Extra fields are accepted but cannot be read through the shape. Without `...`, extra fields are rejected, as before. MCP schemas report the open form as `additionalProperties: true`. Rust note: `TypeTag::Record` now takes a second `bool` for this rule. Use `false` for a closed record.
+
 ### Changed
 
 - [breaking] The `oxdock-render` pipeline config default is renamed from `render.json` to `.oxdock-render.json` (#391): rename the file at the workspace root (and in copied examples), or pass the old path explicitly with `--config render.json` or `RENDER_CONFIG=render.json`. `oxdock-render --init` now scaffolds `.oxdock-render.json`, and a tree carrying only the old name fails closed naming the new default.

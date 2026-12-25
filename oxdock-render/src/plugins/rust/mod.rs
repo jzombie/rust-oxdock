@@ -104,7 +104,7 @@ fn workspace_version<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult
         default: None,
 
         alias: None,},
-])))]
+]), false))]
 fn workspace_package<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let (root, resolver) = docs_resolver(cx)?;
     let package = cargo::workspace_package(&root, &resolver)?;
@@ -147,7 +147,7 @@ fn workspace_package<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult
         default: None,
 
         alias: None,},
-])))]
+]), false))]
 fn cargo_package<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     #[union(String, Path)] member: Value,

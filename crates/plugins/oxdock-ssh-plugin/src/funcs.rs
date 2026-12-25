@@ -134,7 +134,7 @@ fn dequeue_session<P: ProcessManager>(
 /// synthetic reply cannot race teardown.
 ///
 #[oxdock_func(
-    returns = TypeTag::Record(dequeue_result_fields()),
+    returns = TypeTag::Record(dequeue_result_fields(), false),
     summary = "Dequeue one SSH session with its metadata."
 )]
 #[example(
@@ -209,7 +209,7 @@ fn ssh_dequeue<P: ProcessManager>(
 /// load-or-create; blank keeps the ephemeral key) and the optional
 /// `idle_timeout` DURATION (quiet-connection kill, default 5m; zero
 /// disables it for persistent sessions).
-#[oxdock_func(returns = TypeTag::Record(serve_result_fields()), summary = "Serve SSH on a virtual service endpoint.")]
+#[oxdock_func(returns = TypeTag::Record(serve_result_fields(), false), summary = "Serve SSH on a virtual service endpoint.")]
 #[example(
     name = "serve and close",
     code = r###"
@@ -392,7 +392,7 @@ fn ssh_serve<P: ProcessManager>(
     optional: false,
     default: None,
 
-    alias: None,}])), summary = "Accept one SSH session into pipes.")]
+    alias: None,}]), false), summary = "Accept one SSH session into pipes.")]
 #[example(
     name = "accept and close",
     code = r###"
@@ -462,7 +462,7 @@ fn ssh_accept<P: ProcessManager>(
         optional: false,
         default: None,
 
-        alias: None,}])),
+        alias: None,}]), false),
     summary = "Pump a dequeued SSH session through pipes."
 )]
 #[example(
@@ -604,7 +604,7 @@ fn ssh_close<P: ProcessManager>(
     optional: false,
     default: None,
 
-    alias: None,}])), summary = "Open an SSH client session into pipes.")]
+    alias: None,}]), false), summary = "Open an SSH client session into pipes.")]
 #[example(
     name = "connect and close",
     code = r###"

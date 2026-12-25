@@ -93,7 +93,7 @@ fn accept_tick() -> Duration {
 /// returns a MAP with `listener` (NET_LISTENER), `addr` (STRING: the
 /// physical bind, or the virtual endpoint echo when socketless), and
 /// `virtual` (STRING echo).
-#[oxdock_func(returns = TypeTag::Record(listen_result_fields()), summary = "Claim a runner-mapped service endpoint and report its address.")]
+#[oxdock_func(returns = TypeTag::Record(listen_result_fields(), false), summary = "Claim a runner-mapped service endpoint and report its address.")]
 #[example(
     name = "claim and close",
     code = r###"
@@ -186,7 +186,7 @@ fn net_listen<P: ProcessManager>(
     optional: false,
     default: None,
 
-    alias: None,}])), summary = "Accept one connection into pipes.")]
+    alias: None,}]), false), summary = "Accept one connection into pipes.")]
 #[example(
     name = "accept and greet",
     code = r###"
@@ -369,7 +369,7 @@ fn net_close<P: ProcessManager>(
         optional: false,
         default: None,
 
-        alias: None,}])),
+        alias: None,}]), false),
     summary = "Dial a TCP endpoint into pipes.",
 )]
 #[example(

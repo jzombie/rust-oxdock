@@ -2023,7 +2023,7 @@ fn exact_mismatch(ctx: &str, expected: &TypeTag, actual: &TypeTag) -> Diagnostic
 /// Literals whose every element is maplike join as a union over
 /// deduplicated shapes instead of collapsing to a bare list.
 fn is_maplike(tag: &TypeTag) -> bool {
-    matches!(tag, TypeTag::Map | TypeTag::Record(_) | TypeTag::MapOf(_))
+    matches!(tag, TypeTag::Map | TypeTag::Record(..) | TypeTag::MapOf(_))
 }
 
 /// List-kind tags, mirroring [`is_maplike`] for nested lists.
@@ -2032,8 +2032,9 @@ fn is_listlike(tag: &TypeTag) -> bool {
 }
 
 /// Recursive order-free structural equivalence: `Record` fields
-/// match order-free with recursion into field types, `ListOf` /
-/// `MapOf` / `HandleOf` recurse into payloads, `Union` members match
+/// match order-free (open flag included) with recursion into field
+/// types, `ListOf` / `MapOf` / `HandleOf` recurse into payloads,
+/// `Union` members match
 /// order-free with recursion, and primitives / customs delegate to
 /// `tags_equal`. Single owner for list-literal deduplication, so
 /// key-reordered `[{a: 1, b: 2}, {b: 2, a: 1}]` collapses to one shape
@@ -2065,8 +2066,8 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
         (TypeTag::ListOf(a), TypeTag::ListOf(b))
         | (TypeTag::MapOf(a), TypeTag::MapOf(b))
         | (TypeTag::HandleOf(a), TypeTag::HandleOf(b)) => structural_tags_equal(a, b),
-        (TypeTag::Record(a_fields), TypeTag::Record(b_fields)) => {
-            if a_fields.len() != b_fields.len() {
+        (TypeTag::Record(a_fields, a_open), TypeTag::Record(b_fields, b_open)) => {
+            if a_open != b_open || a_fields.len() != b_fields.len() {
                 return false;
             }
             a_fields.iter().all(|field| {
@@ -2150,7 +2151,13 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
                 Err(exact_mismatch(ctx, expected, actual))
             }
         }
-        (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
+        (TypeTag::Record(a_fields, a_open), TypeTag::Record(e_fields, e_open)) => {
+            // An open actual may carry extra keys at runtime, so it
+            // can never satisfy a closed expected exactly, even when
+            // every pinned field matches.
+            if *a_open && !*e_open {
+                return Err(exact_mismatch(ctx, expected, actual));
+            }
             for field in e_fields.iter() {
                 match a_fields.iter().find(|found| found.name == field.name) {
                     Some(found) => {
@@ -2169,27 +2176,34 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
                     }
                 }
             }
-            for field in a_fields.iter() {
-                if e_fields.iter().any(|known| known.name == field.name) {
-                    continue;
+            // Extra actual fields fail only against a closed expected:
+            // an open expected permits them unchecked, like the
+            // runtime walk.
+            if !*e_open {
+                for field in a_fields.iter() {
+                    if e_fields.iter().any(|known| known.name == field.name) {
+                        continue;
+                    }
+                    return Err(check_diag::check_record_unknown_field(ctx, &field.name));
                 }
-                return Err(check_diag::check_record_unknown_field(ctx, &field.name));
             }
             Ok(())
         }
-        (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
+        (TypeTag::Record(a_fields, _), TypeTag::MapOf(inner)) => {
+            // Pinned fields check exactly; extra keys of an open
+            // actual defer to the runtime walk against `inner`.
             for field in a_fields.iter() {
                 check_exact_tags(inner, &field.ty, &format!("{ctx}.{}", field.name))?;
             }
             Ok(())
         }
-        (TypeTag::Map, TypeTag::Record(_))
+        (TypeTag::Map, TypeTag::Record(..))
         | (TypeTag::Map, TypeTag::MapOf(_))
         | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
         (TypeTag::ListOf(_), TypeTag::List)
-        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::Record(..), TypeTag::Map)
         | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
-        (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields)) => {
+        (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields, _)) => {
             for field in e_fields.iter() {
                 if field.optional || field.default.is_some() {
                     continue;
@@ -2252,10 +2266,10 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
     }
     if matches!(
         (&left, &right),
-        (TypeTag::Record(_), TypeTag::Map)
-            | (TypeTag::Map, TypeTag::Record(_))
-            | (TypeTag::Record(_), TypeTag::MapOf(_))
-            | (TypeTag::MapOf(_), TypeTag::Record(_))
+        (TypeTag::Record(..), TypeTag::Map)
+            | (TypeTag::Map, TypeTag::Record(..))
+            | (TypeTag::Record(..), TypeTag::MapOf(_))
+            | (TypeTag::MapOf(_), TypeTag::Record(..))
             | (TypeTag::MapOf(_), TypeTag::Map)
             | (TypeTag::Map, TypeTag::MapOf(_))
     ) {
@@ -2318,7 +2332,10 @@ fn traverse_static_keypath(
 ) -> DiagnosticResult<TypeTag> {
     for part in keys {
         match current {
-            TypeTag::Record(fields) => {
+            TypeTag::Record(fields, _) => {
+                // Unpinned keys fail here even on open records: extras
+                // pass the bind unchecked but are never readable
+                // through the shape (no declaration, no read).
                 let Some(field) = fields.iter().find(|field| field.name == *part) else {
                     return Err(check_diag::check_unknown_field(prefix, part, &fields));
                 };
@@ -2340,7 +2357,7 @@ fn traverse_static_keypath(
                 let traversable = |member: &TypeTag| {
                     matches!(
                         member,
-                        TypeTag::Record(_)
+                        TypeTag::Record(..)
                             | TypeTag::ListOf(_)
                             | TypeTag::MapOf(_)
                             | TypeTag::Map
@@ -3683,7 +3700,7 @@ impl Env {
             return;
         };
         let narrowed_base = match &tag {
-            TypeTag::Record(fields) => {
+            TypeTag::Record(fields, allow_extra) => {
                 let mut changed = false;
                 let new_fields: Vec<oxdock_parser::Field> = fields
                     .iter()
@@ -3704,7 +3721,7 @@ impl Env {
                 if !changed {
                     return;
                 }
-                TypeTag::Record(new_fields.into())
+                TypeTag::Record(new_fields.into(), *allow_extra)
             }
             _ => return,
         };
@@ -6959,7 +6976,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             | TypeTag::Any
                             | TypeTag::Custom(_)
                             | TypeTag::MapOf(_)
-                            | TypeTag::Record(_)
+                            | TypeTag::Record(..)
                             | TypeTag::Union(..) => {
                                 return Err(check_diag::check_list_not_list(
                                     idx + 1,
@@ -7276,9 +7293,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             (&actual, expected),
             (TypeTag::ListOf(_), TypeTag::ListOf(_))
                 | (TypeTag::MapOf(_), TypeTag::MapOf(_))
-                | (TypeTag::Record(_), TypeTag::Record(_))
-                | (TypeTag::Record(_), TypeTag::MapOf(_))
-                | (TypeTag::Map, TypeTag::Record(_))
+                | (TypeTag::Record(..), TypeTag::Record(..))
+                | (TypeTag::Record(..), TypeTag::MapOf(_))
+                | (TypeTag::Map, TypeTag::Record(..))
                 | (TypeTag::Map, TypeTag::MapOf(_))
                 | (TypeTag::List, TypeTag::ListOf(_))
         ) {
@@ -8201,7 +8218,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // map: an empty record satisfies optional-only records and
             // map payloads vacuously, while required fields still fail
             // missing. Bare `MAP` would reject every record (#340).
-            return Ok(StaticTy::Ty(TypeTag::Record(Vec::new().into())));
+            return Ok(StaticTy::Ty(TypeTag::Record(Vec::new().into(), false)));
         }
         let mut fields: Vec<oxdock_parser::Field> = Vec::with_capacity(entries.len());
         for (key, value) in entries {
@@ -8222,7 +8239,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 });
             }
         }
-        Ok(StaticTy::Ty(TypeTag::Record(fields.into())))
+        Ok(StaticTy::Ty(TypeTag::Record(fields.into(), false)))
     }
 
     /// Infer an expression's static type, running nested checks
@@ -9166,7 +9183,7 @@ mod tests {
                     $( TypeTag::$unit => {} ),*,
                     $( TypeTag::$shaped(_) => {} ),*,
                     TypeTag::Custom(_) => {},
-                    TypeTag::Record(_) => {},
+                    TypeTag::Record(..) => {},
                     TypeTag::Union(..) => {},
                 }
             }
@@ -9186,6 +9203,7 @@ mod tests {
                     alias: None,
                 }]
                 .into(),
+                false,
             ),
             "Union" => TypeTag::union(vec![TypeTag::Int, TypeTag::String]),
             _ => unreachable!("tag_coverage special must name Custom, Record, or Union"),
@@ -9255,13 +9273,14 @@ mod tests {
                     },
                 ]
                 .into(),
+                false,
             ),
             // Record presence ladder for transitivity: empty admits
             // into optional-only, optional admits into nothing
             // required, and a defaulted required field admits only
             // from itself or a required actual. No chain may skip
             // the middle rung.
-            TypeTag::Record(vec![].into()),
+            TypeTag::Record(vec![].into(), false),
             TypeTag::Record(
                 vec![oxdock_parser::Field {
                     name: "x".to_string(),
@@ -9272,6 +9291,7 @@ mod tests {
                     alias: None,
                 }]
                 .into(),
+                false,
             ),
             TypeTag::Record(
                 vec![oxdock_parser::Field {
@@ -9283,6 +9303,129 @@ mod tests {
                     alias: None,
                 }]
                 .into(),
+                false,
+            ),
+            // Open records for transitivity: closed admits into the
+            // open twin, open admits into neither its closed twin nor
+            // any shape requiring pinned fields it does not declare.
+            // No chain may cross the open boundary into a closed shape.
+            TypeTag::Record(
+                vec![
+                    oxdock_parser::Field {
+                        name: "req".to_string(),
+                        ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    },
+                    oxdock_parser::Field {
+                        name: "opt".to_string(),
+                        ty: TypeTag::Int,
+                        docs: "",
+                        optional: true,
+                        default: None,
+                        alias: None,
+                    },
+                ]
+                .into(),
+                true,
+            ),
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "x".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                true,
+            ),
+            // Open-actual optional transitivity counterexample: the
+            // closed record admits into the open `{x}` record, but
+            // that open record must not admit into a shape pinning
+            // `y` optional at a concrete type (an extra `y` key may
+            // carry any type at runtime). Pinning `y?: ANY` admits.
+            // No chain may skip the conflicting field.
+            TypeTag::Record(
+                vec![
+                    oxdock_parser::Field {
+                        name: "x".to_string(),
+                        ty: TypeTag::Int,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    },
+                    oxdock_parser::Field {
+                        name: "y".to_string(),
+                        ty: TypeTag::String,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    },
+                ]
+                .into(),
+                false,
+            ),
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "x".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                true,
+            ),
+            TypeTag::Record(
+                vec![
+                    oxdock_parser::Field {
+                        name: "x".to_string(),
+                        ty: TypeTag::Int,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    },
+                    oxdock_parser::Field {
+                        name: "y".to_string(),
+                        ty: TypeTag::Int,
+                        docs: "",
+                        optional: true,
+                        default: None,
+                        alias: None,
+                    },
+                ]
+                .into(),
+                true,
+            ),
+            TypeTag::Record(
+                vec![
+                    oxdock_parser::Field {
+                        name: "x".to_string(),
+                        ty: TypeTag::Int,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    },
+                    oxdock_parser::Field {
+                        name: "y".to_string(),
+                        ty: TypeTag::Any,
+                        docs: "",
+                        optional: true,
+                        default: None,
+                        alias: None,
+                    },
+                ]
+                .into(),
+                true,
             ),
             TypeTag::Union(
                 "INT|STRING|BOOL".into(),
@@ -9478,6 +9621,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .into(),
+                false,
             )
         };
         let inner_ab = rec(vec![("a", TypeTag::Int), ("b", TypeTag::Int)]);
@@ -9500,6 +9644,35 @@ mod tests {
             &inner_ab,
             &rec(vec![("a", TypeTag::Int)])
         ));
+        // The open flag is part of the shape: identical fields with
+        // different flags never compare equal, twins compare equal.
+        let open_ab = TypeTag::Record(
+            vec![
+                oxdock_parser::Field {
+                    name: "a".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                },
+                oxdock_parser::Field {
+                    name: "b".to_string(),
+                    ty: TypeTag::Int,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                },
+            ]
+            .into(),
+            true,
+        );
+        assert!(!structural_tags_equal(&inner_ab, &open_ab));
+        assert!(!tags_equal(&inner_ab, &open_ab));
+        assert!(structural_tags_equal(&open_ab, &open_ab.clone()));
+        assert!(identity_admits(&inner_ab, &open_ab));
+        assert!(!identity_admits(&open_ab, &inner_ab));
     }
 
     #[test]
@@ -9523,9 +9696,9 @@ mod tests {
             default: None,
             alias: None,
         };
-        let target = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
-        let bad = TypeTag::Record(vec![field("req", TypeTag::String)].into());
-        let good = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
+        let target = TypeTag::Record(vec![field("req", TypeTag::Int)].into(), false);
+        let bad = TypeTag::Record(vec![field("req", TypeTag::String)].into(), false);
+        let good = TypeTag::Record(vec![field("req", TypeTag::Int)].into(), false);
         assert!(checker.check_exact(&target, &TypeTag::Map, "ctx").is_ok());
         assert!(
             checker

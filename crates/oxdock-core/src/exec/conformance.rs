@@ -506,7 +506,7 @@ fn sample_tag(tag: &TypeTag) -> Option<Value> {
             "k".to_string(),
             sample_tag(values)?,
         )]))),
-        TypeTag::Record(fields) => {
+        TypeTag::Record(fields, _) => {
             let mut entries = BTreeMap::new();
             for field in fields.iter() {
                 entries.insert(field.name.clone(), sample_tag(&field.ty)?);

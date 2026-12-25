@@ -4677,7 +4677,8 @@ fn skip_type_nl(toks: &[Tok], mut p: usize) -> usize {
 
 /// Maximal `type_tag` match over toks (non-atomic: gaps free
 /// everywhere): atoms with `<>` args, `|` unions, `name?:` fields,
-/// and one `= literal` default tail per field.
+/// one `= literal` default tail per field, and a trailing `...`
+/// extra-key marker where a field would start.
 /// Returns the exclusive end index, or `None` on shape miss.
 fn parse_type_shape(toks: &[Tok], pos: usize) -> Option<usize> {
     let mut p = parse_type_atom(toks, skip_type_nl(toks, pos))?;
@@ -4729,6 +4730,20 @@ fn parse_type_args(toks: &[Tok], pos: usize) -> Option<usize> {
 
 fn parse_type_field(toks: &[Tok], pos: usize) -> Option<usize> {
     let mut p = skip_type_nl(toks, pos);
+    // Trailing `...` extra-key marker: three dot puncts where a field
+    // would start. The renderer carries the raw dots through and the
+    // spelling parser owns position validation, exactly like `ALIAS`
+    // clauses below.
+    {
+        let d2 = skip_type_nl(toks, p + 1);
+        let d3 = skip_type_nl(toks, d2 + 1);
+        if matches!(toks.get(p).map(|t| &t.kind), Some(TokKind::Punct('.')))
+            && matches!(toks.get(d2).map(|t| &t.kind), Some(TokKind::Punct('.')))
+            && matches!(toks.get(d3).map(|t| &t.kind), Some(TokKind::Punct('.')))
+        {
+            return Some(d3 + 1);
+        }
+    }
     // Optional `name?:` prefix (lowercase names only, like the
     // grammar's `field_name`).
     if let Some(TokKind::Word(w)) = toks.get(p).map(|t| &t.kind)
