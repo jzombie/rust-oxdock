@@ -110,51 +110,31 @@ gh_curl() {
   esac
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     case "$url" in
-      https://github.com/* | "$server"/*) curl -sSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
+      https://github.com/* | "$server"/*) curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" -H "Authorization: Bearer $GITHUB_TOKEN" "$@" ;;
 
-      *) curl -sSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@" ;;
+      *) curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@" ;;
     esac
   else
-    curl -sSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@"
+    curl -fsSL --connect-timeout "$download_timeout" --speed-limit 1024 --speed-time "$download_timeout" --max-redirs 10 --proto "$proto" --proto-redir "$proto_redir" "$@"
   fi
 }
 
 download_to_file() {
-  local url="$1" dest="$2" part="$2.part" rc code attempt
-  # Transient statuses (408/429/5xx) retry the whole transfer a
-  # bounded number of times, mirroring the PowerShell helper:
-  # release hosts answer blips with 503s that clear in seconds.
-  # Stalls, resets, and other statuses fail on first sight.
-  for attempt in 1 2 3 4; do
-    rc=0
-    code="$(gh_curl "$url" -o "$part" -w '%{http_code}')" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      rm -f "$part"
-      return "$rc"
-    fi
+  local url="$1" dest="$2" part="$2.part" rc code
+  if code="$(gh_curl "$url" -o "$part" -w '%{http_code}')"; then
     case "$url:$code" in
-      file://*:000 | http://*:200 | https://*:200)
-        mv -f "$part" "$dest" || {
-          rc=$?
-          rm -f "$part"
-          return "$rc"
-        }
-        return 0
+      file://*:000 | http://*:200 | https://*:200) mv -f "$part" "$dest" ;;
+      *)
+        echo "download failed: $url : HTTP $code" >&2
+        rm -f "$part"
+        return 22
         ;;
     esac
-    case "$code" in
-      408|429|500|502|503|504)
-        if [ "$attempt" -lt 4 ]; then
-          rm -f "$part"
-          sleep "$attempt"
-          continue
-        fi
-        ;;
-    esac
-    echo "download failed: $url : HTTP $code" >&2
+  else
+    rc=$?
     rm -f "$part"
-    return 22
-  done
+    return "$rc"
+  fi
 }
 
 # The baked version word is the cache key: "latest" for an
