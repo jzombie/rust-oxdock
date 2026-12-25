@@ -18,7 +18,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Fixed
 
 - Recursive script `FUNC` calls take the callee's declared return type in every position instead of widening to `ANY` (#440): direct, mutual, longer-cycle, and imported recursion in `RETURN` position need no `LET` bridge, concrete-to-union arguments pass directly for all callee origins, and `STD::PATH_JOIN` typing is position-independent. Mismatched returns that `ANY` used to mask now fail with `dsl.check.func_return_mismatch`.
-- Installer downloads retry transient HTTP statuses (408, 429, 500, 502, 503, 504) up to four attempts in `install.sh` and `install.ps1`. Stalls, resets, and other statuses still fail on first sight.
 
 ## [0.57.0-alpha] - 2026-12-23
 
