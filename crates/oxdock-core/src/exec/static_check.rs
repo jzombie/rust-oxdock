@@ -2087,18 +2087,37 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
                         .any(|other| structural_tags_equal(member, other))
                 })
         }
+        (TypeTag::LiteralUnion(_, a_members), TypeTag::LiteralUnion(_, b_members)) => {
+            a_members.len() == b_members.len()
+                && a_members.iter().all(|member| b_members.contains(member))
+                && b_members.iter().all(|member| a_members.contains(member))
+        }
         _ => false,
     }
 }
 
 /// Whether `other` fits inside a union's member set: a concrete
-/// type fits when it equals some member; a union fits when every
-/// one of its members equals some member here. Single owner for the
-/// subset half of [`unify`], so joins cannot drift from membership.
+/// type fits when some member admits it exactly; a union fits when
+/// every one of its members fits some member here. Coverage rides
+/// [`check_exact_tags`], the single exact-shape owner, so compounds
+/// carrying literal sets (`LIST<"a" | "b">` under `LIST<STRING>`,
+/// `MAP<k: "a">` under `MAP<k: STRING>`) fit structurally instead
+/// of needing a special case per nesting shape. Single owner for
+/// the subset half of [`unify`], so joins cannot drift from
+/// membership.
 fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
     match other {
-        TypeTag::Union(_, om) => om.iter().all(|m| members.iter().any(|s| tags_equal(s, m))),
-        _ => members.iter().any(|s| tags_equal(s, other)),
+        // An empty union covers vacuously without the guard,
+        // minting a bottom type `check_exact_tags` refuses.
+        TypeTag::Union(_, om) => {
+            !om.is_empty()
+                && om
+                    .iter()
+                    .all(|m| members.iter().any(|s| check_exact_tags(s, m, "").is_ok()))
+        }
+        _ => members
+            .iter()
+            .any(|s| check_exact_tags(s, other, "").is_ok()),
     }
 }
 
@@ -2113,6 +2132,30 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
         return Ok(());
     }
     if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
+        return Ok(());
+    }
+    // Closed literal sets admit only subsets: a singleton literal
+    // fits the set naming it, a wider set never fits a narrower
+    // one, and any literal set widens to `STRING`. A plain `STRING`
+    // actual never satisfies a set here: membership is a value
+    // question the runtime walk decides, so exact positions fail
+    // it loudly instead of guessing.
+    if let (TypeTag::LiteralUnion(_, subset), TypeTag::LiteralUnion(_, superset)) =
+        (actual, expected)
+    {
+        // An empty actual set admits vacuously without this guard,
+        // minting a bottom type no other tag has (the `Union` arm
+        // below refuses empty the same way).
+        if subset.is_empty() {
+            return Err(exact_mismatch(ctx, expected, actual));
+        }
+        return if subset.iter().all(|member| superset.contains(member)) {
+            Ok(())
+        } else {
+            Err(exact_mismatch(ctx, expected, actual))
+        };
+    }
+    if matches!(expected, TypeTag::String) && matches!(actual, TypeTag::LiteralUnion(..)) {
         return Ok(());
     }
     if let TypeTag::Union(_, a_members) = actual {
@@ -2232,14 +2275,34 @@ pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> Diag
 
 /// Unify two terminal types: equal stays, any `ANY` widens to `ANY`
 /// (unidirectional — `ANY` never narrows to concrete), subset-union
-/// joins yield the enclosing union, same-kind containment widens to
-/// the bare word, everything else fails naming both.
+/// joins yield the enclosing union, same-constructor containers join
+/// payload-wise, same-kind containment widens to the bare word,
+/// everything else fails naming both. `VOID` joins only `VOID`.
 fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> {
     if tags_equal(&left, &right) {
         return Ok(left);
     }
+    if matches!(left, TypeTag::Void) || matches!(right, TypeTag::Void) {
+        return Err(check_diag::check_cannot_unify(ctx, &left, &right));
+    }
     if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
         return Ok(TypeTag::Any);
+    }
+    // Literal-set joins merge members (branch literals widen to the
+    // set naming both), and any literal set widens to `STRING`.
+    if let (Some(a_members), Some(b_members)) = (left.literal_members(), right.literal_members()) {
+        let mut merged: Vec<String> = a_members.to_vec();
+        for member in b_members {
+            if !merged.contains(member) {
+                merged.push(member.clone());
+            }
+        }
+        return Ok(TypeTag::literal_union(merged));
+    }
+    if matches!(left, TypeTag::String) && matches!(right, TypeTag::LiteralUnion(..))
+        || matches!(right, TypeTag::String) && matches!(left, TypeTag::LiteralUnion(..))
+    {
+        return Ok(TypeTag::String);
     }
     // Subset-union joins: a member (or sub-union) joining its own
     // union yields the enclosing union. Partially overlapping or
@@ -2254,6 +2317,14 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
         && union_covers(members, &left)
     {
         return Ok(right);
+    }
+    // Same-constructor containers join payload-wise (see
+    // `unify_structural_containers`): branch lists
+    // `LIST<STRING>` (literals mixed with a templated string) and
+    // `LIST<"ssh" | ...>` (all literals) unify element-wise instead
+    // of failing at the container head.
+    if let Some(joined) = unify_structural_containers(&left, &right, ctx) {
+        return joined;
     }
     // Same-kind containment: a shaped value IS its bare word, so mixed
     // branches widen to the general tag instead of failing. Narrowing
@@ -2276,6 +2347,72 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
         return Ok(TypeTag::Map);
     }
     Err(check_diag::check_cannot_unify(ctx, &left, &right))
+}
+
+/// Payload-wise join for same-constructor containers: lists, maps,
+/// and handles recurse into their payload, and records with the
+/// same field names, optionality, defaults, aliases, and openness
+/// join field by field, so `LIST<STRING>` meets
+/// `LIST<"a" | "b">` element-wise (the leaf literal rules in
+/// [`unify`] decide each payload) instead of failing at the
+/// container head. A payload failure names the enclosing pair,
+/// never the inner leaf alone. `None` when the pair shares no
+/// container shape, leaving mixed-kind widening and the loud
+/// failure to [`unify`]. Single owner for container joins,
+/// mirroring [`join_container_elements`] element inference.
+fn unify_structural_containers(
+    left: &TypeTag,
+    right: &TypeTag,
+    ctx: &str,
+) -> Option<DiagnosticResult<TypeTag>> {
+    match (left, right) {
+        (TypeTag::ListOf(a), TypeTag::ListOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::ListOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::MapOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(b)) => {
+            match unify(a.as_ref().clone(), b.as_ref().clone(), ctx) {
+                Ok(joined) => Some(Ok(TypeTag::HandleOf(std::sync::Arc::new(joined)))),
+                Err(_) => Some(Err(check_diag::check_cannot_unify(ctx, left, right))),
+            }
+        }
+        (TypeTag::Record(a_fields, a_open), TypeTag::Record(b_fields, b_open))
+            if a_open == b_open && a_fields.len() == b_fields.len() =>
+        {
+            let mut fields: Vec<oxdock_parser::Field> = Vec::with_capacity(a_fields.len());
+            for field in a_fields.iter() {
+                let other = b_fields
+                    .iter()
+                    .find(|candidate| candidate.name == field.name)?;
+                if other.optional != field.optional
+                    || other.alias != field.alias
+                    || other.default != field.default
+                {
+                    return None;
+                }
+                match unify(field.ty.clone(), other.ty.clone(), ctx) {
+                    Ok(joined) => {
+                        let mut merged = field.clone();
+                        merged.ty = joined;
+                        fields.push(merged);
+                    }
+                    Err(_) => {
+                        return Some(Err(check_diag::check_cannot_unify(ctx, left, right)));
+                    }
+                }
+            }
+            Some(Ok(TypeTag::Record(fields.into(), *a_open)))
+        }
+        _ => None,
+    }
 }
 
 fn classify_guard(guard: Option<&GuardExpr>) -> GuardClass {
@@ -4597,7 +4734,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             &template_arg_ctx(scope, &qualified, &param.name),
                         )?;
                     }
+                    // Literal-union param tags already checked the
+                    // literal above through `check_arg`; the sidecar
+                    // re-check covers bare tags carrying `allowed`.
                     if let Some(allowed) = param.allowed
+                        && !param
+                            .param_type
+                            .as_ref()
+                            .is_some_and(TypeTag::has_literal_union)
                         && let Some(s) = self.template_arg_literal(trimmed)
                         && !allowed.contains(&s.as_str())
                     {
@@ -4707,8 +4851,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 Ok(ty)
             }
             fn string(&mut self, value: String) -> StaticTy {
-                let _ = value;
-                StaticTy::Ty(TypeTag::String)
+                // Call-arg string literals are terminal values (the
+                // shared parser already decoded them), so they infer
+                // the same singleton set as statement literals.
+                StaticTy::Ty(TypeTag::literal_union(vec![value]))
             }
             fn scalar(&mut self, lit: ScalarLit) -> StaticTy {
                 StaticTy::Ty(match lit {
@@ -4726,12 +4872,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     };
                     value_tags.push(tag);
                 }
-                let mut iter = value_tags.into_iter();
-                let Some(first) = iter.next() else {
+                if value_tags.is_empty() {
                     return Ok(StaticTy::Ty(TypeTag::Map));
-                };
-                if iter.all(|tag| tags_equal(&tag, &first)) {
-                    return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(first))));
+                }
+                // Structural join, not flat equality: values like
+                // `["a"]` and `["b"]` (or record fields carrying
+                // distinct literals) join payload-wise into one
+                // `LIST<"a" | "b">`, so nested literals keep their
+                // precise shape instead of degrading to bare `MAP`.
+                if let Some(joined) = join_container_elements(&value_tags) {
+                    return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(joined))));
                 }
                 Ok(StaticTy::Ty(TypeTag::Map))
             }
@@ -4743,12 +4893,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     };
                     element_tags.push(tag);
                 }
-                let mut iter = element_tags.into_iter();
-                let Some(first) = iter.next() else {
+                if element_tags.is_empty() {
                     return Ok(StaticTy::Ty(TypeTag::List));
-                };
-                if iter.all(|tag| tags_equal(&tag, &first)) {
-                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(first))));
+                }
+                // Structural join, not flat equality: elements like
+                // `{k: "a"}` and `{k: "b"}` join field-wise into one
+                // record, and `["a"]` / `["b"]` join payload-wise,
+                // so nested literals keep their precise shape
+                // instead of degrading to bare `LIST`.
+                if let Some(joined) = join_container_elements(&element_tags) {
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(joined))));
                 }
                 Ok(StaticTy::Ty(TypeTag::List))
             }
@@ -6977,6 +7131,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             | TypeTag::Custom(_)
                             | TypeTag::MapOf(_)
                             | TypeTag::Record(..)
+                            | TypeTag::LiteralUnion(..)
                             | TypeTag::Union(..) => {
                                 return Err(check_diag::check_list_not_list(
                                     idx + 1,
@@ -7995,9 +8150,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             let (pname, ptype, _) = expected;
             let pat = call_arg_ctx(at, display, pname);
             self.check_arg(ptype, (*actual).clone(), &pat)?;
+            // Literal-union param tags already checked the literal
+            // above through `check_arg`; the sidecar re-check covers
+            // bare tags carrying `allowed`.
             if let Some(host_list) = host_params.as_deref()
                 && let Some(param) = host_list.get(position)
                 && let Some(allowed) = param.allowed
+                && !ptype.has_literal_union()
                 && let Some(Some(text)) = literals.get(position)
                 && !allowed.contains(text)
             {
@@ -8009,9 +8168,188 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 }
 
 /// Map a literal word to its tag via the script vocabulary; custom
-/// words (opaque handles) widen to `ANY`.
+/// words (opaque handles) widen to `ANY`. Plain string literals
+/// infer their singleton literal set, so closed-set positions
+/// (`"full"` into `ROLE`, record fields, call arguments) check by
+/// membership statically; templated strings expand at runtime and
+/// keep the plain `STRING` tag.
 fn literal_tag(value: &Value) -> TypeTag {
+    // The shared template scanner decides placeholder-ness: `\{{` is
+    // escaped literal text (no placeholder), while `\\{{` keeps the
+    // opener live. A raw substring test would misread the escaped
+    // form as templated and lose the singleton set.
+    let has_placeholder = value.as_str().is_some_and(|text| {
+        oxdock_parser::template::TemplateSegments::new(text).any(|segment| {
+            matches!(
+                segment,
+                oxdock_parser::template::TemplateSegment::Placeholder { .. }
+            )
+        })
+    });
+    if let Some(text) = value.as_str()
+        && !has_placeholder
+    {
+        // Literal values arrive raw; the runtime value decodes the
+        // DSL escapes once, so the singleton names that value.
+        let mut decoded = String::with_capacity(text.len());
+        oxdock_parser::template::push_unescaped_template_text(&mut decoded, text);
+        return TypeTag::literal_union(vec![decoded]);
+    }
     TypeTag::builtin(value.type_name()).unwrap_or(TypeTag::Any)
+}
+
+/// Distinct literal members past which a joined set widens to
+/// `STRING`: 500 distinct values in one field stay $O(N)$ with a
+/// `HashSet` scan, but the joined spelling would name all of them,
+/// so only that field's own cardinality (never the enclosing
+/// list's length) widens. A 500-element list whose field draws
+/// from two values keeps the exact two-member set.
+const LITERAL_JOIN_CAP: usize = 64;
+
+/// Join string-shaped element tags: all literal sets merge into one
+/// closed set, and any mix of literal sets with plain `STRING`
+/// widens to `STRING`. `None` when some element is neither, or the
+/// slice is empty. Single owner for literal-element joins, shared
+/// by statement list inference and placeholder call-arg inference,
+/// so a mixed list like `["--bin", $bin]` shapes as `LIST<STRING>`
+/// instead of degrading to bare `LIST`. Past
+/// [`LITERAL_JOIN_CAP`] distinct members the join widens to
+/// `STRING` instead of building an ever-growing set spelling.
+fn string_literal_join(tags: &[TypeTag]) -> Option<TypeTag> {
+    if tags.is_empty() {
+        return None;
+    }
+    if tags.iter().all(|tag| tag.literal_members().is_some()) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut merged: Vec<String> = Vec::new();
+        for tag in tags {
+            for member in tag.literal_members().expect("checked above") {
+                if seen.insert(member.as_str()) {
+                    if merged.len() >= LITERAL_JOIN_CAP {
+                        return Some(TypeTag::String);
+                    }
+                    merged.push(member.clone());
+                }
+            }
+        }
+        if merged.is_empty() {
+            // Hand-built empty sets only: joining them names
+            // nothing, so the caller falls back instead of
+            // minting a bottom type through the constructor.
+            return None;
+        }
+        return Some(TypeTag::literal_union(merged));
+    }
+    if tags
+        .iter()
+        .all(|tag| matches!(tag, TypeTag::String) || tag.literal_members().is_some())
+    {
+        return Some(TypeTag::String);
+    }
+    None
+}
+
+/// Recursively join element tags into one shape: equal tags stay,
+/// string-shaped tags join through [`string_literal_join`], and
+/// same-kind containers join payload-wise (`ListOf`, `MapOf`,
+/// `HandleOf`, and homogeneous-key `Record`s field by field).
+/// `None` when the tags share no single shape (mixed kinds,
+/// records with differing keys, optionality, openness, defaults,
+/// or aliases), so callers keep their union-of-shapes or bare-word
+/// fallback. Single owner for container-element joins, shared by
+/// statement list inference and placeholder call-arg inference:
+/// a 500-element list of records whose field draws from two
+/// literals collapses to one record in $O(N)$, while 500 distinct
+/// literals in one field widen that field per
+/// [`LITERAL_JOIN_CAP`]. Precision never depends on how many
+/// elements the enclosing list holds.
+fn join_container_elements(tags: &[TypeTag]) -> Option<TypeTag> {
+    let first = tags.first()?;
+    if tags.iter().all(|tag| tags_equal(tag, first)) {
+        return Some(first.clone());
+    }
+    if let Some(joined) = string_literal_join(tags) {
+        return Some(joined);
+    }
+    if tags.iter().all(|tag| matches!(tag, TypeTag::ListOf(_))) {
+        let inners: Vec<TypeTag> = tags
+            .iter()
+            .map(|tag| match tag {
+                TypeTag::ListOf(inner) => inner.as_ref().clone(),
+                _ => unreachable!("checked above"),
+            })
+            .collect();
+        return join_container_elements(&inners)
+            .map(|joined| TypeTag::ListOf(std::sync::Arc::new(joined)));
+    }
+    if tags.iter().all(|tag| matches!(tag, TypeTag::MapOf(_))) {
+        let inners: Vec<TypeTag> = tags
+            .iter()
+            .map(|tag| match tag {
+                TypeTag::MapOf(inner) => inner.as_ref().clone(),
+                _ => unreachable!("checked above"),
+            })
+            .collect();
+        return join_container_elements(&inners)
+            .map(|joined| TypeTag::MapOf(std::sync::Arc::new(joined)));
+    }
+    if tags.iter().all(|tag| matches!(tag, TypeTag::HandleOf(_))) {
+        let inners: Vec<TypeTag> = tags
+            .iter()
+            .map(|tag| match tag {
+                TypeTag::HandleOf(inner) => inner.as_ref().clone(),
+                _ => unreachable!("checked above"),
+            })
+            .collect();
+        return join_container_elements(&inners)
+            .map(|joined| TypeTag::HandleOf(std::sync::Arc::new(joined)));
+    }
+    let (first_fields, first_open) = match first {
+        TypeTag::Record(fields, open) => (fields, *open),
+        _ => return None,
+    };
+    if !tags
+        .iter()
+        .all(|tag| matches!(tag, TypeTag::Record(_, open) if *open == first_open))
+    {
+        return None;
+    }
+    // One pass per field of the first record: every element must
+    // carry the same field names, optionality, defaults, and
+    // aliases, and each field's tags join recursively.
+    let mut joined_fields: Vec<oxdock_parser::Field> = Vec::with_capacity(first_fields.len());
+    for field in first_fields.iter() {
+        let mut field_tags: Vec<TypeTag> = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let TypeTag::Record(fields, _) = tag else {
+                return None;
+            };
+            let found = fields
+                .iter()
+                .find(|candidate| candidate.name == field.name)?;
+            if found.optional != field.optional
+                || found.alias != field.alias
+                || found.default != field.default
+            {
+                return None;
+            }
+            field_tags.push(found.ty.clone());
+        }
+        let mut joined = field.clone();
+        joined.ty = join_container_elements(&field_tags)?;
+        joined_fields.push(joined);
+    }
+    // Referenced fields must be exactly the first record's: an
+    // element carrying extra or reordered-only fields would join
+    // silently past them. Length equality against the first plus
+    // the per-field lookups above pins the key set.
+    if tags.iter().any(|tag| match tag {
+        TypeTag::Record(fields, _) => fields.len() != first_fields.len(),
+        _ => unreachable!("checked above"),
+    }) {
+        return None;
+    }
+    Some(TypeTag::Record(joined_fields.into(), first_open))
 }
 
 /// Shared binary-operand verdict: the single owner of the
@@ -8136,11 +8474,15 @@ fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> Diagnosti
 impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Infer a list literal's shape directly as tags, never via a
     /// spelling round-trip. Homogeneous lists lock their element tag;
-    /// heterogeneous maplike or listlike elements join as a union over
-    /// deduplicated shapes (order-free structural deduplication), so
-    /// every element keeps its shape for the shape walker; lists
-    /// containing `Any` defer (`ListOf(Map)`, `ListOf(ListOf(Any))`);
-    /// anything else stays bare `LIST`. Direct construction preserves
+    /// heterogeneous maplike or listlike elements first join
+    /// structurally ([`join_container_elements`]: homogeneous records
+    /// merge field by field, nested lists and maps payload by
+    /// payload, in one $O(N)$ pass at any list length), and shapes
+    /// sharing no single join fall back to a union over deduplicated
+    /// shapes (order-free structural deduplication), so every element
+    /// keeps its shape for the shape walker; lists containing `Any`
+    /// defer (`ListOf(Map)`, `ListOf(ListOf(Any))`); anything else
+    /// stays bare `LIST`. Direct construction preserves
     /// empty records (`{}`) that have no parsable spelling, so `[{}]`
     /// never degrades to bare `LIST`.
     fn infer_list_literal(
@@ -8161,6 +8503,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let Some(first) = tags.first() else {
             return Ok(StaticTy::Ty(TypeTag::List));
         };
+        // String-shaped elements join through the shared owner:
+        // all-literal lists merge into one literal set, so
+        // `["a", "b"]` shapes as `LIST<"a" | "b">` and set-typed
+        // slots check every element statically; a mix of literals
+        // with plain `STRING` values (`["--bin", $bin]`, templated
+        // strings) widens to `LIST<STRING>` instead of degrading
+        // to bare `LIST` and failing exact positions.
+        if let Some(joined) = string_literal_join(&tags) {
+            return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(joined))));
+        }
         if matches!(first, TypeTag::Any) || !tags.iter().all(|tag| tags_equal(first, tag)) {
             if tags.iter().all(is_maplike) || tags.iter().all(is_listlike) {
                 // Preserve every element shape: deduplicate order-free
@@ -8179,10 +8531,25 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         TypeTag::ListOf(std::sync::Arc::new(TypeTag::Any)),
                     ))));
                 }
+                // Structural join first: homogeneous records merge
+                // field by field and nested containers payload by
+                // payload, so closed sets stay exact at any length
+                // (a non-member in a 50-element list still fails
+                // statically) and 500 distinct values in one field
+                // widen only that field (`LITERAL_JOIN_CAP`).
+                if let Some(joined) = join_container_elements(&tags) {
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(joined))));
+                }
+                // No single shape joins them: preserve every
+                // distinct element shape as a union instead.
                 let mut distinct: Vec<TypeTag> = Vec::new();
                 for tag in tags.iter() {
-                    if !distinct.iter().any(|kept| structural_tags_equal(kept, tag)) {
-                        distinct.push(tag.clone());
+                    let candidate = tag.clone();
+                    if !distinct
+                        .iter()
+                        .any(|kept| structural_tags_equal(kept, &candidate))
+                    {
+                        distinct.push(candidate);
                     }
                 }
                 let joined = if distinct.len() == 1 {
@@ -9134,6 +9501,276 @@ mod tests {
         let partial = TypeTag::union(vec![TypeTag::String, TypeTag::Bool]);
         assert!(unify(union.clone(), partial.clone(), "t").is_err());
         assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
+        // A literal set joining a union carrying `STRING` yields the
+        // union: the string member covers the whole set.
+        let literal = TypeTag::literal_union(vec!["a".to_string(), "b".to_string()]);
+        assert!(tags_equal(
+            &unify(union.clone(), literal.clone(), "t").expect("literal into string union"),
+            &union
+        ));
+        assert!(tags_equal(
+            &unify(literal.clone(), union.clone(), "t").expect("literal into string union"),
+            &union
+        ));
+        // Without a `STRING` member the same join still fails loudly.
+        let int_union = TypeTag::union(vec![TypeTag::Int, TypeTag::Bool]);
+        assert!(unify(int_union.clone(), literal.clone(), "t").is_err());
+        assert!(unify(literal.clone(), int_union, "t").is_err());
+        // Compounds carrying literal sets join their nullable unions
+        // structurally: `LIST<"a" | "b">` under `LIST<STRING> | NULL`
+        // and `MAP<k: "a">` under `MAP<k: STRING> | NULL` fit through
+        // the shared exact-shape owner, not a top-level special case.
+        let list_union = TypeTag::union(vec![
+            TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)),
+            TypeTag::Null,
+        ]);
+        let list_literal = TypeTag::ListOf(std::sync::Arc::new(literal.clone()));
+        assert!(tags_equal(
+            &unify(list_union.clone(), list_literal.clone(), "t")
+                .expect("literal list into nullable string-list union"),
+            &list_union
+        ));
+        assert!(tags_equal(
+            &unify(list_literal, list_union.clone(), "t")
+                .expect("literal list into nullable string-list union"),
+            &list_union
+        ));
+        let record_field = |ty: TypeTag| {
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "k".to_string(),
+                    ty,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                false,
+            )
+        };
+        let record_union = TypeTag::union(vec![record_field(TypeTag::String), TypeTag::Null]);
+        let record_literal = record_field(TypeTag::literal_union(vec!["a".to_string()]));
+        assert!(tags_equal(
+            &unify(record_union.clone(), record_literal.clone(), "t")
+                .expect("literal record into nullable string-record union"),
+            &record_union
+        ));
+        assert!(tags_equal(
+            &unify(record_literal, record_union.clone(), "t")
+                .expect("literal record into nullable string-record union"),
+            &record_union
+        ));
+    }
+
+    #[test]
+    fn unify_joins_containers_payload_wise() {
+        // Branch joins recurse into containers: a mixed
+        // literal/templated list (`LIST<STRING>`) meets an
+        // all-literal list (`LIST<"ssh" | ...>`) element-wise and
+        // widens to `LIST<STRING>`, literal payloads merge, record
+        // fields join by name, and payload mismatches still fail
+        // naming the enclosing pair.
+        let lit = |members: &[&str]| {
+            TypeTag::literal_union(members.iter().map(|m| m.to_string()).collect())
+        };
+        let list_of = |inner: TypeTag| TypeTag::ListOf(std::sync::Arc::new(inner));
+        let ssh_args = list_of(lit(&["ssh", "-o", "BatchMode=yes", "orb"]));
+        assert!(tags_equal(
+            &unify(list_of(TypeTag::String), ssh_args.clone(), "t").expect("mixed meets literal"),
+            &list_of(TypeTag::String)
+        ));
+        assert!(tags_equal(
+            &unify(ssh_args.clone(), list_of(TypeTag::String), "t").expect("literal meets mixed"),
+            &list_of(TypeTag::String)
+        ));
+        assert!(tags_equal(
+            &unify(list_of(lit(&["a"])), list_of(lit(&["b"])), "t")
+                .expect("literal payloads merge"),
+            &list_of(lit(&["a", "b"]))
+        ));
+        let map_of = |inner: TypeTag| TypeTag::MapOf(std::sync::Arc::new(inner));
+        assert!(tags_equal(
+            &unify(map_of(TypeTag::String), map_of(lit(&["a"])), "t").expect("map payload widens"),
+            &map_of(TypeTag::String)
+        ));
+        let record_k = |ty: TypeTag| {
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "k".to_string(),
+                    ty,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                false,
+            )
+        };
+        assert!(tags_equal(
+            &unify(record_k(lit(&["a"])), record_k(lit(&["b"])), "t").expect("record fields merge"),
+            &record_k(lit(&["a", "b"]))
+        ));
+        assert!(tags_equal(
+            &unify(record_k(TypeTag::String), record_k(lit(&["a"])), "t")
+                .expect("record field widens"),
+            &record_k(TypeTag::String)
+        ));
+        // Payload mismatches and differing record keys fail loudly.
+        let err = unify(list_of(TypeTag::Int), list_of(TypeTag::String), "t")
+            .expect_err("int payload must not unify with string payload");
+        assert!(
+            format!("{err:#}").contains("LIST<INT>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        let record_j = |ty: TypeTag| {
+            TypeTag::Record(
+                vec![oxdock_parser::Field {
+                    name: "j".to_string(),
+                    ty,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                }]
+                .into(),
+                false,
+            )
+        };
+        assert!(unify(record_k(TypeTag::Int), record_j(TypeTag::Int), "t").is_err());
+        // `HANDLE<VOID>` (join-only task) must not widen into
+        // `HANDLE<ANY>`: the `VOID` guard in `unify` runs before the
+        // `ANY` arm, so neither order unifies, and the failure names
+        // the enclosing handle pair. `VOID` with itself and a
+        // widening string payload still join.
+        let handle_of = |inner: TypeTag| TypeTag::HandleOf(std::sync::Arc::new(inner));
+        let err = unify(handle_of(TypeTag::Void), handle_of(TypeTag::Any), "t")
+            .expect_err("void handle must not widen into any handle");
+        assert!(
+            format!("{err:#}").contains("HANDLE<VOID>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        let err = unify(handle_of(TypeTag::Any), handle_of(TypeTag::Void), "t")
+            .expect_err("any handle must not absorb a void handle");
+        assert!(
+            format!("{err:#}").contains("HANDLE<VOID>"),
+            "failure names the enclosing pair: {err:#}"
+        );
+        assert!(unify(TypeTag::Void, TypeTag::Any, "t").is_err());
+        assert!(unify(TypeTag::Any, TypeTag::Void, "t").is_err());
+        assert!(tags_equal(
+            &unify(handle_of(TypeTag::Void), handle_of(TypeTag::Void), "t")
+                .expect("void handles join"),
+            &handle_of(TypeTag::Void)
+        ));
+        assert!(tags_equal(
+            &unify(handle_of(TypeTag::String), handle_of(lit(&["a"])), "t")
+                .expect("handle payload widens to string"),
+            &handle_of(TypeTag::String)
+        ));
+    }
+
+    #[test]
+    fn exact_rejects_empty_literal_set() {
+        // Audit directive 4: a hand-built empty set must not admit
+        // vacuously into the set naming it (the subset arm refuses
+        // empty actuals, mirroring the empty-union guard).
+        let empty_members: std::sync::Arc<[String]> = std::sync::Arc::from([]);
+        let empty = TypeTag::LiteralUnion(std::sync::Arc::from(""), empty_members);
+        let set = TypeTag::literal_union(vec!["a".to_string()]);
+        assert!(
+            check_exact_tags(&set, &empty, "t").is_err(),
+            "empty actual must not fit a named set vacuously"
+        );
+        assert!(
+            check_exact_tags(&set, &set, "t").is_ok(),
+            "the named set itself still fits"
+        );
+    }
+
+    #[test]
+    fn union_covers_rejects_empty_union() {
+        // An empty hand-built union covers vacuously under a bare
+        // `all`, minting a bottom type the exact gate refuses, so
+        // coverage fails closed and joins through it fail loudly.
+        let empty = TypeTag::Union(
+            std::sync::Arc::from(""),
+            std::sync::Arc::from([] as [TypeTag; 0]),
+        );
+        assert!(!union_covers(&[TypeTag::String], &empty));
+        assert!(unify(TypeTag::String, empty.clone(), "t").is_err());
+        assert!(unify(empty, TypeTag::String, "t").is_err());
+        // The admitted twin still covers: a member union fits the
+        // union naming it.
+        let string_union = TypeTag::union(vec![TypeTag::String]);
+        assert!(union_covers(&[TypeTag::String], &string_union));
+    }
+
+    #[test]
+    fn infer_template_arg_joins_nested_containers_structurally() {
+        // Nested call args join payload-wise, not by flat equality:
+        // distinct literals inside maps and lists merge into one
+        // precise set instead of degrading the whole arg to bare
+        // `LIST`/`MAP` (which would admit anything statically).
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        for (src, expected) in [
+            ("[{k: \"a\"}, {k: \"b\"}]", "LIST<MAP<\"a\" | \"b\">>"),
+            ("[[\"a\"], [\"b\"]]", "LIST<LIST<\"a\" | \"b\">>"),
+            ("{x: [\"a\"], y: [\"b\"]}", "MAP<LIST<\"a\" | \"b\">>"),
+        ] {
+            let StaticTy::Ty(tag) = checker
+                .infer_template_arg(src, &mut env, &scope, 0)
+                .expect("nested arg infers")
+            else {
+                panic!("{src} must infer a concrete tag");
+            };
+            assert_eq!(oxdock_parser::render_structural(&tag), expected, "{src}");
+        }
+        // The bogus twin joins to the set naming the bogus value,
+        // so the exact owner rejects it against the declared set
+        // while the member twin fits: precision is observable at
+        // the shape itself, never laundered through bare `LIST`.
+        let expected = TypeTag::ListOf(std::sync::Arc::new(TypeTag::ListOf(std::sync::Arc::new(
+            TypeTag::literal_union(vec!["a".to_string(), "b".to_string()]),
+        ))));
+        for (src, fits) in [
+            ("[[\"a\"], [\"b\"]]", true),
+            ("[[\"a\"], [\"bogus\"]]", false),
+        ] {
+            let StaticTy::Ty(tag) = checker
+                .infer_template_arg(src, &mut env, &scope, 0)
+                .expect("nested arg infers")
+            else {
+                panic!("{src} must infer a concrete tag");
+            };
+            assert_eq!(
+                check_exact_tags(&expected, &tag, "t").is_ok(),
+                fits,
+                "{src}"
+            );
+        }
     }
 
     /// Single source of truth for test coverage of every TypeTag
@@ -9185,6 +9822,7 @@ mod tests {
                     TypeTag::Custom(_) => {},
                     TypeTag::Record(..) => {},
                     TypeTag::Union(..) => {},
+                    TypeTag::LiteralUnion(..) => {},
                 }
             }
         };
@@ -9206,13 +9844,16 @@ mod tests {
                 false,
             ),
             "Union" => TypeTag::union(vec![TypeTag::Int, TypeTag::String]),
-            _ => unreachable!("tag_coverage special must name Custom, Record, or Union"),
+            "LiteralUnion" => TypeTag::literal_union(vec!["x".to_string()]),
+            _ => unreachable!(
+                "tag_coverage special must name Custom, Record, Union, or LiteralUnion"
+            ),
         }
     }
     tag_coverage! {
         units: [String, Int, Float, Bool, Null, List, Map, Pipe, Handle, Void, Duration, Path, Semaphore, Permit, Any],
         shaped: [HandleOf(String, Int, Void, Any), ListOf(Int), MapOf(String)],
-        special: [Custom, Record, Union]
+        special: [Custom, Record, Union, LiteralUnion]
     }
 
     /// Tag universe for the subtyping laws: the full constructor
@@ -9439,6 +10080,12 @@ mod tests {
                 ]
                 .into(),
             ),
+            // Literal sets for the subtyping laws: singleton and pair
+            // sets widen to `STRING`, narrow inside wider sets, and
+            // nest inside containers like any sibling shape.
+            TypeTag::literal_union(vec!["a".to_string()]),
+            TypeTag::literal_union(vec!["a".to_string(), "b".to_string()]),
+            TypeTag::ListOf(Arc::new(TypeTag::literal_union(vec!["a".to_string()]))),
         ]);
         universe
     }

@@ -49,11 +49,11 @@ pub use self::io::PushManifestSink;
 pub use self::io::{StreamChunk, StreamHook, TeeStream};
 pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
-    FuncKind, FuncMeta, FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, ParamOption,
-    PreRunCheck, PureFn, PureTable, RecordSchema, StreamingResolveInput, TemplateCallResolver,
-    builtin_function_metas, builtin_function_names, check_script_param_tags, fill_optional_args,
-    optional_zero_value, placeholder_resolver, required_arity, resolve_script_params_for_unit,
-    std_module_table, streaming_placeholder_resolver,
+    FuncKind, FuncMeta, FuncParam, HostModule, HostRegistration, LiteralTypeEntry, NativeFn,
+    OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable, RecordSchema, StreamingResolveInput,
+    TemplateCallResolver, builtin_function_metas, builtin_function_names, check_script_param_tags,
+    fill_optional_args, optional_zero_value, placeholder_resolver, required_arity,
+    resolve_script_params_for_unit, std_module_table, streaming_placeholder_resolver,
 };
 pub use self::state::{ExecState, MAX_RUNNING_TASKS, const_mutation_error};
 pub use self::static_check::check_exact_tags;

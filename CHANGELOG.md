@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.59.0-alpha] - 2026-12-25
+
+### Added
+
+- Closed string-set types (#342): `TYPE ROLE = "full" | "prose"` declares a literal union that `LET` bindings, `FUNC` parameters, record fields, and returns enforce by membership, live and under `--dry-run` alike, and MCP tool schemas render the set as a string enum. Rust enums export the same set as a host-module type with `#[oxdock_enum]` and type host parameters with `#[literal_enum]` (`STD::MERGE_POLICY` and `STD::STREAM_NAME` ship as the first exported sets). Rust note: `TypeTag` gains a `LiteralUnion` variant; exhaustive matches on `TypeTag` must add an arm.
+
+### Changed
+
+- [breaking] `HostModule` gains a public `literal_types` field for exported closed sets: downstream struct literals that omit the field fail to compile. Build modules with the new `HostModule::new(name)` constructor (empty collections, then assign fields or chain `with_state` / `with_literal_type`), or add `literal_types: vec![]` to existing literals.
+
 ## [0.58.0-alpha] - 2026-12-25
 
 ### Added

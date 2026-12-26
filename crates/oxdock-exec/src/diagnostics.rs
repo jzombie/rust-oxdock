@@ -23,8 +23,8 @@
 use super::function_names::{
     FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_BOOL, FUNC_CONTAINS, FUNC_FLOAT,
     FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT, FUNC_IS_EXEC,
-    FUNC_IS_TERMINAL, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
-    FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
+    FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS, FUNC_PARSE_ARGS,
+    FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
     FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_DIR, FUNC_PATH_REL,
     FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
 };
@@ -4110,19 +4110,6 @@ pub fn std_len_unexpected_type(actual: &str) -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_STD_IS_TERMINAL_EXPECTED: &str = "dsl.std.is_terminal_expected";
-
-/// `IS_TERMINAL` with an unexpected stream name.
-pub fn std_is_terminal_expected(stream: &str) -> Diagnostic {
-    let message =
-        format!("{FUNC_IS_TERMINAL} expects \"stdin\", \"stdout\", or \"stderr\", got {stream:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_IS_TERMINAL_EXPECTED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, stream)]),
-    )
-}
-
 pub const KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE: &str = "dsl.std.semaphore_needs_positive";
 
 /// `SEMAPHORE_NEW` with a non-positive max.
@@ -6106,7 +6093,6 @@ mod tests {
             KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
             KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
             KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
-            KEY_DSL_STD_IS_TERMINAL_EXPECTED,
             KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
             KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
             KEY_DSL_STD_BOOL_CANNOT_COERCE,
@@ -6228,8 +6214,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            370,
-            "all three hundred seventy owned keys are listed"
+            369,
+            "all three hundred sixty nine owned keys are listed"
         );
     }
 
@@ -8687,15 +8673,6 @@ mod tests {
             "LEN needs a STRING, LIST, or MAP value, got `ACT`"
         );
         assert_eq!(field(&diag, "actual"), "ACT");
-        assert!(diag.source().is_none());
-
-        let diag = std_is_terminal_expected("s");
-        assert_eq!(diag.key(), KEY_DSL_STD_IS_TERMINAL_EXPECTED);
-        assert_eq!(
-            diag.message(),
-            "IS_TERMINAL expects \"stdin\", \"stdout\", or \"stderr\", got \"s\""
-        );
-        assert_eq!(field(&diag, "got"), "s");
         assert!(diag.source().is_none());
 
         let diag = std_semaphore_needs_positive(0);

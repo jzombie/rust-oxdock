@@ -15,7 +15,7 @@ pub use oxdock_core::{ExecIo, run_steps_with_lazy_snapshot};
 
 pub use oxdock_macros::{oxdock, oxdock_embed, oxdock_prepare};
 
-pub use oxdock_func_macro::{oxdock_func, oxdock_type};
+pub use oxdock_func_macro::{oxdock_enum, oxdock_func, oxdock_type};
 
 // Core diagnostic types flattened for embedders (unconditional so
 // `--no-default-features` library builds resolve `oxdock::Diagnostic`).

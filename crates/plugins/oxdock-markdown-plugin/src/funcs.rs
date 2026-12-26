@@ -145,6 +145,7 @@ pub fn module_with<P: ProcessManager>() -> HostModule<P> {
         ],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     }
 }

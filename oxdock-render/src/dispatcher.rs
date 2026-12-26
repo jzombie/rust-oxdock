@@ -90,6 +90,7 @@ fn test_ping_module() -> HostModule<oxdock_process::DefaultProcessManager> {
         funcs: vec![Ping::registration()],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     }
 }
