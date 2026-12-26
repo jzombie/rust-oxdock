@@ -3,6 +3,8 @@
 
 use oxdock_diagnostics::Diagnostic;
 
+pub const KEY_EMBEDDED_NOT_SYMLINK: &str = "render.embedded.not_symlink";
+
 /// Structured field keys. Single spelling for the whole module:
 /// constructors reference these, never literals, so a key rename is
 /// one edit.
@@ -20,6 +22,18 @@ const FIELD_SOURCE: &str = "source";
 const FIELD_TARGET: &str = "target";
 const FIELD_TITLE: &str = "title";
 const FIELD_TYPE: &str = "type";
+
+/// Embedded virtual entry read as a symlink. Takes the absolute
+/// path; the wording matches the host resolver's not-a-symlink
+/// refusal so overlay and disk reads fail identically.
+pub fn embedded_not_symlink(abspath: &str) -> Diagnostic {
+    let message = format!("not a symlink: {abspath}");
+    Diagnostic::new(
+        KEY_EMBEDDED_NOT_SYMLINK,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ABSPATH, abspath)]),
+    )
+}
 
 /// Embedded pipeline bytes that are not UTF-8. Parameterless: the
 /// wording is fixed (byte-identical to the historic anyhow context).
@@ -546,6 +560,7 @@ mod tests {
     fn each_failure_has_a_distinct_key() {
         let keys = [
             embedded_not_utf8().key(),
+            embedded_not_symlink("/ws/run.oxfile").key(),
             fragment_unsafe_stem("a/b.md").key(),
             expand_vars_not_map("STRING").key(),
             expand_env_not_map("INT").key(),
@@ -604,6 +619,10 @@ mod tests {
         assert_eq!(
             embedded_not_utf8().message(),
             "embedded pipeline is not UTF-8"
+        );
+        assert_eq!(
+            embedded_not_symlink("/ws/run.oxfile").message(),
+            "not a symlink: /ws/run.oxfile"
         );
         assert_eq!(
             fragment_unsafe_stem("a/usage-(build.rs).md").message(),
