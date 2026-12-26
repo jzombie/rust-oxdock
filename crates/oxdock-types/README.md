@@ -11,7 +11,7 @@ Dependency-light by design, so the Cargo DAG lock from issue 373
 holds: the executor cannot name the parser because it only ever sees
 these leaf types.
 
-See [rustdoc](https://docs.rs/oxdock-types/0.58.0-alpha/) for the item-level API.
+See [rustdoc](https://docs.rs/oxdock-types/0.59.0-alpha/) for the item-level API.
 
 ```oxdock
 # Grouped integers read like their plain spelling.
