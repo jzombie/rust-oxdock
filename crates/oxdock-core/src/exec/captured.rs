@@ -445,7 +445,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// and cancellation registered from the start, so `kill` interrupts
 /// a blocking RUN child instead of only future steps. A worker
 /// panic is caught at the thread boundary: its message lands in
-/// the stderr capture with the reserved [`WORKER_PANIC_EXIT_CODE`]
+/// the stderr capture with the reserved `WORKER_PANIC_EXIT_CODE`
 /// instead of vanishing into a fabricated exit code.
 pub fn spawn_steps_captured(
     build_context: &GuardedPath,
