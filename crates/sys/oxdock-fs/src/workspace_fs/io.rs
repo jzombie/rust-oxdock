@@ -4,7 +4,7 @@ use oxdock_diagnostics::DiagnosticResult;
 #[cfg(not(miri))]
 use std::fs;
 
-use super::{AccessMode, PathResolver};
+use super::{AccessMode, FileLinkId, PathResolver, SymlinkTargetKind};
 use crate::GuardedPath;
 use crate::diagnostics as fs_diag;
 
@@ -836,6 +836,266 @@ impl PathResolver {
         }
     }
 
+    /// Symlink at `dst` carrying `target` verbatim (see the
+    /// `WorkspaceFs::symlink_with_target` contract).
+    #[cfg(not(miri))]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        kind: SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        let _ = kind;
+        let guarded_dst = self
+            .check_access(dst.as_path(), AccessMode::Write)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!(
+                    "symlink destination denied for {}",
+                    dst.display()
+                )])
+            })?;
+        if std::fs::symlink_metadata(guarded_dst.as_path()).is_ok() {
+            return Err(fs_diag::symlink_dest_exists(&guarded_dst));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, guarded_dst.as_path())
+                .map_err(lift_io_err)
+                .map_err(|diag| {
+                    diag.with_contexts(vec![format!(
+                        "failed to symlink {} -> {}",
+                        target.display(),
+                        guarded_dst.display()
+                    )])
+                })?;
+            Ok(())
+        }
+        #[cfg(all(windows, not(unix)))]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            // Kind is caller-resolved (post-pass target), so the
+            // file/dir reparse point is correct by construction.
+            // Unprivileged file symlinks (1314) fall back to a
+            // hard link, which needs no privilege and shares the
+            // inode; directory links surface the OS error.
+            let context = format!(
+                "failed to symlink {} -> {}",
+                target.display(),
+                guarded_dst.display()
+            );
+            let attempt = match kind {
+                SymlinkTargetKind::Dir => symlink_dir(target, guarded_dst.as_path()),
+                SymlinkTargetKind::File => symlink_file(target, guarded_dst.as_path()),
+            };
+            match attempt {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if matches!(kind, SymlinkTargetKind::File)
+                        && err.raw_os_error() == Some(1314) =>
+                {
+                    // The fallback dereferences `target` as a real
+                    // path (unlike storing it as link text), so it
+                    // must re-validate containment: resolve the
+                    // candidate through the guard and require a
+                    // regular in-root file before linking.
+                    let Some(candidate) = guarded_dst.as_path().parent().map(|p| p.join(target))
+                    else {
+                        return Err(lift_io_err(err).with_contexts(vec![context]));
+                    };
+                    let guarded_src = self
+                        .check_access(&candidate, AccessMode::Read)
+                        .map_err(|diag| {
+                            diag.with_contexts(vec![format!(
+                                "symlink fallback source denied for {}",
+                                candidate.display()
+                            )])
+                        })
+                        .map_err(|diag| diag.with_contexts(vec![context.clone()]))?;
+                    let meta = std::fs::metadata(guarded_src.as_path())
+                        .map_err(|e| lift_io_err(e).with_contexts(vec![context.clone()]))?;
+                    if !meta.is_file() {
+                        return Err(lift_io_err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "symlink fallback source is not a regular file: {}",
+                                guarded_src.display()
+                            ),
+                        ))
+                        .with_contexts(vec![context]));
+                    }
+                    std::fs::hard_link(guarded_src.as_path(), guarded_dst.as_path())
+                        .map_err(|e| lift_io_err(e).with_contexts(vec![context]))
+                }
+                Err(err) => Err(lift_io_err(err).with_contexts(vec![context])),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(lift_io_err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlink creation unsupported on this platform",
+            )))
+        }
+    }
+
+    /// Hard-link `src` to `dst` (see the `WorkspaceFs::hard_link`
+    /// contract).
+    #[cfg(not(miri))]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        let guarded_src = self.recheck_resolved_source(src).map_err(|diag| {
+            diag.with_contexts(vec![format!(
+                "hard link source denied for {}",
+                src.display()
+            )])
+        })?;
+        let guarded_dst = self
+            .check_access(dst.as_path(), AccessMode::Write)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!(
+                    "hard link destination denied for {}",
+                    dst.display()
+                )])
+            })?;
+        if std::fs::symlink_metadata(guarded_dst.as_path()).is_ok() {
+            return Err(fs_diag::symlink_dest_exists(&guarded_dst));
+        }
+        let meta = std::fs::symlink_metadata(guarded_src.as_path()).map_err(lift_io_err)?;
+        if !meta.is_file() {
+            return Err(lift_io_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hard link source is not a regular file: {}",
+                    guarded_src.display()
+                ),
+            )));
+        }
+        std::fs::hard_link(guarded_src.as_path(), guarded_dst.as_path())
+            .map_err(lift_io_err)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!(
+                    "failed to hard link {} -> {}",
+                    guarded_src.display(),
+                    guarded_dst.display()
+                )])
+            })
+    }
+
+    /// Read the target text of the symlink named by `leaf` in
+    /// `parent` (no-follow): only the parent is access-checked
+    /// (and resolved); the leaf is joined without canonicalizing
+    /// it, so the link itself is inspected, not its target.
+    #[cfg(not(miri))]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn read_link(
+        &self,
+        parent: &GuardedPath,
+        leaf: &str,
+    ) -> DiagnosticResult<std::path::PathBuf> {
+        if leaf.is_empty()
+            || leaf.contains('/')
+            || leaf.contains('\\')
+            || leaf == "."
+            || leaf == ".."
+        {
+            return Err(lift_io_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("read link leaf must be one path component: {leaf:?}"),
+            )));
+        }
+        let guarded_parent = self
+            .check_access(parent.as_path(), AccessMode::Read)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!("read link denied for {}", parent.display())])
+            })?;
+        let raw = guarded_parent.as_path().join(leaf);
+        let meta = std::fs::symlink_metadata(&raw).map_err(lift_io_err)?;
+        if !meta.file_type().is_symlink() {
+            return Err(lift_io_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("not a symlink: {}", raw.display()),
+            )));
+        }
+        std::fs::read_link(&raw).map_err(lift_io_err)
+    }
+
+    /// Link identity of the regular file at `path` when multiply
+    /// linked (see the `WorkspaceFs::file_link_id` contract).
+    #[cfg(not(miri))]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<FileLinkId>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path.as_path()).map_err(lift_io_err)?;
+            Ok(if meta.nlink() > 1 {
+                Some(FileLinkId {
+                    volume: meta.dev(),
+                    file_id: meta.ino() as u128,
+                })
+            } else {
+                None
+            })
+        }
+        #[cfg(windows)]
+        {
+            // By-handle info via windows-sys (std's by-handle
+            // metadata APIs are unstable): metadata-only open (no
+            // access requested, full sharing so concurrent handles
+            // never trip sharing violations), read volume + file
+            // index + link count, close.
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, CreateFileW, GetFileInformationByHandle,
+            };
+            let wide: Vec<u16> = path
+                .as_path()
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    0,
+                    0x0000_0001 | 0x0000_0002 | 0x0000_0004,
+                    std::ptr::null(),
+                    3,
+                    0x0200_0000,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(lift_io_err(std::io::Error::last_os_error()));
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+            let os_err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(handle);
+            };
+            if ok == 0 {
+                return Err(lift_io_err(os_err));
+            }
+            Ok(if info.nNumberOfLinks > 1 {
+                Some(FileLinkId {
+                    volume: u64::from(info.dwVolumeSerialNumber),
+                    file_id: (u128::from(info.nFileIndexHigh) << 32)
+                        | u128::from(info.nFileIndexLow),
+                })
+            } else {
+                None
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    }
+
     #[cfg(miri)]
     pub fn symlink(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
         let guarded_src = self.recheck_resolved_source(src).map_err(|diag| {
@@ -855,10 +1115,69 @@ impl PathResolver {
         }
 
         let _ = self.entry_kind(&guarded_src)?;
-        Err(fs_diag::symlink_unsupported_miri(
-            &guarded_src,
-            &guarded_dst,
-        ))
+        self.backend.symlink_record(&guarded_src, &guarded_dst)
+    }
+
+    #[cfg(miri)]
+    #[allow(clippy::disallowed_types)]
+    pub fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        _kind: SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        let guarded_dst = self
+            .check_access_with_root(self.effective_root(), dst.as_path(), AccessMode::Write)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!(
+                    "symlink destination denied for {}",
+                    dst.display()
+                )])
+            })?;
+        if self.entry_kind(&guarded_dst).is_ok() {
+            return Err(fs_diag::symlink_dest_exists(&guarded_dst));
+        }
+        self.backend
+            .symlink_with_target(&guarded_dst, &target.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[cfg(miri)]
+    pub fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        let guarded_src = self.recheck_resolved_source(src).map_err(|diag| {
+            diag.with_contexts(vec![format!(
+                "hard link source denied for {}",
+                src.display()
+            )])
+        })?;
+        let guarded_dst = self
+            .check_access_with_root(self.effective_root(), dst.as_path(), AccessMode::Write)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!(
+                    "hard link destination denied for {}",
+                    dst.display()
+                )])
+            })?;
+        self.backend.hard_link(&guarded_src, &guarded_dst)
+    }
+
+    #[cfg(miri)]
+    #[allow(clippy::disallowed_types)]
+    pub fn read_link(
+        &self,
+        parent: &GuardedPath,
+        leaf: &str,
+    ) -> DiagnosticResult<std::path::PathBuf> {
+        let guarded_parent = self
+            .check_access_with_root(self.effective_root(), parent.as_path(), AccessMode::Read)
+            .map_err(|diag| {
+                diag.with_contexts(vec![format!("read link denied for {}", parent.display())])
+            })?;
+        self.backend.read_link(&guarded_parent, leaf)
+    }
+
+    #[cfg(miri)]
+    pub fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<FileLinkId>> {
+        self.backend.file_link_id(path)
     }
 }
 

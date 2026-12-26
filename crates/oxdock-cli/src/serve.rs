@@ -445,6 +445,9 @@ fn prepare_staging(
                 &path, &target,
             )))
         }
+        tar::StreamedEntry::Hardlink { path, target } => Err(anyhow::Error::from(
+            errors::fetch_hardlink_refused(&path, &target),
+        )),
     })?;
     Ok((staging, dir, resolver))
 }

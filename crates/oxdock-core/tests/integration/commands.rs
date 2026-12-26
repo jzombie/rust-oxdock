@@ -2979,6 +2979,185 @@ fn archive_interoperates_with_system_tar() {
     run_steps_without_snapshot(&root, &oxdock_core::parse_script(unpack).unwrap()).unwrap();
 }
 
+#[allow(clippy::disallowed_types)]
+fn seed_symlink(target: &str, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("seed symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, link).expect("seed symlink");
+    #[cfg(not(any(unix, windows)))]
+    let _ = (target, link);
+}
+
+/// Symlink members round-trip through ARCHIVE -> UNARCHIVE
+/// with link text verbatim (relative targets stay relative, so
+/// extracted trees remain relocatable), and a hardlink member
+/// from system tar materializes as a link to the extracted file.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "needs host symlink creation; blocked under Miri isolation"
+)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn archive_round_trip_preserves_symlinks_and_hardlink() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    if !can_create_symlinks(root.as_path()) {
+        eprintln!("skipping: symlink creation unavailable on this host");
+        return;
+    }
+
+    let seed = indoc! {r#"
+        WRITE bundle/real.txt link-payload
+        WRITE bundle/lib.so.1.0 lib-payload
+        WRITE bundle/sub/deep.txt deep-payload
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(seed).unwrap()).unwrap();
+    // Links seed host-side between runs (std symlink/hard_link
+    // work on every platform; the privilege gate above already
+    // proved this host can create them).
+    seed_symlink("real.txt", root.join("bundle/alias.txt").unwrap().as_path());
+    seed_symlink("lib.so.1.0", root.join("bundle/lib.so").unwrap().as_path());
+    seed_symlink(
+        "../lib.so.1.0",
+        root.join("bundle/sub/lib-link.so").unwrap().as_path(),
+    );
+    std::fs::hard_link(
+        root.join("bundle/real.txt").unwrap().as_path(),
+        root.join("bundle/hard.txt").unwrap().as_path(),
+    )
+    .expect("seed hardlink");
+
+    let round_trip = indoc! {r#"
+        ARCHIVE bundle links.tar.gz
+        UNARCHIVE links.tar.gz restored
+        LET $a: STRING = READ restored/alias.txt
+        ASSERT_EQ $a "link-payload"
+        LET $l: STRING = READ restored/lib.so
+        ASSERT_EQ $l "lib-payload"
+        LET $d: STRING = READ restored/sub/lib-link.so
+        ASSERT_EQ $d "lib-payload"
+        LET $h: STRING = READ restored/hard.txt
+        ASSERT_EQ $h "link-payload"
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(round_trip).unwrap()).unwrap();
+
+    // Raw std join: GuardedPath::join would resolve the restored
+    // link to its target before metadata could see the link.
+    let alias = root.as_path().join("restored/alias.txt");
+    assert!(
+        std::fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "alias must restore as a symlink, not a copy"
+    );
+    {
+        // Cross-platform hardlink identity via the resolver's
+        // link-id probe (Unix dev+ino, Windows volume+file index).
+        let fs = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+        let real = root.join("restored/real.txt").unwrap();
+        let hard = root.join("restored/hard.txt").unwrap();
+        let real_id = fs.file_link_id(&real).unwrap();
+        assert!(real_id.is_some(), "restored real.txt must report a link id");
+        assert_eq!(
+            real_id,
+            fs.file_link_id(&hard).unwrap(),
+            "DSL-packed hardlink member must link, not copy"
+        );
+    }
+
+    // Hardlink members also arrive via system tar (the other
+    // packer in the handshake); UNARCHIVE materializes both.
+    let sys_pack = indoc! {r#"
+        RUN ["tar", "-czf", "syslinks.tar.gz", "bundle"]
+        UNARCHIVE syslinks.tar.gz sysrestored
+        LET $h: STRING = READ sysrestored/bundle/hard.txt
+        ASSERT_EQ $h "link-payload"
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(sys_pack).unwrap()).unwrap();
+
+    {
+        let fs = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+        let real = root.join("sysrestored/bundle/real.txt").unwrap();
+        let hard = root.join("sysrestored/bundle/hard.txt").unwrap();
+        let real_id = fs.file_link_id(&real).unwrap();
+        assert!(real_id.is_some(), "restored real.txt must report a link id");
+        assert_eq!(
+            real_id,
+            fs.file_link_id(&hard).unwrap(),
+            "hardlink member must link, not copy"
+        );
+    }
+}
+
+/// Escaping and absolute symlink targets refuse at UNARCHIVE
+/// naming the member; packing them verbatim is fine.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "needs host symlink creation; blocked under Miri isolation"
+)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn unarchive_refuses_escaping_and_absolute_symlinks() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    if !can_create_symlinks(root.as_path()) {
+        eprintln!("skipping: symlink creation unavailable on this host");
+        return;
+    }
+
+    // DSL ARCHIVE packs the link verbatim; UNARCHIVE is the wall.
+    let escape = indoc! {r#"
+        WRITE bundle/real.txt x
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(escape).unwrap()).unwrap();
+    seed_symlink(
+        "../outside.txt",
+        root.join("bundle/escape.txt").unwrap().as_path(),
+    );
+    let pack_escape = indoc! {r#"
+        ARCHIVE bundle escape.tar.gz
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(pack_escape).unwrap()).unwrap();
+    let unpack = indoc! {r#"
+        UNARCHIVE escape.tar.gz out
+    "#};
+    let err =
+        run_steps_without_snapshot(&root, &oxdock_core::parse_script(unpack).unwrap()).unwrap_err();
+    assert!(
+        err.to_string().contains("escape.txt"),
+        "refusal must name the member: {err}"
+    );
+
+    let absolute_seed = indoc! {r#"
+        WRITE bundle2/real.txt x
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(absolute_seed).unwrap()).unwrap();
+    let outside_abs = root
+        .as_path()
+        .parent()
+        .expect("temp root has a parent")
+        .join("outside.txt");
+    seed_symlink(
+        &outside_abs.to_string_lossy(),
+        root.join("bundle2/abs.txt").unwrap().as_path(),
+    );
+    let absolute = indoc! {r#"
+        ARCHIVE bundle2 absolute.tar.gz
+    "#};
+    run_steps_without_snapshot(&root, &oxdock_core::parse_script(absolute).unwrap()).unwrap();
+    let unpack = indoc! {r#"
+        UNARCHIVE absolute.tar.gz out2
+    "#};
+    let err =
+        run_steps_without_snapshot(&root, &oxdock_core::parse_script(unpack).unwrap()).unwrap_err();
+    assert!(
+        err.to_string().contains("abs.txt"),
+        "refusal must name the member: {err}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time StepKind exhaustiveness check
 // ---------------------------------------------------------------------------

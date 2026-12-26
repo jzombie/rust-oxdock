@@ -82,9 +82,9 @@ pub mod workspace_fs;
 pub use workspace_fs::git::{GitIdentity, current_head_commit, ensure_git_identity};
 pub use workspace_fs::policy::{GuardPolicy, PolicyPath};
 pub use workspace_fs::{
-    CargoScratch, CopySourceRoot, DirEntry, EntryKind, FileLock, GuardedPath, GuardedTempDir,
-    LazyGuardedTempDir, PathResolver, WorkspaceSelection, lock_file_exclusive, lock_user_temp_key,
-    reserve_cargo_scratch,
+    CargoScratch, CopySourceRoot, DirEntry, EntryKind, FileLinkId, FileLock, GuardedPath,
+    GuardedTempDir, LazyGuardedTempDir, PathResolver, SymlinkTargetKind, WorkspaceSelection,
+    lock_file_exclusive, lock_user_temp_key, reserve_cargo_scratch,
 };
 pub use workspace_fs::{
     SpillFile, command_path, embed_path, join_native, normalized_path, path_base, path_dir,
@@ -326,6 +326,38 @@ pub trait WorkspaceFs: Send + Sync {
 
     fn symlink(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()>;
 
+    /// Create a symlink at `dst` carrying `target` verbatim, so
+    /// relative targets stay relative and extracted trees remain
+    /// relocatable. `kind` is the resolved target kind (Windows
+    /// symlink creation is kind-sensitive; unprivileged file
+    /// symlinks there fall back to a hard link). Containment of
+    /// `target` is the caller's verdict; `dst` must not exist.
+    #[allow(clippy::disallowed_types)]
+    fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        kind: SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()>;
+
+    /// Hard-link `src` (an existing regular file) to `dst`, which
+    /// must not already exist.
+    fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()>;
+
+    /// Read the target text of the symlink named by single
+    /// component `leaf` inside guarded `parent` (no-follow): the
+    /// parent is access-checked and resolved, the leaf is joined
+    /// without canonicalization, so the link itself is inspected
+    /// rather than its target. `leaf` must be one normal path
+    /// component (a dir-entry file name).
+    #[allow(clippy::disallowed_types)]
+    fn read_link(&self, parent: &GuardedPath, leaf: &str) -> DiagnosticResult<std::path::PathBuf>;
+
+    /// Link identity of the regular file at `path` when it has
+    /// more than one link, else `None` (single-link files and
+    /// platforms without a stable file id).
+    fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<FileLinkId>>;
+
     #[allow(clippy::disallowed_types)]
     fn open_file_unguarded(&self, path: &UnguardedPath) -> DiagnosticResult<std::fs::File>;
     fn set_permissions_mode_unix(&self, path: &GuardedPath, mode: u32) -> DiagnosticResult<()>;
@@ -522,11 +554,21 @@ impl WorkspaceFs for PathResolver {
         #[cfg(not(miri))]
         {
             #[allow(clippy::disallowed_methods)]
-            let entries = std::fs::read_dir(path.as_path())
-                .map_err(lift_io_err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(lift_io_err)?;
-            Ok(entries)
+            let entries = std::fs::read_dir(path.as_path()).map_err(lift_io_err)?;
+            let mut result = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(lift_io_err)?;
+                let file_type = entry.file_type().map_err(lift_io_err)?;
+                let kind = if file_type.is_symlink() {
+                    EntryKind::Symlink
+                } else if file_type.is_dir() {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                };
+                result.push(DirEntry::new(entry.path(), kind));
+            }
+            Ok(result)
         }
         #[cfg(miri)]
         {
@@ -654,6 +696,29 @@ impl WorkspaceFs for PathResolver {
 
     fn symlink(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
         PathResolver::symlink(self, src, dst)
+    }
+
+    #[allow(clippy::disallowed_types)]
+    fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        kind: SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        PathResolver::symlink_with_target(self, target, kind, dst)
+    }
+
+    fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        PathResolver::hard_link(self, src, dst)
+    }
+
+    #[allow(clippy::disallowed_types)]
+    fn read_link(&self, parent: &GuardedPath, leaf: &str) -> DiagnosticResult<std::path::PathBuf> {
+        PathResolver::read_link(self, parent, leaf)
+    }
+
+    fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<FileLinkId>> {
+        PathResolver::file_link_id(self, path)
     }
 
     fn install_file_atomic(

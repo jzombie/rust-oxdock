@@ -262,20 +262,15 @@ impl BackendImpl for HostBackend {
         let mut result = Vec::new();
         for entry in entries {
             let entry = entry.map_err(lift_io_err)?;
-            #[cfg(not(miri))]
-            result.push(entry);
-
-            #[cfg(miri)]
-            {
-                let entry_path = entry.path();
-                let file_type = entry.file_type().map_err(lift_io_err)?;
-                let kind = if file_type.is_dir() {
-                    super::EntryKind::Dir
-                } else {
-                    super::EntryKind::File
-                };
-                result.push(DirEntry::new(entry_path, kind));
-            }
+            let file_type = entry.file_type().map_err(lift_io_err)?;
+            let kind = if file_type.is_symlink() {
+                super::EntryKind::Symlink
+            } else if file_type.is_dir() {
+                super::EntryKind::Dir
+            } else {
+                super::EntryKind::File
+            };
+            result.push(DirEntry::new(entry.path(), kind));
         }
         Ok(result)
     }
@@ -553,7 +548,10 @@ mod miri_backend {
             self.state
                 .lock()
                 .expect("miri state poisoned")
-                .write_file(&self.rel, &data);
+                .write_file(&self.rel, &data)
+                .map_err(|diag| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, diag.message().to_string())
+                })?;
             Ok(())
         }
     }
@@ -615,6 +613,156 @@ mod miri_backend {
                     .ok_or_else(fs_diag::synthetic_state_missing_for_build)
             }
         }
+
+        pub(super) fn symlink_record(
+            &self,
+            src: &GuardedPath,
+            dst: &GuardedPath,
+        ) -> DiagnosticResult<()> {
+            let dst_rel = normalize_rel(dst);
+            let src_rel = normalize_rel(src);
+            let binding = self.state_for_guard_rc(dst)?;
+            let mut state = binding.lock().expect("miri state poisoned");
+            if state.files.contains_key(&dst_rel)
+                || state.dirs.contains(&dst_rel)
+                || state.links.contains_key(&dst_rel)
+            {
+                return Err(fs_diag::symlink_dest_exists(dst));
+            }
+            let Some(final_src) = state.resolve_follow(&src_rel) else {
+                return Err(fs_diag::synthetic_missing_file(&src_rel));
+            };
+            if !final_src.is_empty()
+                && !state.files.contains_key(&final_src)
+                && !state.dirs.contains(&final_src)
+            {
+                return Err(fs_diag::synthetic_missing_file(&src_rel));
+            }
+            if src_rel == dst_rel {
+                return Err(fs_diag::symlink_self_link(dst));
+            }
+            let dst_parts: Vec<&str> = dst_rel.split('/').collect();
+            let parent_parts = &dst_parts[..dst_parts.len().saturating_sub(1)];
+            let src_parts: Vec<&str> = final_src.split('/').filter(|s| !s.is_empty()).collect();
+            let mut common = 0;
+            while common < parent_parts.len()
+                && common < src_parts.len()
+                && parent_parts[common] == src_parts[common]
+            {
+                common += 1;
+            }
+            let mut target_parts: Vec<String> = Vec::new();
+            for _ in common..parent_parts.len() {
+                target_parts.push("..".to_string());
+            }
+            target_parts.extend(src_parts[common..].iter().map(|s| s.to_string()));
+            let target = if target_parts.is_empty() {
+                ".".to_string()
+            } else {
+                target_parts.join("/")
+            };
+            state.links.insert(dst_rel, target);
+            Ok(())
+        }
+
+        pub(super) fn symlink_with_target(
+            &self,
+            path: &GuardedPath,
+            target: &str,
+        ) -> DiagnosticResult<()> {
+            let rel = normalize_rel(path);
+            let binding = self.state_for_guard_rc(path)?;
+            let mut state = binding.lock().expect("miri state poisoned");
+            if state.files.contains_key(&rel)
+                || state.dirs.contains(&rel)
+                || state.links.contains_key(&rel)
+            {
+                return Err(fs_diag::symlink_dest_exists(path));
+            }
+            state.links.insert(rel, target.replace('\\', "/"));
+            Ok(())
+        }
+
+        pub(super) fn hard_link(
+            &self,
+            src: &GuardedPath,
+            dst: &GuardedPath,
+        ) -> DiagnosticResult<()> {
+            let src_rel = normalize_rel(src);
+            let dst_rel = normalize_rel(dst);
+            let binding = self.state_for_guard_rc(dst)?;
+            let mut state = binding.lock().expect("miri state poisoned");
+            if state.files.contains_key(&dst_rel)
+                || state.dirs.contains(&dst_rel)
+                || state.links.contains_key(&dst_rel)
+            {
+                return Err(fs_diag::symlink_dest_exists(dst));
+            }
+            let Some(final_src) = state.resolve_follow(&src_rel) else {
+                return Err(fs_diag::synthetic_missing_file(&src_rel));
+            };
+            let Some(bytes) = state.files.get(&final_src).cloned() else {
+                return Err(fs_diag::synthetic_missing_file(&src_rel));
+            };
+            let ino = match state.inodes.get(&final_src).copied() {
+                Some(ino) => ino,
+                None => {
+                    let ino = state.alloc_ino();
+                    state.inodes.insert(final_src.clone(), ino);
+                    ino
+                }
+            };
+            state.inodes.insert(dst_rel.clone(), ino);
+            state.files.insert(dst_rel, bytes);
+            Ok(())
+        }
+
+        pub(super) fn read_link(
+            &self,
+            parent: &GuardedPath,
+            leaf: &str,
+        ) -> DiagnosticResult<std::path::PathBuf> {
+            let parent_rel = normalize_rel(parent);
+            let rel = if parent_rel.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{parent_rel}/{leaf}")
+            };
+            let binding = self.state_for_guard_rc(parent)?;
+            let state = binding.lock().expect("miri state poisoned");
+            state
+                .links
+                .get(&rel)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| fs_diag::synthetic_missing_file(&rel))
+        }
+
+        pub(super) fn file_link_id(
+            &self,
+            path: &GuardedPath,
+        ) -> DiagnosticResult<Option<crate::FileLinkId>> {
+            let rel = normalize_rel(path);
+            let binding = self.state_for_guard_rc(path)?;
+            let state = binding.lock().expect("miri state poisoned");
+            let Some(final_rel) = state.resolve_follow(&rel) else {
+                return Err(fs_diag::synthetic_missing_file(&rel));
+            };
+            if !state.files.contains_key(&final_rel) {
+                return Err(fs_diag::synthetic_missing_file(&rel));
+            }
+            let Some(ino) = state.inodes.get(&final_rel).copied() else {
+                return Ok(None);
+            };
+            let links = state.inodes.values().filter(|id| **id == ino).count();
+            Ok(if links > 1 {
+                Some(crate::FileLinkId {
+                    volume: 0,
+                    file_id: u128::from(ino),
+                })
+            } else {
+                None
+            })
+        }
     }
 
     fn shared_state_for(path: &std::path::Path) -> Arc<Mutex<SyntheticRootState>> {
@@ -664,8 +812,7 @@ mod miri_backend {
             binding
                 .lock()
                 .expect("miri state poisoned")
-                .write_file(&rel, contents);
-            Ok(())
+                .write_file(&rel, contents)
         }
 
         fn append_file(&self, path: &GuardedPath, contents: &[u8]) -> DiagnosticResult<()> {
@@ -674,8 +821,7 @@ mod miri_backend {
             binding
                 .lock()
                 .expect("miri state poisoned")
-                .append_file(&rel, contents);
-            Ok(())
+                .append_file(&rel, contents)
         }
 
         fn open_read(&self, path: &GuardedPath) -> DiagnosticResult<Box<dyn std::io::Read + Send>> {
@@ -714,7 +860,7 @@ mod miri_backend {
             state
                 .lock()
                 .expect("miri state poisoned")
-                .write_file(&rel, &[]);
+                .write_file(&rel, &[])?;
             Ok(Box::new(MiriWriteCursor {
                 state,
                 rel,
@@ -765,9 +911,12 @@ mod miri_backend {
             match state.entry_kind(&rel) {
                 Some(EntryKind::File) => {
                     let len = state.read_file(&rel)?.len() as u64;
-                    Ok((len, None))
+                    let mode = state
+                        .resolve_follow(&rel)
+                        .and_then(|f| state.modes.get(&f).copied());
+                    Ok((len, mode))
                 }
-                Some(EntryKind::Dir) => Ok((0, None)),
+                Some(EntryKind::Dir) => Ok((0, state.modes.get(&rel).copied())),
                 Some(EntryKind::Symlink) => {
                     return Err(fs_diag::synthetic_archive_member_symlink(path));
                 }
@@ -785,9 +934,12 @@ mod miri_backend {
         }
 
         fn entry_kind_no_follow(&self, path: &GuardedPath) -> DiagnosticResult<EntryKind> {
-            // The synthetic Miri filesystem has no symlinks, so no-follow
-            // inspection coincides with following inspection.
-            self.entry_kind(path)
+            let rel = normalize_rel(path);
+            let binding = self.state_for_guard_rc(path)?;
+            let state = binding.lock().expect("miri state poisoned");
+            state
+                .entry_kind_no_follow(&rel)
+                .ok_or_else(|| fs_diag::synthetic_entry_kind_missing(path))
         }
 
         fn resolve_workdir(&self, resolved: GuardedPath) -> DiagnosticResult<GuardedPath> {
@@ -897,6 +1049,13 @@ mod miri_backend {
     struct SyntheticRootState {
         files: HashMap<String, Vec<u8>>,
         dirs: HashSet<String>,
+        /// Symlink slots: normalized rel -> verbatim target text
+        /// (forward slashes), mirroring MockFs link storage.
+        links: HashMap<String, String>,
+        /// Hardlink identity: rel -> inode id (siblings share).
+        inodes: HashMap<String, u64>,
+        modes: HashMap<String, u32>,
+        next_ino: u64,
     }
 
     #[cfg(miri)]
@@ -907,6 +1066,93 @@ mod miri_backend {
             Self {
                 files: HashMap::new(),
                 dirs,
+                links: HashMap::new(),
+                inodes: HashMap::new(),
+                modes: HashMap::new(),
+                next_ino: 1,
+            }
+        }
+
+        fn alloc_ino(&mut self) -> u64 {
+            let ino = self.next_ino.max(1);
+            self.next_ino = ino + 1;
+            ino
+        }
+
+        /// Chase `rel` through link slots component-wise (hop-capped).
+        fn resolve_follow(&self, rel: &str) -> Option<String> {
+            let mut parts: Vec<String> = rel
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(str::to_string)
+                .collect();
+            let mut hops = 0u32;
+            loop {
+                let mut current = String::new();
+                let mut hit: Option<(usize, String)> = None;
+                for (idx, part) in parts.iter().enumerate() {
+                    if !current.is_empty() {
+                        current.push('/');
+                    }
+                    current.push_str(part);
+                    if let Some(target) = self.links.get(&current) {
+                        hit = Some((idx, target.clone()));
+                        break;
+                    }
+                }
+                let Some((idx, target)) = hit else {
+                    return Some(parts.join("/"));
+                };
+                hops += 1;
+                if hops > 32 {
+                    return None;
+                }
+                let mut next: Vec<String> = if target.starts_with('/') {
+                    Vec::new()
+                } else {
+                    parts[..idx].to_vec()
+                };
+                for seg in target.split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            next.pop()?;
+                        }
+                        other => next.push(other.to_string()),
+                    }
+                }
+                next.extend(parts[idx + 1..].iter().cloned());
+                parts = next;
+            }
+        }
+
+        /// Write at final `rel`, fanning out to inode siblings.
+        fn write_at(&mut self, rel: &str, contents: &[u8], append: bool) {
+            let new_bytes = if append {
+                let mut base = self.files.get(rel).cloned().unwrap_or_default();
+                base.extend_from_slice(contents);
+                base
+            } else {
+                contents.to_vec()
+            };
+            match self.inodes.get(rel).copied() {
+                Some(ino) => {
+                    let targets: Vec<String> = self
+                        .inodes
+                        .iter()
+                        .filter(|(_, id)| **id == ino)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    for target in targets {
+                        self.files.insert(target, new_bytes.clone());
+                    }
+                }
+                None => {
+                    let ino = self.alloc_ino();
+                    self.inodes.insert(rel.to_string(), ino);
+                    self.modes.remove(rel);
+                    self.files.insert(rel.to_string(), new_bytes);
+                }
             }
         }
 
@@ -925,37 +1171,59 @@ mod miri_backend {
             }
         }
 
-        fn write_file(&mut self, rel: &str, contents: &[u8]) {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                self.ensure_dir(parent);
-            } else {
-                self.ensure_dir("");
+        // A followed link to a not-yet-existing slot may only land
+        // when its parent directory already exists (MockFs parity);
+        // direct writes keep the permissive seeding path.
+        fn ensure_write_parent(&mut self, rel: &str, final_rel: &str) -> DiagnosticResult<()> {
+            if final_rel != rel && !self.files.contains_key(final_rel) {
+                if let Some((parent, _)) = final_rel.rsplit_once('/')
+                    && !self.dirs.contains(parent)
+                {
+                    return Err(fs_diag::synthetic_missing_file(rel));
+                }
             }
-            self.files.insert(rel.to_string(), contents.to_vec());
+            match final_rel.rsplit_once('/') {
+                Some((parent, _)) => self.ensure_dir(parent),
+                None => self.ensure_dir(""),
+            }
+            Ok(())
         }
 
-        fn append_file(&mut self, rel: &str, contents: &[u8]) {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                self.ensure_dir(parent);
-            } else {
-                self.ensure_dir("");
-            }
-            if let Some(existing) = self.files.get_mut(rel) {
-                existing.extend_from_slice(contents);
-            } else {
-                self.files.insert(rel.to_string(), contents.to_vec());
-            }
+        fn write_file(&mut self, rel: &str, contents: &[u8]) -> DiagnosticResult<()> {
+            let final_rel = self
+                .resolve_follow(rel)
+                .ok_or_else(|| fs_diag::synthetic_missing_file(rel))?;
+            self.ensure_write_parent(rel, &final_rel)?;
+            self.write_at(&final_rel, contents, false);
+            Ok(())
+        }
+
+        fn append_file(&mut self, rel: &str, contents: &[u8]) -> DiagnosticResult<()> {
+            let final_rel = self
+                .resolve_follow(rel)
+                .ok_or_else(|| fs_diag::synthetic_missing_file(rel))?;
+            self.ensure_write_parent(rel, &final_rel)?;
+            self.write_at(&final_rel, contents, true);
+            Ok(())
         }
 
         fn read_file(&self, rel: &str) -> DiagnosticResult<Vec<u8>> {
+            let final_rel = self
+                .resolve_follow(rel)
+                .ok_or_else(|| fs_diag::synthetic_missing_file(rel))?;
             self.files
-                .get(rel)
+                .get(&final_rel)
                 .cloned()
                 .ok_or_else(|| fs_diag::synthetic_missing_file(rel))
         }
 
         fn remove_file(&mut self, rel: &str) {
+            if self.links.remove(rel).is_some() {
+                return;
+            }
             self.files.remove(rel);
+            self.inodes.remove(rel);
+            self.modes.remove(rel);
         }
 
         fn remove_dir_all(&mut self, rel: &str) {
@@ -968,6 +1236,12 @@ mod miri_backend {
                 .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
             self.dirs
                 .retain(|dir| !dir.eq(rel) && !dir.starts_with(&prefix));
+            self.links
+                .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
+            self.inodes
+                .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
+            self.modes
+                .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
         }
 
         fn remove_empty_dir(&mut self, rel: &str) -> DiagnosticResult<()> {
@@ -986,10 +1260,26 @@ mod miri_backend {
         }
 
         fn entry_kind(&self, rel: &str) -> Option<EntryKind> {
+            let final_rel = self.resolve_follow(rel)?;
+            if final_rel.is_empty() {
+                return Some(EntryKind::Dir);
+            }
+            if self.files.contains_key(&final_rel) {
+                Some(EntryKind::File)
+            } else if self.dirs.contains(&final_rel) {
+                Some(EntryKind::Dir)
+            } else {
+                None
+            }
+        }
+
+        fn entry_kind_no_follow(&self, rel: &str) -> Option<EntryKind> {
             if rel.is_empty() {
                 return Some(EntryKind::Dir);
             }
-            if self.files.contains_key(rel) {
+            if self.links.contains_key(rel) {
+                Some(EntryKind::Symlink)
+            } else if self.files.contains_key(rel) {
                 Some(EntryKind::File)
             } else if self.dirs.contains(rel) {
                 Some(EntryKind::Dir)
@@ -1006,6 +1296,9 @@ mod miri_backend {
                 Some(format!("{rel}/"))
             };
 
+            // Takes the already-stripped child name (callers strip
+            // `{rel}/` and split first); MockFs's push_child differs:
+            // it takes full keys and strips internally.
             let mut push_child = |child: &str, kind: EntryKind| {
                 if child.is_empty() {
                     return;
@@ -1049,6 +1342,31 @@ mod miri_backend {
                         push_child(child, EntryKind::File);
                     }
                 }
+            }
+
+            let mut exact_links: Vec<String> = Vec::new();
+            for link in self.links.keys() {
+                // Only links under `rel` belong to this listing;
+                // links elsewhere are skipped, never phantom children.
+                let Some(rest) = (if rel.is_empty() {
+                    Some(link.as_str())
+                } else {
+                    link.strip_prefix(&format!("{rel}/"))
+                }) else {
+                    continue;
+                };
+                if rest.contains('/') {
+                    // Implicit intermediate directories of nested
+                    // links list as dirs, not symlinks.
+                    if let Some(child) = rest.split('/').next() {
+                        push_child(child, EntryKind::Dir);
+                    }
+                } else {
+                    exact_links.push(rest.to_string());
+                }
+            }
+            for child in exact_links {
+                entries.insert(child, EntryKind::Symlink);
             }
 
             entries.into_iter().collect()
@@ -1195,6 +1513,67 @@ impl Backend {
         path: &GuardedPath,
     ) -> DiagnosticResult<super::EntryKind> {
         self.as_impl().entry_kind_no_follow(path)
+    }
+
+    #[cfg(miri)]
+    pub(super) fn symlink_record(
+        &self,
+        src: &GuardedPath,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        match self {
+            Backend::Miri(m) => m.symlink_record(src, dst),
+            #[cfg(not(miri))]
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(miri)]
+    pub(super) fn symlink_with_target(
+        &self,
+        path: &GuardedPath,
+        target: &str,
+    ) -> DiagnosticResult<()> {
+        match self {
+            Backend::Miri(m) => m.symlink_with_target(path, target),
+            #[cfg(not(miri))]
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(miri)]
+    pub(super) fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        match self {
+            Backend::Miri(m) => m.hard_link(src, dst),
+            #[cfg(not(miri))]
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(miri)]
+    #[allow(clippy::disallowed_types)]
+    pub(super) fn read_link(
+        &self,
+        parent: &GuardedPath,
+        leaf: &str,
+    ) -> DiagnosticResult<std::path::PathBuf> {
+        match self {
+            Backend::Miri(m) => m.read_link(parent, leaf),
+            #[cfg(not(miri))]
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(miri)]
+    pub(super) fn file_link_id(
+        &self,
+        path: &GuardedPath,
+    ) -> DiagnosticResult<Option<super::FileLinkId>> {
+        match self {
+            Backend::Miri(m) => m.file_link_id(path),
+            #[cfg(not(miri))]
+            _ => unreachable!(),
+        }
     }
 
     pub(super) fn resolve_workdir(&self, resolved: GuardedPath) -> DiagnosticResult<GuardedPath> {
