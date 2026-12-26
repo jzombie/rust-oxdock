@@ -13,6 +13,24 @@ pub fn init_temp_gc() {
     workspace_fs::path::run_temp_cleanup_once();
 }
 
+/// Root a run at the calling crate's manifest directory. A macro so
+/// `env!` resolves in the caller's crate, exactly as writing
+/// `GuardedPath::new_root_from_str(env!("CARGO_MANIFEST_DIR"))` there.
+#[macro_export]
+macro_rules! guarded_root_from_cargo {
+    () => {
+        $crate::GuardedPath::new_root_from_str(env!("CARGO_MANIFEST_DIR"))
+    };
+}
+
+/// Guard an explicit runtime directory as a run root.
+#[allow(clippy::disallowed_types)]
+pub fn guarded_root_from_path(path: &std::path::Path) -> DiagnosticResult<GuardedPath> {
+    GuardedPath::new_root(path).map_err(|diag| {
+        diag.with_contexts(vec![format!("failed to guard root {}", path.display())])
+    })
+}
+
 pub fn discover_workspace_root() -> DiagnosticResult<GuardedPath> {
     if let Ok(root) = std::env::var(env::oxdock::WORKSPACE_ROOT) {
         return GuardedPath::new_root_from_str(&root).map_err(|diag| {
@@ -64,8 +82,9 @@ pub mod workspace_fs;
 pub use workspace_fs::git::{GitIdentity, current_head_commit, ensure_git_identity};
 pub use workspace_fs::policy::{GuardPolicy, PolicyPath};
 pub use workspace_fs::{
-    CargoScratch, CopySourceRoot, DirEntry, EntryKind, GuardedPath, GuardedTempDir,
-    LazyGuardedTempDir, PathResolver, WorkspaceSelection, reserve_cargo_scratch,
+    CargoScratch, CopySourceRoot, DirEntry, EntryKind, FileLock, GuardedPath, GuardedTempDir,
+    LazyGuardedTempDir, PathResolver, WorkspaceSelection, lock_file_exclusive, lock_user_temp_key,
+    reserve_cargo_scratch,
 };
 pub use workspace_fs::{
     SpillFile, command_path, embed_path, join_native, normalized_path, path_base, path_dir,

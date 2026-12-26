@@ -50,7 +50,7 @@ pub use commands::{
 pub use error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
 #[cfg(feature = "proc-macro-api")]
 pub use macro_input::{
-    DslMacroInput, ScriptSource, parse_braced_tokens, parse_braced_tokens_with_exports,
+    DslMacroInput, RootSource, ScriptSource, parse_braced_tokens, parse_braced_tokens_with_exports,
     parse_braced_tokens_with_modules, parse_braced_tokens_with_modules_and_exports,
     script_from_braced_tokens, split_modules_prefix,
 };

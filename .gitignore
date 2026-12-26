@@ -6,3 +6,5 @@ vendor/*
 temp
 tmp
 .cache
+.oxdock-staging.lock
+.oxdock-staging-*

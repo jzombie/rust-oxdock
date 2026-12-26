@@ -1,19 +1,27 @@
 #![allow(rustdoc::invalid_codeblock_attributes)]
 #![doc = include_str!("../docs/crate_docs.md")]
 
+// `oxdock_exec!`/`oxdock_spawn!` expansions resolve `::oxdock::...`
+// absolutely; the self-alias keeps them compiling inside this crate.
+extern crate self as oxdock;
+
 // Re-exported unconditionally so `oxdock!` expansions (which emit absolute
 // `oxdock_parser::...` paths) resolve for consumers that depend only on `oxdock`,
 // including `--no-default-features` (macros-only) builds.
 pub use oxdock_build;
 pub use oxdock_core;
-pub use oxdock_fs::{GuardedPath, PathResolver};
+pub use oxdock_fs::guarded_root_from_cargo;
+pub use oxdock_fs::{GuardedPath, PathResolver, guarded_root_from_path};
 pub use oxdock_parser;
 
 // Core runner surface flattened for embedders: the lazy snapshot default
 // plus its IO handle, without reaching into `oxdock_core`.
-pub use oxdock_core::{ExecIo, run_steps_with_lazy_snapshot};
+pub use oxdock_core::{
+    ExecIo, ExecOutput, SpawnedExec, run_steps_captured, run_steps_with_lazy_snapshot,
+    spawn_steps_captured,
+};
 
-pub use oxdock_macros::{oxdock, oxdock_embed, oxdock_prepare};
+pub use oxdock_macros::{oxdock, oxdock_embed, oxdock_exec, oxdock_prepare, oxdock_spawn};
 
 pub use oxdock_func_macro::{oxdock_enum, oxdock_func, oxdock_type};
 

@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64},
+};
 
 use oxdock_diagnostics::DiagnosticResult;
 #[cfg(not(miri))]
@@ -213,6 +216,9 @@ impl PipeRegistry {
     }
 }
 
+/// Shared slot for the currently registered RUN process handle.
+pub(super) type ActiveProcessSlot = Arc<Mutex<Option<Box<dyn oxdock_process::BackgroundHandle>>>>;
+
 #[derive(Clone, Default)]
 pub struct ExecIo {
     stdin: Option<SharedInput>,
@@ -240,6 +246,13 @@ pub struct ExecIo {
     /// script-side via `STD::ARGV()`. Staged by the CLI from
     /// `Options.script_args`; embedding hosts stage their own argv.
     script_args: Vec<String>,
+    /// Caller-staged cancellation cells adopted by `new_state` when
+    /// present (spawn handles); fresh cells otherwise.
+    cancel_token: Option<Arc<AtomicBool>>,
+    cancel_hub: Option<Arc<oxdock_process::CancelHub>>,
+    active_process: Option<ActiveProcessSlot>,
+    /// Spawn in background mode so RUN handles register for cancellation.
+    cancellable: bool,
 }
 
 /// Shared append-only manifest of executed `--to-host` declarations.
@@ -716,6 +729,46 @@ impl ExecIo {
     /// The staged script args for this run.
     pub fn script_args(&self) -> &[String] {
         &self.script_args
+    }
+
+    /// Stage the cancellation token this run adopts. Chainable.
+    pub(super) fn set_cancel_token(&mut self, token: Arc<AtomicBool>) -> &mut Self {
+        self.cancel_token = Some(token);
+        self
+    }
+
+    pub(super) fn cancel_token(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel_token.clone()
+    }
+
+    /// Stage the cancellation hub this run adopts. Chainable.
+    pub(super) fn set_cancel_hub(&mut self, hub: Arc<oxdock_process::CancelHub>) -> &mut Self {
+        self.cancel_hub = Some(hub);
+        self
+    }
+
+    pub(super) fn cancel_hub(&self) -> Option<Arc<oxdock_process::CancelHub>> {
+        self.cancel_hub.clone()
+    }
+
+    /// Stage the active-process slot this run registers RUN handles in.
+    pub(super) fn set_active_process(&mut self, slot: ActiveProcessSlot) -> &mut Self {
+        self.active_process = Some(slot);
+        self
+    }
+
+    pub(super) fn active_process(&self) -> Option<ActiveProcessSlot> {
+        self.active_process.clone()
+    }
+
+    /// Stage whether RUN spawns register for cancellation. Chainable.
+    pub(super) fn set_cancellable(&mut self, cancellable: bool) -> &mut Self {
+        self.cancellable = cancellable;
+        self
+    }
+
+    pub(super) fn cancellable(&self) -> bool {
+        self.cancellable
     }
 
     /// Stage the transport behind one `REMOTE` target. Chainable; the NET
