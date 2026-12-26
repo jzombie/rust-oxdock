@@ -1197,9 +1197,354 @@ fn is_pid_alive(_pid: u32) -> bool {
     true
 }
 
+/// How long [`lock_file_exclusive`] polls for the advisory lock before
+/// giving up. The kernel releases the lock when the holder dies, so a
+/// timeout only fires when a live holder outlasts every reasonable
+/// materialization.
+#[cfg(not(miri))]
+const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Exclusive advisory lock on a persistent file, held while this
+/// guard lives. The lock file is never unlinked by the locker:
+/// unlinking would split waiters across inodes and break the lock.
+/// The kernel releases the lock on process death or file close, so
+/// no stale-stealing or heartbeat protocol exists.
+pub struct FileLock {
+    #[cfg_attr(miri, allow(dead_code))]
+    _file: Option<File>,
+}
+
+/// Per-user temp lock file path for `key`: `<temp_dir>/<prefix>-<euid>/<key>.lock`
+/// on Unix, `<temp_dir>/<prefix>/<key>.lock` elsewhere. The per-user
+/// directory is created and hardened here (the `crates/sys` boundary
+/// owns UID lookup and `unsafe`) so callers never touch `libc` or
+/// guess at shared-`/tmp` safety: on Unix the directory must be a
+/// real directory (never a symlink) owned by the effective UID with
+/// no group/other permission bits; a directory owned by another UID
+/// or reached through a symlink is a loud error, never silently
+/// followed. `prefix` and `key` are single path components (no
+/// separators, `.`/`..`, or NUL). The lock file itself is not created
+/// or opened here; pair the returned path with [`lock_file_exclusive`],
+/// which opens with `O_NOFOLLOW` on Unix. Under Miri this is pure
+/// path arithmetic with no filesystem access.
+#[cfg_attr(miri, allow(dead_code))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub fn lock_user_temp_key(prefix: &str, key: &str) -> DiagnosticResult<PathBuf> {
+    for (label, value) in [("prefix", prefix), ("key", key)] {
+        if value.is_empty()
+            || value == "."
+            || value == ".."
+            || value.contains('/')
+            || value.contains('\\')
+            || value.contains('\0')
+        {
+            return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+                "invalid {label} for user temp lock path: {value:?}"
+            )));
+        }
+    }
+    #[cfg(all(unix, not(miri)))]
+    let dir_name = format!("{prefix}-{}", unsafe { libc::geteuid() });
+    #[cfg(not(all(unix, not(miri))))]
+    let dir_name = prefix.to_string();
+    let dir = std::env::temp_dir().join(dir_name);
+    #[cfg(all(unix, not(miri)))]
+    ensure_secure_lock_dir(&dir)?;
+    Ok(dir.join(format!("{key}.lock")))
+}
+
+/// Create `dir` with owner-only permissions, or validate an existing
+/// one: shared `/tmp` is sticky world-writable, so another local user
+/// could pre-create the predictable per-UID path. Creation races a
+/// same-UID peer, so `AlreadyExists` falls through to validation.
+#[cfg(all(unix, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn ensure_secure_lock_dir(dir: &Path) -> DiagnosticResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let euid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => validate_secure_lock_dir(dir, euid),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_secure_lock_dir(dir, euid)
+                }
+                Err(err) => Err(lift_io_err(err)),
+            }
+        }
+        Err(err) => Err(lift_io_err(err)),
+    }
+}
+
+/// Reject symlink/non-directory/other-owned lock dirs outright; tighten
+/// an own dir with broader bits to `0700` (umask-created dirs and
+/// previously-loose dirs) and re-verify after the chmod.
+#[cfg(all(unix, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn validate_secure_lock_dir(dir: &Path, euid: u32) -> DiagnosticResult<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let md = std::fs::symlink_metadata(dir).map_err(lift_io_err)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+            "user lock directory {} is not a real directory",
+            dir.display()
+        )));
+    }
+    if md.uid() != euid {
+        return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+            "user lock directory {} is owned by another user (uid {} != {euid})",
+            dir.display(),
+            md.uid()
+        )));
+    }
+    if md.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(lift_io_err)?;
+        let md = std::fs::symlink_metadata(dir).map_err(lift_io_err)?;
+        if md.file_type().is_symlink()
+            || !md.is_dir()
+            || md.uid() != euid
+            || md.permissions().mode() & 0o077 != 0
+        {
+            return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+                "could not secure user lock directory {} to owner-only permissions",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Take the exclusive advisory lock on `path`, creating the file (and
+/// its parent directories) when needed. Polls without stealing: a
+/// live holder is waited out, a dead holder's lock is already gone.
+/// When the file exists but is read-only, falls back to a read-only
+/// handle, which still locks on Unix. On Unix the file is opened with
+/// `O_NOFOLLOW`, so a pre-planted symlink at `path` fails loudly
+/// instead of redirecting the lock onto an unrelated victim file.
+/// Under Miri the lock is a no-op success (synthetic filesystems
+/// have no host lock surface).
+#[cfg(not(miri))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub fn lock_file_exclusive(path: &Path) -> DiagnosticResult<FileLock> {
+    // Skip parent creation when the lock file already exists: on a
+    // read-only mount even `create_dir_all` of an existing tree must
+    // not be attempted before the read-only fallback below.
+    if !path.exists()
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(lift_io_err)?;
+    }
+    let mut primary = OpenOptions::new();
+    primary.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        primary.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match primary.open(path) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            let mut fallback = OpenOptions::new();
+            fallback.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                fallback.custom_flags(libc::O_NOFOLLOW);
+            }
+            fallback.open(path).map_err(lift_io_err)?
+        }
+        Err(err) => return Err(lift_io_err(err)),
+    };
+    let deadline = std::time::Instant::now() + FILE_LOCK_TIMEOUT;
+    loop {
+        if try_lock_file(&file)? {
+            return Ok(FileLock { _file: Some(file) });
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+                "timed out waiting for file lock {}",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// One non-blocking lock attempt; `Ok(false)` means a live holder owns it.
+#[cfg(not(miri))]
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
+fn try_lock_file(file: &File) -> DiagnosticResult<bool> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Ok(false),
+            _ => return Err(lift_io_err(err)),
+        }
+    }
+}
+
+/// One non-blocking lock attempt; `Ok(false)` means a live holder owns it.
+#[cfg(not(miri))]
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn try_lock_file(file: &File) -> DiagnosticResult<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+    // LOCKFILE_EXCLUSIVE_LOCK (0x2) | LOCKFILE_FAIL_IMMEDIATELY (0x1);
+    // ERROR_LOCK_VIOLATION (33) means a live holder owns the range.
+    let mut overlapped = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            0x0000_0002 | 0x0000_0001,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = unsafe { GetLastError() };
+    if err == 33 {
+        Ok(false)
+    } else {
+        Err(lift_io_err(std::io::Error::from_raw_os_error(err as i32)))
+    }
+}
+
+/// One non-blocking lock attempt on platforms without an advisory
+/// lock: holding the open file is the best available exclusion.
+#[cfg(not(miri))]
+#[cfg(not(any(unix, windows)))]
+fn try_lock_file(_file: &File) -> DiagnosticResult<bool> {
+    Ok(true)
+}
+
+/// Miri has no host files to lock; the guard always succeeds.
+#[cfg(miri)]
+#[allow(clippy::disallowed_types)]
+pub fn lock_file_exclusive(_path: &Path) -> DiagnosticResult<FileLock> {
+    Ok(FileLock { _file: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_user_temp_key_rejects_non_components() {
+        for (prefix, key) in [
+            ("", "key"),
+            ("prefix", ""),
+            (".", "key"),
+            ("prefix", ".."),
+            ("../evil", "key"),
+            ("prefix", "a/b"),
+            ("pre\\fix", "key"),
+        ] {
+            assert!(
+                lock_user_temp_key(prefix, key).is_err(),
+                "must reject prefix={prefix:?} key={key:?}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn unique_lock_test_prefix(tag: &str) -> String {
+        format!(
+            "oxdock-{tag}-{}-{}",
+            std::process::id(),
+            CANDIDATE_COUNTER.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn lock_user_temp_key_creates_owner_only_dir() {
+        use std::os::unix::fs::MetadataExt;
+        let prefix = unique_lock_test_prefix("lockdir");
+        let path = lock_user_temp_key(&prefix, "deadbeef").expect("lock path");
+        let dir = path.parent().expect("parent");
+        let md = std::fs::symlink_metadata(dir).expect("dir metadata");
+        assert!(
+            !md.file_type().is_symlink() && md.is_dir(),
+            "real directory"
+        );
+        assert_eq!(md.uid(), unsafe { libc::geteuid() }, "owned by euid");
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o077,
+            0,
+            "no group/other bits"
+        );
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("deadbeef.lock")
+        );
+        // Idempotent, and the lock itself takes on the returned path.
+        let again = lock_user_temp_key(&prefix, "deadbeef").expect("lock path again");
+        assert_eq!(again, path);
+        let _lock = lock_file_exclusive(&path).expect("lock");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn lock_user_temp_key_rejects_symlinked_dir() {
+        let prefix = unique_lock_test_prefix("locklink");
+        let euid = unsafe { libc::geteuid() };
+        let link = std::env::temp_dir().join(format!("{prefix}-{euid}"));
+        let target = GuardedPath::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(target.as_guarded_path().as_path(), &link).expect("symlink");
+        let result = lock_user_temp_key(&prefix, "deadbeef");
+        let _ = std::fs::remove_file(&link);
+        assert!(result.is_err(), "symlinked lock dir must be rejected");
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn lock_file_exclusive_refuses_symlink_file() {
+        let prefix = unique_lock_test_prefix("lockfile");
+        let path = lock_user_temp_key(&prefix, "cafe").expect("lock path");
+        let dir = path.parent().expect("parent").to_path_buf();
+        let victim = GuardedPath::tempdir().expect("tempdir");
+        let victim_file = victim.as_guarded_path().as_path().join("victim.txt");
+        std::fs::write(&victim_file, b"untouched").expect("victim");
+        std::os::unix::fs::symlink(&victim_file, &path).expect("symlink lock file");
+        let result = lock_file_exclusive(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.is_err(),
+            "O_NOFOLLOW must refuse a symlinked lock file"
+        );
+        assert_eq!(
+            std::fs::read(&victim_file).expect("victim read"),
+            b"untouched",
+            "victim file must stay untouched"
+        );
+    }
 
     #[test]
     fn guarded_path_join_and_parent_round_trip() {

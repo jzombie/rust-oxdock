@@ -114,6 +114,21 @@ fn collect_assets_recursive(
             diagnostics::file_type_failed(&entry_guard.as_path().display().to_string(), &err)
         })?;
 
+        // Internal artifacts never embed, even as defense in depth
+        // against a live concurrent materialization: per-call
+        // staging trees and the legacy materialize lock
+        // (`.oxdock-staging*`), sandbox/tempdir markers
+        // (`.oxdock-tempdir*`), and the embed cache record
+        // (`.oxdock_hash`, filtered here so no `gather_assets`
+        // caller can embed it by accident).
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if entry_name.starts_with(".oxdock-staging")
+            || entry_name.starts_with(".oxdock-tempdir")
+            || entry_name == ".oxdock_hash"
+        {
+            continue;
+        }
+
         if file_type.is_dir() {
             collect_assets_recursive(resolver, root, &entry_guard, assets)?;
             continue;
@@ -347,6 +362,14 @@ mod tests {
         resolver.create_dir_all(&assets_dir).expect("mkdir");
         write_asset(&assets_dir, &resolver, "hello.bin", b"hello");
 
+        // Staging residue (lock file + a live staging tree) is skipped.
+        write_asset(&assets_dir, &resolver, ".oxdock-staging.lock", b"");
+        write_asset(
+            &assets_dir,
+            &resolver,
+            ".oxdock-staging-123-0/partial.txt",
+            b"partial",
+        );
         let assets = gather_assets(&resolver, &assets_dir).expect("gather");
         assert_eq!(
             assets.len(),

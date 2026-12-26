@@ -10,14 +10,15 @@
 //! keeping both pathways unified.
 
 use super::constants::{
-    KEYWORD_ASYNC, KEYWORD_ELSE, KEYWORD_IF, KEYWORD_IN, KEYWORD_ISOLATED, KEYWORD_TIMEOUT,
-    KEYWORD_WITH_IO, MODULE_SEPARATOR,
+    KEYWORD_ASYNC, KEYWORD_CONST, KEYWORD_ELSE, KEYWORD_IF, KEYWORD_IN, KEYWORD_ISOLATED,
+    KEYWORD_LET, KEYWORD_TIMEOUT, KEYWORD_WITH_IO, MODULE_SEPARATOR,
 };
 use super::diagnostics as macro_diag;
 use crate::{Command, Step};
 use oxdock_diagnostics::DiagnosticResult;
 use proc_macro2::{Delimiter, LineColumn, Spacing, TokenStream as TokenStream2, TokenTree};
 use syn::parse::{Parse, ParseStream};
+use syn::spanned::Spanned;
 use syn::{Ident, LitStr, Token};
 
 /// Parsed macro arguments for `oxdock_embed!` and `oxdock_prepare!`.
@@ -25,6 +26,69 @@ pub struct DslMacroInput {
     pub name: Ident,
     pub script: ScriptSource,
     pub out_dir: LitStr,
+    pub root: Option<RootSource>,
+}
+
+/// Explicit run root for embed macros (#465 R2). Resolved at expansion
+/// time in the macros crate; never part of the script text, so the
+/// fingerprint stays location-independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootSource {
+    /// Literal path: absolute as written, or relative to the manifest.
+    Literal(String),
+    /// `env!("CARGO_MANIFEST_DIR")` or `guarded_root_from_cargo!()`:
+    /// the consuming crate's manifest directory.
+    CargoManifest,
+}
+
+fn parse_root_source(expr: syn::Expr) -> syn::Result<RootSource> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) => Ok(RootSource::Literal(lit.value())),
+        syn::Expr::Macro(m) => {
+            let last = m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string())
+                .unwrap_or_default();
+            match last.as_str() {
+                "guarded_root_from_cargo" => {
+                    if !m.mac.tokens.is_empty() {
+                        return Err(syn::Error::new(
+                            m.mac.path.span(),
+                            "guarded_root_from_cargo! takes no arguments",
+                        ));
+                    }
+                    Ok(RootSource::CargoManifest)
+                }
+                "env" => {
+                    let lit: LitStr = syn::parse2(m.mac.tokens).map_err(|_| {
+                        syn::Error::new(m.mac.path.span(), "expected env!(\"CARGO_MANIFEST_DIR\")")
+                    })?;
+                    if lit.value() == "CARGO_MANIFEST_DIR" {
+                        Ok(RootSource::CargoManifest)
+                    } else {
+                        Err(syn::Error::new(
+                            lit.span(),
+                            "root env! must name CARGO_MANIFEST_DIR",
+                        ))
+                    }
+                }
+                _ => Err(syn::Error::new(
+                    m.mac.path.span(),
+                    "root must be a string literal path, env!(\"CARGO_MANIFEST_DIR\"), or guarded_root_from_cargo!()",
+                )),
+            }
+        }
+        other => Err(syn::Error::new(
+            other.span(),
+            "root must be a string literal path, env!(\"CARGO_MANIFEST_DIR\"), or guarded_root_from_cargo!()",
+        )),
+    }
 }
 
 /// The script payload, either as a literal string or a braced token stream.
@@ -41,6 +105,7 @@ impl Parse for DslMacroInput {
         let mut name: Option<Ident> = None;
         let mut script: Option<ScriptSource> = None;
         let mut out_dir: Option<LitStr> = None;
+        let mut root: Option<RootSource> = None;
         while !input.is_empty() {
             let label: Ident = input.parse()?;
             let label_span = label.span();
@@ -78,11 +143,18 @@ impl Parse for DslMacroInput {
                     }
                     out_dir = Some(input.parse()?);
                 }
+                "root" => {
+                    if root.is_some() {
+                        return Err(syn::Error::new(label_span, "duplicate `root` label"));
+                    }
+                    let expr: syn::Expr = input.parse()?;
+                    root = Some(parse_root_source(expr)?);
+                }
                 _ => {
                     return Err(syn::Error::new(
                         label_span,
                         format!(
-                            "unknown label `{label_name}`: expected `name`, `script`, or `out_dir`"
+                            "unknown label `{label_name}`: expected `name`, `script`, `out_dir`, or `root`"
                         ),
                     ));
                 }
@@ -96,6 +168,7 @@ impl Parse for DslMacroInput {
                 .ok_or_else(|| syn::Error::new(input.span(), "missing `script: ...` field"))?,
             out_dir: out_dir
                 .ok_or_else(|| syn::Error::new(input.span(), "missing `out_dir: ...` field"))?,
+            root,
         })
     }
 }
@@ -303,6 +376,7 @@ fn emit_template_placeholder(
     let mut inner_span_end = None;
     let mut last_was_command = false;
     let mut capture_has_inner = false;
+    let mut decl = DeclTypeState::default();
     walk(
         inner.stream(),
         line,
@@ -313,6 +387,7 @@ fn emit_template_placeholder(
         &mut capture_has_inner,
         &mut inner_span_end,
         false,
+        &mut decl,
     );
     let trailing_space = inner_span_end
         .map(|end| span.end().line == end.line && span.end().column > end.column + 2)
@@ -325,6 +400,66 @@ fn emit_template_placeholder(
 /// True when a rebuilt line ends where an expression continues
 /// (`=`, `:`, `(`, `[`, `,`, or `IN`): a following group is an
 /// expression (map, list, call args), not a statement block.
+/// True when the rebuilt line carries nothing but leading statement
+/// guards: balanced `[...]` groups, or the lone `]` closers a guard
+/// leaves behind when its `[`/`contents` were finalized onto their
+/// own lines. `[bool:true] LET ...` reaches `LET` with line `]`, so this
+/// is what lets a guarded declaration still arm the type state.
+fn line_is_only_leading_guards(line: &str) -> bool {
+    // Consume a whitespace-separated run of lone `]` closers and
+    // balanced `[...]` groups in any mixture: stacked guards reach
+    // here as `]`, `] [unix]`, `[a] ]`, and friends, depending on
+    // which guards finalized onto their own lines.
+    let mut rest = line.trim();
+    let mut seen = false;
+    loop {
+        if let Some(stripped) = rest.strip_prefix(']') {
+            seen = true;
+            rest = stripped.trim_start();
+            continue;
+        }
+        let Some(stripped) = rest.strip_prefix('[') else {
+            break;
+        };
+        let mut depth = 0usize;
+        let mut close = None;
+        // Brackets inside quoted guard strings (`[$x == "["]`) must not
+        // move depth; backslash escapes the next char inside a quote.
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for (idx, ch) in stripped.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' => depth += 1,
+                ']' => {
+                    if depth == 0 {
+                        close = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            return false;
+        };
+        seen = true;
+        rest = stripped[close + 1..].trim_start();
+    }
+    seen && rest.is_empty()
+}
+
 fn line_continues_expr(trimmed: &str) -> bool {
     trimmed.ends_with('=')
         || trimmed.ends_with(':')
@@ -433,6 +568,123 @@ fn finalize_open_hash_comment(
     }
 }
 
+/// Declaration type-annotation state for the `> =` split. Compact
+/// source (`LIST<STRING> =`) lexes `>=` jointly, so spacing alone
+/// cannot tell a generic close from a written `>=` operator. The
+/// state tracks only strict statement-leading declarations — the
+/// exact prefix `LET|CONST` -> `$` -> `<ident>` -> `:` (alone) at
+/// statement start in statement context (leading `[...]` guards on
+/// the same line do not disqualify it) — then balanced `<`/`>`
+/// depth across lines until the assignment `=`, which splits from
+/// a preceding `>` only when that `>` closed the outermost generic.
+/// Any other token, group, literal, or newline before the `:`
+/// resets the prefix; inside the type, any punctuation outside
+/// `:`, `<`, `>`, `,`, `?` resets. Map keys, command arguments, and
+/// value expressions therefore never enter the state, and their
+/// `>=` survives verbatim.
+#[derive(Default, PartialEq, Eq)]
+enum DeclPhase {
+    #[default]
+    Idle,
+    SawKeyword,
+    SawDollar,
+    SawName,
+    InType,
+}
+
+#[derive(Default)]
+struct DeclTypeState {
+    phase: DeclPhase,
+    angle_depth: i32,
+    awaiting_assign: bool,
+}
+
+impl DeclTypeState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `leading` is true only when the ident opens a statement in
+    /// statement context (blank rebuilt line, no guard/interpolation).
+    fn on_ident(&mut self, text: &str, leading: bool) {
+        match self.phase {
+            DeclPhase::SawDollar => self.phase = DeclPhase::SawName,
+            DeclPhase::InType => {}
+            DeclPhase::Idle => {
+                if leading && matches!(text, KEYWORD_LET | KEYWORD_CONST) {
+                    self.phase = DeclPhase::SawKeyword;
+                }
+            }
+            DeclPhase::SawKeyword | DeclPhase::SawName => self.reset(),
+        }
+    }
+
+    fn on_punct(&mut self, ch: char, spacing: Spacing, in_guard: bool, in_interpolation: bool) {
+        if in_guard || in_interpolation {
+            return;
+        }
+        match self.phase {
+            DeclPhase::SawKeyword => {
+                if ch == '$' {
+                    self.phase = DeclPhase::SawDollar;
+                } else {
+                    self.reset();
+                }
+            }
+            DeclPhase::SawDollar => self.reset(),
+            DeclPhase::SawName => {
+                if ch == ':' && spacing == Spacing::Alone {
+                    self.phase = DeclPhase::InType;
+                    self.angle_depth = 0;
+                    self.awaiting_assign = false;
+                } else {
+                    self.reset();
+                }
+            }
+            DeclPhase::InType => match ch {
+                '<' => {
+                    self.angle_depth += 1;
+                    self.awaiting_assign = false;
+                }
+                '>' => {
+                    self.angle_depth -= 1;
+                    if self.angle_depth < 0 {
+                        self.reset();
+                    } else {
+                        self.awaiting_assign = self.angle_depth == 0;
+                    }
+                }
+                ':' | ',' | '?' => {}
+                _ => self.reset(),
+            },
+            DeclPhase::Idle => {}
+        }
+    }
+
+    /// A group token never continues a declaration prefix or type.
+    fn on_group(&mut self) {
+        self.reset();
+    }
+
+    /// A literal token never continues a declaration prefix or type.
+    fn on_literal(&mut self) {
+        self.reset();
+    }
+
+    /// Newlines abandon an incomplete prefix; a type annotation may
+    /// wrap across lines freely.
+    fn on_newline(&mut self) {
+        match self.phase {
+            DeclPhase::SawKeyword | DeclPhase::SawDollar | DeclPhase::SawName => self.reset(),
+            DeclPhase::Idle | DeclPhase::InType => {}
+        }
+    }
+
+    fn gt_eq_split(&self, prev_is_gt: bool) -> bool {
+        prev_is_gt && self.phase == DeclPhase::InType && self.awaiting_assign
+    }
+}
+
 /// Token-to-text rebuild: threading eight independent states (input,
 /// line buffers, command tracking, interpolation/guard modes, capture
 /// flags, span tracking) is clearer than bundling them into a context
@@ -448,6 +700,7 @@ fn walk(
     capture_has_inner: &mut bool,
     last_span_end: &mut Option<LineColumn>,
     statement_context: bool,
+    decl: &mut DeclTypeState,
 ) {
     let tokens: Vec<TokenTree> = ts.into_iter().collect();
     let mut idx = 0;
@@ -543,6 +796,11 @@ fn walk(
                 continue;
             }
         }
+        if span.start() != span.end()
+            && prev_end_before.is_some_and(|prev| span.start().line > prev.line)
+        {
+            decl.on_newline();
+        }
         let raw_gap = last_span_end
             .map(|prev| span_gap_requires_space(prev, span.start()))
             .unwrap_or(false);
@@ -607,6 +865,7 @@ fn walk(
         }
         match tt {
             TokenTree::Group(g) => {
+                decl.on_group();
                 block_run.clear();
                 if let Some((open, close)) = delim_pair(g.delimiter()) {
                     match g.delimiter() {
@@ -629,6 +888,7 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                     false,
+                                    decl,
                                 );
                                 push_fragment(line, &close.to_string(), false);
                             }
@@ -662,6 +922,7 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                     inner_statement_context,
+                                    decl,
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
@@ -684,6 +945,7 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                     !is_map_literal_brace(&g),
+                                    decl,
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 line.push(close);
@@ -728,6 +990,7 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                     false,
+                                    decl,
                                 );
                                 // A synthesized `]` never glues onto
                                 // a same-line `#` comment: the close
@@ -765,6 +1028,7 @@ fn walk(
                                     capture_has_inner,
                                     &mut inner_span_end,
                                     false,
+                                    decl,
                                 );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
@@ -809,6 +1073,7 @@ fn walk(
                                 capture_has_inner,
                                 &mut inner_span_end,
                                 false,
+                                decl,
                             );
                             // A synthesized `)` never glues onto a
                             // same-line `#` comment: the close is
@@ -837,11 +1102,13 @@ fn walk(
                         capture_has_inner,
                         &mut inner_span_end,
                         statement_context,
+                        decl,
                     );
                 }
                 *last_span_end = Some(span.end());
             }
             TokenTree::Literal(lit) => {
+                decl.on_literal();
                 let frag = lit.to_string();
                 // Fused string runs: Rust lexes `"""..."""` as adjacent
                 // string literals, and the string grammar reads contiguous
@@ -976,16 +1243,35 @@ fn walk(
                     && span.start() != span.end()
                     && prev_nondegenerate
                     && prev_end_before == Some(span.start());
+                // A generic close `>` followed by `=` starts the
+                // assignment; it must not fuse into `>=`. Compact
+                // source (`LIST<STRING> =`) lexes the pair jointly,
+                // so spacing alone cannot tell this from a written
+                // `>=` operator: the declaration type state can (the
+                // preceding `>` closed the outermost generic of a
+                // LET/CONST annotation). Outside a type tail, a joint
+                // `>` keeps the operator.
+                let gt_eq_split = ch == '='
+                    && !in_guard
+                    && idx > 0
+                    && matches!(&tokens[idx - 1], TokenTree::Punct(prev) if prev.as_char() == '>')
+                    && decl.gt_eq_split(true);
                 if (in_guard && matches!(ch, '(' | ')' | ',' | '[' | ']' | ':' | '|' | '$'))
                     || hash_glued_prev
                     || (glue_after_hash && ch != ';')
                 {
                     line.push(ch);
+                } else if gt_eq_split {
+                    if !line.is_empty() && !line.ends_with(' ') {
+                        line.push(' ');
+                    }
+                    line.push('=');
                 } else {
                     push_fragment(line, &ch.to_string(), force_space);
                 }
                 *last_was_command = false;
                 *last_span_end = Some(span.end());
+                decl.on_punct(ch, p.spacing(), in_guard, in_interpolation);
                 if hash_glued_prev && !starts_hash_brace {
                     glued_hash_end = Some(span.end());
                 }
@@ -1144,6 +1430,15 @@ fn walk(
                 if should_finalize {
                     finalize_line(lines, line, capture_has_inner);
                 }
+                // Statement-leading exactly when the rebuilt line is
+                // blank at push time (after any finalize above), or
+                // carries only leading guards (`[bool:true] LET ...`
+                // reaches here with a lone `]` line).
+                let leading = statement_context
+                    && !in_guard
+                    && !in_interpolation
+                    && (line.trim().is_empty() || line_is_only_leading_guards(line));
+                decl.on_ident(&ident_text, leading);
                 // Guard structural punctuation glues to the next token:
                 // `(env`, `,env` need no space (the grammar takes none),
                 // while word-word junctions keep source spacing below.
@@ -1223,6 +1518,7 @@ pub fn script_from_braced_tokens(ts: &TokenStream2) -> String {
     let mut last_was_command = false;
     let mut capture_has_inner = false;
     let mut last_span_end = None;
+    let mut decl = DeclTypeState::default();
     walk(
         ts.clone(),
         &mut current,
@@ -1233,6 +1529,7 @@ pub fn script_from_braced_tokens(ts: &TokenStream2) -> String {
         &mut capture_has_inner,
         &mut last_span_end,
         true,
+        &mut decl,
     );
     finalize_line(&mut lines, &mut current, &mut capture_has_inner);
     lines.join("\n")
@@ -1341,6 +1638,205 @@ mod tests {
     /// Mock lowering for macro_input tests.
     fn mock_lower(name: &str, args: Vec<crate::Arg>) -> crate::ParseResult<StepKind> {
         crate::test_lower_mock::lower(name, args)
+    }
+
+    #[test]
+    fn synthesized_generic_close_does_not_fuse_with_assignment() {
+        // `quote!`-generated `LIST<STRING> =` carries puncts on one
+        // shared span, and compact source lexes `>=` jointly;
+        // rebuilding must still keep `> =` split instead of lexing
+        // the `>=` operator.
+        let ts = quote! { LET $args : LIST<STRING> = []; };
+        let script = script_from_braced_tokens(&ts);
+        assert!(script.contains("> ="), "generic close fused: {script:?}");
+        assert!(!script.contains(">="), "generic close fused: {script:?}");
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string =
+            crate::parse_script("LET $args: LIST<STRING> = []", mock_lower).expect("string parse");
+        assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
+    }
+
+    #[test]
+    fn guarded_generic_declarations_split_assignment() {
+        // `[bool:true] LET ...` reaches LET with a lone `]` rebuilt line:
+        // the declaration must still arm, for LET and CONST alike.
+        for text in [
+            "[bool:true] LET $args: LIST<STRING> = [];",
+            "[bool:true] CONST $args: LIST<STRING> = [];",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert!(script.contains("> ="), "guarded close fused: {script:?}");
+            assert!(!script.contains(">="), "guarded close fused: {script:?}");
+        }
+        let text = "[bool:true] LET $args: LIST<STRING> = [];";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string = crate::parse_script("[bool:true] LET $args: LIST<STRING> = []", mock_lower)
+            .expect("string parse");
+        assert_eq!(braced, string, "pathways must agree");
+    }
+
+    #[test]
+    fn stacked_guards_split_generic_assignment() {
+        // Stacked leading guards (`[bool:true] [unix] LET ...`) reach
+        // LET with a mixed `]` / `[...]` rebuilt line; the type state
+        // must still arm so `> =` splits instead of fusing.
+        let text = "[bool:true] [unix] LET $args: LIST<STRING> = [];";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(
+            script.contains("> ="),
+            "stacked-guard close fused: {script:?}"
+        );
+        assert!(
+            !script.contains(">="),
+            "stacked-guard close fused: {script:?}"
+        );
+
+        // The same shape with grammar-valid stacked guards parses
+        // end to end and agrees with the string pathway.
+        let text = "[bool:true] [env:OXDOCK_X] LET $args: LIST<STRING> = [];";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string = crate::parse_script(
+            "[bool:true] [env:OXDOCK_X] LET $args: LIST<STRING> = []",
+            mock_lower,
+        )
+        .expect("string parse");
+        assert_eq!(braced, string, "pathways must agree");
+    }
+
+    #[test]
+    fn quoted_brackets_in_leading_guard_do_not_fuse_generic_close() {
+        // `[$x == "["] LET ...`: the `[` inside the quoted guard string
+        // must not move bracket depth, or the declaration never arms
+        // and `LIST<STRING> =` fuses into `LIST<STRING> >=`. The `]`
+        // spelling and an escaped quote are covered the same way.
+        assert!(line_is_only_leading_guards(r#"[$x == "["]"#));
+        assert!(line_is_only_leading_guards(r#"[$x == "]"]"#));
+        assert!(line_is_only_leading_guards(r#"[$x == "a\"[b"]"#));
+        assert!(!line_is_only_leading_guards(r#"[$x == "["] LET"#));
+        for text in [
+            r#"[$x == "["] LET $args: LIST<STRING> = [];"#,
+            r#"[$x == "]"] LET $args: LIST<STRING> = [];"#,
+            r#"[$x == "a\"[b"] LET $args: LIST<STRING> = [];"#,
+            r"[$x == '['] LET $args: LIST<STRING> = [];",
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert!(
+                script.contains("> ="),
+                "quoted-bracket close fused: {script:?}"
+            );
+            assert!(
+                !script.contains(">="),
+                "quoted-bracket close fused: {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn written_greater_equal_in_value_expression_does_not_split() {
+        // The type-state split must not fire outside a LET/CONST type
+        // annotation: a colon-prefixed map value carrying `<` before
+        // a written `>=` keeps the operator intact.
+        let text = "LET $m = { k: $a < $b && $c >= $d };";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(script.contains(">="), "written >= split apart: {script:?}");
+        assert!(
+            !script.contains("> ="),
+            "written >= split apart: {script:?}"
+        );
+    }
+
+    #[test]
+    fn map_key_named_const_does_not_split_greater_equal() {
+        // `CONST` as a map key is not a statement-leading declaration:
+        // the prefix never arms, so the written `>=` survives.
+        let text = "LET $m = { CONST: $a < $b && $c >= $d };";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(script.contains(">="), "written >= split apart: {script:?}");
+        assert!(
+            !script.contains("> ="),
+            "written >= split apart: {script:?}"
+        );
+    }
+
+    #[test]
+    fn non_declaration_let_does_not_arm_type_state_across_lines() {
+        // `ECHO LET` is a command argument, not a declaration: the
+        // state must not stay armed into the next line's comparison.
+        let text = "ECHO LET\nIF $a >= $b { ECHO hi }";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(script.contains(">="), "written >= split apart: {script:?}");
+        assert!(
+            !script.contains("> ="),
+            "written >= split apart: {script:?}"
+        );
+    }
+
+    #[test]
+    fn multiline_generic_type_annotation_splits_assignment() {
+        // The annotation wraps after the type: line flushing must not
+        // lose the state, and the assignment split must still fire.
+        let text = "LET $args: LIST<STRING>\n= [];";
+        let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(!script.contains(">="), "generic close fused: {script:?}");
+        let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+        let string =
+            crate::parse_script("LET $args: LIST<STRING> = []", mock_lower).expect("string parse");
+        assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
+
+        // Nested generics: only the outermost close splits.
+        let nested = "LET $m: MAP<STRING, LIST<STRING>> = [];";
+        let ts: proc_macro2::TokenStream = nested.parse().expect("tokens");
+        let script = script_from_braced_tokens(&ts);
+        assert!(!script.contains(">>="), "nested close fused: {script:?}");
+        assert!(
+            script.contains("> ="),
+            "outer close did not split: {script:?}"
+        );
+    }
+
+    #[test]
+    fn root_field_parses_literal_env_and_helper_forms() {
+        for (src, expected) in [
+            (
+                "name: N, script: \"x\", out_dir: \"y\", root: \"some/dir\"",
+                RootSource::Literal("some/dir".to_string()),
+            ),
+            (
+                "name: N, script: \"x\", out_dir: \"y\", root: env!(\"CARGO_MANIFEST_DIR\")",
+                RootSource::CargoManifest,
+            ),
+            (
+                "name: N, script: \"x\", out_dir: \"y\", root: guarded_root_from_cargo!()",
+                RootSource::CargoManifest,
+            ),
+            (
+                "name: N, script: \"x\", out_dir: \"y\", root: ::oxdock::guarded_root_from_cargo!()",
+                RootSource::CargoManifest,
+            ),
+        ] {
+            let input: DslMacroInput = syn::parse_str(src).expect("parse");
+            assert_eq!(input.root, Some(expected), "src: {src}");
+        }
+        let bare: DslMacroInput =
+            syn::parse_str("name: N, script: \"x\", out_dir: \"y\"").expect("parse");
+        assert_eq!(bare.root, None);
+        // The helper macro takes no arguments; anything inside is an error.
+        let bad: Result<DslMacroInput, _> = syn::parse_str(
+            "name: N, script: \"x\", out_dir: \"y\", root: guarded_root_from_cargo!(1)",
+        );
+        assert!(
+            bad.is_err(),
+            "guarded_root_from_cargo! args must be rejected"
+        );
     }
 
     #[test]

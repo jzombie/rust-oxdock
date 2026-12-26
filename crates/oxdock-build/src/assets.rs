@@ -230,6 +230,14 @@ pub fn try_embed_assets(spec: &EmbedSpec) -> DiagnosticResult<Vec<String>> {
     let resolver = PathResolver::from_manifest_env()?;
     let module_path = module_guarded_path(&out_dir, &module_file_name(&spec.name))?;
     let asset_root = out_dir.join(&spec.subdir_name())?;
+    // Gather under the target lock so a concurrent materialization of
+    // the same tree cannot mutate it mid-walk. A missing asset root
+    // stays missing (gather reports it) instead of being created here.
+    let _lock = if resolver.entry_kind(&asset_root).is_ok() {
+        Some(lock_materialize_target(&resolver, &asset_root)?)
+    } else {
+        None
+    };
     let assets = gather_assets(&resolver, &asset_root)
         .map_err(|err| build_diag::collect_assets_failed(&err))?;
     let name_ident = syn::Ident::new(&spec.name, proc_macro2::Span::call_site());
@@ -249,6 +257,13 @@ pub fn prepare_assets(spec: &PrepareSpec) -> DiagnosticResult<()> {
 }
 
 /// Testable core behind [`prepare_assets`].
+///
+/// Pure delegation to `run_spec`: no cache record is written into
+/// `$OUT_DIR/<subdir>`, which stays exactly the materialized script
+/// output for build.rs consumers that walk it. Alignment with the
+/// proc-macro path lives in `run_spec` itself, whose tracked-input
+/// directives resolve against the execution workspace root just
+/// like `asset_input_fingerprint_rooted` hashes through it.
 pub fn try_prepare_assets(spec: &PrepareSpec) -> DiagnosticResult<Vec<String>> {
     init();
     if execution_is_skipped() {
@@ -346,11 +361,26 @@ fn run_spec(
             format!("cargo:rerun-if-changed={}", join_manifest(&manifest, rel)),
         );
     }
+    // Tracked script inputs resolve against the execution workspace
+    // root (the same root `asset_input_fingerprint_rooted` hashes
+    // through and the script snapshots), not the manifest dir: in a
+    // multi-crate workspace `COPY in.txt ...` reads
+    // `<workspace_root>/in.txt`, so the watch must name that file.
+    // build.rs, the DSL file, and `extra_inputs` stay manifest-
+    // relative by their own contracts.
+    let workspace_root_str = {
+        let workspace_root = oxdock_fs::discover_workspace_root()
+            .map_err(|err| build_diag::workspace_root_discover_failed(&err))?;
+        oxdock_fs::normalized_path(&workspace_root)
+    };
     for rel in &changed {
         push(
             &mut directives,
             &mut seen,
-            format!("cargo:rerun-if-changed={}", join_manifest(&manifest, rel)),
+            format!(
+                "cargo:rerun-if-changed={}",
+                join_manifest(&workspace_root_str, rel)
+            ),
         );
     }
     for key in &env_changed {
@@ -373,8 +403,23 @@ fn run_spec(
     Ok(directives)
 }
 
+/// Join a directive base and a workspace/manifest-relative input the
+/// way a path would: a root base (`/`) yields `/<rel>`, never
+/// `//<rel>`, and `.`/`./` inputs name the base itself rather than
+/// `<base>/.`. Trailing slashes on the base collapse to one join.
 fn join_manifest(manifest: &str, rel: &str) -> String {
-    format!("{manifest}/{rel}")
+    let base = manifest.trim_end_matches('/');
+    let base = if base.is_empty() { "/" } else { base };
+    let rel = rel.trim_start_matches("./");
+    let rel = rel.strip_prefix('/').unwrap_or(rel);
+    if rel.is_empty() || rel == "." {
+        return base.to_string();
+    }
+    if base == "/" {
+        format!("/{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
 }
 
 /// Execute the DSL in a lazily-created sandbox and copy the final workdir
@@ -452,7 +497,7 @@ pub fn clear_materialize_dir(
 ) -> DiagnosticResult<()> {
     for entry in resolver.read_dir_entries(target)? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".oxdock_hash" {
+        if name == ".oxdock_hash" || name.starts_with(".oxdock-staging") {
             continue;
         }
         let child = target.join(&name)?;
@@ -506,9 +551,11 @@ fn placeholder_module_source(name: &str) -> String {
 /// resolved to `KEY=VALUE` (or `KEY=<unset>`) so environment drift : including
 /// `[env:KEY]` guard gating : invalidates the cache.
 ///
-/// `resolver` must be manifest-rooted (e.g. `PathResolver::from_manifest_env`);
-/// `envs` should be the builtin env map (`BuiltinEnv::collect(...).into_envs()`),
-/// with `std::env` consulted as fallback for keys it does not define.
+/// `resolver` must be anchored at the directory the script executes
+/// against (its `WORKSPACE LOCAL` root), so tracked inputs resolve
+/// exactly as they resolve at execution time; `envs` should be the
+/// builtin env map (`BuiltinEnv::collect(...).into_envs()`), with
+/// `std::env` consulted as fallback for keys it does not define.
 pub fn asset_input_fingerprint(
     resolver: &PathResolver,
     script_text: &str,
@@ -516,11 +563,37 @@ pub fn asset_input_fingerprint(
     out_dir_key: &str,
     envs: &HashMap<String, String>,
 ) -> DiagnosticResult<String> {
+    asset_input_fingerprint_rooted(resolver, script_text, steps, out_dir_key, envs, "")
+}
+
+/// Root-aware form of [`asset_input_fingerprint`]: `root_key` is a
+/// location-independent discriminator for the execution root (for
+/// example `"discover"`, `"cargo_manifest"`, or a normalized
+/// manifest-relative literal path), hashed so switching `root:`
+/// invalidates the cache even when script text and environment are
+/// unchanged. An empty `root_key` contributes nothing, preserving
+/// legacy digests for callers without an explicit root.
+pub fn asset_input_fingerprint_rooted(
+    resolver: &PathResolver,
+    script_text: &str,
+    steps: &[oxdock_parser::Step],
+    out_dir_key: &str,
+    envs: &HashMap<String, String>,
+    root_key: &str,
+) -> DiagnosticResult<String> {
     let mut hasher = Sha256::new();
     hasher.update(script_text.as_bytes());
     hasher.update(b"\0");
     hasher.update(out_dir_key.as_bytes());
     hasher.update(b"\0");
+    if !root_key.is_empty() {
+        // Length-framed: the root segment can never be confused with
+        // the tracked input/env records that follow it.
+        hasher.update(b"root\0");
+        hasher.update((root_key.len() as u64).to_le_bytes());
+        hasher.update(root_key.as_bytes());
+        hasher.update(b"\0");
+    }
 
     let root = resolver.root().clone();
     let (changed, _env_changed) = plan_input_directives(steps);
@@ -592,44 +665,228 @@ fn hash_input_path(
 /// Internal sandbox marker files stripped from materialized output.
 const SANDBOX_MARKERS: [&str; 2] = [".oxdock-tempdir", ".oxdock-tempdir.lock"];
 
+/// Legacy in-target lock file name, kept so pre-relocation lock
+/// files are still excluded from `sync_tree` extras removal and
+/// `gather_assets`. New locks never create it: see
+/// [`lock_materialize_target`].
+pub const STAGING_LOCK_FILE: &str = ".oxdock-staging.lock";
+
+/// Exclusive cross-process lock for one materialize target, held for
+/// the whole materialize + cache-record + gather transaction so no
+/// concurrent expansion of the same `out_dir` can observe or mutate
+/// the tree mid-transaction. Backed by an OS advisory file lock
+/// (`oxdock_fs::lock_file_exclusive`): the kernel releases it on
+/// holder death, with no stealing window.
+pub struct MaterializeLock {
+    _lock: oxdock_fs::FileLock,
+}
+
+/// Host-temp lock file for `target`: keyed by a SHA-256 of the
+/// canonical target path under a dedicated per-user temp lock
+/// directory. Keeping the lock out of `<out_dir>` means lock
+/// acquisition (on cache hits above all) never creates or modifies
+/// a file inside the source tree, so `cargo package` verification
+/// over an unpacked `.crate` stays clean, and read-only trees can
+/// still be locked. The directory is scoped by effective UID on
+/// Unix and created owner-only (symlink/other-owner dirs rejected)
+/// behind `oxdock_fs::lock_user_temp_key`, which owns that system
+/// boundary: shared `/tmp` is sticky-bit world-writable, so a single
+/// global lock directory would be owned by whichever user built
+/// first and every other UID would fail creating lock files inside
+/// it. The lock file is persistent and never unlinked, exactly as
+/// `lock_file_exclusive` requires.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn materialize_lock_path(target: &GuardedPath) -> DiagnosticResult<std::path::PathBuf> {
+    let canonical = canonical_target_path(target.as_path());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let key = oxdock_utils::hex_encode(digest.as_slice());
+    oxdock_fs::lock_user_temp_key("oxdock-materialize-locks", &key)
+}
+
+/// Canonical form of a (possibly not-yet-existing) target path:
+/// canonicalize the deepest existing ancestor, then append the
+/// remaining suffix lexically (`.` drops, `..` pops). Under Miri
+/// there is no host filesystem to canonicalize against, so the
+/// whole path is normalized lexically.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn canonical_target_path(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(miri)]
+    {
+        lexical_normalize(path, std::path::PathBuf::new())
+    }
+    #[cfg(not(miri))]
+    {
+        let mut ancestor = path;
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(parent) if parent != ancestor => ancestor = parent,
+                _ => break,
+            }
+        }
+        let base = std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        let suffix = path.strip_prefix(ancestor).unwrap_or(path);
+        lexical_normalize(suffix, base)
+    }
+}
+
+/// Append `rel` onto `base`, resolving `.`/`..` lexically.
+#[allow(clippy::disallowed_types)]
+fn lexical_normalize(rel: &std::path::Path, mut base: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::Component;
+    if rel.is_absolute() && base.as_os_str().is_empty() {
+        // Absolute path with no base: keep its own root/prefix.
+        for component in rel.components() {
+            match component {
+                Component::RootDir => base.push("/"),
+                Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    base.pop();
+                }
+                Component::Normal(seg) => base.push(seg),
+            }
+        }
+        return base;
+    }
+    for component in rel.components() {
+        match component {
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(seg) => base.push(seg),
+        }
+    }
+    base
+}
+
+/// Lock `target` for a materialize transaction. The advisory lock
+/// file lives in host temp storage (see [`materialize_lock_path`]),
+/// never inside `target`, and acquiring it creates nothing in the
+/// target tree: callers that need the directory itself create it
+/// through their resolver before or during the transaction. The
+/// `resolver` parameter is retained for call-site compatibility;
+/// lock placement deliberately bypasses it so cache-hit reads over
+/// read-only or package-verified trees stay mutation-free.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub fn lock_materialize_target(
+    _resolver: &PathResolver,
+    target: &GuardedPath,
+) -> DiagnosticResult<MaterializeLock> {
+    let lock_path = materialize_lock_path(target)?;
+    let lock = oxdock_fs::lock_file_exclusive(&lock_path).map_err(|err| {
+        build_diag::operation_failed_fallback(&format!(
+            "failed to lock staging target {}: {err:#}",
+            target.display()
+        ))
+    })?;
+    Ok(MaterializeLock { _lock: lock })
+}
+
+/// Best-effort form of [`lock_materialize_target`] for cache-hit
+/// paths: `None` when the host-temp lock cannot be taken, in which
+/// case the caller gathers unlocked. Unlike the historical
+/// in-target lock, taking this lock never writes inside `target`,
+/// so a pure cache hit leaves a packaged or read-only tree
+/// byte-for-byte untouched.
+pub fn try_lock_materialize_target(
+    resolver: &PathResolver,
+    target: &GuardedPath,
+) -> Option<MaterializeLock> {
+    lock_materialize_target(resolver, target).ok()
+}
+
 /// Atomically-ish materialize `final_external` into `target`.
 ///
-/// Copies the built tree into `<target>/.oxdock-staging` first, then syncs it
-/// into `target` file-by-file (overwrite-copy: no destructive wipe of the
-/// live directory, no exclusive-handle renames), removes top-level entries
-/// that are no longer part of the build output (except `.oxdock_hash`,
-/// which is always preserved), and finally deletes the
-/// staging directory. Windows-safe by construction: no remove-then-rename
-/// races against AV/indexer handle locks.
+/// Takes the target lock first, copies the built tree into a
+/// per-call managed temp staging directory (outside the source
+/// tree entirely, so concurrent `WORKSPACE LOCAL` walks and
+/// `gather_assets` never observe live staging content), strips
+/// sandbox markers, then syncs into `target`
+/// file-by-file (overwrite-copy: no destructive wipe of the live
+/// directory, no exclusive-handle renames), removing top-level
+/// entries that are no longer part of the build output (except
+/// `.oxdock_hash`, the lock file, and staging dirs, which are
+/// preserved), and finally deletes its own staging directory.
+/// Windows-safe by construction: no remove-then-rename races
+/// against AV/indexer handle locks. Concurrent expansions of the
+/// same crate materialize safely (#465 R6).
 #[allow(clippy::disallowed_types)]
 pub fn stage_materialize(
     resolver: &PathResolver,
     final_external: &UnguardedPath,
     target: &GuardedPath,
 ) -> DiagnosticResult<()> {
-    let stage = target.join(".oxdock-staging")?;
-    if resolver.entry_kind(&stage).is_ok() {
-        resolver.remove_dir_all(&stage)?;
-    }
-    resolver.create_dir_all(&stage)?;
+    let _lock = lock_materialize_target(resolver, target)?;
+    stage_materialize_locked(resolver, final_external, target)
+}
 
-    resolver
+/// [`stage_materialize`] for callers that already hold the target
+/// lock from [`lock_materialize_target`] across a wider transaction
+/// (materialize + cache-hash record + gather). The caller owns
+/// keeping the lock alive for the whole transaction.
+#[allow(clippy::disallowed_types)]
+pub fn stage_materialize_locked(
+    resolver: &PathResolver,
+    final_external: &UnguardedPath,
+    target: &GuardedPath,
+) -> DiagnosticResult<()> {
+    // Stage in managed temp storage, never in the source tree: a
+    // `GuardedTempDir` (PID-locked, temp-GC swept, deleted on drop)
+    // keeps `CARGO_MANIFEST_DIR` clean across concurrent expansions
+    // for every guard-root shape of target and resolver. Sync is
+    // copy-based, so the temp filesystem need not match the target.
+    //
+    // The staged tree lives in a `stage` CHILD of the tempdir root:
+    // the root's own `.oxdock-tempdir`/`.oxdock-tempdir.lock` are
+    // the live owner's PID-lock markers and must survive untouched
+    // until `stage_temp` drops (a concurrent temp-GC sweep would
+    // otherwise reclaim the tree mid-sync, and on Windows deleting
+    // the held lock file can fail with a sharing violation).
+    let stage_temp = GuardedPath::tempdir()?;
+    let stage_root = stage_temp.as_guarded_path().clone();
+    let stage = stage_root.join("stage")?;
+    // One system-switched resolver rooted at the staging tempdir:
+    // it reads/cleans the stage only. Every write to `target` goes
+    // through the caller's `resolver` under its guard policy (see
+    // `sync_tree_split`), never through this unrestricted resolver.
+    let mut stage_resolver = PathResolver::new_guarded(stage_root.clone(), stage_root)?;
+    stage_resolver.switch_to_system();
+
+    let copied = stage_resolver
         .copy_dir_from_unguarded(final_external, &stage)
-        .map_err(|e| build_diag::stage_copy_failed(&e))?;
-    for marker in SANDBOX_MARKERS {
-        let marker_path = stage.join(marker)?;
-        if resolver.entry_kind(&marker_path).is_ok() {
-            resolver.remove_file(&marker_path)?;
+        .map_err(|e| build_diag::stage_copy_failed(&e));
+    let copied = copied.and_then(|()| {
+        // Strip sandbox markers the copied tree carried at its own
+        // root (inside the `stage` child); the tempdir root's own
+        // markers are a different set of files and stay intact.
+        for marker in SANDBOX_MARKERS {
+            let marker_path = stage.join(marker)?;
+            if stage_resolver.entry_kind(&marker_path).is_ok() {
+                stage_resolver.remove_file(&marker_path)?;
+            }
+        }
+        Ok(())
+    });
+
+    let result = copied.and_then(|()| sync_tree_split(&stage_resolver, &stage, resolver, target));
+
+    // Staging cleanup must complete before the caller records the cache
+    // hash. On success a cleanup failure is the result (a stranded
+    // staging tree must fail loud instead of shipping under a valid
+    // hash); on failure the original error wins and cleanup is
+    // best-effort (the tempdir drop retries the whole root either way).
+    // Only the `stage` child is removed here, never the tempdir root.
+    match result {
+        Ok(()) => {
+            stage_resolver.remove_dir_all(&stage)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = stage_resolver.remove_dir_all(&stage);
+            Err(err)
         }
     }
-
-    sync_tree(resolver, &stage, target)?;
-
-    // Staging cleanup must complete before the caller records the cache hash.
-    if resolver.entry_kind(&stage).is_ok() {
-        resolver.remove_dir_all(&stage)?;
-    }
-    Ok(())
 }
 
 /// Overwrite-copy merge of `src` into `dst`: files are copied over existing
@@ -642,9 +899,25 @@ pub fn sync_tree(
     src: &GuardedPath,
     dst: &GuardedPath,
 ) -> DiagnosticResult<()> {
-    resolver.create_dir_all(dst)?;
+    sync_tree_split(resolver, src, resolver, dst)
+}
 
-    let src_entries = resolver.read_dir_entries(src)?;
+/// [`sync_tree`] across two resolvers: reads and source-side checks
+/// go through `src_resolver`, while every directory creation, file
+/// write, and stale-entry removal on the destination goes through
+/// `dst_resolver` under its guard policy. Staging uses this split so
+/// the unrestricted temp resolver never writes the target, and so
+/// synthetic (Miri) backends see each side through its own resolver.
+#[allow(clippy::disallowed_types)]
+fn sync_tree_split(
+    src_resolver: &PathResolver,
+    src: &GuardedPath,
+    dst_resolver: &PathResolver,
+    dst: &GuardedPath,
+) -> DiagnosticResult<()> {
+    dst_resolver.create_dir_all(dst)?;
+
+    let src_entries = src_resolver.read_dir_entries(src)?;
     let mut src_names: std::collections::BTreeSet<String> = Default::default();
     for entry in &src_entries {
         src_names.insert(entry.file_name().to_string_lossy().into_owned());
@@ -659,28 +932,48 @@ pub fn sync_tree(
             .map_err(|e| build_diag::dir_entry_type_failed(&e))?
         {
             ft if ft.is_dir() => {
-                resolver.create_dir_all(&dst_child)?;
-                sync_tree(resolver, &src_child, &dst_child)?;
+                dst_resolver.create_dir_all(&dst_child)?;
+                sync_tree_split(src_resolver, &src_child, dst_resolver, &dst_child)?;
             }
             _ => {
-                resolver.copy_file(&src_child, &dst_child)?;
+                // Native copy preserves `fs::copy` permission
+                // semantics and applies the destination resolver's
+                // write policy to `dst_child`; the source is our own
+                // freshly staged tree, read host-direct. Under Miri
+                // there is no host file to copy from, so bytes move
+                // through each side's own backend instead.
+                #[cfg(not(miri))]
+                {
+                    let src_external = UnguardedPath::external(src_child.as_path().to_path_buf());
+                    dst_resolver.copy_file_from_unguarded(&src_external, &dst_child)?;
+                }
+                #[cfg(miri)]
+                {
+                    let bytes = src_resolver.read_file(&src_child)?;
+                    dst_resolver.write_file(&dst_child, &bytes)?;
+                }
             }
         }
     }
 
     // Remove destination extras the new output no longer contains.
-    for entry in resolver.read_dir_entries(dst)? {
+    // Staging dirs (any caller's) are internal artifacts, never output:
+    // removing another in-flight expansion's staging would race its copy.
+    for entry in dst_resolver.read_dir_entries(dst)? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if src_names.contains(&name) || name == ".oxdock_hash" {
+        if src_names.contains(&name)
+            || name == ".oxdock_hash"
+            || name.starts_with(".oxdock-staging")
+        {
             continue;
         }
         let dst_child = dst.join(&name)?;
-        match resolver.entry_kind(&dst_child) {
+        match dst_resolver.entry_kind(&dst_child) {
             Ok(EntryKind::Dir) => {
-                let _ = resolver.remove_dir_all(&dst_child);
+                let _ = dst_resolver.remove_dir_all(&dst_child);
             }
             Ok(EntryKind::File) | Ok(EntryKind::Symlink) => {
-                let _ = resolver.remove_file(&dst_child);
+                let _ = dst_resolver.remove_file(&dst_child);
             }
             Err(_) => {}
         }
@@ -923,6 +1216,37 @@ mod fingerprint_tests {
         assert_ne!(unset, set, "guard key unset->set must invalidate");
         Ok(())
     }
+
+    #[test]
+    fn rooted_fingerprint_hashes_root_resolver_inputs_and_root_key() -> DiagnosticResult<()> {
+        let _salt = oxdock_sys_test_utils::TestEnvGuard::remove(FINGERPRINT_SALT_ENV);
+        let (_t_a, resolver_a) = ctx();
+        let (_t_b, resolver_b) = ctx();
+        let root_b = resolver_b.root().clone();
+        resolver_b.write_file(&root_b.join("in.txt")?, b"other payload")?;
+        let steps = parse_script(SCRIPT, test_lower).unwrap();
+        let envs: HashMap<String, String> = HashMap::new();
+
+        let a =
+            asset_input_fingerprint_rooted(&resolver_a, SCRIPT, &steps, "out", &envs, "root-a")?;
+        // Same root key, different execution root: the input under the
+        // new root hashes differently, so the fingerprint tracks the
+        // files execution actually reads.
+        let b =
+            asset_input_fingerprint_rooted(&resolver_b, SCRIPT, &steps, "out", &envs, "root-a")?;
+        assert_ne!(a, b, "rooted resolver must hash the new root's inputs");
+        // Same resolver, different root key: switching `root:` alone
+        // invalidates even when script and inputs are unchanged.
+        let c =
+            asset_input_fingerprint_rooted(&resolver_a, SCRIPT, &steps, "out", &envs, "root-b")?;
+        assert_ne!(a, c, "root key change must invalidate");
+        // Empty key keeps the legacy digest.
+        let legacy = asset_input_fingerprint(&resolver_a, SCRIPT, &steps, "out", &envs)?;
+        let empty_rooted =
+            asset_input_fingerprint_rooted(&resolver_a, SCRIPT, &steps, "out", &envs, "")?;
+        assert_eq!(legacy, empty_rooted);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -984,6 +1308,137 @@ mod staging_tests {
                 .is_err(),
             "no staging residue may remain"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn join_manifest_normalizes_root_and_dot_inputs() {
+        assert_eq!(join_manifest("/", "in.txt"), "/in.txt");
+        assert_eq!(join_manifest("/", "."), "/");
+        assert_eq!(join_manifest("/ws", "."), "/ws");
+        assert_eq!(join_manifest("/ws/", "in.txt"), "/ws/in.txt");
+        assert_eq!(join_manifest("/ws", "./in.txt"), "/ws/in.txt");
+        assert_eq!(join_manifest("/ws/", "./in.txt"), "/ws/in.txt");
+        assert_eq!(join_manifest("/ws", "sub/in.txt"), "/ws/sub/in.txt");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "lock path derivation probes the host filesystem for existing ancestors"
+    )]
+    fn cache_hit_lock_never_touches_target() -> DiagnosticResult<()> {
+        // A pure cache hit takes the best-effort lock and gathers: the
+        // lock file must land in host temp storage, never inside the
+        // target, or `cargo package` verification over an unpacked
+        // `.crate` would observe a created file in the source tree.
+        let temp = GuardedPath::tempdir()?;
+        let root = temp.as_guarded_path().clone();
+        let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+        let target = root.join("prebuilt")?;
+        resolver.create_dir_all(&target)?;
+        resolver.write_file(&target.join("keep.txt")?, b"payload")?;
+
+        let lock_path = materialize_lock_path(&target)?;
+        assert!(
+            !lock_path.starts_with(target.as_path()),
+            "lock file must live outside the target: {}",
+            lock_path.display()
+        );
+        assert!(
+            lock_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.to_string_lossy().starts_with("oxdock-materialize-locks")),
+            "lock dir must be the dedicated per-user temp dir: {}",
+            lock_path.display()
+        );
+
+        let _lock = try_lock_materialize_target(&resolver, &target)
+            .expect("host-temp lock must be takable");
+        let names: Vec<String> = resolver
+            .read_dir_entries(&target)?
+            .iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["keep.txt".to_string()],
+            "target must stay untouched"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "GuardedPath::tempdir and stage_materialize use real filesystem ops"
+    )]
+    fn concurrent_stage_materialize_into_same_target() -> DiagnosticResult<()> {
+        let temp = GuardedPath::tempdir()?;
+        let root = temp.as_guarded_path().clone();
+        let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
+        let target = root.join("assets")?;
+        resolver.create_dir_all(&target)?;
+
+        let mut externals = Vec::new();
+        for (name, body) in [("a", "aaaa"), ("b", "bbbb")] {
+            let src = root.join(&format!("__src{name}"))?;
+            resolver.create_dir_all(&src)?;
+            resolver.write_file(&src.join("keep.txt")?, body.as_bytes())?;
+            #[allow(clippy::disallowed_types)]
+            externals.push(UnguardedPath::external(src.as_path().to_path_buf()));
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(externals.len()));
+        let mut handles = Vec::new();
+        for external in externals {
+            let resolver = resolver.clone();
+            let target = target.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                stage_materialize(&resolver, &external, &target)
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("staging thread")
+                .expect("concurrent staging");
+        }
+
+        let final_body = resolver.read_to_string(&target.join("keep.txt")?)?;
+        assert!(
+            final_body == "aaaa" || final_body == "bbbb",
+            "final tree must be one complete staging, got {final_body:?}"
+        );
+        for entry in resolver.read_dir_entries(&target)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".oxdock-staging"),
+                "staging residue remains: {name}"
+            );
+        }
+        assert!(
+            resolver
+                .entry_kind(&root.join(".oxdock-staging.lock")?)
+                .is_err(),
+            "no lock file may be written beside the target"
+        );
+        assert!(
+            resolver
+                .entry_kind(&target.join(STAGING_LOCK_FILE)?)
+                .is_err(),
+            "no lock file may be written inside the target"
+        );
+        for entry in resolver.read_dir_entries(&root)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".oxdock-staging"),
+                "sibling staging residue remains: {name}"
+            );
+        }
         Ok(())
     }
 }

@@ -1,15 +1,16 @@
 #![doc = include_str!("../README.md")]
 
 use oxdock_build::{
-    asset_input_fingerprint, clear_materialize_dir, embed_debug_enabled, embed_force_rebuild,
-    execution_is_skipped, stage_materialize,
+    MaterializeLock, STAGING_LOCK_FILE, asset_input_fingerprint_rooted, clear_materialize_dir,
+    embed_debug_enabled, embed_force_rebuild, execution_is_skipped, lock_materialize_target,
+    stage_materialize, stage_materialize_locked, try_lock_materialize_target,
 };
 use oxdock_core::{ExecIo, run_steps_with_lazy_snapshot};
 use oxdock_embed::{emit_embed_module, gather_assets, runtime_support_tokens};
 #[allow(clippy::disallowed_types)]
 use oxdock_fs::UnguardedPath;
 use oxdock_fs::{GuardedPath, PathResolver};
-use oxdock_parser::{DslMacroInput, ScriptSource};
+use oxdock_parser::{DslMacroInput, RootSource, ScriptSource};
 use oxdock_process::BuiltinEnv;
 use proc_macro::TokenStream;
 use proc_macro2::TokenTree;
@@ -51,6 +52,7 @@ const STAGING_DIR: &str = ".oxdock-staging";
 /// markers) would otherwise leak into embedded assets.
 fn is_internal_artifact(rel_path: &str) -> bool {
     rel_path == HASH_FILE
+        || rel_path == STAGING_LOCK_FILE
         || rel_path.starts_with(STAGING_DIR)
         || rel_path.starts_with(".oxdock-tempdir")
 }
@@ -151,7 +153,89 @@ struct InlinePlan {
     script_span: proc_macro2::Span,
     manifest_resolver: PathResolver,
     out_dir: GuardedPath,
+    workspace_root: GuardedPath,
     fingerprint: String,
+}
+
+/// Resolve the explicit `root:` field (or discovery when absent) to
+/// the LOCAL workspace root the script runs against. The root never
+/// enters the script text; its discriminator (below) enters the
+/// fingerprint so switching `root:` invalidates the cache.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn resolve_workspace_root(
+    input: &DslMacroInput,
+    manifest_resolver: &PathResolver,
+    span: proc_macro2::Span,
+) -> syn::Result<GuardedPath> {
+    match &input.root {
+        None => {
+            oxdock_fs::discover_workspace_root().map_err(|e| syn::Error::new(span, e.to_string()))
+        }
+        Some(RootSource::CargoManifest) => Ok(manifest_resolver.root().clone()),
+        Some(RootSource::Literal(path)) => {
+            let raw = std::path::Path::new(path);
+            let joined;
+            let abs = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                joined = manifest_resolver.root().as_path().join(raw);
+                joined
+            };
+            GuardedPath::new_root(&abs).map_err(|e| syn::Error::new(span, e.to_string()))
+        }
+    }
+}
+
+/// Normalize a relative literal path for the root discriminator:
+/// `.` components drop, `..` components keep, separators become `/`.
+/// The empty result reads as `.` (the manifest directory itself).
+#[allow(clippy::disallowed_types)]
+fn normalize_rel_key(path: &std::path::Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => parts.push("..".to_string()),
+            std::path::Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+            std::path::Component::RootDir => parts.push("/".to_string()),
+            std::path::Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Location-independent discriminator for the execution root, hashed
+/// into the fingerprint: discovery and the manifest helper spell
+/// themselves out, relative literals keep their normalized
+/// manifest-relative form, absolute literals under the manifest
+/// reduce to that same relative form (so a copied tree still
+/// validates), and absolute literals elsewhere contribute their
+/// canonical path (the invocation is already machine-pinned there).
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn root_discriminator(input: &DslMacroInput, manifest_resolver: &PathResolver) -> String {
+    match &input.root {
+        // Unrooted invocations contribute nothing, preserving legacy
+        // digests and parity with `oxdock_build::asset_input_fingerprint`.
+        None => String::new(),
+        Some(RootSource::CargoManifest) => "cargo_manifest".to_string(),
+        Some(RootSource::Literal(literal)) => {
+            let raw = std::path::Path::new(literal);
+            if !raw.is_absolute() {
+                format!("root-rel:{}", normalize_rel_key(raw))
+            } else if let Ok(rel) = raw.strip_prefix(manifest_resolver.root().as_path()) {
+                format!("root-rel:{}", normalize_rel_key(rel))
+            } else {
+                let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+                format!("root-abs:{}", canonical.display())
+            }
+        }
+    }
 }
 
 /// Content fingerprint for a staging location: parse plus environment
@@ -159,21 +243,32 @@ struct InlinePlan {
 /// relocated out_dir without duplicating the sequence. The key is the
 /// user-relative out_dir name, never an absolute display path: absolute
 /// paths would pin validation to one machine and break consumers
-/// building from vendored staging.
+/// building from vendored staging. Script inputs hash through a
+/// resolver rooted at the execution root, matching the directory
+/// `WORKSPACE LOCAL` execution resolves them against, and the root
+/// discriminator distinguishes switching `root:`.
 fn compute_fingerprint(
-    manifest_resolver: &PathResolver,
+    workspace_root: &GuardedPath,
+    root_key: &str,
     script_src: &str,
     script_span: proc_macro2::Span,
     out_dir_key: &str,
 ) -> syn::Result<String> {
     let steps = oxdock_core::parse_script(script_src)
         .map_err(|e| syn::Error::new(script_span, format!("parse error: {e}")))?;
-    let build_context = oxdock_fs::discover_workspace_root()
+    let envs = BuiltinEnv::collect(workspace_root).into_envs();
+    let rooted_resolver = PathResolver::new_guarded(workspace_root.clone(), workspace_root.clone())
         .map_err(|e| syn::Error::new(script_span, e.to_string()))?;
-    let envs = BuiltinEnv::collect(&build_context).into_envs();
     catch_engine_panics(script_span, || {
-        asset_input_fingerprint(manifest_resolver, script_src, &steps, out_dir_key, &envs)
-            .map_err(|e| syn::Error::new(script_span, format!("fingerprint failed: {e:#}")))
+        asset_input_fingerprint_rooted(
+            &rooted_resolver,
+            script_src,
+            &steps,
+            out_dir_key,
+            &envs,
+            root_key,
+        )
+        .map_err(|e| syn::Error::new(script_span, format!("fingerprint failed: {e:#}")))
     })
 }
 
@@ -188,8 +283,11 @@ fn prepare_inline_plan(input: &DslMacroInput) -> syn::Result<InlinePlan> {
         input.out_dir.span(),
     )?;
 
+    let workspace_root = resolve_workspace_root(input, &manifest_resolver, script_span)?;
+    let root_key = root_discriminator(input, &manifest_resolver);
     let fingerprint = compute_fingerprint(
-        &manifest_resolver,
+        &workspace_root,
+        &root_key,
         &script_src,
         script_span,
         &input.out_dir.value(),
@@ -200,6 +298,7 @@ fn prepare_inline_plan(input: &DslMacroInput) -> syn::Result<InlinePlan> {
         script_span,
         manifest_resolver,
         out_dir,
+        workspace_root,
         fingerprint,
     })
 }
@@ -307,11 +406,26 @@ fn expand_prepare_internal(input: &DslMacroInput) -> syn::Result<()> {
     })?;
 
     if should_rebuild(embed_force_rebuild(), cached_out_dir_valid(&plan)) {
-        preflight_out_dir_for_build(&plan.out_dir, input.out_dir.span())?;
-        catch_engine_panics(plan.script_span, || {
-            build_assets(&plan.script_src, plan.script_span, &plan.out_dir)
-        })?;
-        record_cache_hash(&plan, &format!("oxdock_prepare! {}", input.name))?;
+        // The lock lives in host temp storage and touches nothing in
+        // `<out_dir>`, so it is taken FIRST: preflight's probe file
+        // then runs inside the locked transaction instead of racing
+        // a concurrent expansion's gather. The cache is rechecked
+        // under the lock before building.
+        let lock = lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+            .map_err(|e| syn::Error::new(input.out_dir.span(), e.to_string()))?;
+        if should_rebuild(embed_force_rebuild(), cached_out_dir_valid(&plan)) {
+            preflight_out_dir_for_build(&plan.out_dir, input.out_dir.span())?;
+            catch_engine_panics(plan.script_span, || {
+                build_assets(
+                    &plan.script_src,
+                    plan.script_span,
+                    &plan.out_dir,
+                    &plan.workspace_root,
+                    Some(&lock),
+                )
+            })?;
+            record_cache_hash(&plan, &format!("oxdock_prepare! {}", input.name))?;
+        }
     }
     Ok(())
 }
@@ -326,20 +440,39 @@ fn expand_embed_internal(input: &DslMacroInput) -> syn::Result<proc_macro2::Toke
         prepare_inline_plan(input)
     })?;
 
-    if should_rebuild(embed_force_rebuild(), cached_out_dir_valid(&plan)) {
-        preflight_out_dir_for_build(&plan.out_dir, input.out_dir.span())?;
-        catch_engine_panics(plan.script_span, || {
-            build_assets(&plan.script_src, plan.script_span, &plan.out_dir)
-        })?;
-        record_cache_hash(&plan, &format!("oxdock_embed! {}", input.name))?;
-    }
+    // Hold the target lock across any rebuild, hash record, and the
+    // final gather so concurrent expansions of this out_dir cannot
+    // mutate the tree mid-transaction. The lock lives in host temp
+    // storage and touches nothing in `<out_dir>`, so a stale cache
+    // takes it strictly FIRST (before any preflight probe inside
+    // `<out_dir>`, which would otherwise race a concurrent gather);
+    // a valid cache takes it best-effort so read-only vendored
+    // trees still gather.
+    let needs_rebuild = should_rebuild(embed_force_rebuild(), cached_out_dir_valid(&plan));
+    let mut lock: Option<MaterializeLock> = if needs_rebuild {
+        Some(
+            lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+                .map_err(|e| syn::Error::new(input.out_dir.span(), e.to_string()))?,
+        )
+    } else {
+        try_lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+    };
 
-    // Rebuild when the cache is stale, then gather. A valid-but-vacuous
-    // cache (a pre-asset-list hash with wiped staging) gathers nothing:
-    // retry the build once before failing closed.
+    // Rebuild when the cache is stale (rechecked under the lock: a
+    // concurrent expansion may have rebuilt while this one waited),
+    // then gather. A valid-but-vacuous cache (a pre-asset-list hash
+    // with wiped staging) gathers nothing: retry the build once
+    // before failing closed. Preflight runs only inside
+    // `rebuild_embed`, always under the lock held here.
     let mut rebuilt = false;
     if should_rebuild(embed_force_rebuild(), cached_out_dir_valid(&plan)) {
-        rebuild_embed(&plan, name, input.out_dir.span())?;
+        if lock.is_none() {
+            lock = Some(
+                lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+                    .map_err(|e| syn::Error::new(input.out_dir.span(), e.to_string()))?,
+            );
+        }
+        rebuild_embed(&plan, name, input.out_dir.span(), lock.as_ref())?;
         rebuilt = true;
     }
 
@@ -347,7 +480,15 @@ fn expand_embed_internal(input: &DslMacroInput) -> syn::Result<proc_macro2::Toke
         .map_err(|e| syn::Error::new(plan.script_span, e.to_string()))?;
     assets.retain(|asset| !is_internal_artifact(&asset.rel_path));
     if assets.is_empty() && !rebuilt {
-        rebuild_embed(&plan, name, input.out_dir.span())?;
+        // Vacuous-cache retry under a transaction lock, even when the
+        // best-effort cache-hit lock could not be taken.
+        if lock.is_none() {
+            lock = Some(
+                lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+                    .map_err(|e| syn::Error::new(input.out_dir.span(), e.to_string()))?,
+            );
+        }
+        rebuild_embed(&plan, name, input.out_dir.span(), lock.as_ref())?;
         assets = gather_assets(&plan.manifest_resolver, &plan.out_dir)
             .map_err(|e| syn::Error::new(plan.script_span, e.to_string()))?;
         assets.retain(|asset| !is_internal_artifact(&asset.rel_path));
@@ -374,10 +515,17 @@ fn rebuild_embed(
     plan: &InlinePlan,
     name: &syn::Ident,
     out_dir_span: proc_macro2::Span,
+    lock: Option<&MaterializeLock>,
 ) -> syn::Result<()> {
     preflight_out_dir_for_build(&plan.out_dir, out_dir_span)?;
     catch_engine_panics(plan.script_span, || {
-        build_assets(&plan.script_src, plan.script_span, &plan.out_dir)
+        build_assets(
+            &plan.script_src,
+            plan.script_span,
+            &plan.out_dir,
+            &plan.workspace_root,
+            lock,
+        )
     })?;
     record_cache_hash(plan, &format!("oxdock_embed! {name}"))
 }
@@ -435,6 +583,8 @@ fn build_assets(
     script: &str,
     span: proc_macro2::Span,
     out_dir: &GuardedPath,
+    workspace_root: &GuardedPath,
+    lock: Option<&MaterializeLock>,
 ) -> syn::Result<GuardedPath> {
     let debug_embed = embed_debug_enabled();
 
@@ -445,11 +595,9 @@ fn build_assets(
 
     let resolver =
         PathResolver::from_manifest_env().map_err(|e| syn::Error::new(span, e.to_string()))?;
-    let workspace_root =
-        oxdock_fs::discover_workspace_root().map_err(|e| syn::Error::new(span, e.to_string()))?;
 
     let output = catch_engine_panics(span, || {
-        run_steps_with_lazy_snapshot(&workspace_root, &steps, ExecIo::new()).map_err(|e| {
+        run_steps_with_lazy_snapshot(workspace_root, &steps, ExecIo::new()).map_err(|e| {
             // IMPORTANT: Use alternate formatting to include the full error chain and filesystem snapshot.
             syn::Error::new(span, format!("execution error: {e:#}"))
         })
@@ -497,8 +645,14 @@ fn build_assets(
     }
 
     // Atomically stage-and-sync the new output over the live directory
-    // (no destructive wipe window).
-    stage_materialize(&resolver, &final_cwd_external, out_dir)
+    // (no destructive wipe window). Under the caller's transaction
+    // lock when one is held, so materialize + hash + gather stay
+    // atomic against concurrent expansions of this out_dir.
+    let materialized = match lock {
+        Some(_) => stage_materialize_locked(&resolver, &final_cwd_external, out_dir),
+        None => stage_materialize(&resolver, &final_cwd_external, out_dir),
+    };
+    materialized
         .map_err(|e| syn::Error::new(span, format!("failed to materialize into out_dir: {e:#}")))?;
 
     Ok(final_cwd)
@@ -612,6 +766,119 @@ fn expand_oxdock(input: proc_macro2::TokenStream) -> syn::Result<proc_macro2::To
         }
     };
     Ok(ts_out)
+}
+
+/// Run the DSL to completion under an explicit guarded root, capturing
+/// stdout and stderr separately. Returns `DiagnosticResult<ExecOutput>`
+/// (re-exported by the `oxdock` facade); nonzero inner exits ride in
+/// `exit_code`. Script args are empty unless supplied explicitly with
+/// `args: <Vec<String> expr>,` before the DSL block; the host process
+/// argv is never staged implicitly. The expansion is
+/// self-contained: it calls `::oxdock::run_steps_captured` and
+/// evaluates the steps block under an inner
+/// `use ::oxdock::oxdock_parser;`, so no caller import of
+/// `oxdock_parser` (or `oxdock_core`) is ever required.
+#[proc_macro]
+pub fn oxdock_exec(input: TokenStream) -> TokenStream {
+    match expand_exec_like(input.into(), false) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Spawn the DSL on a background thread under an explicit guarded
+/// root. Returns `DiagnosticResult<SpawnedExec>`; see
+/// `oxdock_exec!` for the `args:` override.
+#[proc_macro]
+pub fn oxdock_spawn(input: TokenStream) -> TokenStream {
+    match expand_exec_like(input.into(), true) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+struct ExecMacroInput {
+    root: syn::Expr,
+    args: Option<syn::Expr>,
+    script: proc_macro2::TokenStream,
+}
+
+impl syn::parse::Parse for ExecMacroInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let root: syn::Expr = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let mut args = None;
+        if input.peek(syn::Ident) {
+            let fork = input.fork();
+            let label: syn::Ident = fork.parse()?;
+            if label == "args" && fork.peek(syn::Token![:]) {
+                input.parse::<syn::Ident>()?;
+                input.parse::<syn::Token![:]>()?;
+                args = Some(input.parse()?);
+                input.parse::<syn::Token![,]>()?;
+            }
+        }
+        let content;
+        syn::braced!(content in input);
+        let script: proc_macro2::TokenStream = content.parse()?;
+        if !input.is_empty() {
+            return Err(syn::Error::new(
+                input.span(),
+                "trailing tokens after DSL block",
+            ));
+        }
+        Ok(Self { root, args, script })
+    }
+}
+
+fn expand_exec_like(
+    input: proc_macro2::TokenStream,
+    spawn: bool,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let parsed: ExecMacroInput = syn::parse2(input)?;
+    let steps_ts = expand_oxdock(parsed.script)?;
+    let root = &parsed.root;
+    let args_ts = match &parsed.args {
+        Some(args) => quote! { Some(#args) },
+        None => quote! { None },
+    };
+    // Hygienic mixed-site bindings, evaluated in caller order: root
+    // and args first (they may reference caller locals such as a
+    // variable named `steps`), then the steps block inside its own
+    // inner scope, whose `#var` interpolations keep their call-site
+    // spans. The inner `use ::oxdock::oxdock_parser;` resolves the
+    // `oxdock!` emission's bare `oxdock_parser::` paths without any
+    // caller import, and the runner resolves absolutely through the
+    // facade: no local `mod oxdock` can shadow either path, and no
+    // bare `oxdock_core::` path is emitted.
+    let root_ident = syn::Ident::new("__oxdock_root", proc_macro2::Span::mixed_site());
+    let args_ident = syn::Ident::new("__oxdock_args", proc_macro2::Span::mixed_site());
+    let steps_ident = syn::Ident::new("__oxdock_steps", proc_macro2::Span::mixed_site());
+    if spawn {
+        Ok(quote! {
+            {
+                let #root_ident = #root;
+                let #args_ident = #args_ts;
+                let #steps_ident = {
+                    use ::oxdock::oxdock_parser;
+                    #steps_ts
+                };
+                ::oxdock::spawn_steps_captured(#root_ident, #steps_ident, #args_ident)
+            }
+        })
+    } else {
+        Ok(quote! {
+            {
+                let #root_ident = #root;
+                let #args_ident = #args_ts;
+                let #steps_ident = {
+                    use ::oxdock::oxdock_parser;
+                    #steps_ts
+                };
+                ::oxdock::run_steps_captured(#root_ident, &#steps_ident, #args_ident)
+            }
+        })
+    }
 }
 
 /// Walk the token stream and collect all `#ident` pairs, recursing into groups.
@@ -1728,6 +1995,38 @@ fn emit_step(step: &Step, interp: &[(proc_macro2::Ident, usize)]) -> proc_macro2
 mod tests {
     use super::*;
 
+    #[test]
+    fn exec_like_macros_expand_to_captured_runners() {
+        let exec: proc_macro2::TokenStream = "&root, { WORKSPACE LOCAL; ECHO hi; }"
+            .parse()
+            .expect("tokens");
+        let text = expand_exec_like(exec, false).expect("expand").to_string();
+        assert!(text.contains("run_steps_captured"), "{text}");
+        assert!(text.contains("None"), "{text}");
+        // The runner resolves through the facade crate name, and the
+        // caller's root expression binds before the steps block so a
+        // caller local named `steps` is never shadowed by expansion.
+        assert!(text.contains(":: oxdock :: run_steps_captured"), "{text}");
+        assert!(text.contains(":: oxdock :: oxdock_parser"), "{text}");
+        assert!(
+            !text.contains("oxdock_core ::"),
+            "bare oxdock_core path must not be emitted: {text}"
+        );
+        let root_at = text.find("__oxdock_root").expect("root binding");
+        let steps_at = text.find("__oxdock_steps").expect("steps binding");
+        assert!(root_at < steps_at, "root must bind before steps: {text}");
+
+        let spawn: proc_macro2::TokenStream = concat!(
+            "&root, args: vec![\"--container=x\".to_string()], ",
+            "{ WORKSPACE LOCAL; ECHO hi; }"
+        )
+        .parse()
+        .expect("tokens");
+        let text = expand_exec_like(spawn, true).expect("expand").to_string();
+        assert!(text.contains("spawn_steps_captured"), "{text}");
+        assert!(text.contains("--container=x"), "{text}");
+    }
+
     fn make_ctx() -> (oxdock_fs::GuardedTempDir, PathResolver, GuardedPath) {
         let temp = GuardedPath::tempdir().expect("tempdir");
         let root = temp.as_guarded_path().clone();
@@ -1853,6 +2152,7 @@ mod tests {
                 proc_macro2::Span::call_site(),
             )),
             out_dir: syn::LitStr::new(assets_rel, proc_macro2::Span::call_site()),
+            root: None,
         };
 
         let ts = expand_embed_internal(&input).expect("inline build should succeed");
@@ -1876,6 +2176,7 @@ mod tests {
             script_span: proc_macro2::Span::call_site(),
             manifest_resolver: resolver,
             out_dir: out,
+            workspace_root: root.clone(),
             fingerprint: "deadbeef".into(),
         };
         assert!(!cached_out_dir_valid(&plan), "no hash file yet");
@@ -1943,6 +2244,7 @@ mod tests {
             script_span: proc_macro2::Span::call_site(),
             manifest_resolver: resolver,
             out_dir: out,
+            workspace_root: root.clone(),
             fingerprint: "deadbeef".into(),
         };
         let live = plan.out_dir.join("x.txt").expect("join");
@@ -1970,6 +2272,7 @@ mod tests {
             script_span: proc_macro2::Span::call_site(),
             manifest_resolver: resolver,
             out_dir: out,
+            workspace_root: root.clone(),
             fingerprint: "deadbeef".into(),
         };
         record_cache_hash(&plan, "oxdock_embed! Demo").expect("record");
@@ -2003,8 +2306,9 @@ mod tests {
         let script = "WRITE asset.txt x";
         let steps = oxdock_core::parse_script(script).expect("parse");
         let envs = std::collections::HashMap::new();
-        let hash = asset_input_fingerprint(&resolver_a, script, &steps, "prebuilt", &envs)
-            .expect("fingerprint");
+        let hash =
+            asset_input_fingerprint_rooted(&resolver_a, script, &steps, "prebuilt", &envs, "")
+                .expect("fingerprint");
         let hash_path = out_a.join(HASH_FILE).expect("join");
         resolver_a
             .write_file(&hash_path, hash.as_bytes())
@@ -2030,6 +2334,7 @@ mod tests {
             script_span: proc_macro2::Span::call_site(),
             manifest_resolver: resolver_b,
             out_dir: out_b,
+            workspace_root: root_b.clone(),
             fingerprint: hash,
         };
         assert!(
@@ -2039,12 +2344,13 @@ mod tests {
 
         // An absolute display key would not: location leaks into the
         // digest and every move looks like a content change.
-        let abs_hash = asset_input_fingerprint(
+        let abs_hash = asset_input_fingerprint_rooted(
             &plan.manifest_resolver,
             script,
             &steps,
             &plan.out_dir.display().to_string(),
             &envs,
+            "",
         )
         .expect("fingerprint");
         let moved = InlinePlan {
@@ -2052,6 +2358,7 @@ mod tests {
             script_span: proc_macro2::Span::call_site(),
             manifest_resolver: plan.manifest_resolver.clone(),
             out_dir: plan.out_dir.clone(),
+            workspace_root: plan.workspace_root.clone(),
             fingerprint: abs_hash,
         };
         assert!(
