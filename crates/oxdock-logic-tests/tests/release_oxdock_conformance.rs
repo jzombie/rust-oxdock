@@ -1300,8 +1300,8 @@ fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
         )
         .expect_err("unknown format must fail");
     assert!(
-        format!("{err:#}").contains("EXIT requested with code 1"),
-        "unknown format exits: {err:#}"
+        format!("{err:#}").contains("expected one of \"tarball\", \"raw\", got \"zip\""),
+        "unknown format names the closed set: {err:#}"
     );
     let err = run
         .call(
@@ -2207,6 +2207,44 @@ fn oxdock_build_skips_cargo_block_when_crates_io_publish_is_off() -> Result<()> 
     Ok(())
 }
 
+/// The installer config fails closed on a blank variant: the
+/// config variant is `ACTIVE_INSTALLER_VARIANT`-typed, so `""`
+/// (the no-scripts sentinel) can never bind into an active
+/// config and reach the installer CLI. Callers guard the
+/// sentinel before constructing a config.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn rust_lib_generate_install_instructions_rejects_blank_variant() -> Result<()> {
+    use std::collections::BTreeMap;
+    let run = rust_lib_harness()?;
+    let mut config = BTreeMap::new();
+    config.insert("variant".to_string(), str_value(""));
+    config.insert("product".to_string(), str_value("demo"));
+    config.insert(
+        "latest_base".to_string(),
+        str_value("https://example.com/latest"),
+    );
+    config.insert(
+        "tag_base".to_string(),
+        str_value("https://example.com/tags"),
+    );
+    config.insert("version".to_string(), str_value("9.9.9-t"));
+    let (err, stderr) = run.call_err(
+        "GENERATE_INSTALL_INSTRUCTIONS",
+        vec![
+            oxdock_core::Value::map(config),
+            list_value(&["x86_64-unknown-linux-musl"]),
+        ],
+    );
+    let rendered = format!("{err}\n{stderr}");
+    assert!(
+        rendered.contains("expected one of \"generic\", \"oxdock\", got \"\""),
+        "blank variant must fail the active-set bind naming the set: {rendered}"
+    );
+    Ok(())
+}
+
 /// Installer configuration validates whole at resolve: an
 /// unknown variant, generation without bins or without the
 /// tarball format the scripts download, and a repository the
@@ -2228,7 +2266,7 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 release_bins = ["demo"]
                 release_installer_variant = "plain"
             "#},
-            "invalid release_installer_variant 'plain'",
+            "invalid release_installer_variant 'plain' (want generic or oxdock, or remove the key to ship no installer scripts)",
         ),
         (
             indoc::indoc! {r#"

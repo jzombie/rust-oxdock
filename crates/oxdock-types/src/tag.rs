@@ -68,7 +68,8 @@ pub struct Field {
 /// Builtins are variants, so exhaustiveness is compiler-checked wherever
 /// tags are matched. [`TypeTag::Custom`] carries a host descriptor for
 /// opaque handles. [`TypeTag::ListOf`], [`TypeTag::Record`],
-/// [`TypeTag::MapOf`], and [`TypeTag::Union`] share their payloads
+/// [`TypeTag::MapOf`], [`TypeTag::Union`], and
+/// [`TypeTag::LiteralUnion`] share their payloads
 /// through [`Arc`]: cheap clones, no leaks, freed
 /// when the last owner drops. Bare `List` and `Map`
 /// are runtime words only, never declaration spellings. Unknown
@@ -112,6 +113,14 @@ pub enum TypeTag {
     /// construction, and every comparison is subset-based, so member
     /// order never matters.
     Union(Arc<str>, Arc<[TypeTag]>),
+    /// Closed string set (`"full" | "prose"`): admission is exact
+    /// membership in the literal set, and admitted values stay plain
+    /// `STRING` words, so no word reader changes. The spelling is
+    /// computed once at construction from the quoted members and
+    /// shared, like [`TypeTag::Union`]. Construction deduplicates
+    /// members (first-seen order) and every comparison is
+    /// subset-based, so member order never matters.
+    LiteralUnion(Arc<str>, Arc<[String]>),
 }
 
 /// The `ANY` word for rendered tags: one shared instance so generic
@@ -206,6 +215,9 @@ impl std::fmt::Debug for TypeTag {
             // so no member detail is lost. Bare words share the
             // `name()` delegation below, which is itself exhaustive.
             TypeTag::Union(spelling, _) => write!(f, "Union({spelling})"),
+            TypeTag::LiteralUnion(spelling, _) => {
+                write!(f, "LiteralUnion({spelling})")
+            }
             tag => write!(f, "{}", tag.name()),
         }
     }
@@ -233,6 +245,61 @@ impl TypeTag {
         TypeTag::Union(spelling, Arc::from(members))
     }
 
+    /// Build a literal-union tag from its string members, computing
+    /// the canonical spelling from the quoted members. Single source
+    /// for the spelling: the resolve path and static literal
+    /// inference share it. Duplicate members collapse here
+    /// (first-seen order), so every caller compares equal sets
+    /// equally; a single member stays a singleton set. An empty set
+    /// panics: it would name nothing, admit nothing vacuously, and
+    /// render an empty spelling, so construction fails loud on the
+    /// programmer error instead of minting a bottom type.
+    pub fn literal_union(members: Vec<String>) -> TypeTag {
+        assert!(
+            !members.is_empty(),
+            "literal_union needs at least one member"
+        );
+        let mut unique: Vec<String> = Vec::with_capacity(members.len());
+        for member in members {
+            if !unique.contains(&member) {
+                unique.push(member);
+            }
+        }
+        let spelling: Arc<str> = unique
+            .iter()
+            .map(|member| render_literal_member(member))
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .into();
+        TypeTag::LiteralUnion(spelling, Arc::from(unique))
+    }
+
+    /// The admitted strings of a [`TypeTag::LiteralUnion`], `None`
+    /// for every other tag. Single owner for the member projection,
+    /// so schema rendering and subset checks never restate the
+    /// pattern.
+    pub fn literal_members(&self) -> Option<&[String]> {
+        match self {
+            TypeTag::LiteralUnion(_, members) => Some(members),
+            _ => None,
+        }
+    }
+
+    /// Whether the tag is a closed string set, or a union carrying
+    /// one beside other members (the nullable form `ROLE|NULL` a
+    /// `Option<E>` parameter builds). Single owner for the shape
+    /// test, so doc rendering and sidecar checks never restate the
+    /// pattern for one spelling and drift on the other.
+    pub fn has_literal_union(&self) -> bool {
+        match self {
+            TypeTag::LiteralUnion(..) => true,
+            TypeTag::Union(_, members) => members
+                .iter()
+                .any(|member| matches!(member, TypeTag::LiteralUnion(..))),
+            _ => false,
+        }
+    }
+
     /// Display name: the builtin label, the custom descriptor name, or
     /// the coarse word kind for shaped compounds. Field detail renders
     /// structurally, never through this string. Borrowed in every
@@ -258,6 +325,7 @@ impl TypeTag {
             // Borrowed from the stored spelling: computed once at
             // construction, shared by every clone.
             TypeTag::Union(spelling, _) => spelling,
+            TypeTag::LiteralUnion(spelling, _) => spelling,
             TypeTag::Custom(descriptor) => descriptor.name,
             TypeTag::ListOf(_) => LIST_TYPE_NAME,
             TypeTag::MapOf(_) => MAP_TYPE_NAME,
@@ -315,7 +383,8 @@ impl TypeTag {
             | TypeTag::Custom(_)
             | TypeTag::ListOf(_)
             | TypeTag::MapOf(_)
-            | TypeTag::Union(..) => None,
+            | TypeTag::Union(..)
+            | TypeTag::LiteralUnion(..) => None,
         }
     }
 
@@ -327,6 +396,38 @@ impl TypeTag {
     pub fn allows_extra_fields(&self) -> bool {
         matches!(self, TypeTag::Record(_, true))
     }
+}
+
+/// A Rust enum whose variants are the members of one closed OxDock
+/// string set. Implementors spell the set once in [`Self::VARIANTS`];
+/// the tag, an optional host-module type registration, and host
+/// parameter extraction all read that single list, so the Rust enum
+/// and the DSL type can never drift apart. Generated by
+/// `#[oxdock_enum]` in `oxdock-func-macro`; hand implementations
+/// must keep the three methods in agreement with `VARIANTS`.
+pub trait OxDockLiteralEnum: Sized + Copy {
+    /// Every admitted literal, in declaration order.
+    const VARIANTS: &'static [&'static str];
+
+    /// Parse one admitted literal, `None` outside the set.
+    fn from_literal(value: &str) -> Option<Self>;
+
+    /// The literal spelling of one variant.
+    fn to_literal(self) -> &'static str;
+
+    /// The closed-set tag naming exactly [`Self::VARIANTS`].
+    fn literal_union_tag() -> TypeTag {
+        TypeTag::literal_union(Self::VARIANTS.iter().map(|v| (*v).to_string()).collect())
+    }
+}
+
+/// Render one literal-union member as its quoted spelling:
+/// `"full"`. Single owner for quoted literal rendering in type
+/// spellings, so members carrying `"`, `\`, or control characters
+/// escape canonically (the DSL string escaper) and the rendered
+/// spelling always reparses to the same member.
+pub fn render_literal_member(member: &str) -> String {
+    crate::literal::render_quoted(member)
 }
 
 /// Render one tag structurally: shaped tags name their contents
@@ -387,7 +488,7 @@ pub fn render_default_value(value: &Value) -> String {
         return format!("{b}");
     }
     if let Some(s) = value.as_str() {
-        return format!("\"{s}\"");
+        return render_literal_member(s);
     }
     format!("{value:?}")
 }
@@ -524,6 +625,21 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticRes
                 ))
             }
         }
+        // Closed string set: only an admitted literal passes, and a
+        // miss names the whole set plus the offending value.
+        TypeTag::LiteralUnion(_, members) => match value.as_str() {
+            Some(text) if members.iter().any(|member| member == text) => Ok(()),
+            Some(text) => Err(dsl_diag::literal_not_allowed(
+                path,
+                members,
+                &format!("{text:?}"),
+            )),
+            None => Err(dsl_diag::literal_not_allowed(
+                path,
+                members,
+                value.type_name(),
+            )),
+        },
         // Admission set: any member passing admits the value, so
         // member order never matters. All members failing names the
         // set, never a single member.

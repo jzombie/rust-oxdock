@@ -515,7 +515,7 @@ fn null_word_string_binding_to_null_fails_closed() {
     )
     .expect_err("string literal must not coerce to NULL");
     assert!(
-        format!("{err}").contains("expected `NULL`, got `STRING`"),
+        format!("{err}").contains("expected `NULL`, got `\"null\"`"),
         "bare NULL slot names the mismatch: {err}"
     );
     let err = run_script(
@@ -528,7 +528,7 @@ fn null_word_string_binding_to_null_fails_closed() {
     )
     .expect_err("record field string must not coerce to NULL");
     assert!(
-        format!("{err}").contains("expected `NULL`, got `STRING`"),
+        format!("{err}").contains("expected `NULL`, got `\"null\"`"),
         "record NULL field names the mismatch: {err}"
     );
 }
@@ -560,6 +560,7 @@ fn template_null_returning_call_rejected_statically() {
         funcs: vec![ReturnsNull::registration()],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine

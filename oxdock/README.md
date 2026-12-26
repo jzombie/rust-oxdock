@@ -10,9 +10,9 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.58.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.59.0-alpha/oxdock/)
 
-Add it to your Rust build with `cargo add oxdock@0.58.0-alpha`, or install the standalone runner with `cargo install oxdock@0.58.0-alpha`.
+Add it to your Rust build with `cargo add oxdock@0.59.0-alpha`, or install the standalone runner with `cargo install oxdock@0.59.0-alpha`.
 
 ### Run a script with the CLI
 
@@ -573,7 +573,7 @@ ASSERT_EQ $t "absent"
 Install the binary from the registry:
 
 ```sh
-cargo install oxdock@0.58.0-alpha
+cargo install oxdock@0.59.0-alpha
 ```
 
 Run a script file:
@@ -872,8 +872,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.58.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.58.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.59.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.59.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -885,7 +885,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.58.0-alpha"
+    "alpha OxDock 0.59.0-alpha"
 );
 ```
 
@@ -996,6 +996,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -1046,6 +1049,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -1132,6 +1138,79 @@ literal syntax, `$var.key` traversal, and `FOR` iteration remain `LIST`
 and `MAP` only, so queryable containers expose host accessor functions
 (`MATRIX_GET($m, $row, $col)`) instead of new syntax.
 
+### Reference: closed string sets from a Rust enum
+
+You can turn a Rust enum into a fixed set of allowed strings for
+scripts. In the example below:
+
+1. The Rust variant is `FastPath`.
+2. The macro makes the script string `"fast_path"` from it.
+3. You register the set under a name you pick: `"MODE"`.
+4. A script writes `LET $m: MODE = "fast_path"`. Any other string fails.
+
+That is the whole translation. Write `FastPath` in Rust, register
+`MODE` yourself, and write `"fast_path"` in scripts. The example
+runs as written:
+
+```rust
+use oxdock::{DiagnosticResult, Engine, HostModule, OxDockFn, Value, oxdock_enum, oxdock_func};
+use oxdock::oxdock_core::OxDockLiteralEnum;
+use oxdock::oxdock_core::TypeTag;
+
+/// Closed string set of engine modes. The macro turns each
+/// PascalCase variant into its snake_case literal at compile time:
+/// `FastPath` becomes `"fast_path"`.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    FastPath,
+    SlowPath,
+}
+
+/// Describe one mode, or `none` when the argument is omitted.
+#[oxdock_func(pure, returns = TypeTag::String)]
+fn describe_mode(
+    /// Optional mode. `#[literal_enum]` parses the script word
+    /// back into the enum; omission extracts to `None`.
+    #[optional]
+    #[literal_enum]
+    mode: Option<Mode>,
+) -> DiagnosticResult<Value> {
+    Ok(Value::string(match mode {
+        Some(mode) => mode.to_literal().to_string(),
+        None => "none".to_string(),
+    }))
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut engine = Engine::new();
+    let mut module = HostModule::new("DEMO");
+    module.funcs = vec![DescribeMode::registration()];
+    // Registered under this exact ALL_UPPERCASE name. The name is
+    // supplied here, not derived from the enum name `Mode`.
+    engine.register_module(module.with_literal_type::<Mode>("MODE"));
+
+    let temp = oxdock::GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let steps: Vec<oxdock::oxdock_parser::Step> = oxdock::oxdock! {
+        modules: [DEMO],
+        IMPORT [DEMO]
+        LET $m: MODE = "fast_path"
+        LET $label: STRING = DESCRIBE_MODE($m)
+        LET $none: STRING = DESCRIBE_MODE()
+    };
+    let run = engine.run_steps_without_snapshot(&root, &steps)?;
+    assert_eq!(run.bindings["m"].as_str(), Some("fast_path"));
+    assert_eq!(run.bindings["label"].as_str(), Some("fast_path"));
+    assert_eq!(run.bindings["none"].as_str(), Some("none"));
+    Ok(())
+}
+```
+
+Scripts can declare a set like this without Rust too:
+`TYPE ROLE = "full" | "prose"`. Only `"full"` and `"prose"` pass.
+Any other string fails and names the set.
+
 ### Reference: stateful functions
 
 Without `pure`, the first parameter must be `cx: &mut StepCtx<P>`, which
@@ -1165,6 +1244,9 @@ fn main() {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -1208,6 +1290,9 @@ fn main() {
         // Inline payload registered on its owning module.
         types: vec![EntityId::descriptor()],
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         states: vec![],
     });
     let val = oxdock::Value::mint_inline(EntityId::descriptor(), EntityId(7));
@@ -1310,6 +1395,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -1396,7 +1484,7 @@ Or pin the version in `Cargo.toml`:
 
 ```toml
 [dependencies]
-oxdock = { version = "0.58.0-alpha", default-features = false }
+oxdock = { version = "0.59.0-alpha", default-features = false }
 ```
 
 ## Glossary

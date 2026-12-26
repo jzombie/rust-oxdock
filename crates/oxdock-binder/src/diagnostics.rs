@@ -379,6 +379,23 @@ pub fn typing_empty_union() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_TYPING_MIXED_LITERAL_UNION: &str = "dsl.typing.mixed_literal_union";
+
+/// Literal union mixed with a non-string type. Takes the rendered
+/// union spelling: string literals may only union with other string
+/// literals, `STRING` (which absorbs them), or `NULL` (the nullable
+/// form of the set).
+pub fn typing_mixed_literal_union(spelling: &str) -> Diagnostic {
+    let message = format!(
+        "literal values in `{spelling}` may only union with string literals, `{STRING_TYPE_NAME}`, or `NULL`"
+    );
+    Diagnostic::new(
+        KEY_DSL_TYPING_MIXED_LITERAL_UNION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TYPE, spelling)]),
+    )
+}
+
 pub const KEY_DSL_ALIAS_ALREADY_DEFINED: &str = "dsl.alias.already_defined";
 
 /// Alias name already defined as an alias.
@@ -1871,11 +1888,13 @@ pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
 
 pub const KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP: &str = "dsl.func.optional_without_map";
 
-/// Optional parameter whose type does not admit an empty MAP.
-/// Omission fills an empty MAP, so the declaration fails naming the
-/// parameter and function.
+/// Optional parameter whose type admits no neutral omission fill:
+/// neither an empty MAP nor `NULL` verifies against it, so the
+/// declaration fails naming the parameter and function.
 pub fn func_optional_without_map(param: &str, func: &str) -> Diagnostic {
-    let message = format!("param '{param}' of '{func}' is optional without a {MAP_TYPE_NAME} type");
+    let message = format!(
+        "param '{param}' of '{func}' is optional without an omittable ({MAP_TYPE_NAME} or NULL) type"
+    );
     Diagnostic::new(
         KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP,
         message,
@@ -3195,7 +3214,7 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP);
         assert_eq!(
             diag.message(),
-            "param 'p' of 'f' is optional without a MAP type"
+            "param 'p' of 'f' is optional without an omittable (MAP or NULL) type"
         );
         assert_eq!(field(&diag, "function"), "f");
         assert_eq!(field(&diag, "param"), "p");

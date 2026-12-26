@@ -5315,6 +5315,8 @@ fn collect_spelling_deps(
                 collect_spelling_deps(state, member, visited, out);
             }
         }
+        // Literal members depend on no alias, harvest, or import.
+        oxdock_parser::Spelled::Literal(_) => {}
     }
 }
 

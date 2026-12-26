@@ -6,13 +6,14 @@
 
 use indoc::indoc;
 use oxdock_core::{
-    DryRunInput, Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema,
-    STD_MODULE_NAME, TypeTag, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
+    DryRunInput, Engine, EngineOutput, Field, HostModule, HostRegistration, LiteralTypeEntry,
+    OxDockFn, OxDockLiteralEnum, OxDockType, RecordSchema, STD_MODULE_NAME, TypeTag, Value,
+    compile_graph_with_fs_modules_and_entry, dry_run_listing,
 };
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, WorkspaceFs};
-use oxdock_func_macro::{oxdock_func, oxdock_type};
-use oxdock_process::MockProcessManager;
+use oxdock_func_macro::{oxdock_enum, oxdock_func, oxdock_type};
+use oxdock_process::{MockProcessManager, ProcessManager};
 use std::fmt;
 
 /// Walk one `Diagnostic` source chain for a needle: wrappers render
@@ -69,6 +70,7 @@ fn run_with_tag_hosts(root: &GuardedPath, script: &str) -> Result<(), anyhow::Er
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     Ok(engine.run_script(root, script).map(|_| ())?)
@@ -104,6 +106,7 @@ fn engine_with_two_host_types() -> Engine<oxdock_process::DefaultProcessManager>
         funcs: vec![],
         types: vec![H1::descriptor(), H2::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -597,6 +600,7 @@ fn type_alias_collisions_with_host_type_and_schema_fail() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -672,6 +676,7 @@ fn engine_runs_with_custom_process_manager() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     let run = engine
@@ -848,6 +853,7 @@ fn run_with_matrix_hosts(root: &GuardedPath, script: &str) -> Result<EngineOutpu
         ],
         types: vec![Matrix::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     Ok(engine.run_script(root, script)?)
@@ -883,6 +889,7 @@ fn duplicate_qualified_registration_panics() {
         funcs: vec![MakeTag::registration()],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     };
     engine.register_module(module());
@@ -921,6 +928,7 @@ fn host_module_cannot_reclaim_std_name() {
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -937,6 +945,7 @@ fn same_base_name_in_different_modules_coexists() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -944,6 +953,7 @@ fn same_base_name_in_different_modules_coexists() {
         funcs: vec![MakeTag::registration()],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -976,6 +986,7 @@ fn union_preserves_distinct_customs_sharing_bare_name() {
         funcs: vec![MakeTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -983,6 +994,7 @@ fn union_preserves_distinct_customs_sharing_bare_name() {
         funcs: vec![MakeImpostorTag::registration()],
         types: vec![ImpostorTag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -1013,6 +1025,7 @@ fn conflicting_payload_type_for_live_name_panics() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     // Same (module, name), different descriptor: the single gatekeeper
@@ -1022,6 +1035,7 @@ fn conflicting_payload_type_for_live_name_panics() {
         funcs: vec![],
         types: vec![ImpostorTag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1043,6 +1057,7 @@ fn host_record_schema_resolves_qualified_and_bare() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -1168,6 +1183,7 @@ fn nested_and_block_local_func_sigs_stay_validation_gated() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -1237,6 +1253,7 @@ fn host_record_schemas_share_bare_across_modules_via_qualified() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -1247,6 +1264,7 @@ fn host_record_schemas_share_bare_across_modules_via_qualified() {
             name: "EMP",
             fields: emp_other_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -1336,6 +1354,7 @@ fn duplicate_qualified_record_schema_panics() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -1346,6 +1365,7 @@ fn duplicate_qualified_record_schema_panics() {
             name: "EMP",
             fields: emp_other_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1364,6 +1384,7 @@ fn host_descriptor_types_resolve_qualified() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -1393,6 +1414,7 @@ fn host_descriptor_types_resolve_qualified() {
         funcs: vec![MakeTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine2.register_module(HostModule {
@@ -1400,6 +1422,7 @@ fn host_descriptor_types_resolve_qualified() {
         funcs: vec![],
         types: vec![ImpostorTag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine2
@@ -1482,6 +1505,7 @@ fn bare_host_module_type_fails_closed_naming_qualified() {
                 fields: emp_fields(),
             },
         ],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -1597,6 +1621,7 @@ fn file_alias_shadows_host_module_for_qualified_types() {
             name: "THING",
             fields: emp_other_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -1630,6 +1655,7 @@ fn duplicate_qualified_record_schema_distinct_field_types_panics() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -1647,6 +1673,7 @@ fn duplicate_qualified_record_schema_distinct_field_types_panics() {
                 alias: None,
             }]),
         }],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1664,6 +1691,7 @@ fn duplicate_qualified_record_schema_distinct_optional_panics() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -1681,6 +1709,7 @@ fn duplicate_qualified_record_schema_distinct_optional_panics() {
                 alias: None,
             }]),
         }],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1697,6 +1726,7 @@ fn empty_host_module_name_panics() {
         funcs: vec![],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1715,6 +1745,7 @@ fn qualified_spelling_as_type_name_panics() {
             name: "BAD::NAME",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1733,6 +1764,7 @@ fn builtin_shadowing_host_schema_panics() {
             name: "STRING",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
 }
@@ -1752,6 +1784,7 @@ fn types_lists_only_imported_host_modules() {
             name: "EMP",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     engine.register_module(HostModule {
@@ -1762,6 +1795,7 @@ fn types_lists_only_imported_host_modules() {
             name: "FROB",
             fields: emp_other_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let out = engine
@@ -2233,6 +2267,7 @@ fn type_describe_alias_to_custom_reports_alias() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -2399,6 +2434,7 @@ fn cross_branch_file_vs_host_alias_collision() {
                 alias: None,
             }]),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -2450,6 +2486,7 @@ fn file_vs_host_bare_harvest_collision() {
                 alias: None,
             }]),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -2486,6 +2523,7 @@ fn call_before_host_import_fails_closed() {
             name: "W",
             fields: emp_fields(),
         }],
+        literal_types: vec![],
         states: vec![],
     });
     let err = engine
@@ -2826,6 +2864,7 @@ fn imported_file_with_host_and_harvest_signatures_resolves() {
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         types: vec![Tag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: vec![],
     });
     engine
@@ -2947,6 +2986,7 @@ fn dry_run_validation_with_host_types() {
             funcs: vec![MakeTag::registration(), ReadTag::registration()],
             types: vec![Tag::descriptor()],
             record_schemas: vec![],
+            literal_types: vec![],
             states: vec![],
         }
     }
@@ -3291,4 +3331,243 @@ fn type_describe_func_only_alias_exposes_no_types() {
         diagnostic_chain_contains(&err, "unknown type"),
         "allowlist gates the base: {err:#}"
     );
+}
+
+/// A Rust enum shared as a closed OxDock string set: the macro
+/// derives spellings and conversion, the host module registers the
+/// set as a script-visible type, and both sides read one list.
+#[oxdock_enum(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    FastPath,
+    SlowPath,
+}
+
+/// Describe an optional mode: `Mode` when present, `none`
+/// when the argument is omitted or `NULL`.
+#[oxdock_func(pure, returns = TypeTag::String)]
+fn describe_mode(
+    /// Optional mode spelling.
+    #[optional]
+    #[literal_enum]
+    mode: Option<Mode>,
+) -> DiagnosticResult<Value> {
+    Ok(Value::string(match mode {
+        Some(mode) => mode.to_literal().to_string(),
+        None => "none".to_string(),
+    }))
+}
+
+fn mode_module<P: ProcessManager>() -> HostModule<P> {
+    let mut module = HostModule::new("TEST");
+    module.funcs = vec![DescribeMode::registration()];
+    module.with_literal_type::<Mode>("MODE")
+}
+
+fn run_with_mode_host(root: &GuardedPath, script: &str) -> DiagnosticResult<EngineOutput> {
+    let mut engine = Engine::new();
+    engine.register_module(mode_module());
+    engine.run_script(root, script)
+}
+
+#[test]
+fn exported_enum_registers_as_literal_type() {
+    // Derivation: spellings, round trip, and the shared tag.
+    assert_eq!(Mode::VARIANTS, &["fast-path", "slow-path"]);
+    assert_eq!(Mode::LITERALS, Mode::VARIANTS);
+    assert_eq!(Mode::from_literal("fast-path"), Some(Mode::FastPath));
+    assert_eq!(Mode::from_literal("FastPath"), None);
+    assert_eq!(Mode::SlowPath.to_literal(), "slow-path");
+    assert_eq!(
+        Mode::oxdock_type_tag().name(),
+        "\"fast-path\" | \"slow-path\""
+    );
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    // Bare and qualified spellings bind admitted members live.
+    run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $m: MODE = "fast-path"
+            LET $q: TEST::MODE = "slow-path"
+            ASSERT_EQ $m "fast-path"
+            ASSERT_EQ $q "slow-path"
+        "#},
+    )
+    .expect("admitted enum literals run");
+
+    // A non-member fails naming the set and the value.
+    let err = run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $m: MODE = "bogus"
+        "#},
+    )
+    .expect_err("non-member enum literal must fail");
+    assert!(
+        diagnostic_chain_contains(
+            &err,
+            "expected `\"fast-path\" | \"slow-path\"`, got `\"bogus\"`"
+        ),
+        "gate names the exported set: {err:#}"
+    );
+
+    // Dry-run validation applies the same gate without executing.
+    let mut table = oxdock_core::std_module_table();
+    table.modules.insert("TEST".to_string(), None);
+    let bad = oxdock_core::parse_script_with_modules(
+        "IMPORT [STD, TEST]\nLET $m: MODE = \"bogus\"\n",
+        table.clone(),
+    )
+    .expect("parses");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    let err = oxdock_core::validate_steps_with_fs_modules_and_entry(
+        fs,
+        &bad,
+        vec![mode_module::<MockProcessManager>()],
+        None,
+    )
+    .expect_err("dry-run must reject non-member enum literals");
+    assert!(
+        format!("{err}").contains("expected `\"fast-path\" | \"slow-path\"`, got `\"bogus\"`"),
+        "dry-run gate names the exported set: {err}"
+    );
+
+    let good = oxdock_core::parse_script_with_modules(
+        "IMPORT [STD, TEST]\nLET $m: MODE = \"fast-path\"\n",
+        table,
+    )
+    .expect("parses");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    oxdock_core::validate_steps_with_fs_modules_and_entry(
+        fs,
+        &good,
+        vec![mode_module::<MockProcessManager>()],
+        None,
+    )
+    .expect("dry-run validation accepts admitted enum literals");
+}
+
+#[test]
+fn exported_enum_optional_literal_param_binds() {
+    // Audit directive 6: `#[optional] #[literal_enum] mode:
+    // Option<Mode>` extracts `None` when omitted or `NULL`, the
+    // enum when present, and carries the closed set in metadata.
+    match <DescribeMode as OxDockFn<MockProcessManager>>::registration() {
+        HostRegistration::Stateful { meta, .. }
+        | HostRegistration::Pure { meta, .. }
+        | HostRegistration::Both { meta, .. } => {
+            let params = meta.params.expect("params declared");
+            assert_eq!(params.len(), 1);
+            assert_eq!(params[0].allowed, Some(Mode::VARIANTS));
+            assert!(params[0].optional, "trailing optional param");
+            let tag = params[0].param_type.clone().expect("tag declared");
+            assert!(
+                matches!(&tag, TypeTag::Union(_, members)
+                    if members.iter().any(|m| matches!(m, TypeTag::LiteralUnion(..)))
+                        && members.iter().any(|m| matches!(m, TypeTag::Null))),
+                "param tag admits the set beside NULL: {tag:?}"
+            );
+        }
+    }
+
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $omitted: STRING = DESCRIBE_MODE()
+            LET $present: STRING = DESCRIBE_MODE("fast-path")
+            LET $null_mode: MODE|NULL = null
+            LET $null: STRING = DESCRIBE_MODE($null_mode)
+            ASSERT_EQ $omitted "none"
+            ASSERT_EQ $present "fast-path"
+            ASSERT_EQ $null "none"
+        "#},
+    )
+    .expect("optional literal enum binds omitted, present, and null");
+
+    let err = run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            LET $bad: STRING = DESCRIBE_MODE("bogus")
+        "#},
+    )
+    .expect_err("non-member optional literal must fail");
+    assert!(
+        diagnostic_chain_contains(&err, "\"bogus\""),
+        "failure names the bogus value: {err:#}"
+    );
+}
+
+#[test]
+fn exported_enum_inspect_names_literal_set() {
+    // Audit directive 8: `INSPECT` names the closed set for both a
+    // script-defined literal union and a host-exported one, so the
+    // sets are visible through the same introspection surface as
+    // every other declared type.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_mode_host(
+        &root,
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            TYPE ROLE = "full" | "prose"
+            LET $r: ROLE = "full"
+            LET $script_info: MAP<ANY> = INSPECT($r)
+            LET $script_type: STRING = $script_info.type
+            ASSERT_EQ $script_type "\"full\" | \"prose\""
+            LET $m: MODE = "fast-path"
+            LET $host_info: MAP<ANY> = INSPECT($m)
+            LET $host_type: STRING = $host_info.type
+            ASSERT_EQ $host_type "\"fast-path\" | \"slow-path\""
+        "#},
+    )
+    .expect("INSPECT names both literal sets");
+}
+
+/// Hand-written empty closed set: construction paths must refuse it
+/// loudly instead of minting a bottom type.
+#[derive(Clone, Copy)]
+struct EmptyMode;
+
+impl OxDockLiteralEnum for EmptyMode {
+    const VARIANTS: &'static [&'static str] = &[];
+
+    fn from_literal(_value: &str) -> Option<Self> {
+        None
+    }
+
+    fn to_literal(self) -> &'static str {
+        unreachable!("empty set has no literals")
+    }
+}
+
+#[test]
+#[should_panic(expected = "at least one variant")]
+fn with_literal_type_rejects_empty_enum() {
+    let _module =
+        HostModule::<MockProcessManager>::new("TEST").with_literal_type::<EmptyMode>("EMPTY");
+}
+
+#[test]
+#[should_panic(expected = "at least one variant")]
+fn hand_built_empty_literal_entry_rejects_at_registration() {
+    let mut engine = Engine::new();
+    let mut module = HostModule::new("TEST");
+    module.literal_types.push(LiteralTypeEntry {
+        name: "EMPTY",
+        variants: &[],
+    });
+    engine.register_module(module);
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let _ = engine.run_script(&root, "IMPORT [TEST]\n");
 }

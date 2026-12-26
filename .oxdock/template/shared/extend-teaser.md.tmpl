@@ -60,6 +60,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
