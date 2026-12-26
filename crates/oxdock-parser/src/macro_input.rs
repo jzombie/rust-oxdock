@@ -734,6 +734,8 @@ fn walk(
         let span = tt.span();
         let prev_end_before = *last_span_end;
         let prev_nondegenerate = prev_token_span.is_some_and(|(start, end)| start != end);
+        let prev_aliased =
+            prev_token_span.is_some_and(|(start, end)| start == span.start() && end == span.end());
         prev_token_span = Some((span.start(), span.end()));
         let glue_after_hash = glued_hash_end
             .take()
@@ -1393,12 +1395,15 @@ fn walk(
                     // streams where every token reports the same
                     // position) carry no line signal: fall back to
                     // splitting, preserving the old behavior there.
+                    // Degeneracy is a zero-width or aliased predecessor,
+                    // never mere adjacency: real tokens butt joint
+                    // (`K:IF` in an EXPAND override) with no gap, and
+                    // the keyword there is an argument, not a statement.
                     let new_line = last_span_end
                         .map(|prev| span.start().line > prev.line)
                         .unwrap_or(false);
-                    let spans_degenerate = last_span_end
-                        .map(|prev| prev == span.start())
-                        .unwrap_or(false);
+                    let spans_degenerate =
+                        last_span_end.is_some() && (!prev_nondegenerate || prev_aliased);
                     should_finalize = !line_is_run_context(trimmed)
                         && !line_awaits_inner_command(trimmed)
                         && (new_line || spans_degenerate);
