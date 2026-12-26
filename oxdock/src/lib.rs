@@ -11,7 +11,9 @@ extern crate self as oxdock;
 pub use oxdock_build;
 pub use oxdock_core;
 pub use oxdock_fs::guarded_root_from_cargo;
-pub use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, guarded_root_from_path};
+pub use oxdock_fs::{
+    GuardedPath, GuardedTempDir, PathResolver, command_path, guarded_root_from_path,
+};
 pub use oxdock_parser;
 
 // Core runner surface flattened for embedders: the lazy snapshot default
