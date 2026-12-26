@@ -4430,6 +4430,30 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             "#},
                 },
                 Example {
+                    name: "literal union admits members",
+                    fence_meta: None,
+                    code: indoc! {r#"
+                # A literal union pins a closed string set at the call site.
+                TYPE ROLE = "full" | "prose"
+                LET $r: ROLE = "prose"
+                ASSERT_EQ $r "prose"
+
+                # Plain string values decide by membership at runtime.
+                LET $s: STRING = "full"
+                LET $back: ROLE = $s
+                ASSERT_EQ $back "full"
+            "#},
+                },
+                Example {
+                    name: "literal union rejects non-members",
+                    fence_meta: Some("expect_error:\"bogus\""),
+                    code: indoc! {r#"
+                # A literal outside the set fails type checking.
+                TYPE ROLE = "full" | "prose"
+                LET $r: ROLE = "bogus"
+            "#},
+                },
+                Example {
                     name: "bool coercion",
                     fence_meta: None,
                     code: indoc! {r#"

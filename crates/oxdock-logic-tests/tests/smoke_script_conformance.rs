@@ -119,7 +119,7 @@ fn smoke_steps_parse_and_cover_all_legs() -> Result<()> {
         "/.local/bin:{{ env:PATH }}",
         "installed oxdock",
         "| iex",
-        "INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT",
+        "INHERIT_ENV [SMOKE_PORT",
         // Terminal prompt: the isolated leg answers the destination
         // prompt through a pty master, never a `script(1)` shim, so a
         // revert to shell hacks fails loudly here.
@@ -148,6 +148,13 @@ fn smoke_steps_parse_and_cover_all_legs() -> Result<()> {
     assert!(
         text.contains("127.0.0.1:9"),
         "offline leg bridges the blackhole proxies via env"
+    );
+    // Legs fetch the oxfile from the staged bundle over loopback.
+    // An external URL override bypasses the bundled, checksummed
+    // copy and intermittently 503s under matrix load.
+    assert!(
+        !text.contains("OXDOCK_OXFILE_URL"),
+        "smoke legs must not override the oxfile URL"
     );
     Ok(())
 }

@@ -398,13 +398,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18731
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -500,13 +498,11 @@ jobs:
           SMOKE_PORT: 18736
           INSTALL_DIR_NIX: ${{ runner.temp }}/oxbin-render
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-render
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the handed-off pinned
@@ -590,13 +586,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18734
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -705,13 +699,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18737
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -798,13 +790,11 @@ jobs:
           # product: always-local: installs the staged branch build.
           # Loopback port for this leg; server, probe, and release base derive from it.
           SMOKE_PORT: 18735
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -889,13 +879,11 @@ jobs:
           INSTALL_DIR_WIN: ${{ runner.temp }}\oxbin-ephemeral
           # Loopback port for this leg; server, probe, and release base derive from it.
           SMOKE_PORT: 18732
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, INSTALL_DIR_NIX, INSTALL_DIR_WIN, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           [family:unix] ENV INSTALL_DIR="{{ env:INSTALL_DIR_NIX }}"
@@ -1087,13 +1075,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18733
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, OXDOCK_CACHE_DIR, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1207,13 +1193,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18738
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must
@@ -1298,13 +1282,11 @@ jobs:
         env:
           # product: always-local: installs the staged branch build.
           SMOKE_PORT: 18739
-          # Legs exercise the branch's own installer logic, not whatever
-          # main happens to carry. Kept off the job env so the pinned
-          # bootstrap stays on the release's own oxfile.
-          OXDOCK_OXFILE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.head_ref || github.ref_name }}/install.oxfile
+          # No oxfile URL override: the staged bundle serves the
+          # branch oxfile over loopback with the verified assets.
         run: |
           IMPORT [STD]
-          INHERIT_ENV [OXDOCK_OXFILE_URL, SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
+          INHERIT_ENV [SMOKE_PORT, RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_TOKEN, GITHUB_PATH, GITHUB_ENV]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           # Source truth for version identity: the installed binary must

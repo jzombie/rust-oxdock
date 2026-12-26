@@ -5400,6 +5400,7 @@ fn host_round_trip_through_adapters() {
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     };
     let table = oxdock_parser::ModuleTable {
@@ -5535,6 +5536,7 @@ fn expand_placeholder_calls_pure_host_function() {
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     };
     let table = oxdock_parser::ModuleTable {
@@ -6377,6 +6379,7 @@ fn host_return_slot_rejects_lying_body() {
             }],
             types: vec![],
             record_schemas: vec![],
+            literal_types: vec![],
             states: Vec::new(),
         }
     }
@@ -15549,11 +15552,11 @@ fn static_pass_scales_linearly_on_adversarial_input() {
 
 #[test]
 fn merge_maps_rejects_unknown_policy_at_boundary() {
-    // Closed-set enforcement lives in the generated extractor: an
-    // unknown policy fails before the body runs, naming the allowed
-    // values from the same attribute tokens that render the
-    // signature. Valid policies run end to end through oxdock-render
-    // render suite on every pipeline run.
+    // Closed-set enforcement lives in the parameter's literal-union
+    // tag, rendered from the same attribute tokens: an unknown
+    // policy literal fails static checking naming the admitted set
+    // and the offending value. Valid policies run end to end
+    // through oxdock-render render suite on every pipeline run.
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
         LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}], "merge")
@@ -15563,8 +15566,8 @@ fn merge_maps_rejects_unknown_policy_at_boundary() {
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     let text = format!("{err:#}");
     assert!(
-        text.contains("must be one of"),
-        "boundary names the rule: {text}"
+        text.contains("expected `\"fail_on_duplicate\" | \"overwrite\"`, got `\"merge\"`"),
+        "boundary names the closed set: {text}"
     );
     assert!(
         text.contains("fail_on_duplicate") && text.contains("overwrite"),
@@ -15763,6 +15766,7 @@ fn run_start_rejects_unknown_type_tags() {
             }],
             types: vec![],
             record_schemas: vec![],
+            literal_types: vec![],
             states: Vec::new(),
         }
     }
@@ -15841,6 +15845,7 @@ fn run_start_rejects_misplaced_optional_params() {
             }],
             types: vec![],
             record_schemas: vec![],
+            literal_types: vec![],
             states: Vec::new(),
         }
     }
@@ -15864,7 +15869,7 @@ fn run_start_rejects_misplaced_optional_params() {
         .validate_function_type_tags()
         .expect_err("optional non-MAP must fail");
     assert!(
-        format!("{err:#}").contains("optional without a MAP type"),
+        format!("{err:#}").contains("optional without an omittable (MAP or NULL) type"),
         "{err:#}"
     );
     // Trailing optional MAP: accepted.
@@ -15887,6 +15892,52 @@ fn run_start_rejects_misplaced_optional_params() {
     state
         .validate_function_type_tags()
         .expect("trailing optional UNION with MAP must pass");
+    // Host-built tags follow the same literal law as resolved ones:
+    // a closed set beside `INT` fails registration naming the rule,
+    // an empty hand-built set fails as an empty union, and the
+    // nullable form (set beside `NULL`) registers cleanly.
+    let mut state = create_exec_state(MockFs::new());
+    state.register_module(optional_module(vec![(
+        "mixed",
+        TypeTag::union(vec![
+            TypeTag::literal_union(vec!["a".to_string()]),
+            TypeTag::Int,
+        ]),
+        false,
+    )]));
+    let err = state
+        .validate_function_type_tags()
+        .expect_err("host union mixing a literal set with INT must fail");
+    assert!(
+        format!("{err:#}").contains("may only union with string literals, `STRING`, or `NULL`"),
+        "{err:#}"
+    );
+    let empty_members: Arc<[String]> = Arc::from([]);
+    let mut state = create_exec_state(MockFs::new());
+    state.register_module(optional_module(vec![(
+        "empty",
+        TypeTag::LiteralUnion(Arc::from(""), empty_members),
+        false,
+    )]));
+    let err = state
+        .validate_function_type_tags()
+        .expect_err("hand-built empty literal set must fail");
+    assert!(
+        format!("{err:#}").contains("empty union: no member shapes to admit"),
+        "{err:#}"
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.register_module(optional_module(vec![(
+        "maybe",
+        TypeTag::union(vec![
+            TypeTag::literal_union(vec!["a".to_string()]),
+            TypeTag::Null,
+        ]),
+        false,
+    )]));
+    state
+        .validate_function_type_tags()
+        .expect("host nullable literal union must pass");
 }
 
 #[cfg(not(miri))]
@@ -15963,6 +16014,7 @@ fn host_take_twice_on_os_bails() {
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     };
     let table = oxdock_parser::ModuleTable {
@@ -20608,6 +20660,7 @@ fn skipped_bare_host_module_fails_closed_on_gate() {
         }],
         types: vec![DemoTag::descriptor()],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     };
     let steps = {
@@ -22420,7 +22473,7 @@ fn recursive_wrong_base_branch_still_fails_func_return_mismatch() {
         .expect_err("wrong base branch must fail closed");
     assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_FUNC_RETURN_MISMATCH);
     assert!(
-        format!("{err:#}").contains("declares BOOL but RETURN at line 3 yields STRING"),
+        format!("{err:#}").contains("declares BOOL but RETURN at line 3 yields \"yes\""),
         "mismatch must name the base branch, got: {err:#}"
     );
 }
@@ -26272,7 +26325,7 @@ fn plain_let_wrong_member_type_fails_statically() {
     "#});
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("expected `BOOL`, got `STRING`"),
+        format!("{err:#}").contains("expected `BOOL`, got `\"yes\"`"),
         "{err:#}"
     );
 }
@@ -26321,7 +26374,7 @@ fn dry_run_validation_rejects_top_level_bad_let_without_running() {
     let cases: Vec<(&str, &str)> = vec![
         (
             "TYPE SMALL = MAP<approved: BOOL>\nLET $r: SMALL = {approved: \"yes\"}",
-            "expected `BOOL`, got `STRING`",
+            "expected `BOOL`, got `\"yes\"`",
         ),
         (
             "TYPE SMALL = MAP<approved: BOOL, count: INT>\nLET $r: SMALL = {approved: true}",
@@ -26333,7 +26386,7 @@ fn dry_run_validation_rejects_top_level_bad_let_without_running() {
         ),
         (
             "TYPE SMALL = MAP<approved: BOOL>\nFUNC MAIN(): VOID {\n    LET $r: SMALL = {approved: \"yes\"}\n}\nMAIN()",
-            "expected `BOOL`, got `STRING`",
+            "expected `BOOL`, got `\"yes\"`",
         ),
     ];
     for (script, expect) in cases {
@@ -26352,6 +26405,742 @@ fn dry_run_validation_rejects_top_level_bad_let_without_running() {
             "script `{script}` must report `{expect}`, got: {err:#}"
         );
     }
+}
+
+#[test]
+fn literal_union_let_accepts_members_and_widens_to_string() {
+    // #342: a literal-union alias binds admitted literals, widens
+    // to `STRING` by identity, and inline literal annotations spell
+    // the same set without an alias.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose" | "structure"
+        LET $r: ROLE = "prose"
+        LET $s: STRING = $r
+        LET $inline: "full"|"prose" = "full"
+        ASSERT_EQ $s "prose"
+        ASSERT_EQ $r "prose"
+        ASSERT_EQ $inline "full"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("admitted literals run");
+    assert_eq!(bindings.get("r").and_then(|v| v.as_str()), Some("prose"));
+    assert_eq!(bindings.get("s").and_then(|v| v.as_str()), Some("prose"));
+}
+
+#[test]
+fn literal_union_rejects_non_members_statically_and_in_dry_run() {
+    // #342: a non-member literal fails naming the closed set and
+    // the offending value in every enforcement position, live and
+    // through the public dry-run validator (#341 parity).
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            indoc! {r#"
+                TYPE ROLE = "full" | "prose"
+                LET $r: ROLE = "bogus"
+            "#},
+            "expected `\"full\" | \"prose\"`, got `\"bogus\"`",
+        ),
+        (
+            indoc! {r#"
+                TYPE ROLE = "full" | "prose"
+                FUNC ASK($role: ROLE): STRING {
+                    RETURN $role
+                }
+                LET $s: STRING = ASK("bogus")
+            "#},
+            "expected `\"full\" | \"prose\"`, got `\"bogus\"`",
+        ),
+        (
+            indoc! {r#"
+                TYPE ROLE = "full" | "prose"
+                TYPE ASK = MAP<role: ROLE, count: INT>
+                LET $a: ASK = {role: "bogus", count: 1}
+            "#},
+            "expected `\"full\" | \"prose\"`, got `\"bogus\"`",
+        ),
+        (
+            indoc! {r#"
+                TYPE ROLE = "full" | "prose"
+                LET $r: ROLE = "full"
+                $r = "bogus"
+            "#},
+            "expected `\"full\" | \"prose\"`, got `\"bogus\"`",
+        ),
+        (
+            indoc! {r#"
+                TYPE ROLE = "full" | "prose"
+                FUNC PICK(): ROLE {
+                    RETURN "bogus"
+                }
+                LET $r: ROLE = PICK()
+            "#},
+            "declares \"full\" | \"prose\" but RETURN at line 3 yields \"bogus\"",
+        ),
+    ];
+    for (script, expect) in cases {
+        let steps = parse_entry(script);
+        let err = run_expect_err(
+            Box::new(MockFs::new()),
+            &steps,
+            MockProcessManager::default(),
+        );
+        assert!(
+            format!("{err:#}").contains(expect),
+            "live script `{script}` must report `{expect}`, got: {err:#}"
+        );
+        let fs = MockFs::new();
+        let err = super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+            Box::new(fs),
+            &steps,
+            Vec::new(),
+            None,
+        )
+        .map_err(anyhow::Error::from)
+        .expect_err("dry-run must reject non-member literals");
+        assert!(
+            format!("{err:#}").contains(expect),
+            "dry-run script `{script}` must report `{expect}`, got: {err:#}"
+        );
+    }
+    // The admitted twin of every case above passes validation.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        FUNC ASK($role: ROLE): ROLE {
+            RETURN $role
+        }
+        LET $r: ROLE = ASK("full")
+        ASSERT_EQ $r "full"
+    "#});
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("admitted literals pass dry-run validation");
+}
+
+#[test]
+fn literal_union_escaped_members_round_trip_in_scripts() {
+    // Members carrying quotes and backslashes spell with the DSL
+    // escapes in `TYPE` lines, bind the decoded runtime values,
+    // and fail naming the escaped canonical set.
+    let steps = parse_entry(indoc! {r#"
+        TYPE WEIRD = "a\"b" | "c\\d"
+        LET $ok: WEIRD = "a\"b"
+        LET $also_ok: WEIRD = "c\\d"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("escaped members run");
+    assert_eq!(bindings.get("ok").and_then(|v| v.as_str()), Some("a\"b"));
+    assert_eq!(
+        bindings.get("also_ok").and_then(|v| v.as_str()),
+        Some("c\\d")
+    );
+    let steps = parse_entry(indoc! {r#"
+        TYPE WEIRD = "a\"b" | "c\\d"
+        LET $bad: WEIRD = "bogus"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("expected `\"a\\\"b\" | \"c\\\\d\"`, got `\"bogus\"`"),
+        "non-member names the escaped set: {err:#}"
+    );
+}
+
+#[test]
+fn literal_union_string_var_decides_at_runtime() {
+    // #342: a plain `STRING` value into a set decides by value at
+    // the runtime boundary, with the closed-set diagnostic key.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        LET $s: STRING = "prose"
+        LET $r: ROLE = $s
+        ASSERT_EQ $r "prose"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("admitted string var runs");
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        LET $s: STRING = "bogus"
+        LET $r: ROLE = $s
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("non-member string var must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        "dsl.coerce.check_failed",
+        "runtime refusal wraps the closed-set check: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("expected one of \"full\", \"prose\", got \"bogus\""),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn literal_union_list_elements_check_at_runtime() {
+    // #342: literal list elements merge into one set statically;
+    // admitted elements run, a bogus element fails naming the set.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        LET $rs: LIST<ROLE> = ["full", "prose"]
+        ASSERT_EQ STD::LEN($rs) 2
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("admitted list elements run");
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        LET $rs: LIST<ROLE> = ["full", "bogus"]
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("expected `\"full\" | \"prose\"`, got `\"full\" | \"bogus\"`"),
+        "bogus element names the set: {err:#}"
+    );
+}
+
+#[test]
+fn literal_union_mixed_and_duplicate_members_resolve_closed() {
+    // #342: duplicates collapse into one set; a literal beside a
+    // non-string type fails resolution naming the union; a literal
+    // beside `STRING` is absorbed by it.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "full" | "prose"
+        LET $r: ROLE = "bogus"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("expected `\"full\" | \"prose\"`, got `\"bogus\"`"),
+        "duplicates collapse in the rendered set: {err:#}"
+    );
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE BAD = "full" | INT
+        LET $r: BAD = "full"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("may only union with string literals, `STRING`, or `NULL`"),
+        "mixed literal union fails naming the rule: {err:#}"
+    );
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE ANY_STR = "full" | STRING
+        LET $r: ANY_STR = "whatever"
+        ASSERT_EQ $r "whatever"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("STRING absorbs the literal");
+}
+
+#[test]
+fn literal_union_alias_chain_and_default_gate() {
+    // #342: aliases chain through literal sets, and a record-field
+    // default outside the set fails alias resolution naming it.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        TYPE ASK_ROLE = ROLE
+        LET $r: ASK_ROLE = "prose"
+        ASSERT_EQ $r "prose"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("chained alias admits members");
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        TYPE ASK = MAP<role: ROLE = "bogus">
+        LET $a: ASK = {}
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("default for field `role`"),
+        "bogus default fails naming the field: {err:#}"
+    );
+}
+
+#[test]
+fn std_literal_union_types_bind_and_reject() {
+    // #342 follow-up: enums exported by `STD` (`MERGE_POLICY`,
+    // `STREAM_NAME`) bind bare and qualified in scripts, flow into
+    // the builtins they type, and reject non-members by name.
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $p: MERGE_POLICY = "overwrite"
+        LET $s: STD::STREAM_NAME = "stdin"
+        LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}, {a: 2}], $p)
+        LET $t: BOOL = IS_TERMINAL($s)
+        ASSERT_EQ $m.a 2
+        ASSERT_EQ $t false
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("exported STD literal types run");
+
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $p: MERGE_POLICY = "merge"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}")
+            .contains("expected `\"fail_on_duplicate\" | \"overwrite\"`, got `\"merge\"`"),
+        "bogus policy names the exported set: {err:#}"
+    );
+
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $t: BOOL = IS_TERMINAL("usb0")
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}")
+            .contains("expected `\"stdin\" | \"stdout\" | \"stderr\"`, got `\"usb0\"`"),
+        "bogus stream names the exported set: {err:#}"
+    );
+}
+
+#[test]
+fn literal_union_mixed_string_lists_stay_typed() {
+    // Audit directive 1: a list mixing a literal with a `STRING`
+    // variable or a templated string stays `LIST<STRING>` in exact
+    // positions (LET, record field, nested list, `RETURN`) instead
+    // of degrading to bare `LIST`, live and under `--dry-run`.
+    let steps = parse_entry(indoc! {r#"
+        LET $bin: STRING = "tool"
+        LET $val: STRING = "x"
+        LET $xs: LIST<STRING> = ["--bin", $bin]
+        LET $ys: LIST<STRING> = ["--flag", "{{ $val }}"]
+        LET $nested: LIST<LIST<STRING>> = [["--bin", $bin]]
+        LET $rec: MAP<args: LIST<STRING>> = {args: ["--bin", $bin]}
+        FUNC BUILD($s: STRING): LIST<STRING> {
+            RETURN ["--bin", $s]
+        }
+        LET $built: LIST<STRING> = BUILD($bin)
+        ASSERT_EQ $xs.0 "--bin"
+        ASSERT_EQ $xs.1 "tool"
+        ASSERT_EQ $ys.1 "x"
+        ASSERT_EQ $nested.0.1 "tool"
+        ASSERT_EQ $rec.args.1 "tool"
+        ASSERT_EQ $built.1 "tool"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("mixed literal/string lists run");
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("mixed literal/string lists pass dry-run validation");
+}
+
+#[test]
+fn literal_union_long_map_lists_widen_without_blowup() {
+    // Audit directive 1: structural field-wise joining collapses a
+    // long list of map literals into one record in one pass. 500
+    // distinct values in the single field widen only that field
+    // past the distinct-count cap, while a small list keeps its
+    // precise literal record shape.
+    let mut script = String::from("LET $xs: LIST<MAP<k: STRING>> = [");
+    for i in 0..500 {
+        if i > 0 {
+            script.push_str(", ");
+        }
+        script.push_str(&format!("{{k: \"v{i}\"}}"));
+    }
+    script.push_str("]\nASSERT_EQ STD::LEN($xs) 500\nASSERT_EQ $xs.499.k \"v499\"\n");
+    let steps = parse_entry(&script);
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("500-element map list runs");
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("500-element map list passes dry-run validation");
+
+    let steps = parse_entry(indoc! {r#"
+        LET $xs: LIST<MAP<k: "a" | "b">> = [{k: "a"}, {k: "b"}]
+        ASSERT_EQ $xs.1.k "b"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("small map list keeps literal field shapes");
+}
+
+#[test]
+fn literal_union_long_lists_keep_closed_sets_at_any_length() {
+    // Follow-up directive 1: precision keys on values, never on
+    // enclosing list length. A 50-element list whose field draws
+    // from `"a" | "b"` joins field-wise into one record, so the
+    // `RETURN` passes run and dry-run validation, and a 50-element
+    // `LET` ending in a non-member fails both, naming the set.
+    let mut items = String::new();
+    for i in 0..50 {
+        if i > 0 {
+            items.push_str(", ");
+        }
+        items.push_str(if i % 2 == 0 {
+            "{k: \"a\"}"
+        } else {
+            "{k: \"b\"}"
+        });
+    }
+    let script = format!(
+        "FUNC F(): LIST<MAP<k: \"a\" | \"b\">> {{ RETURN [{items}] }}\n\
+         LET $xs: LIST<MAP<k: \"a\" | \"b\">> = F()\n\
+         ASSERT_EQ STD::LEN($xs) 50\n\
+         ASSERT_EQ $xs.49.k \"b\"\n"
+    );
+    let steps = parse_entry(&script);
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("50-element literal-field list runs");
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("50-element literal-field list passes dry-run validation");
+
+    let mut items = String::new();
+    for i in 0..49 {
+        if i > 0 {
+            items.push_str(", ");
+        }
+        items.push_str(if i % 2 == 0 {
+            "{k: \"a\"}"
+        } else {
+            "{k: \"b\"}"
+        });
+    }
+    items.push_str(", {k: \"bogus\"}");
+    let script = format!("LET $xs: LIST<MAP<k: \"a\" | \"b\">> = [{items}]\n");
+    let steps = parse_entry(&script);
+    let err = super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .map_err(anyhow::Error::from)
+    .expect_err("non-member in a 50-element list must fail dry-run validation");
+    assert!(
+        format!("{err:#}").contains("\"bogus\""),
+        "dry-run failure names the non-member: {err:#}"
+    );
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("\"bogus\""),
+        "run failure names the non-member: {err:#}"
+    );
+}
+
+#[test]
+fn template_calls_join_nested_container_args_structurally() {
+    // Follow-up directive 2: nested literals inside `{{ ... }}`
+    // call args join structurally, so the three nested shapes
+    // pass dry-run validation against typed parameters instead
+    // of degrading to bare `LIST`/`MAP`. Validation is the
+    // surface here: script funcs check in template position but
+    // never execute in it (the placeholder path runs host-pure
+    // functions only), container interiors defer to the runtime
+    // walk by design at call boundaries, and the exact joined
+    // shapes (plus the bogus twin) are pinned by
+    // `infer_template_arg_joins_nested_containers_structurally`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            FUNC MAPS($xs: LIST<MAP<k: "a" | "b">>): STRING {
+                RETURN "maps-ok"
+            }
+            FUNC LISTS($xs: LIST<LIST<STRING>>): STRING {
+                RETURN "lists-ok"
+            }
+            FUNC BYKEY($m: MAP<LIST<STRING>>): STRING {
+                RETURN "map-ok"
+            }
+            EXPORT MAPS
+            EXPORT LISTS
+            EXPORT BYKEY
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxdock" AS CB]
+        FUNC T(): STRING {
+            RETURN "{{ CB::MAPS([{k: \"a\"}, {k: \"b\"}]) }}|{{ CB::LISTS([[\"a\"], [\"b\"]]) }}|{{ CB::BYKEY({x: [\"a\"], y: [\"b\"]}) }}"
+        }
+        LET $s: STRING = T()
+    "#});
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(fs),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("nested template call args pass dry-run validation");
+}
+
+#[test]
+fn branch_lists_unify_payload_wise_in_inline_blocks() {
+    // Regression (examples-dryrun CI): the ssh-proxy shape. An
+    // inline block whose branches return a mixed literal/templated
+    // list and an all-literal list unifies payload-wise to
+    // `LIST<STRING>` instead of failing `cannot unify
+    // LIST<STRING> and LIST<"ssh" | ...>` at dry-run.
+    let steps = parse_entry(indoc! {r#"
+        FUNC BUILD($cmd: STRING): LIST<STRING> {
+            LET $hop: LIST<STRING> = {
+                IF $cmd != "" {
+                    RETURN ["ssh", "-o", "BatchMode=yes", "orb", "{{ $cmd }}"]
+                } ELSE {
+                    RETURN ["ssh", "-o", "BatchMode=yes", "orb"]
+                }
+            }
+            RETURN $hop
+        }
+        LET $exec_argv: LIST<STRING> = BUILD("ls -la")
+        LET $shell_argv: LIST<STRING> = BUILD("")
+        ASSERT_EQ STD::LEN($exec_argv) 5
+        ASSERT_EQ $exec_argv.4 "ls -la"
+        ASSERT_EQ STD::LEN($shell_argv) 4
+        ASSERT_EQ $shell_argv.3 "orb"
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("branch argv lists run");
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("branch argv lists pass dry-run validation");
+}
+
+#[test]
+fn literal_union_escaped_braces_are_literals() {
+    // Audit directive 2: `"\{{foo}}"` is an escaped constant, not a
+    // template. It infers the singleton set naming `"{{foo}}"` for
+    // exact positions, and a non-member escaped literal fails
+    // `--dry-run` instead of deferring to runtime shape checks.
+    let steps = parse_entry(indoc! {r#"
+        TYPE T = "{{foo}}"
+        FUNC F(): T {
+            RETURN "\{{foo}}"
+        }
+        LET $t: T = F()
+        LET $u: T = "\{{foo}}"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("escaped-brace literals run");
+    assert_eq!(bindings.get("t").and_then(|v| v.as_str()), Some("{{foo}}"));
+    assert_eq!(bindings.get("u").and_then(|v| v.as_str()), Some("{{foo}}"));
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("escaped-brace literals pass dry-run validation");
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        LET $r: ROLE = "\{{bogus}}"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("got `\"\\{{bogus}}\"`"),
+        "non-member escaped literal names the set: {err:#}"
+    );
+    let err = super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .map_err(anyhow::Error::from)
+    .expect_err("dry-run must reject the non-member escaped literal");
+    assert!(
+        format!("{err:#}").contains("got `\"\\{{bogus}}\"`"),
+        "dry-run non-member names the set: {err:#}"
+    );
+}
+
+#[test]
+fn literal_union_nullable_forms_bind_and_narrow() {
+    // Audit directive 5: `ROLE | NULL` composes like every other
+    // type: members and `null` both bind, returns narrow, and a
+    // literal beside `INT` still fails resolution naming the rule.
+    let steps = parse_entry(indoc! {r#"
+        TYPE ROLE = "full" | "prose"
+        FUNC MAYBE($pick: BOOL): ROLE|NULL {
+            IF $pick {
+                RETURN "full"
+            }
+            RETURN null
+        }
+        FUNC TAKE($v: ROLE|NULL): STRING {
+            RETURN "ok"
+        }
+        LET $a: STRING = TAKE(MAYBE(true))
+        LET $b: STRING = TAKE(MAYBE(false))
+        LET $c: ROLE|NULL = "prose"
+        LET $d: ROLE|NULL = null
+        IF $c != null {
+            LET $narrowed: ROLE = $c
+            ASSERT_EQ $narrowed "prose"
+        }
+        LET $e: STRING = TAKE($c)
+        ASSERT_EQ $a "ok"
+        ASSERT_EQ $b "ok"
+        ASSERT_EQ $e "ok"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("nullable literal forms run");
+    assert_eq!(bindings.get("c").and_then(|v| v.as_str()), Some("prose"));
+    assert_eq!(
+        bindings.get("d").map(|v| v.is_null()),
+        Some(true),
+        "null binds the nullable set"
+    );
+    super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+        Box::new(MockFs::new()),
+        &steps,
+        Vec::new(),
+        None,
+    )
+    .expect("nullable literal forms pass dry-run validation");
+
+    let steps = parse_entry(indoc! {r#"
+        TYPE BAD = "full" | NULL | INT
+        LET $r: BAD = "full"
+    "#});
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("may only union with string literals, `STRING`, or `NULL`"),
+        "literal beside INT still fails naming the rule: {err:#}"
+    );
 }
 
 #[test]
@@ -32308,6 +33097,7 @@ fn scope_probe_module(
         }],
         types: vec![],
         record_schemas: vec![],
+        literal_types: vec![],
         states: Vec::new(),
     }
 }

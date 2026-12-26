@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.58.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.59.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -65,11 +65,11 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.58.0-alpha/install.sh | bash
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.59.0-alpha/install.sh | bash
 ```
 
 ```sh
-powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.58.0-alpha/install.ps1) | iex"
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.59.0-alpha/install.ps1) | iex"
 ```
 
 </details>
@@ -88,7 +88,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.58.0-alpha
+cargo install oxdock@0.59.0-alpha
 ```
 
 From a local checkout:
@@ -102,7 +102,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.58.0-alpha
+cargo add oxdock@0.59.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -1438,6 +1438,30 @@ LET $a: INT = $q.age
 ```
 
 **Expected error:** `unknown field`
+
+**Example: literal union admits members**
+
+```oxdock
+# A literal union pins a closed string set at the call site.
+TYPE ROLE = "full" | "prose"
+LET $r: ROLE = "prose"
+ASSERT_EQ $r "prose"
+
+# Plain string values decide by membership at runtime.
+LET $s: STRING = "full"
+LET $back: ROLE = $s
+ASSERT_EQ $back "full"
+```
+
+**Example: literal union rejects non-members**
+
+```oxdock expect_error:"bogus"
+# A literal outside the set fails type checking.
+TYPE ROLE = "full" | "prose"
+LET $r: ROLE = "bogus"
+```
+
+**Expected error:** `bogus`
 
 **Example: bool coercion**
 
@@ -6375,17 +6399,20 @@ bindings (script backends and OS pairs), `LET`-capture sinks, staged
 runner sinks, and any materialized stdin stream (only a directly
 inherited fd falls back to the process check). A transparent root tee
 still answers the session question via the process check. The name
-matches exactly (no case folding): anything else bails. AST-only:
+matches exactly (no case folding): anything else bails. The argument
+is typed by the exported `STD::STREAM_NAME` closed set
+(`"stdin" | "stdout" | "stderr"`), so scripts bind it as
+`LET $s: STREAM_NAME = "stdout"` and pass `$s` typed. AST-only:
 reads the step context like the other introspection functions.
 
 
-**Signature:** `STD::IS_TERMINAL($stream_name: STRING = "stdin" | "stdout" | "stderr"): BOOL`
+**Signature:** `STD::IS_TERMINAL($stream_name: "stdin" | "stdout" | "stderr"): BOOL`
 
 **Contexts:** [`AST`](#context-ast) only
 
 **Parameters:**
 
-- `$stream_name` (`STRING = "stdin" | "stdout" | "stderr"`): Stream name: `stdin`, `stdout`, or `stderr` (exact match).
+- `$stream_name` (`"stdin" | "stdout" | "stderr"`): Stream name (`STD::STREAM_NAME`, exact match).
 
 **Returns:** `BOOL`
 
@@ -6546,21 +6573,24 @@ Merge a LIST of MAPs in order under one duplicate policy.
 `fail_on_duplicate` fails naming the repeated key, so two files
 claiming one placeholder fail the run instead of shadowing each
 other. `overwrite` lets later files win, for environment overlays.
-Non MAP elements fail naming their position.
+Non MAP elements fail naming their position. The policy argument
+is typed by the exported `STD::MERGE_POLICY` closed set
+(`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
+`LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
 
 A frozen (`CONST`-derived) list or element fails instead of
 deriving, mirroring `MAP_SET`: `CONST` bindings never produce a
 mutable map.
 
 
-**Signature:** `STD::MERGE_MAPS($maps: LIST<MAP<ANY>>, $policy: STRING = "fail_on_duplicate" | "overwrite"): MAP<ANY>`
+**Signature:** `STD::MERGE_MAPS($maps: LIST<MAP<ANY>>, $policy: "fail_on_duplicate" | "overwrite"): MAP<ANY>`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
-- `$policy` (`STRING = "fail_on_duplicate" | "overwrite"`): Duplicate policy.
+- `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy (`STD::MERGE_POLICY`).
 
 **Returns:** `MAP<ANY>`
 
@@ -9209,8 +9239,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.58.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.58.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.59.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.59.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -9222,7 +9252,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.58.0-alpha"
+    "alpha OxDock 0.59.0-alpha"
 );
 ```
 
@@ -9333,6 +9363,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -9383,6 +9416,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -9469,6 +9505,79 @@ literal syntax, `$var.key` traversal, and `FOR` iteration remain `LIST`
 and `MAP` only, so queryable containers expose host accessor functions
 (`MATRIX_GET($m, $row, $col)`) instead of new syntax.
 
+### Reference: closed string sets from a Rust enum
+
+You can turn a Rust enum into a fixed set of allowed strings for
+scripts. In the example below:
+
+1. The Rust variant is `FastPath`.
+2. The macro makes the script string `"fast_path"` from it.
+3. You register the set under a name you pick: `"MODE"`.
+4. A script writes `LET $m: MODE = "fast_path"`. Any other string fails.
+
+That is the whole translation. Write `FastPath` in Rust, register
+`MODE` yourself, and write `"fast_path"` in scripts. The example
+runs as written:
+
+```rust
+use oxdock::{DiagnosticResult, Engine, HostModule, OxDockFn, Value, oxdock_enum, oxdock_func};
+use oxdock::oxdock_core::OxDockLiteralEnum;
+use oxdock::oxdock_core::TypeTag;
+
+/// Closed string set of engine modes. The macro turns each
+/// PascalCase variant into its snake_case literal at compile time:
+/// `FastPath` becomes `"fast_path"`.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    FastPath,
+    SlowPath,
+}
+
+/// Describe one mode, or `none` when the argument is omitted.
+#[oxdock_func(pure, returns = TypeTag::String)]
+fn describe_mode(
+    /// Optional mode. `#[literal_enum]` parses the script word
+    /// back into the enum; omission extracts to `None`.
+    #[optional]
+    #[literal_enum]
+    mode: Option<Mode>,
+) -> DiagnosticResult<Value> {
+    Ok(Value::string(match mode {
+        Some(mode) => mode.to_literal().to_string(),
+        None => "none".to_string(),
+    }))
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut engine = Engine::new();
+    let mut module = HostModule::new("DEMO");
+    module.funcs = vec![DescribeMode::registration()];
+    // Registered under this exact ALL_UPPERCASE name. The name is
+    // supplied here, not derived from the enum name `Mode`.
+    engine.register_module(module.with_literal_type::<Mode>("MODE"));
+
+    let temp = oxdock::GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let steps: Vec<oxdock::oxdock_parser::Step> = oxdock::oxdock! {
+        modules: [DEMO],
+        IMPORT [DEMO]
+        LET $m: MODE = "fast_path"
+        LET $label: STRING = DESCRIBE_MODE($m)
+        LET $none: STRING = DESCRIBE_MODE()
+    };
+    let run = engine.run_steps_without_snapshot(&root, &steps)?;
+    assert_eq!(run.bindings["m"].as_str(), Some("fast_path"));
+    assert_eq!(run.bindings["label"].as_str(), Some("fast_path"));
+    assert_eq!(run.bindings["none"].as_str(), Some("none"));
+    Ok(())
+}
+```
+
+Scripts can declare a set like this without Rust too:
+`TYPE ROLE = "full" | "prose"`. Only `"full"` and `"prose"` pass.
+Any other string fails and names the set.
+
 ### Reference: stateful functions
 
 Without `pure`, the first parameter must be `cx: &mut StepCtx<P>`, which
@@ -9502,6 +9611,9 @@ fn main() {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -9545,6 +9657,9 @@ fn main() {
         // Inline payload registered on its owning module.
         types: vec![EntityId::descriptor()],
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         states: vec![],
     });
     let val = oxdock::Value::mint_inline(EntityId::descriptor(), EntityId(7));
@@ -9647,6 +9762,9 @@ fn main() -> anyhow::Result<()> {
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
         record_schemas: vec![],
+        // Closed literal sets (`#[oxdock_enum]`) this module exports.
+        // None in this example.
+        literal_types: vec![],
         // Shared state for function bodies, read with
         // `cx.module_state::<T>("MODULE")` and attached with
         // `.with_state(...)`. These are stateless, so none.
@@ -9910,13 +10028,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.58.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.59.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.58.0-alpha",
+  version = "0.59.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

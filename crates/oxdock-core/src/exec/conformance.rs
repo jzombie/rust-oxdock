@@ -501,6 +501,9 @@ fn sample_tag(tag: &TypeTag) -> Option<Value> {
         TypeTag::Pipe => Some(Value::pipe_fresh()),
         TypeTag::Any => Some(Value::string("x".to_string())),
         TypeTag::Union(_, members) => members.iter().find_map(sample_tag),
+        TypeTag::LiteralUnion(_, members) => {
+            members.first().map(|member| Value::string(member.clone()))
+        }
         TypeTag::ListOf(inner) => Some(Value::list(vec![sample_tag(inner)?])),
         TypeTag::MapOf(values) => Some(Value::map(BTreeMap::from([(
             "k".to_string(),

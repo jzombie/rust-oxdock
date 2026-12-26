@@ -3,7 +3,9 @@ use oxdock_core::{ArgType, CommandMeta, Example, all_metadata, all_structural_me
 use oxdock_core::{FuncMeta, FuncParam, TypeDescriptor, TypeTag, builtin_function_metas};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_markdown_plugin::markdown::escape_table_cell;
-use oxdock_parser::{KEY_PATH_SEPARATOR_CHAR, MathOp, STD_MODULE_NAME, sigil_qualified};
+use oxdock_parser::{
+    KEY_PATH_SEPARATOR_CHAR, MathOp, STD_MODULE_NAME, render_literal_member, sigil_qualified,
+};
 use std::collections::HashSet;
 
 use crate::diagnostics as render_diag;
@@ -414,10 +416,11 @@ pub(crate) fn render_body() -> DiagnosticResult<String> {
 /// Render one function signature from its derived metadata:
 /// `NAME($param: TYPE, ...): RET`. Every parameter renders its
 /// type (bare `Value` is `ANY`, never a hole); absent return types
-/// render no arrow. Closed `#[values]` sets render after the type
-/// (`$policy: STRING = "a" | "b"`), quoted because callers pass
-/// strings and the extractor matches string literals. Generated from
-/// the same tokens as the extractor check. Options-bearing `MAP`
+/// render no arrow. Closed `#[values]` sets declare literal-union
+/// tags, so the type itself spells the set; a bare tag carrying a
+/// sidecar `allowed` set renders it after the type instead
+/// (`$policy: STRING = "a" | "b"`). Generated from the same tokens
+/// as the extractor check. Options-bearing `MAP`
 /// parameters render their known keys in record form
 /// (`MAP<timeout?: DURATION>`), the same grammar record returns use.
 /// Render one closed `#[values]` set: quoted alternation
@@ -427,7 +430,7 @@ pub(crate) fn render_body() -> DiagnosticResult<String> {
 fn render_allowed(values: &[&str]) -> String {
     values
         .iter()
-        .map(|value| format!("\"{value}\""))
+        .map(|value| render_literal_member(value))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -442,10 +445,14 @@ fn render_signature(meta: &FuncMeta) -> String {
             let name = render_param_name(param);
             let rendered = render_param_type(param);
             match param.param_type.as_ref().zip(param.allowed.as_ref()) {
-                Some((_, values)) => {
+                // A literal-union tag already spells the set: the
+                // `allowed` suffix would restate it. Nullable sets
+                // (`Union([LiteralUnion, Null])` from `Option<E>`)
+                // spell it too, so the shared shape test covers both.
+                Some((tag, values)) if !tag.has_literal_union() => {
                     format!("{name}: {} = {}", rendered, render_allowed(values))
                 }
-                None => format!("{name}: {rendered}"),
+                _ => format!("{name}: {rendered}"),
             }
         })
         .collect::<Vec<_>>()
@@ -519,7 +526,15 @@ fn render_parameters(meta: &FuncMeta) -> String {
     let mut bullets = Vec::new();
     for param in params {
         let mut cell = render_param_type(param);
-        if let Some(values) = param.allowed.as_ref() {
+        // Literal-union tags already spell the set; the suffix
+        // stays only for bare tags carrying a sidecar `allowed`.
+        // Nullable sets spell it too (see `render_signature`).
+        if let Some(values) = param.allowed.as_ref()
+            && !param
+                .param_type
+                .as_ref()
+                .is_some_and(TypeTag::has_literal_union)
+        {
             cell.push_str(&format!(" = {}", render_allowed(values)));
         }
         let mut bullet = format!("- `{}` (`{cell}`)", render_param_name(param));
@@ -755,6 +770,8 @@ fn tag_mentions(tag: &TypeTag, descriptor: &TypeDescriptor) -> bool {
         | TypeTag::Path
         | TypeTag::Semaphore
         | TypeTag::Permit
+        // Literal sets carry plain strings, never descriptors.
+        | TypeTag::LiteralUnion(..)
         | TypeTag::Any => false,
     }
 }
@@ -902,6 +919,74 @@ mod tests {
         assert!(
             params.contains("**Returns:** `MAP<target: STRING|PATH>`"),
             "returns block names the set: {params}"
+        );
+    }
+
+    #[test]
+    fn nullable_literal_enum_param_does_not_duplicate_allowed_set() {
+        // `Option<E>` params carry `Union([LiteralUnion, Null])`
+        // plus the sidecar `allowed` set the type already spells:
+        // neither surface may append `= "fast-path" | "slow-path"`
+        // a second time. A bare `STRING` tag with the same sidecar
+        // still renders the suffix (the adjacent legal shape).
+        let mode = TypeTag::union(vec![
+            TypeTag::literal_union(vec!["fast-path".to_string(), "slow-path".to_string()]),
+            TypeTag::Null,
+        ]);
+        let meta = FuncMeta {
+            name: "T::F".to_string(),
+            module: "T".to_string(),
+            kind: FuncKind::HostPure,
+            params: Some(vec![
+                FuncParam {
+                    name: "mode".to_string(),
+                    param_type: Some(mode),
+                    allowed: Some(&["fast-path", "slow-path"]),
+                    docs: "",
+                    options: None,
+                    optional: true,
+                },
+                FuncParam {
+                    name: "policy".to_string(),
+                    param_type: Some(TypeTag::String),
+                    allowed: Some(&["fast-path", "slow-path"]),
+                    docs: "",
+                    options: None,
+                    optional: false,
+                },
+            ]),
+            returns: Some(TypeTag::String),
+            rpn: false,
+            summary: "",
+            docs: "",
+            examples: &[],
+        };
+        let signature = render_signature(&meta);
+        assert!(
+            signature.contains("$mode?: \"fast-path\" | \"slow-path\"|NULL"),
+            "nullable set spells once: {signature}"
+        );
+        assert!(
+            !signature.contains("|NULL = "),
+            "no duplicate allowed suffix after the nullable set: {signature}"
+        );
+        assert_eq!(
+            signature.matches("\"fast-path\"").count(),
+            2,
+            "mode spells its set once, policy suffix names it once: {signature}"
+        );
+        assert!(
+            signature.contains("$policy: STRING = \"fast-path\" | \"slow-path\""),
+            "bare tag still renders the sidecar suffix: {signature}"
+        );
+        let params = render_parameters(&meta);
+        assert!(
+            params.contains("`$mode?` (`\"fast-path\" | \"slow-path\"|NULL`)"),
+            "bullet spells the nullable set once: {params}"
+        );
+        assert!(
+            params.contains("`$policy` (`STRING = \"fast-path\" | \"slow-path\"`)"),
+            "bullet still renders the bare-tag suffix: {params}"
         );
     }
 

@@ -1278,6 +1278,7 @@ pub fn module_with_endpoints<P: ProcessManager>(registry: Arc<EndpointRegistry>)
                 fields: dequeue_result_fields(),
             },
         ],
+        literal_types: vec![],
         states: Vec::new(),
     }
     .with_state(registry)

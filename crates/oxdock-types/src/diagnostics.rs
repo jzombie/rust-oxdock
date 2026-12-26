@@ -160,6 +160,30 @@ pub fn type_mismatch_at(path: &str, expected: &str, got: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_TYPE_LITERAL_NOT_ALLOWED: &str = "dsl.type.literal_not_allowed";
+
+/// String failing a closed literal set. Takes the path prefix, the
+/// admitted literals, and the rendered offending value (debug-quoted
+/// strings, bare type names otherwise); joining and quoting live
+/// here so `check_value_at` stays format-free.
+pub fn literal_not_allowed(path: &str, allowed: &[String], got: &str) -> Diagnostic {
+    let joined = allowed
+        .iter()
+        .map(|member| format!("{member:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!("{path}: expected one of {joined}, got {got}");
+    Diagnostic::new(
+        KEY_DSL_TYPE_LITERAL_NOT_ALLOWED,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, path),
+            (FIELD_EXPECTED, &joined),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
 pub const KEY_DSL_TYPE_RECORD_MISSING_FIELD: &str = "dsl.type.record_missing_field";
 
 /// Record missing a required field. Takes the path prefix, the

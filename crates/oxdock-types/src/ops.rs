@@ -307,6 +307,9 @@ fn truthy_tag_accepted(tag: &TypeTag) -> bool {
         | TypeTag::Record(..)
         | TypeTag::MapOf(_) => true,
         TypeTag::Union(_, members) => members.iter().all(truthy_tag_accepted),
+        // Literal strings are strings: truthiness decides by value
+        // at runtime exactly like the bare `STRING` tag.
+        TypeTag::LiteralUnion(..) => true,
         _ => false,
     }
 }

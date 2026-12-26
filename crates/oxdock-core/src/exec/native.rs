@@ -4,13 +4,13 @@ use std::sync::Arc;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::to_forward_slashes;
 use oxdock_fs::{GuardedPath, WorkspaceSelection};
-use oxdock_func_macro::oxdock_func;
+use oxdock_func_macro::{oxdock_enum, oxdock_func};
 use oxdock_parser::value::HandleValue;
 use oxdock_parser::{
     Field, GuardExpr, KEYWORD_CONST, KEYWORD_EXPORT, KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IMPORT,
-    KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
-    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name, guards_overlap, qualify,
-    render_structural, split_qualified, strip_sigil,
+    KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, OxDockLiteralEnum,
+    SCRIPT_MODULE_NAME, STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name,
+    guards_overlap, qualify, render_structural, split_qualified, strip_sigil,
 };
 use oxdock_pipe::PipeHandle;
 use oxdock_process::{CommandStdin, DefaultProcessManager, ProcessManager};
@@ -917,7 +917,8 @@ pub struct FuncParam {
 
 /// Required argument count: total params minus trailing optionals.
 /// Callers may pass any count in `required..=total`; omitted trailing
-/// MAPs fill with an empty MAP. Shared by the static arity gate and
+/// params fill with their neutral value (see
+/// `optional_neutral_value`). Shared by the static arity gate and
 /// the runtime gate so the two can never disagree.
 pub fn required_arity(params: &[FuncParam]) -> usize {
     params
@@ -927,8 +928,30 @@ pub fn required_arity(params: &[FuncParam]) -> usize {
         .fold(params.len(), |count, _| count - 1)
 }
 
-/// Fill omitted trailing optional MAP params with empty MAPs. The
-/// caller guarantees `values.len()` is within
+/// Neutral value for one omitted trailing optional param: an empty
+/// MAP when the declared type admits one (options MAPs), else `NULL`
+/// when only null verifies (optional literal enums). Single owner
+/// for the omission fill, shared by `fill_optional_args` here and
+/// mirrored by the macro-generated arity fill, so the two fills
+/// cannot drift.
+fn optional_neutral_value(param: &FuncParam) -> Value {
+    let admits = |value: &Value| {
+        param
+            .param_type
+            .as_ref()
+            .is_some_and(|tag| crate::check_value_at(tag, value, "optional fill").is_ok())
+    };
+    let empty_map = Value::map(BTreeMap::new());
+    if admits(&empty_map) || !admits(&Value::null()) {
+        empty_map
+    } else {
+        Value::null()
+    }
+}
+
+/// Fill omitted trailing optional params with their neutral values
+/// (see `optional_neutral_value`). The caller guarantees
+/// `values.len()` is within
 /// `required_arity(params)..=params.len()`; anything else is a bug,
 /// not a user error, so over- and under-counts panic loudly.
 pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<Value> {
@@ -941,7 +964,8 @@ pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<V
         "arity gate must run before fill_optional_args"
     );
     while values.len() < params.len() {
-        values.push(Value::map(BTreeMap::new()));
+        let position = values.len();
+        values.push(optional_neutral_value(&params[position]));
     }
     values
 }
@@ -3487,12 +3511,24 @@ fn type_of(
     super::args::type_of_from_value(value)
 }
 
+/// Duplicate policy for `MERGE_MAPS`, shared with scripts as the
+/// `STD::MERGE_POLICY` literal-union type.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergePolicy {
+    FailOnDuplicate,
+    Overwrite,
+}
+
 /// Merge a LIST of MAPs in order under one duplicate policy.
 ///
 /// `fail_on_duplicate` fails naming the repeated key, so two files
 /// claiming one placeholder fail the run instead of shadowing each
 /// other. `overwrite` lets later files win, for environment overlays.
-/// Non MAP elements fail naming their position.
+/// Non MAP elements fail naming their position. The policy argument
+/// is typed by the exported `STD::MERGE_POLICY` closed set
+/// (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
+/// `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
 ///
 /// A frozen (`CONST`-derived) list or element fails instead of
 /// deriving, mirroring `MAP_SET`: `CONST` bindings never produce a
@@ -3512,13 +3548,13 @@ fn merge_maps(
     /// LIST of MAPs to merge in order.
     #[reject_frozen]
     maps: Vec<BTreeMap<String, Value>>,
-    /// Duplicate policy.
-    #[values("fail_on_duplicate", "overwrite")]
-    policy: String,
+    /// Duplicate policy (`STD::MERGE_POLICY`).
+    #[literal_enum]
+    policy: MergePolicy,
 ) -> DiagnosticResult<Value> {
     super::args::merge_maps_from_value(
         Value::list(maps.into_iter().map(Value::map).collect()),
-        policy,
+        policy.to_literal().to_string(),
     )
 }
 
@@ -3578,6 +3614,17 @@ pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
         name: COMPILE_INFO_TYPE_NAME,
         fields: compile_info_fields(),
     }]
+}
+
+/// `STD` literal-union types seeded into every run's type directory
+/// (`TypeSnapshot::new`), beside the record schemas above: scripts
+/// bind them by name (`LET $p: MERGE_POLICY = "overwrite"`), and the
+/// enums behind them type the matching builtin parameters.
+pub(super) fn std_literal_types() -> [(&'static str, &'static [&'static str]); 2] {
+    [
+        ("MERGE_POLICY", MergePolicy::LITERALS),
+        ("STREAM_NAME", StreamName::LITERALS),
+    ]
 }
 
 /// Field table for the `COMPILE_INFO` result record. Shared by
@@ -4881,6 +4928,16 @@ fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     Ok(Value::bool(main))
 }
 
+/// Stream queried by `IS_TERMINAL`, shared with scripts as the
+/// `STD::STREAM_NAME` literal-union type.
+#[oxdock_enum]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamName {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
 /// Report whether a standard stream is a terminal.
 ///
 /// `IS_TERMINAL("stdin")`, `IS_TERMINAL("stdout")`, or `IS_TERMINAL("stderr")`
@@ -4891,7 +4948,10 @@ fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
 /// runner sinks, and any materialized stdin stream (only a directly
 /// inherited fd falls back to the process check). A transparent root tee
 /// still answers the session question via the process check. The name
-/// matches exactly (no case folding): anything else bails. AST-only:
+/// matches exactly (no case folding): anything else bails. The argument
+/// is typed by the exported `STD::STREAM_NAME` closed set
+/// (`"stdin" | "stdout" | "stderr"`), so scripts bind it as
+/// `LET $s: STREAM_NAME = "stdout"` and pass `$s` typed. AST-only:
 /// reads the step context like the other introspection functions.
 ///
 #[oxdock_func(returns = TypeTag::Bool)]
@@ -4906,13 +4966,13 @@ fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
 )]
 fn is_terminal<P: ProcessManager>(
     cx: &mut StepCtx<P>,
-    /// Stream name: `stdin`, `stdout`, or `stderr` (exact match).
-    #[values("stdin", "stdout", "stderr")]
-    stream_name: String,
+    /// Stream name (`STD::STREAM_NAME`, exact match).
+    #[literal_enum]
+    stream_name: StreamName,
 ) -> DiagnosticResult<Value> {
     use std::io::IsTerminal;
-    let terminal = match stream_name.as_str() {
-        "stdin" => {
+    let terminal = match stream_name {
+        StreamName::Stdin => {
             // A script-pipe backend is definitive; Null is /dev/null.
             // Only a directly inherited fd answers the process check: a
             // materialized Stream is always a binding (staged input,
@@ -4929,7 +4989,7 @@ fn is_terminal<P: ProcessManager>(
                 }
             }
         }
-        "stdout" => {
+        StreamName::Stdout => {
             if cx.out_pipe.is_some() {
                 // WITH_IO script-pipe binding: never a terminal.
                 false
@@ -4957,7 +5017,7 @@ fn is_terminal<P: ProcessManager>(
                 }
             }
         }
-        "stderr" => {
+        StreamName::Stderr => {
             if cx.state.io.stderr().is_some() {
                 // Staged runner sink: diverted, never a terminal.
                 false
@@ -4973,9 +5033,6 @@ fn is_terminal<P: ProcessManager>(
                     Some(StreamHandle::Stream(_)) => false,
                 }
             }
-        }
-        _ => {
-            return Err(std_diag::std_is_terminal_expected(&stream_name));
         }
     };
     Ok(Value::bool(terminal))
@@ -6795,6 +6852,16 @@ pub struct RecordSchema {
     pub fields: std::sync::Arc<[Field]>,
 }
 
+/// One closed string set exported as a script-visible type: the
+/// module name plus this entry name resolve to the literal union
+/// over `variants` (typically an `OxDockLiteralEnum` enum's
+/// `VARIANTS`, registered through `HostModule::with_literal_type`).
+#[derive(Clone)]
+pub struct LiteralTypeEntry {
+    pub name: &'static str,
+    pub variants: &'static [&'static str],
+}
+
 /// One host library: functions and types registered under a single module
 /// name. `Engine::register_module` stages these; runs expose them as
 /// `MODULE::NAME` calls with `MODULE` provenance on every entry.
@@ -6804,6 +6871,7 @@ pub struct HostModule<P: ProcessManager> {
     pub funcs: Vec<HostRegistration<P>>,
     pub types: Vec<&'static TypeDescriptor>,
     pub record_schemas: Vec<RecordSchema>,
+    pub literal_types: Vec<LiteralTypeEntry>,
     /// Shared module state (endpoint registries and the like), stashed
     /// at registration and reachable from bodies through
     /// `StepCtx::module_state`. Lets every entry stay `#[oxdock_func]`:
@@ -6858,6 +6926,38 @@ impl<P: ProcessManager> HostModule<P> {
         self.states.push(ModuleState {
             id: std::any::TypeId::of::<T>(),
             state,
+        });
+        self
+    }
+
+    /// Start a module with empty collections: name first, then the
+    /// `funcs`/`types` fields or the chainable `with_state` /
+    /// `with_literal_type` builders. Prefer this over spelling every
+    /// collection in a struct literal.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            funcs: Vec::new(),
+            types: Vec::new(),
+            record_schemas: Vec::new(),
+            literal_types: Vec::new(),
+            states: Vec::new(),
+        }
+    }
+
+    /// Export a Rust enum's closed literal set as a script-visible
+    /// type under `name` (`MODULE::name` qualified, or bare after
+    /// importing the module). Chainable, like registration. An enum
+    /// with no variants is a programmer error and panics, like
+    /// duplicate host type registration.
+    pub fn with_literal_type<E: OxDockLiteralEnum>(mut self, name: &'static str) -> Self {
+        assert!(
+            !E::VARIANTS.is_empty(),
+            "literal type `{name}` needs at least one variant"
+        );
+        self.literal_types.push(LiteralTypeEntry {
+            name,
+            variants: E::VARIANTS,
         });
         self
     }
@@ -6962,6 +7062,27 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
             &module.name,
             schema.name,
             TypeTag::Record(schema.fields.clone(), false),
+        );
+    }
+    for entry in &module.literal_types {
+        // Hand-built entries bypass `with_literal_type`, so the
+        // closed set stays non-empty on this path too.
+        assert!(
+            !entry.variants.is_empty(),
+            "literal type `{}` in module `{}` needs at least one variant",
+            entry.name,
+            module.name
+        );
+        type_env.insert_host_type(
+            &module.name,
+            entry.name,
+            TypeTag::literal_union(
+                entry
+                    .variants
+                    .iter()
+                    .map(|variant| (*variant).to_string())
+                    .collect(),
+            ),
         );
     }
     for state in &module.states {

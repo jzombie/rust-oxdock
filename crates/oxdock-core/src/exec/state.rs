@@ -1854,6 +1854,19 @@ impl TypeSnapshot {
                 },
             );
         }
+        for (name, variants) in super::native::std_literal_types() {
+            std_types.types.insert(
+                name.to_string(),
+                RegisteredType {
+                    tag: TypeTag::literal_union(
+                        variants
+                            .iter()
+                            .map(|variant| (*variant).to_string())
+                            .collect(),
+                    ),
+                },
+            );
+        }
         host_modules.insert(crate::STD_MODULE_NAME.to_string(), std_types);
         Self {
             host_modules,
