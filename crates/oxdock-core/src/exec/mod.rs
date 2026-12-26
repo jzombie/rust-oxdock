@@ -30,7 +30,7 @@ mod typing;
 
 pub use self::remote::{
     RemoteRequest, RemoteResponse, RemoteRunner, TransferStage, apply_push_dir, apply_push_file,
-    apply_push_symlink,
+    apply_push_hardlink, apply_push_symlink,
 };
 
 pub use self::args::{

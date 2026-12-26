@@ -647,6 +647,16 @@ pub fn apply_push_symlink(
         root.join(target)
             .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?
     };
+    refuse_push_link_ancestors(fs, root, rel)?;
+    // A pre-existing symlink at the final slot refuses instead of
+    // being removed through the joined path (which resolves to
+    // the symlink's target file on the host resolver).
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    if fs.read_link(&parent_abs, &leaf).is_ok() {
+        return Err(diag::eval_dispatch_fallback(&format!(
+            "symlink destination \"{rel}\" is an existing symlink"
+        )));
+    }
     match fs.entry_kind_no_follow(&dst) {
         Ok(EntryKind::Dir) => {
             return Err(super::diagnostics::eval_remote_push_symlink_over_dir(rel));
@@ -661,5 +671,97 @@ pub fn apply_push_symlink(
         fs.create_dir_all(&dir)?;
     }
     fs.symlink(&src, &dst)?;
+    Ok(())
+}
+
+/// Refuse a push `rel` whose proper ancestor slots hold symlinks:
+/// joining through a planted ancestor link would redirect the
+/// write outside the declared destination. Each level is probed
+/// no-follow (`read_link` on the running parent plus the part)
+/// before advancing, so an in-root symlink ancestor is caught
+/// even though `GuardedPath::join` would canonicalize through it;
+/// join failures (escapes) propagate instead of being skipped.
+fn refuse_push_link_ancestors(
+    fs: &dyn oxdock_fs::WorkspaceFs,
+    root: &GuardedPath,
+    rel: &str,
+) -> DiagnosticResult<()> {
+    let mut current = root.clone();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if part.is_empty() || *part == "." {
+            continue;
+        }
+        if fs.read_link(&current, part).is_ok() {
+            return Err(diag::eval_dispatch_fallback(&format!(
+                "push path \"{rel}\" traverses symlink \"{part}\""
+            )));
+        }
+        current = current.join(part)?;
+    }
+    Ok(())
+}
+
+/// Split a push `rel` into its parent guard and leaf name for
+/// no-follow final-slot probes.
+fn push_parent_and_leaf(root: &GuardedPath, rel: &str) -> DiagnosticResult<(GuardedPath, String)> {
+    match rel.rsplit_once('/') {
+        Some((parent, leaf)) => Ok((root.join(parent)?, leaf.to_string())),
+        None => Ok((root.clone(), rel.to_string())),
+    }
+}
+
+/// Materialize one declared push hard link under the active root.
+/// `target_rel` is the already-mapped host path of the member the
+/// hard link names (an archive-root-relative member path, unlike a
+/// symlink target): the source must already be pushed, which the
+/// sender's sorted pack order guarantees (the dedup target streams
+/// first). Existing destinations are replaced through guarded
+/// remove plus create, never when the destination is a real
+/// directory. Shared by runners (real sessions) and mocks through
+/// `&dyn WorkspaceFs`.
+pub fn apply_push_hardlink(
+    fs: &dyn oxdock_fs::WorkspaceFs,
+    root: &GuardedPath,
+    rel: &str,
+    target_rel: &str,
+) -> DiagnosticResult<()> {
+    let dst = root
+        .join(rel)
+        .map_err(|err| super::diagnostics::eval_remote_push_destination_escapes(rel, &err))?;
+    let src = root
+        .join(target_rel)
+        .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?;
+    refuse_push_link_ancestors(fs, root, rel)?;
+    refuse_push_link_ancestors(fs, root, target_rel)?;
+    // A pre-existing symlink at the final slot refuses instead of
+    // being removed through the joined path (which resolves to
+    // the symlink's target file on the host resolver). Probed
+    // before the self-link check below: a symlink at `rel`
+    // pointing at `target_rel` canonicalizes `dst` onto `src`
+    // on the host resolver and must refuse, not no-op.
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    if fs.read_link(&parent_abs, &leaf).is_ok() {
+        return Err(diag::eval_dispatch_fallback(&format!(
+            "hard link destination \"{rel}\" is an existing symlink"
+        )));
+    }
+    // Self-link is a no-op when the source regular file is
+    // already in place; removing `dst` first would delete `src`.
+    // Compared on the joined guards, so equivalent spellings
+    // (`a/b.txt` vs `./a/b.txt`) still short-circuit.
+    if dst == src && matches!(fs.entry_kind_no_follow(&src), Ok(EntryKind::File)) {
+        return Ok(());
+    }
+    // Replace an existing non-directory destination; a directory
+    // destination falls through to `hard_link`, which refuses it.
+    if matches!(fs.entry_kind_no_follow(&dst), Ok(kind) if kind != EntryKind::Dir) {
+        fs.remove_file(&dst)?;
+    }
+    if let Some(parent) = parent_rel(rel) {
+        let dir = root.join(&parent)?;
+        fs.create_dir_all(&dir)?;
+    }
+    fs.hard_link(&src, &dst)?;
     Ok(())
 }

@@ -41,6 +41,12 @@ pub enum StreamedEntry<'a> {
         path: String,
         target: String,
     },
+    /// A hard-link member: `target` is the archive member path of
+    /// the already-present file it links to (not link text).
+    Hardlink {
+        path: String,
+        target: String,
+    },
 }
 
 /// Write-through hasher for staged archives: bytes hash incrementally as
@@ -270,7 +276,16 @@ fn drain_entries<R: Read>(
             t if t.is_dir() => {
                 apply(StreamedEntry::Dir { path: rel, mode }).map_err(tar_diag::from_anyhow)?
             }
-            t if t.is_symlink() || t.is_hard_link() => {
+            t if t.is_hard_link() => {
+                let target = entry
+                    .link_name()
+                    .map_err(|e| tar_diag::from_anyhow(e.into()))?
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                apply(StreamedEntry::Hardlink { path: rel, target })
+                    .map_err(tar_diag::from_anyhow)?;
+            }
+            t if t.is_symlink() => {
                 let target = entry
                     .link_name()
                     .map_err(|e| tar_diag::from_anyhow(e.into()))?
@@ -380,6 +395,9 @@ mod tests {
                 StreamedEntry::Symlink { path, target } => {
                     names.push(format!("link:{path}->{target}"));
                 }
+                StreamedEntry::Hardlink { path, target } => {
+                    names.push(format!("link:{path}->{target}"));
+                }
             }
             Ok(())
         })
@@ -429,6 +447,9 @@ mod tests {
                     StreamedEntry::Symlink { path, .. } => {
                         panic!("expected one file, saw link {path}")
                     }
+                    StreamedEntry::Hardlink { path, .. } => {
+                        panic!("expected one file, saw link {path}")
+                    }
                 }
                 Ok(())
             })
@@ -467,6 +488,7 @@ mod tests {
                 StreamedEntry::Dir { path, .. } => count += path.len(),
                 StreamedEntry::File { path, .. } => count += path.len(),
                 StreamedEntry::Symlink { path, .. } => count += path.len(),
+                StreamedEntry::Hardlink { path, .. } => count += path.len(),
             }
             Ok(())
         })
