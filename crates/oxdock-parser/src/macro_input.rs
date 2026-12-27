@@ -867,6 +867,10 @@ fn walk(
         }
         match tt {
             TokenTree::Group(g) => {
+                // Captured before `on_group` resets: a trailing `:`
+                // continues an expression only inside a declaration
+                // type (`LET $x:`), which the bracket arm consults.
+                let decl_in_type = decl.phase == DeclPhase::InType;
                 decl.on_group();
                 block_run.clear();
                 if let Some((open, close)) = delim_pair(g.delimiter()) {
@@ -964,7 +968,17 @@ fn walk(
                             // syntactic so it also holds for synthetic spans
                             // (e.g. `quote!`), where line numbers carry no signal.
                             let trimmed_here = line.trim_end();
-                            let continues_expr = line_continues_expr(trimmed_here);
+                            // A trailing `:` continues the expression
+                            // only for a declaration type (`LET $x:`)
+                            // or outside statement context (map-literal
+                            // values). At statement level a value colon
+                            // (`EXPAND a=:`) ends the statement, and a
+                            // bracket on the next line is the following
+                            // statement's guard, not a list literal.
+                            let continues_expr = line_continues_expr(trimmed_here)
+                                && (!trimmed_here.ends_with(':')
+                                    || decl_in_type
+                                    || !statement_context);
                             // A bracket opening on a later line than the
                             // previous token starts a new statement (a
                             // leading guard), even right after a bare

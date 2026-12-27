@@ -332,6 +332,9 @@ pub trait WorkspaceFs: Send + Sync {
     /// symlink creation is kind-sensitive; unprivileged file
     /// symlinks there fall back to a hard link). Containment of
     /// `target` is the caller's verdict; `dst` must not exist.
+    /// Windows creation re-spells `target` with native separators
+    /// (forward-slash link text cannot be opened there); the path
+    /// components themselves stay verbatim.
     #[allow(clippy::disallowed_types)]
     fn symlink_with_target(
         &self,
