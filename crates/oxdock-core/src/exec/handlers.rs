@@ -1543,27 +1543,37 @@ fn resolve_virtual_target(
     }
 }
 
-/// Materialize one resolved link member. Ancestor slots are
-/// link-refused and the final slot is probed no-follow
-/// (`read_link` on parent+leaf, plus `entry_kind_no_follow`), so
-/// a pre-existing symlink at `rel` fails closed instead of being
-/// resolved through by `join` and overwritten at its target.
-#[allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    clippy::too_many_arguments
-)]
+/// One link member after virtual-tree resolution.
+struct ResolvedLink {
+    rel: String,
+    target: String,
+    final_rel: String,
+    is_dir: bool,
+    is_hardlink: bool,
+    deps: Vec<String>,
+}
+
+/// Materialize one resolved link member.
+///
+/// - Ancestor slots are link-refused.
+/// - The final slot is probed no-follow (`read_link` on
+///   parent+leaf, plus `entry_kind_no_follow`).
+/// - A pre-existing symlink at the final slot fails closed
+///   instead of being resolved through by `join` and
+///   overwritten at its target.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn materialize_unarchive_link(
     fs: &dyn oxdock_fs::WorkspaceFs,
     dst_abs: &GuardedPath,
     src: &str,
     dst: &str,
-    rel: &str,
-    target: &str,
-    final_rel: &str,
-    is_dir: bool,
-    is_hardlink: bool,
+    link: &ResolvedLink,
 ) -> DiagnosticResult<()> {
+    let rel = link.rel.as_str();
+    let target = link.target.as_str();
+    let final_rel = link.final_rel.as_str();
+    let is_dir = link.is_dir;
+    let is_hardlink = link.is_hardlink;
     // Probe before creating anything: link ancestors (full `rel`,
     // final slot included) refuse, then the final slot is probed
     // no-follow on parent+leaf, all before `join`/`ensure` can
@@ -1887,14 +1897,6 @@ pub(super) fn unarchive<P: ProcessManager>(
     // targets exist on disk first — the unprivileged-Windows
     // hardlink fallback links against the real file, never a
     // not-yet-created intermediate link.
-    struct ResolvedLink {
-        rel: String,
-        target: String,
-        final_rel: String,
-        is_dir: bool,
-        is_hardlink: bool,
-        deps: Vec<String>,
-    }
     let mut resolved_links: Vec<ResolvedLink> = Vec::new();
     let mut symlink_rels: BTreeSet<String> = BTreeSet::new();
     for (rel, node) in &pending_links {
@@ -1943,17 +1945,7 @@ pub(super) fn unarchive<P: ProcessManager>(
     }
     let mut done: BTreeSet<String> = BTreeSet::new();
     for link in resolved_links.iter().filter(|link| link.is_hardlink) {
-        materialize_unarchive_link(
-            fs,
-            &dst_abs,
-            src,
-            dst,
-            &link.rel,
-            &link.target,
-            &link.final_rel,
-            link.is_dir,
-            true,
-        )?;
+        materialize_unarchive_link(fs, &dst_abs, src, dst, link)?;
         done.insert(link.rel.clone());
     }
     let mut remaining: Vec<&ResolvedLink> = resolved_links
@@ -1969,17 +1961,7 @@ pub(super) fn unarchive<P: ProcessManager>(
                 .iter()
                 .all(|dep| !symlink_rels.contains(dep) || done.contains(dep))
             {
-                materialize_unarchive_link(
-                    fs,
-                    &dst_abs,
-                    src,
-                    dst,
-                    &link.rel,
-                    &link.target,
-                    &link.final_rel,
-                    link.is_dir,
-                    false,
-                )?;
+                materialize_unarchive_link(fs, &dst_abs, src, dst, link)?;
                 done.insert(link.rel.clone());
                 progressed = true;
             } else {
