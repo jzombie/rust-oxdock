@@ -210,6 +210,39 @@ fn normalize_rel_key(path: &std::path::Path) -> String {
     }
 }
 
+/// Canonicalize `path` through its deepest existing ancestor
+/// (the suffix appends lexically, resolving `.`/`..`): a fully
+/// spelled path through symlinked components (`/tmp` on macOS)
+/// reduces to the same form as the canonical manifest root, while
+/// a not-yet-existing literal still canonicalizes its existing
+/// prefix instead of falling back to the raw spelling.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn canonicalize_deepest(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut ancestor = path.to_path_buf();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => ancestor = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    let base = std::fs::canonicalize(&ancestor).unwrap_or_else(|_| ancestor.clone());
+    let Ok(suffix) = path.strip_prefix(&ancestor) else {
+        return base;
+    };
+    let mut out = base;
+    for component in suffix.components() {
+        match component {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+        }
+    }
+    out
+}
+
 /// Location-independent discriminator for the execution root, hashed
 /// into the fingerprint: discovery and the manifest helper spell
 /// themselves out, relative literals keep their normalized
@@ -228,11 +261,19 @@ fn root_discriminator(input: &DslMacroInput, manifest_resolver: &PathResolver) -
             let raw = std::path::Path::new(literal);
             if !raw.is_absolute() {
                 format!("root-rel:{}", normalize_rel_key(raw))
-            } else if let Ok(rel) = raw.strip_prefix(manifest_resolver.root().as_path()) {
-                format!("root-rel:{}", normalize_rel_key(rel))
             } else {
-                let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-                format!("root-abs:{}", canonical.display())
+                // Compare canonical forms on both sides: the raw
+                // literal may spell the manifest tree through a
+                // symlinked prefix the resolver root does not.
+                let canonical = canonicalize_deepest(raw);
+                let canonical_root = canonicalize_deepest(manifest_resolver.root().as_path());
+                if let Ok(rel) = canonical.strip_prefix(&canonical_root) {
+                    format!("root-rel:{}", normalize_rel_key(rel))
+                } else if let Ok(rel) = raw.strip_prefix(manifest_resolver.root().as_path()) {
+                    format!("root-rel:{}", normalize_rel_key(rel))
+                } else {
+                    format!("root-abs:{}", canonical.display())
+                }
             }
         }
     }
@@ -456,6 +497,7 @@ fn expand_embed_internal(input: &DslMacroInput) -> syn::Result<proc_macro2::Toke
         )
     } else {
         try_lock_materialize_target(&plan.manifest_resolver, &plan.out_dir)
+            .map_err(|e| syn::Error::new(input.out_dir.span(), e.to_string()))?
     };
 
     // Rebuild when the cache is stale (rechecked under the lock: a

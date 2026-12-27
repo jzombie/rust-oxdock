@@ -623,7 +623,7 @@ mod miri_backend {
             let src_rel = normalize_rel(src);
             let binding = self.state_for_guard_rc(dst)?;
             let mut state = binding.lock().expect("miri state poisoned");
-            if state.files.contains_key(&dst_rel)
+            if state.has_file(&dst_rel)
                 || state.dirs.contains(&dst_rel)
                 || state.links.contains_key(&dst_rel)
             {
@@ -633,7 +633,7 @@ mod miri_backend {
                 return Err(fs_diag::synthetic_missing_file(&src_rel));
             };
             if !final_src.is_empty()
-                && !state.files.contains_key(&final_src)
+                && !state.has_file(&final_src)
                 && !state.dirs.contains(&final_src)
             {
                 return Err(fs_diag::synthetic_missing_file(&src_rel));
@@ -673,10 +673,7 @@ mod miri_backend {
             let rel = normalize_rel(path);
             let binding = self.state_for_guard_rc(path)?;
             let mut state = binding.lock().expect("miri state poisoned");
-            if state.files.contains_key(&rel)
-                || state.dirs.contains(&rel)
-                || state.links.contains_key(&rel)
-            {
+            if state.has_file(&rel) || state.dirs.contains(&rel) || state.links.contains_key(&rel) {
                 return Err(fs_diag::symlink_dest_exists(path));
             }
             state.links.insert(rel, target.replace('\\', "/"));
@@ -692,7 +689,7 @@ mod miri_backend {
             let dst_rel = normalize_rel(dst);
             let binding = self.state_for_guard_rc(dst)?;
             let mut state = binding.lock().expect("miri state poisoned");
-            if state.files.contains_key(&dst_rel)
+            if state.has_file(&dst_rel)
                 || state.dirs.contains(&dst_rel)
                 || state.links.contains_key(&dst_rel)
             {
@@ -701,19 +698,13 @@ mod miri_backend {
             let Some(final_src) = state.resolve_follow(&src_rel) else {
                 return Err(fs_diag::synthetic_missing_file(&src_rel));
             };
-            let Some(bytes) = state.files.get(&final_src).cloned() else {
-                return Err(fs_diag::synthetic_missing_file(&src_rel));
-            };
+            // One shared payload per inode (MockFs parity): the
+            // new path joins the source's inode id, copying nothing.
             let ino = match state.inodes.get(&final_src).copied() {
-                Some(ino) => ino,
-                None => {
-                    let ino = state.alloc_ino();
-                    state.inodes.insert(final_src.clone(), ino);
-                    ino
-                }
+                Some(ino) if state.contents.contains_key(&ino) => ino,
+                _ => return Err(fs_diag::synthetic_missing_file(&src_rel)),
             };
-            state.inodes.insert(dst_rel.clone(), ino);
-            state.files.insert(dst_rel, bytes);
+            state.inodes.insert(dst_rel, ino);
             Ok(())
         }
 
@@ -722,6 +713,20 @@ mod miri_backend {
             parent: &GuardedPath,
             leaf: &str,
         ) -> DiagnosticResult<std::path::PathBuf> {
+            // Same single-component contract as the host resolver.
+            if leaf.is_empty()
+                || leaf.contains('/')
+                || leaf.contains('\\')
+                || leaf == "."
+                || leaf == ".."
+            {
+                return Err(fs_diag::from_anyhow(anyhow::Error::from(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("read link leaf must be one path component: {leaf:?}"),
+                    ),
+                )));
+            }
             let parent_rel = normalize_rel(parent);
             let rel = if parent_rel.is_empty() {
                 leaf.to_string()
@@ -747,7 +752,7 @@ mod miri_backend {
             let Some(final_rel) = state.resolve_follow(&rel) else {
                 return Err(fs_diag::synthetic_missing_file(&rel));
             };
-            if !state.files.contains_key(&final_rel) {
+            if !state.has_file(&final_rel) {
                 return Err(fs_diag::synthetic_missing_file(&rel));
             }
             let Some(ino) = state.inodes.get(&final_rel).copied() else {
@@ -1047,7 +1052,10 @@ mod miri_backend {
 
     #[derive(Default)]
     struct SyntheticRootState {
-        files: HashMap<String, Vec<u8>>,
+        /// File payloads keyed by inode id: hardlinked siblings
+        /// share one buffer (MockFs parity), so a materialized
+        /// link copies no bytes and writes land in place.
+        contents: HashMap<u64, Vec<u8>>,
         dirs: HashSet<String>,
         /// Symlink slots: normalized rel -> verbatim target text
         /// (forward slashes), mirroring MockFs link storage.
@@ -1064,7 +1072,7 @@ mod miri_backend {
             let mut dirs = HashSet::new();
             dirs.insert(String::new());
             Self {
-                files: HashMap::new(),
+                contents: HashMap::new(),
                 dirs,
                 links: HashMap::new(),
                 inodes: HashMap::new(),
@@ -1077,6 +1085,28 @@ mod miri_backend {
             let ino = self.next_ino.max(1);
             self.next_ino = ino + 1;
             ino
+        }
+
+        /// Payload of the file at `rel`, through its inode id.
+        fn file_contents(&self, rel: &str) -> Option<&Vec<u8>> {
+            self.inodes.get(rel).and_then(|ino| self.contents.get(ino))
+        }
+
+        /// Whether `rel` names a regular file (inode slot present).
+        fn has_file(&self, rel: &str) -> bool {
+            self.inodes.contains_key(rel)
+        }
+
+        /// Drop the file path `rel`; the shared payload goes with
+        /// it only when no sibling still carries the inode.
+        fn remove_path(&mut self, rel: &str) -> bool {
+            let Some(ino) = self.inodes.remove(rel) else {
+                return false;
+            };
+            if !self.inodes.values().any(|id| *id == ino) {
+                self.contents.remove(&ino);
+            }
+            true
         }
 
         /// Chase `rel` through link slots component-wise (hop-capped).
@@ -1126,34 +1156,26 @@ mod miri_backend {
             }
         }
 
-        /// Write at final `rel`, fanning out to inode siblings.
+        /// Write at final `rel`. Every path sharing the inode id
+        /// observes the write through the one shared payload.
         fn write_at(&mut self, rel: &str, contents: &[u8], append: bool) {
             let new_bytes = if append {
-                let mut base = self.files.get(rel).cloned().unwrap_or_default();
+                let mut base = self.file_contents(rel).cloned().unwrap_or_default();
                 base.extend_from_slice(contents);
                 base
             } else {
                 contents.to_vec()
             };
-            match self.inodes.get(rel).copied() {
-                Some(ino) => {
-                    let targets: Vec<String> = self
-                        .inodes
-                        .iter()
-                        .filter(|(_, id)| **id == ino)
-                        .map(|(p, _)| p.clone())
-                        .collect();
-                    for target in targets {
-                        self.files.insert(target, new_bytes.clone());
-                    }
-                }
+            let ino = match self.inodes.get(rel).copied() {
+                Some(ino) => ino,
                 None => {
                     let ino = self.alloc_ino();
                     self.inodes.insert(rel.to_string(), ino);
                     self.modes.remove(rel);
-                    self.files.insert(rel.to_string(), new_bytes);
+                    ino
                 }
-            }
+            };
+            self.contents.insert(ino, new_bytes);
         }
 
         fn ensure_dir(&mut self, rel: &str) {
@@ -1175,7 +1197,7 @@ mod miri_backend {
         // when its parent directory already exists (MockFs parity);
         // direct writes keep the permissive seeding path.
         fn ensure_write_parent(&mut self, rel: &str, final_rel: &str) -> DiagnosticResult<()> {
-            if final_rel != rel && !self.files.contains_key(final_rel) {
+            if final_rel != rel && !self.has_file(final_rel) {
                 if let Some((parent, _)) = final_rel.rsplit_once('/')
                     && !self.dirs.contains(parent)
                 {
@@ -1211,8 +1233,7 @@ mod miri_backend {
             let final_rel = self
                 .resolve_follow(rel)
                 .ok_or_else(|| fs_diag::synthetic_missing_file(rel))?;
-            self.files
-                .get(&final_rel)
+            self.file_contents(&final_rel)
                 .cloned()
                 .ok_or_else(|| fs_diag::synthetic_missing_file(rel))
         }
@@ -1221,8 +1242,7 @@ mod miri_backend {
             if self.links.remove(rel).is_some() {
                 return;
             }
-            self.files.remove(rel);
-            self.inodes.remove(rel);
+            self.remove_path(rel);
             self.modes.remove(rel);
         }
 
@@ -1232,14 +1252,16 @@ mod miri_backend {
             } else {
                 format!("{rel}/")
             };
-            self.files
-                .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
             self.dirs
                 .retain(|dir| !dir.eq(rel) && !dir.starts_with(&prefix));
             self.links
                 .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
             self.inodes
                 .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
+            // Payloads whose last path just went away drop with
+            // it; siblings outside the tree keep theirs shared.
+            let live: HashSet<u64> = self.inodes.values().copied().collect();
+            self.contents.retain(|ino, _| live.contains(ino));
             self.modes
                 .retain(|path, _| !path.eq(rel) && !path.starts_with(&prefix));
         }
@@ -1264,7 +1286,7 @@ mod miri_backend {
             if final_rel.is_empty() {
                 return Some(EntryKind::Dir);
             }
-            if self.files.contains_key(&final_rel) {
+            if self.has_file(&final_rel) {
                 Some(EntryKind::File)
             } else if self.dirs.contains(&final_rel) {
                 Some(EntryKind::Dir)
@@ -1279,7 +1301,7 @@ mod miri_backend {
             }
             if self.links.contains_key(rel) {
                 Some(EntryKind::Symlink)
-            } else if self.files.contains_key(rel) {
+            } else if self.has_file(rel) {
                 Some(EntryKind::File)
             } else if self.dirs.contains(rel) {
                 Some(EntryKind::Dir)
@@ -1330,7 +1352,7 @@ mod miri_backend {
                 }
             }
 
-            for file in self.files.keys() {
+            for file in self.inodes.keys() {
                 if rel.is_empty() {
                     if let Some(child) = file.split('/').next() {
                         push_child(child, EntryKind::File);

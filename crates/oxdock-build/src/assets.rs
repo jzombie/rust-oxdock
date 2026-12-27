@@ -231,13 +231,13 @@ pub fn try_embed_assets(spec: &EmbedSpec) -> DiagnosticResult<Vec<String>> {
     let module_path = module_guarded_path(&out_dir, &module_file_name(&spec.name))?;
     let asset_root = out_dir.join(&spec.subdir_name())?;
     // Gather under the target lock so a concurrent materialization of
-    // the same tree cannot mutate it mid-walk. A missing asset root
-    // stays missing (gather reports it) instead of being created here.
-    let _lock = if resolver.entry_kind(&asset_root).is_ok() {
-        Some(lock_materialize_target(&resolver, &asset_root)?)
-    } else {
-        None
-    };
+    // the same tree cannot mutate it mid-walk. The lock is taken
+    // unconditionally: it lives in host temp storage and creates
+    // nothing in the target, and gating it on the asset root
+    // existing would race a concurrent materialization creating
+    // that root between the probe and the gather. A missing asset
+    // root stays missing (gather reports it).
+    let _lock = lock_materialize_target(&resolver, &asset_root)?;
     let assets = gather_assets(&resolver, &asset_root)
         .map_err(|err| build_diag::collect_assets_failed(&err))?;
     let name_ident = syn::Ident::new(&spec.name, proc_macro2::Span::call_site());
@@ -784,16 +784,37 @@ pub fn lock_materialize_target(
 }
 
 /// Best-effort form of [`lock_materialize_target`] for cache-hit
-/// paths: `None` when the host-temp lock cannot be taken, in which
-/// case the caller gathers unlocked. Unlike the historical
-/// in-target lock, taking this lock never writes inside `target`,
-/// so a pure cache hit leaves a packaged or read-only tree
-/// byte-for-byte untouched.
+/// paths.
+///
+/// - Success: `Some(lock)`; the caller gathers under the lock.
+/// - This lock never writes inside `target`, so a pure cache hit
+///   leaves packaged/read-only trees byte-for-byte untouched.
+/// - Ordinary failures degrade to `None` (caller gathers
+///   unlocked): read-only temp, timeout vs a live holder.
+/// - Refusals propagate as `Err` (active-attack signal, never
+///   silently downgraded to an unlocked gather):
+///   - lock dir refused (`fs.lock_dir.refused`), and
+///   - lock file is a planted link (`fs.lock_file.refused`).
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub fn try_lock_materialize_target(
-    resolver: &PathResolver,
+    _resolver: &PathResolver,
     target: &GuardedPath,
-) -> Option<MaterializeLock> {
-    lock_materialize_target(resolver, target).ok()
+) -> DiagnosticResult<Option<MaterializeLock>> {
+    let lock_path = match materialize_lock_path(target) {
+        Ok(path) => path,
+        Err(err) if err.key() == oxdock_fs::diagnostics::KEY_LOCK_DIR_REFUSED => {
+            return Err(err);
+        }
+        Err(_) => return Ok(None),
+    };
+    match oxdock_fs::lock_file_exclusive(&lock_path) {
+        Ok(lock) => Ok(Some(MaterializeLock { _lock: lock })),
+        // A planted link at the lock file is an active-attack
+        // signal like a refused lock dir: fail loudly instead
+        // of gathering unlocked over it.
+        Err(err) if err.key() == oxdock_fs::diagnostics::KEY_LOCK_FILE_REFUSED => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Atomically-ish materialize `final_external` into `target`.
@@ -1354,7 +1375,7 @@ mod staging_tests {
             lock_path.display()
         );
 
-        let _lock = try_lock_materialize_target(&resolver, &target)
+        let _lock = try_lock_materialize_target(&resolver, &target)?
             .expect("host-temp lock must be takable");
         let names: Vec<String> = resolver
             .read_dir_entries(&target)?

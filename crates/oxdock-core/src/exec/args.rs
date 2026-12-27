@@ -3920,6 +3920,84 @@ mod tests {
     }
 
     #[test]
+    fn literal_union_narrowing_plans_shape_verification() {
+        // Monotonicity: a narrower literal set is accepted where
+        // `STRING` is, decided by value at runtime; disjoint or
+        // empty-target sets never plan.
+        let wide = TypeTag::literal_union(vec![
+            "generic".to_string(),
+            "oxdock".to_string(),
+            String::new(),
+        ]);
+        let narrow = TypeTag::literal_union(vec!["generic".to_string(), "oxdock".to_string()]);
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &wide,
+                expected: &narrow,
+            }),
+            Some(CoercionOp::VerifyShape)
+        );
+        // Widening stays identity; equal sets stay identity.
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &narrow,
+                expected: &wide,
+            }),
+            Some(CoercionOp::Identity)
+        );
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &wide,
+                expected: &wide.clone(),
+            }),
+            Some(CoercionOp::Identity)
+        );
+        // Runtime membership decides: "" is in the wide set but
+        // not the narrow one.
+        let blank = Value::string(String::new());
+        let err = apply_coercion(&CoercionApplyInput {
+            operation: CoercionOp::VerifyShape,
+            value: &blank,
+            expected: &narrow,
+            context: "coercion",
+        })
+        .expect_err("non-member of the narrow set must fail");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_CHECK_FAILED);
+        let good = Value::string("generic".to_string());
+        assert_eq!(
+            apply_coercion(&CoercionApplyInput {
+                operation: CoercionOp::VerifyShape,
+                value: &good,
+                expected: &narrow,
+                context: "coercion",
+            })
+            .expect("member of the narrow set passes"),
+            good
+        );
+        // Disjoint and empty-target pairs never plan statically.
+        let disjoint = TypeTag::literal_union(vec!["other".to_string()]);
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &wide,
+                expected: &disjoint,
+            })
+            .is_none()
+        );
+        // Hand-built empty set (the constructor refuses one):
+        // narrowing into it can never admit a value, so it never
+        // plans.
+        let empty: TypeTag =
+            TypeTag::LiteralUnion(std::sync::Arc::from(""), std::sync::Arc::from([]));
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &wide,
+                expected: &empty,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
     fn return_coercion_normalizes_text_and_rejects_nul_paths() {
         use std::sync::Arc;
         // PATH word leaving a STRING function becomes a STRING word.

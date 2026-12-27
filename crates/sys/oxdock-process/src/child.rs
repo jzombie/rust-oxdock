@@ -461,10 +461,13 @@ impl Drop for ChildHandle {
         if guard.reaped {
             return;
         }
+        // Anything but a confirmed natural exit counts as running: an
+        // `Err` from `try_wait` must not disarm supervision beside a
+        // live leader, so the kill-and-reap below fails closed.
         let running = guard
             .child
             .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))));
         if running {
             // Tree kill, not `child.kill()`: a direct-child-only kill
             // leaves orphaned grandchildren holding inherited pipe write

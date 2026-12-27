@@ -68,7 +68,10 @@ enum MockCurrent {
 
 #[derive(Default)]
 struct MockState {
-    files: HashMap<String, Vec<u8>>,
+    /// File payloads keyed by inode id: hardlinked siblings share
+    /// one buffer, so materializing a link is O(1) memory and a
+    /// write mutates the single shared entry in place.
+    contents: HashMap<u64, Vec<u8>>,
     dirs: HashSet<String>,
     /// Symlink slots: normalized rel -> verbatim target text
     /// (forward slashes). File contents stay in `files`; a link
@@ -138,6 +141,28 @@ impl MockState {
         }
     }
 
+    /// Payload of the file at `rel`, through its inode id.
+    fn file_contents(&self, rel: &str) -> Option<&Vec<u8>> {
+        self.inodes.get(rel).and_then(|ino| self.contents.get(ino))
+    }
+
+    /// Whether `rel` names a regular file (inode slot present).
+    fn has_file(&self, rel: &str) -> bool {
+        self.inodes.contains_key(rel)
+    }
+
+    /// Drop the file path `rel`; the shared payload goes with it
+    /// only when no sibling path still carries the inode.
+    fn remove_path(&mut self, rel: &str) -> bool {
+        let Some(ino) = self.inodes.remove(rel) else {
+            return false;
+        };
+        if !self.inodes.values().any(|id| *id == ino) {
+            self.contents.remove(&ino);
+        }
+        true
+    }
+
     /// Whether a write that followed a link to `final_rel` may
     /// land there: an existing file always may; a not-yet-existing
     /// slot may only when its parent directory exists (host parity:
@@ -145,7 +170,7 @@ impl MockState {
     /// parent is missing). Direct writes (`final_rel == rel`)
     /// keep the mock's permissive seeding behavior.
     fn followed_write_parent_missing(&self, rel: &str, final_rel: &str) -> bool {
-        if final_rel == rel || self.files.contains_key(final_rel) {
+        if final_rel == rel || self.has_file(final_rel) {
             return false;
         }
         match final_rel.rfind('/') {
@@ -154,35 +179,27 @@ impl MockState {
         }
     }
 
-    /// Write `contents` at `rel` (truncate or append), fanning
-    /// out to every path sharing the target's inode id.
+    /// Write `contents` at `rel` (truncate or append). Every
+    /// path sharing the target's inode id observes the write,
+    /// because they all read the one shared payload entry.
     fn write_at(&mut self, rel: &str, contents: &[u8], append: bool) {
         let new_bytes = if append {
-            let mut base = self.files.get(rel).cloned().unwrap_or_default();
+            let mut base = self.file_contents(rel).cloned().unwrap_or_default();
             base.extend_from_slice(contents);
             base
         } else {
             contents.to_vec()
         };
-        match self.inodes.get(rel).copied() {
-            Some(ino) => {
-                let targets: Vec<String> = self
-                    .inodes
-                    .iter()
-                    .filter(|(_, id)| **id == ino)
-                    .map(|(p, _)| p.clone())
-                    .collect();
-                for target in targets {
-                    self.files.insert(target, new_bytes.clone());
-                }
-            }
+        let ino = match self.inodes.get(rel).copied() {
+            Some(ino) => ino,
             None => {
                 let ino = self.alloc_ino();
                 self.inodes.insert(rel.to_string(), ino);
                 self.modes.remove(rel);
-                self.files.insert(rel.to_string(), new_bytes);
+                ino
             }
-        }
+        };
+        self.contents.insert(ino, new_bytes);
     }
 }
 
@@ -201,7 +218,7 @@ impl MockFs {
             system_root: None,
             current: MockCurrent::Snapshot,
             state: Arc::new(Mutex::new(MockState {
-                files: HashMap::new(),
+                contents: HashMap::new(),
                 dirs,
                 links: HashMap::new(),
                 inodes: HashMap::new(),
@@ -212,11 +229,20 @@ impl MockFs {
     }
 
     pub fn snapshot(&self) -> HashMap<String, Vec<u8>> {
-        self.state
-            .lock()
-            .expect("mock state poisoned")
-            .files
-            .clone()
+        // Materialized per path for the caller: hardlinked
+        // siblings each get their (cloned) view of the shared
+        // payload, exactly like the pre-dedup file map returned.
+        let state = self.state.lock().expect("mock state poisoned");
+        state
+            .inodes
+            .iter()
+            .filter_map(|(rel, ino)| {
+                state
+                    .contents
+                    .get(ino)
+                    .map(|bytes| (rel.clone(), bytes.clone()))
+            })
+            .collect()
     }
 
     fn normalize_rel(&self, base: &GuardedPath, rel: &str) -> DiagnosticResult<String> {
@@ -307,7 +333,7 @@ impl WorkspaceFs for MockFs {
         let Some(final_rel) = state.resolve_follow(&rel) else {
             return Err(fs_diag::missing_file(path));
         };
-        if let Some(bytes) = state.files.get(&final_rel) {
+        if let Some(bytes) = state.file_contents(&final_rel) {
             Ok(Some(bytes.len() as u64))
         } else if final_rel.is_empty() || state.dirs.contains(&final_rel) {
             Ok(None)
@@ -397,8 +423,7 @@ impl WorkspaceFs for MockFs {
             .resolve_follow(&rel)
             .ok_or_else(|| fs_diag::missing_file(path))?;
         state
-            .files
-            .get(&final_rel)
+            .file_contents(&final_rel)
             .cloned()
             .ok_or_else(|| fs_diag::missing_file(path))
     }
@@ -458,7 +483,7 @@ impl WorkspaceFs for MockFs {
         for dir in state.dirs.iter() {
             push_child(dir, EntryKind::Dir, &mut children);
         }
-        for file in state.files.keys() {
+        for file in state.inodes.keys() {
             push_child(file, EntryKind::File, &mut children);
         }
         let mut exact_links: Vec<String> = Vec::new();
@@ -650,10 +675,7 @@ impl WorkspaceFs for MockFs {
     fn remove_file(&self, path: &GuardedPath) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if state.links.remove(&rel).is_some() {
-            Ok(())
-        } else if state.files.remove(&rel).is_some() {
-            state.inodes.remove(&rel);
+        if state.links.remove(&rel).is_some() || state.remove_path(&rel) {
             Ok(())
         } else {
             Err(fs_diag::mock_remove_no_file(path))
@@ -668,10 +690,7 @@ impl WorkspaceFs for MockFs {
     fn remove_dir_all(&self, path: &GuardedPath) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if !state.dirs.contains(&rel)
-            && !state.files.contains_key(&rel)
-            && !state.links.contains_key(&rel)
-        {
+        if !state.dirs.contains(&rel) && !state.has_file(&rel) && !state.links.contains_key(&rel) {
             return Err(fs_diag::mock_remove_no_dir(path));
         }
         let prefix = if rel.is_empty() {
@@ -679,9 +698,6 @@ impl WorkspaceFs for MockFs {
         } else {
             format!("{rel}/")
         };
-        state
-            .files
-            .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
         state
             .dirs
             .retain(|d| !d.eq(&rel) && !d.starts_with(&prefix));
@@ -691,6 +707,10 @@ impl WorkspaceFs for MockFs {
         state
             .inodes
             .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
+        // Payloads whose last path just went away drop with it;
+        // siblings outside the removed tree keep theirs shared.
+        let live: HashSet<u64> = state.inodes.values().copied().collect();
+        state.contents.retain(|ino, _| live.contains(ino));
         state
             .modes
             .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
@@ -708,7 +728,7 @@ impl WorkspaceFs for MockFs {
         } else {
             format!("{rel}/")
         };
-        let has_children = state.files.keys().any(|p| p.starts_with(&prefix))
+        let has_children = state.inodes.keys().any(|p| p.starts_with(&prefix))
             || state.links.keys().any(|p| p.starts_with(&prefix))
             || state.dirs.iter().any(|d| d.starts_with(&prefix));
         if has_children {
@@ -777,7 +797,7 @@ impl WorkspaceFs for MockFs {
         let dst_rel = self.relative_path(dst);
         let src_rel = self.relative_path(src);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if state.files.contains_key(&dst_rel)
+        if state.has_file(&dst_rel)
             || state.dirs.contains(&dst_rel)
             || state.links.contains_key(&dst_rel)
         {
@@ -786,9 +806,7 @@ impl WorkspaceFs for MockFs {
         let Some(final_src) = state.resolve_follow(&src_rel) else {
             return Err(fs_diag::missing_file(src));
         };
-        if !final_src.is_empty()
-            && !state.files.contains_key(&final_src)
-            && !state.dirs.contains(&final_src)
+        if !final_src.is_empty() && !state.has_file(&final_src) && !state.dirs.contains(&final_src)
         {
             return Err(fs_diag::missing_file(src));
         }
@@ -830,7 +848,7 @@ impl WorkspaceFs for MockFs {
     ) -> DiagnosticResult<()> {
         let dst_rel = self.relative_path(dst);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if state.files.contains_key(&dst_rel)
+        if state.has_file(&dst_rel)
             || state.dirs.contains(&dst_rel)
             || state.links.contains_key(&dst_rel)
         {
@@ -846,7 +864,7 @@ impl WorkspaceFs for MockFs {
         let src_rel = self.relative_path(src);
         let dst_rel = self.relative_path(dst);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if state.files.contains_key(&dst_rel)
+        if state.has_file(&dst_rel)
             || state.dirs.contains(&dst_rel)
             || state.links.contains_key(&dst_rel)
         {
@@ -855,24 +873,32 @@ impl WorkspaceFs for MockFs {
         let Some(final_src) = state.resolve_follow(&src_rel) else {
             return Err(fs_diag::missing_file(src));
         };
-        let Some(bytes) = state.files.get(&final_src).cloned() else {
-            return Err(fs_diag::missing_file(src));
-        };
+        // One shared payload per inode: the new path joins the
+        // source's inode id and copies no bytes.
         let ino = match state.inodes.get(&final_src).copied() {
-            Some(ino) => ino,
-            None => {
-                let ino = state.alloc_ino();
-                state.inodes.insert(final_src.clone(), ino);
-                ino
-            }
+            Some(ino) if state.contents.contains_key(&ino) => ino,
+            _ => return Err(fs_diag::missing_file(src)),
         };
-        state.inodes.insert(dst_rel.clone(), ino);
-        state.files.insert(dst_rel, bytes);
+        state.inodes.insert(dst_rel, ino);
         Ok(())
     }
 
     #[allow(clippy::disallowed_types)]
     fn read_link(&self, parent: &GuardedPath, leaf: &str) -> DiagnosticResult<std::path::PathBuf> {
+        // Same single-component contract as the host resolver.
+        if leaf.is_empty()
+            || leaf.contains('/')
+            || leaf.contains('\\')
+            || leaf == "."
+            || leaf == ".."
+        {
+            return Err(fs_diag::from_anyhow(anyhow::Error::from(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("read link leaf must be one path component: {leaf:?}"),
+                ),
+            )));
+        }
         let parent_rel = self.relative_path(parent);
         let rel = if parent_rel.is_empty() {
             leaf.to_string()
@@ -895,7 +921,7 @@ impl WorkspaceFs for MockFs {
         let Some(final_rel) = state.resolve_follow(&rel) else {
             return Err(fs_diag::missing_file(path));
         };
-        if !state.files.contains_key(&final_rel) {
+        if !state.has_file(&final_rel) {
             return Err(fs_diag::missing_file(path));
         }
         let Some(ino) = state.inodes.get(&final_rel).copied() else {
@@ -918,7 +944,7 @@ impl WorkspaceFs for MockFs {
         let Some(final_rel) = state.resolve_follow(&rel) else {
             return Err(fs_diag::missing_file(path));
         };
-        if let Some(bytes) = state.files.get(&final_rel) {
+        if let Some(bytes) = state.file_contents(&final_rel) {
             Ok((bytes.len() as u64, state.modes.get(&final_rel).copied()))
         } else if final_rel.is_empty() || state.dirs.contains(&final_rel) {
             Ok((0, None))
@@ -950,7 +976,7 @@ impl WorkspaceFs for MockFs {
         let Some(final_rel) = state.resolve_follow(&rel) else {
             return Err(fs_diag::missing_file(path));
         };
-        if !state.files.contains_key(&final_rel) && !state.dirs.contains(&final_rel) {
+        if !state.has_file(&final_rel) && !state.dirs.contains(&final_rel) {
             return Err(fs_diag::missing_file(path));
         }
         state.modes.insert(final_rel, mode);
@@ -974,7 +1000,7 @@ impl WorkspaceFs for MockFs {
         };
         if final_rel.is_empty() || state.dirs.contains(&final_rel) {
             Ok(EntryKind::Dir)
-        } else if state.files.contains_key(&final_rel) {
+        } else if state.has_file(&final_rel) {
             Ok(EntryKind::File)
         } else {
             Err(fs_diag::mock_missing_path(path))
@@ -988,7 +1014,7 @@ impl WorkspaceFs for MockFs {
             Ok(EntryKind::Dir)
         } else if state.links.contains_key(&rel) {
             Ok(EntryKind::Symlink)
-        } else if state.files.contains_key(&rel) {
+        } else if state.has_file(&rel) {
             Ok(EntryKind::File)
         } else {
             Err(fs_diag::mock_missing_path(path))

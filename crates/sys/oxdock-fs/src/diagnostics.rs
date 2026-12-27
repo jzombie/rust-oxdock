@@ -103,6 +103,48 @@ pub fn refuses_parent_reference(base: &GuardedPath) -> Diagnostic {
     )
 }
 
+/// Stable key for [`lock_dir_refused`], shared with lock callers
+/// that must tell an active squat/symlink refusal apart from
+/// ordinary lock I/O failure.
+pub const KEY_LOCK_DIR_REFUSED: &str = "fs.lock_dir.refused";
+
+/// User lock directory refused: not a real directory (symlink,
+/// junction, or other node), owned by another user, or not
+/// securable to owner-only permissions. Takes the directory and
+/// the reason; rendering lives here.
+#[allow(clippy::disallowed_types)]
+pub fn lock_dir_refused(dir: &std::path::Path, reason: &str) -> Diagnostic {
+    let message = format!("user lock directory {} {reason}", dir.display());
+    Diagnostic::new(
+        KEY_LOCK_DIR_REFUSED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, &dir.display().to_string()), ("reason", reason)]),
+    )
+}
+
+/// Stable key for [`lock_file_refused`], shared with lock callers
+/// that must tell a planted link at the lock file apart from
+/// ordinary lock I/O failure.
+pub const KEY_LOCK_FILE_REFUSED: &str = "fs.lock_file.refused";
+
+/// User lock file refused: the file slot itself is a symlink
+/// (Unix `O_NOFOLLOW`/`ELOOP`) or a reparse point (Windows).
+/// Takes the file path and the reason; rendering lives here.
+/// Sibling of [`lock_dir_refused`] for the file slot: a planted
+/// link there would redirect the advisory lock onto its target.
+#[allow(clippy::disallowed_types)]
+pub fn lock_file_refused(path: &std::path::Path, reason: &str) -> Diagnostic {
+    let message = format!("user lock file {} {reason}", path.display());
+    Diagnostic::new(
+        KEY_LOCK_FILE_REFUSED,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, &path.display().to_string()),
+            ("reason", reason),
+        ]),
+    )
+}
+
 /// Link ancestor on the walk. Takes the ancestor; rendering lives
 /// here.
 #[allow(clippy::disallowed_types)]
@@ -1128,6 +1170,8 @@ mod tests {
             refuses_symlink_final(&file).key(),
             refuses_parent_reference(&dir).key(),
             refuses_link_ancestor(plain).key(),
+            lock_dir_refused(plain, "is not a real directory").key(),
+            lock_file_refused(plain, "is a symlink").key(),
             remove_link_no_file_name("a").key(),
             remove_link_escapes_root("a").key(),
             metadata_unguarded_miri().key(),

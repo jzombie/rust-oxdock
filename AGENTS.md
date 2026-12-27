@@ -80,6 +80,11 @@ This is mandatory, no exceptions. A program that is broken is broken on every pa
 - **Punctuation**: do not use em dashes or en dashes as punctuation in code comments, doc comments, or any other prose. Use periods or colons instead. Hyphens inside code, identifiers, crate names, CLI flags, and versions remain allowed. This extends the README prose-style rule below to all written text in the repo.
 - **Proper nouns**: platform and product names stay capitalized in prose (Unix, Windows, macOS, Linux, PowerShell, GitHub, Miri). Lowercase spellings remain correct only where code demands them: `cfg` flags, guard values (`family:unix`, `os:macos`), target triples, command invocations (`cargo miri`), filenames, and identifiers. DSL keywords referenced in prose take backticks instead of capitals.
 - **Brevity**: inline comments state the one non-obvious fact and stop. No rationale essays, no design narratives, no restating what the code says. A comment that takes a paragraph belongs in a doc fragment or a decision record, not inline. Doc-fence narration below is user-facing prose with an execution guarantee and keeps its own rules.
+- **Comment structure**: comments are scannable lists, never prose paragraphs.
+    - Doc comments on multi-fact items use headed sections (`## Path layout`, `## Rules`, `## Arguments`): each fact sits under its heading as one short bullet.
+    - Inline comments needing more than one fact take one short lead line, then one fact per `-` bullet.
+    - One fact per line. Venue, ordering, and failure behavior each get their own bullet.
+    - Structure replaces rambling, it does not license length: Brevity above still caps total size, and a comment needing more than about eight bullets belongs in a decision record instead.
 
 ## Host Signatures
 

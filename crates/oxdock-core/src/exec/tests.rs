@@ -3653,27 +3653,35 @@ fn push_refuses_in_root_symlink_ancestor_on_host() {
             "in-root symlink ancestor must refuse symlink push"
         );
         // A pre-existing symlink at the final slot pointing at
-        // `target_rel` refuses: host `join` canonicalizes `dst`
-        // onto `src`, so this must not take the self-link no-op.
+        // `target_rel` is replaced no-follow (idempotent re-push):
+        // host `join` canonicalizes `dst` onto `src`, so this must
+        // not take the self-link no-op, and the src stays intact.
         let alias = real_dir.join("alias.txt").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("file.txt", alias.as_path()).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_file("file.txt", alias.as_path()).unwrap();
-        assert!(
-            super::remote::apply_push_hardlink(
-                &resolver,
-                &root,
-                "real_dir/alias.txt",
-                "real_dir/file.txt",
-            )
-            .is_err(),
-            "pre-existing symlink at final slot must refuse hardlink push"
-        );
+        super::remote::apply_push_hardlink(
+            &resolver,
+            &root,
+            "real_dir/alias.txt",
+            "real_dir/file.txt",
+        )
+        .expect("final-slot symlink must be replaced idempotently");
         assert_eq!(
             resolver.read_to_string(&file).unwrap(),
             "x",
-            "refused alias push must not disturb src"
+            "alias replacement must not disturb src"
+        );
+        assert_eq!(
+            resolver.entry_kind_no_follow(&alias).unwrap(),
+            EntryKind::File,
+            "alias must now be the hardlink itself, not a symlink"
+        );
+        assert_eq!(
+            resolver.file_link_id(&alias).unwrap(),
+            resolver.file_link_id(&file).unwrap(),
+            "alias must hardlink to src"
         );
         // Equivalent-spelling self-link no-ops without deleting src.
         assert!(
@@ -3690,6 +3698,109 @@ fn push_refuses_in_root_symlink_ancestor_on_host() {
             resolver.read_to_string(&file).unwrap(),
             "x",
             "self-link must not delete src"
+        );
+        // File push onto a planted final-slot symlink replaces the
+        // link itself, never writes through into its target.
+        let mut payload: &[u8] = b"pushed";
+        super::remote::apply_push_file(&resolver, &root, "real_dir/file.txt", &mut payload)
+            .expect("file push replaces regular file in place");
+        assert_eq!(resolver.read_to_string(&file).unwrap(), "pushed");
+        resolver.remove_file(&alias).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file.txt", alias.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("file.txt", alias.as_path()).unwrap();
+        let mut payload: &[u8] = b"over-link";
+        super::remote::apply_push_file(&resolver, &root, "real_dir/alias.txt", &mut payload)
+            .expect("file push replaces final-slot symlink");
+        assert_eq!(
+            resolver.entry_kind_no_follow(&alias).unwrap(),
+            EntryKind::File,
+            "file push must land as a regular file, not through the link"
+        );
+        assert_eq!(
+            resolver.read_to_string(&file).unwrap(),
+            "pushed",
+            "link target must survive byte-identical"
+        );
+        // Backslash spellings refuse at the boundary instead of
+        // slipping past the `/`-splitting ancestor walk.
+        let mut payload: &[u8] = b"nope";
+        assert!(
+            super::remote::apply_push_file(&resolver, &root, "real_dir\\evil.txt", &mut payload,)
+                .is_err(),
+            "backslash rel must refuse file push"
+        );
+        // Final-slot symlink pointing outside the root: the
+        // symlink push replaces it idempotently. (A pre-unlink
+        // `join(rel)` used to abort with an escape error here.)
+        let outside = GuardedPath::tempdir().unwrap();
+        let victim = outside.as_guarded_path().as_path().join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let out_link = root.join("out_link").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out_link.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&victim, out_link.as_path()).unwrap();
+        super::remote::apply_push_symlink(&resolver, &root, "out_link", "real_dir/file.txt")
+            .expect("outside-pointing final symlink must be replaced by symlink push");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"victim",
+            "link target outside the root must survive byte-identical"
+        );
+        assert_eq!(
+            resolver.entry_kind_no_follow(&out_link).unwrap(),
+            EntryKind::Symlink,
+            "replaced slot must hold the new symlink"
+        );
+        assert_eq!(
+            resolver.read_to_string(&out_link).unwrap(),
+            "pushed",
+            "new symlink must read through to its target"
+        );
+        // Hardlink push onto the same shape also replaces the
+        // planted link instead of resolving through it.
+        let hard_out = root.join("hard_out.txt").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, hard_out.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&victim, hard_out.as_path()).unwrap();
+        super::remote::apply_push_hardlink(&resolver, &root, "hard_out.txt", "real_dir/file.txt")
+            .expect("outside-pointing final symlink must be replaced by hardlink push");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"victim",
+            "hardlink push must not touch the link target"
+        );
+        assert_eq!(
+            resolver.entry_kind_no_follow(&hard_out).unwrap(),
+            EntryKind::File,
+            "replaced slot must hold the hardlink itself"
+        );
+        // Symlinked hardlink source refuses: the ancestor walk
+        // covers proper ancestors only, so the final slot gets
+        // its own probe and must never be dereferenced.
+        let src_link = real_dir.join("src_link.txt").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file.txt", src_link.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("file.txt", src_link.as_path()).unwrap();
+        assert!(
+            super::remote::apply_push_hardlink(
+                &resolver,
+                &root,
+                "real_dir/new_hard.txt",
+                "real_dir/src_link.txt",
+            )
+            .is_err(),
+            "symlinked hardlink source must refuse"
+        );
+        assert!(
+            resolver
+                .entry_kind_no_follow(&root.join("real_dir/new_hard.txt").unwrap())
+                .is_err(),
+            "refused hardlink push must not create the destination"
         );
     }
 }
@@ -4108,6 +4219,222 @@ fn unarchive_refuses_planted_ancestor_link() {
     assert!(
         !shadow.join("evil.txt").unwrap().exists(),
         "no byte may land through the planted ancestor"
+    );
+}
+
+/// Build a raw tar with no explicit directory headers: `Some`
+/// targets are symlink members, `None` payloads are file members.
+fn tar_without_dir_headers(members: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw);
+        for (path, target, payload) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            match target {
+                Some(target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_size(0);
+                    header.set_cksum();
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+                None => {
+                    header.set_size(payload.len() as u64);
+                    header.set_cksum();
+                    builder.append_data(&mut header, path, *payload).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap();
+    }
+    raw
+}
+
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn unarchive_materializes_links_to_implicit_dirs_and_root() {
+    // No explicit `sub/` header: `sub` exists only as the ancestor
+    // of `sub/file.txt`. Links resolving to that implicit directory
+    // and to the destination root itself must materialize.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    if !can_create_symlinks(root.as_path()) {
+        return;
+    }
+    let bytes = tar_without_dir_headers(&[
+        ("sub/file.txt", None, b"deep"),
+        ("alias", Some("sub"), b""),
+        ("self", Some("."), b""),
+        ("sub/up", Some(".."), b""),
+    ]);
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+    let archive = root.join("implicit.tar").unwrap();
+    resolver.write_file(&archive, &bytes).unwrap();
+    let steps = vec![step(StepKind::Unarchive {
+        src: "implicit.tar".into(),
+        dst: "out".into(),
+        max_bytes: None,
+    })];
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    run_steps_with_manager(fs, &steps, MockProcessManager::default(), ExecIo::new())
+        .expect("links to implicit dirs and the root must materialize");
+    for rel in ["out/alias", "out/self", "out/sub/up"] {
+        // Raw std join: GuardedPath::join resolves the link itself.
+        let meta = std::fs::symlink_metadata(root.as_path().join(rel)).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "{rel} must restore as a symlink"
+        );
+    }
+    let through = resolver
+        .read_file(&root.join("out/alias/file.txt").unwrap())
+        .unwrap();
+    assert_eq!(through, b"deep");
+}
+
+/// Splice a same-length link target into a built tar header
+/// (offset 157) and re-checksum its 512-byte block: the `tar`
+/// builder normalizes targets, dropping spellings like a
+/// trailing `/.` that these tests must deliver verbatim.
+fn splice_tar_link_target(bytes: &mut [u8], placeholder: &str, target: &str) {
+    assert_eq!(placeholder.len(), target.len(), "splice needs equal length");
+    let idx = bytes
+        .windows(placeholder.len())
+        .position(|window| window == placeholder.as_bytes())
+        .expect("placeholder link target in header");
+    bytes[idx..idx + target.len()].copy_from_slice(target.as_bytes());
+    let header_start = idx - 157;
+    for byte in &mut bytes[header_start + 148..header_start + 156] {
+        *byte = b' ';
+    }
+    let sum: u32 = bytes[header_start..header_start + 512]
+        .iter()
+        .map(|byte| *byte as u32)
+        .sum();
+    let cksum = format!("{sum:06o}\0 ");
+    bytes[header_start + 148..header_start + 156].copy_from_slice(cksum.as_bytes());
+}
+
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn unarchive_refuses_link_targets_asserting_dir_on_file() {
+    // `bad -> file.txt/` and `bad -> file.txt/.` assert a
+    // directory on a regular file: broken (ENOTDIR) links that
+    // must refuse instead of materializing verbatim.
+    for target in ["file.txt/", "file.txt/."] {
+        let temp = GuardedPath::tempdir().unwrap();
+        let root = temp.as_guarded_path().clone();
+        if !can_create_symlinks(root.as_path()) {
+            return;
+        }
+        // The tar builder strips a trailing `/.` from link
+        // targets, so build with a same-length placeholder and
+        // splice the real target into the header bytes.
+        let mut placeholder = target.to_string();
+        placeholder.replace_range(placeholder.len() - 1.., "X");
+        let mut bytes = tar_without_dir_headers(&[
+            ("file.txt", None, b"data"),
+            ("bad", Some(&placeholder), b""),
+        ]);
+        splice_tar_link_target(&mut bytes, &placeholder, target);
+        let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+        let archive = root.join("badlink.tar").unwrap();
+        resolver.write_file(&archive, &bytes).unwrap();
+        let steps = vec![step(StepKind::Unarchive {
+            src: "badlink.tar".into(),
+            dst: "out".into(),
+            max_bytes: None,
+        })];
+        let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+        let err = run_expect_err(fs, &steps, MockProcessManager::default());
+        assert!(
+            format!("{err:#}").contains("bad"),
+            "dir-asserting link to a file must refuse naming the member: {err:#}"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.as_path().join("out/bad")).is_err(),
+            "refused link must not materialize"
+        );
+    }
+
+    // Positive control: the same spellings on a real directory
+    // still materialize.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    if !can_create_symlinks(root.as_path()) {
+        return;
+    }
+    let mut bytes = tar_without_dir_headers(&[
+        ("sub/inner.txt", None, b"deep"),
+        ("good", Some("subX"), b""),
+        ("gooddot", Some("sub/X"), b""),
+    ]);
+    splice_tar_link_target(&mut bytes, "subX", "sub/");
+    splice_tar_link_target(&mut bytes, "sub/X", "sub/.");
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+    let archive = root.join("goodlink.tar").unwrap();
+    resolver.write_file(&archive, &bytes).unwrap();
+    let steps = vec![step(StepKind::Unarchive {
+        src: "goodlink.tar".into(),
+        dst: "out".into(),
+        max_bytes: None,
+    })];
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    run_steps_with_manager(fs, &steps, MockProcessManager::default(), ExecIo::new())
+        .expect("dir-asserting links to a directory must materialize");
+    for rel in ["out/good", "out/gooddot"] {
+        let meta = std::fs::symlink_metadata(root.as_path().join(rel)).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "{rel} must restore as a symlink"
+        );
+    }
+}
+
+#[test]
+fn unarchive_refuses_entries_colliding_with_implicit_dirs() {
+    // Child before parent: once `sub/file.txt` implies directory
+    // `sub`, a later symlink at `sub` overwrites an existing entry
+    // instead of corrupting the tree under a non-directory node.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    if !can_create_symlinks(root.as_path()) {
+        return;
+    }
+    let bytes = tar_without_dir_headers(&[
+        ("sub/file.txt", None, b"deep"),
+        ("sub", Some("file.txt"), b""),
+    ]);
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+    let archive = root.join("collide.tar").unwrap();
+    resolver.write_file(&archive, &bytes).unwrap();
+    let steps = vec![step(StepKind::Unarchive {
+        src: "collide.tar".into(),
+        dst: "out".into(),
+        max_bytes: None,
+    })];
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    let err = run_expect_err(fs, &steps, MockProcessManager::default());
+    assert!(
+        err.chain().any(|c| c.to_string().contains("overwrites")),
+        "symlink over implicit dir must refuse: {err:#}"
+    );
+
+    // A file member descending through a recorded file ancestor
+    // traverses a non-directory entry.
+    let bytes = tar_without_dir_headers(&[("a", None, b"x"), ("a/b", None, b"y")]);
+    let archive = root.join("through-file.tar").unwrap();
+    resolver.write_file(&archive, &bytes).unwrap();
+    let steps = vec![step(StepKind::Unarchive {
+        src: "through-file.tar".into(),
+        dst: "out2".into(),
+        max_bytes: None,
+    })];
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    let err = run_expect_err(fs, &steps, MockProcessManager::default());
+    assert!(
+        err.chain().any(|c| c.to_string().contains("non-directory")),
+        "member through a file ancestor must refuse: {err:#}"
     );
 }
 
