@@ -193,11 +193,16 @@ impl BackgroundHandle for ThreadJoinHandle {
         // Fan out to pump supervisors waiting on the hub (blocking
         // reads and channel waits cannot poll the token).
         self.cancel_hub.mark_cancelled();
-        // Kill any active OS process to interrupt blocking wait
-        if let Ok(mut guard) = self.active_process.lock()
-            && let Some(ref mut proc) = *guard
+        // Kill any active OS process to interrupt blocking wait.
+        // Recover a poisoned mutex rather than skipping the kill.
         {
-            let _ = proc.kill();
+            let mut guard = self
+                .active_process
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref mut proc) = *guard {
+                let _ = proc.kill();
+            }
         }
         // Join the thread to ensure it completes before returning
         self.reap();

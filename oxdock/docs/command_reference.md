@@ -3688,8 +3688,9 @@ default (`--raw` writes an uncompressed tar instead).
 A lone file packs as a single top-level entry under its
 basename; a directory recurses, preserving empty dirs. Source
 modes ride in the headers on Unix, so system `tar` restores
-them elsewhere. Symlink sources refuse: archives cross trust
-boundaries, so links never resolve into member bytes. Hashing
+them elsewhere. Symlink members pack as links with their
+target text verbatim (never resolved into member bytes);
+a symlink source root itself refuses. Hashing
 stays with `HASH_SHA256`, which reads the finished archive
 like any other file.
 
@@ -3762,8 +3763,13 @@ instead of filling the disk, and `--max-bytes` moves the
 ceiling either way (plain integer bytes). The tripped member
 stays truncated on disk while the step fails loudly.
 
-Symlink and special members refuse naming the entry, and
-absolute or escaping paths fail closed before any byte
+Symlink members materialize with their target text
+verbatim when the target is relative and resolves
+inside the destination; absolute or escaping targets
+refuse naming the entry, as do special members.
+Hardlink members link to the already-extracted target
+file inside the destination. Absolute or escaping
+paths fail closed before any byte
 lands: the member sanitizer plus the destination join check
 form two independent walls. Unix modes recorded in the
 headers restore on unpack; other platforms land default

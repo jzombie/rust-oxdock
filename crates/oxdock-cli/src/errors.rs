@@ -701,6 +701,22 @@ pub fn fetch_symlink_refused(path: &str, target: &str) -> Diagnostic {
 }
 
 #[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_HARDLINK_REFUSED: &str = "cli.serve_fetch_hardlink_refused";
+
+/// Fetch tar hardlink member refused (content arrives resolved
+/// host-side; hardlinks are never served).
+#[cfg(feature = "net")]
+pub fn fetch_hardlink_refused(path: &str, target: &str) -> Diagnostic {
+    let message =
+        format!("fetch hard link {path:?} -> {target:?} refused: fetch entries are files");
+    Diagnostic::new(
+        KEY_CLI_SERVE_FETCH_HARDLINK_REFUSED,
+        message,
+        Diagnostic::make_fields(&[("path", path), ("target", target)]),
+    )
+}
+
+#[cfg(feature = "net")]
 pub const KEY_CLI_SERVE_FETCH_SPILL_WRITE_FAILED: &str = "cli.serve_fetch_spill_write_failed";
 
 /// Fetch spill write failure. Takes the underlying I/O failure; the
@@ -1146,6 +1162,11 @@ mod tests {
             (
                 KEY_CLI_SERVE_FETCH_SYMLINK_REFUSED,
                 anyhow::Error::from(fetch_symlink_refused("a", "b")),
+            ),
+            #[cfg(feature = "net")]
+            (
+                KEY_CLI_SERVE_FETCH_HARDLINK_REFUSED,
+                anyhow::Error::from(fetch_hardlink_refused("a", "b")),
             ),
             #[cfg(feature = "net")]
             (
