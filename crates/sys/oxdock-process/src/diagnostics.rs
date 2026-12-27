@@ -494,6 +494,22 @@ pub fn job_assign_io_failed(op: &str, err: &std::io::Error) -> Diagnostic {
     )
 }
 
+/// Unix parent-death supervisor setup failed at the OS call. Takes
+/// the operation name (`pipe`, helper spawn) and the underlying I/O
+/// failure. Parity with `job_assign_io_failed`: a supervised spawn
+/// whose enforcement cannot be armed fails loudly and the caller
+/// ends the just-spawned child rather than running it unguarded.
+/// Sourceless: the chain text is the message.
+pub fn supervisor_io_failed(op: &str, err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("parent-death supervisor {op} failed: {err_text}");
+    Diagnostic::new(
+        "proc.run.parent_death_supervisor_failed",
+        message.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, message.as_str())]),
+    )
+}
+
 /// Spawned piped child missing a stdio half. Takes the command (any
 /// `Debug`: `std::process::Command`) and the stream name (`stdin`,
 /// `stdout`, or `stderr`); rendering lives here. Shared by the
@@ -748,6 +764,7 @@ mod tests {
             spawn_failed(&"echo hi", &io_err).key(),
             wait_failed(&io_err).key(),
             job_assign_failed(&reason).key(),
+            supervisor_io_failed("pipe", &io_err).key(),
             spawn_pipe_half_missing(&"echo hi", "stdin").key(),
             spawn_interactive_window_failed(&reason).key(),
         ];

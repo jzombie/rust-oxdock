@@ -146,11 +146,19 @@ impl CommandBuilder {
 
         #[cfg(not(miri))]
         {
+            // Supervised spawn: own process group, so tree teardown and
+            // the parent-death supervisor in `ChildHandle` can signal
+            // the whole tree by pgid (the leader pid).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let child = self
                 .inner
                 .spawn()
                 .map_err(|e| proc_diag::spawn_failed(&self.inner, &e))?;
-            ChildHandle::new(child, None, Vec::new())
+            ChildHandle::new(child, None, Vec::new(), true)
         }
     }
 
@@ -172,19 +180,34 @@ impl CommandBuilder {
         {
             self.inner.stdin(Stdio::piped());
             self.inner.stdout(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let mut child = self
                 .inner
                 .spawn()
                 .map_err(|e| proc_diag::spawn_failed(&self.inner, &e))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stdin"))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stdout"))?;
-            let handle = ChildHandle::new(child, None, Vec::new())?;
+            // A missing pipe half ends the just-spawned child (kill plus
+            // reap) instead of dropping it unkilled and unsupervised.
+            let stdin = match child.stdin.take() {
+                Some(stdin) => stdin,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(proc_diag::spawn_pipe_half_missing(&self.inner, "stdin"));
+                }
+            };
+            let stdout = match child.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(proc_diag::spawn_pipe_half_missing(&self.inner, "stdout"));
+                }
+            };
+            let handle = ChildHandle::new(child, None, Vec::new(), true)?;
             Ok(PipedChild {
                 handle,
                 stdin,
@@ -210,23 +233,40 @@ impl CommandBuilder {
             self.inner.stdin(Stdio::piped());
             self.inner.stdout(Stdio::piped());
             self.inner.stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let mut child = self
                 .inner
                 .spawn()
                 .map_err(|e| proc_diag::spawn_failed(&self.inner, &e))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stdin"))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stdout"))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stderr"))?;
-            let handle = ChildHandle::new(child, None, Vec::new())?;
+            let stdin = match child.stdin.take() {
+                Some(stdin) => stdin,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(proc_diag::spawn_pipe_half_missing(&self.inner, "stdin"));
+                }
+            };
+            let stdout = match child.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(proc_diag::spawn_pipe_half_missing(&self.inner, "stdout"));
+                }
+            };
+            let stderr = match child.stderr.take() {
+                Some(stderr) => stderr,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(proc_diag::spawn_pipe_half_missing(&self.inner, "stderr"));
+                }
+            };
+            let handle = ChildHandle::new(child, None, Vec::new(), true)?;
             Ok(PipedChild {
                 handle,
                 stdin,

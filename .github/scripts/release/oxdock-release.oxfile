@@ -105,8 +105,7 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   # once per entry on this resolve runner, before any leg runs.
   LET $install_section: STRING = ""
   IF $installer_variant != "" {
-    LET $variant_str: STRING = $installer_variant
-    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $variant_str
+    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $installer_variant
     LET $installer_config: INSTALLER_CONFIG = {variant: $active_variant, product: $installer_product, latest_base: $installer_latest, tag_base: $installer_tag, version: $version, cargo_installs: $cargos, bins: $bins}
     $install_section = RUST::GENERATE_INSTALL_INSTRUCTIONS($installer_config, $specs)
   }
@@ -179,8 +178,7 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
     IF RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
       $cargos = RUST::RESOLVE_INSTALLER_CARGOS($packages, $bins)
     }
-    LET $variant_str: STRING = $installer_variant
-    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $variant_str
+    LET $active_variant: ACTIVE_INSTALLER_VARIANT = $installer_variant
     LET $installer_config: INSTALLER_CONFIG = {variant: $active_variant, product: $installer_product, latest_base: RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest), tag_base: RUST::RESOLVE_INSTALLER_TAG_BASE($manifest), version: CARGO::MANIFEST_VERSION(), cargo_installs: $cargos, bins: $bins}
     RUST::STAGE_INSTALLER_SCRIPTS($leg.name, RUST::FIRST_LEG_NAME($bins, $specs), $installer_config, $specs, $out_dir)
   }
