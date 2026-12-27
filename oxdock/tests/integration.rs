@@ -7,6 +7,8 @@ mod cli_args;
 #[cfg(feature = "cli")]
 #[path = "integration/cli_bin.rs"]
 mod cli_bin;
+#[path = "integration/exec_macro.rs"]
+mod exec_macro;
 #[path = "integration/facade_parity.rs"]
 mod facade_parity;
 #[cfg(feature = "cli")]

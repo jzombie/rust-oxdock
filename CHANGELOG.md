@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `oxdock_exec!` and `oxdock_spawn!` (#465): run OxDock DSL steps from Rust without runner boilerplate. Both take a guarded workspace root and optional explicit script `args:` (host argv is never staged implicitly) before the DSL block, and return `DiagnosticResult<ExecOutput>` / `DiagnosticResult<SpawnedExec>`. `ExecOutput` (in `oxdock-core`, re-exported as `oxdock::ExecOutput`) carries temp-file backed `stdout`/`stderr` handles, `exit_code`, and `stdout_string`/`stderr_string`/`stdout_bytes`/`stderr_bytes` accessors; nonzero exits return `Ok` with the diagnostic appended to stderr. `SpawnedExec` handles long-lived scripts with `try_wait`, `wait`, and `kill`, joining its worker thread on completion, kill, and drop. Expansions are self-contained: they need the `oxdock` facade crate in the caller's extern prelude (for `::oxdock::` paths) but no `oxdock_parser`/`oxdock_core` imports.
+- Embed `root:` field (#465): `oxdock_embed!` accepts `root: "<path>"`, `root: env!("CARGO_MANIFEST_DIR")`, or `root: guarded_root_from_cargo!()` (new in `oxdock-fs`, alongside `guarded_root_from_path`). Fingerprints resolve inputs through the execution root, so the same inputs hash identically regardless of where the workspace root sits relative to the manifest.
+- `oxdock_fs::lock_user_temp_key(prefix, key)` returns a per-user temp lock file path (`<temp>/<prefix>-<euid>/<key>.lock` on Unix), creating and hardening the lock directory owner-only inside `oxdock-fs`.
+
+### Changed
+
+- Materialize locks (#465) live in host temp storage under a per-user directory instead of inside `<out_dir>`: cache hits create nothing in the target tree (packaged/read-only trees stay byte-for-byte untouched), lock acquisition is strictly ordered before preflight, and on Unix the lock directory must be a real, euid-owned directory with no group/other bits (symlink or other-owned directories fail loudly) and lock files open with `O_NOFOLLOW`. Staging happens in a managed temp child directory outside the source tree. The legacy in-tree `.oxdock-staging.lock` name is still excluded from gathering and sync.
+- Build-script prepare alignment (#465): `try_prepare_assets` is a pure delegation to `run_spec` and no longer writes a `.oxdock_hash` into `$OUT_DIR/<subdir>`; tracked-input `cargo:rerun-if-changed=` directives now resolve against the execution workspace root (normalized), matching fingerprinting.
+- Parser: guarded generic `LET`/`CONST` declarations (`LIST<STRING>`, stacked guards, quoted brackets inside guard strings) split `> =` correctly instead of fusing into `>=`, while a written `>=` in values and maps stays intact.
+
+### Fixed
+
+- Captured runs (#465): capture tempdirs are deleted with the last owner in any drop order; worker panics surface as a stderr message plus reserved exit code 101; `active_process` registrations are cleared on every exit path from `RUN`/`RUN_ARGV` (including panics), so finished handles never linger into later steps.
+
 ## [0.59.0-alpha] - 2026-12-25
 
 ### Added

@@ -193,6 +193,23 @@ pub(super) fn env<P: ProcessManager>(
     Ok(())
 }
 
+/// Clears the `active_process` registration when the owning `RUN`
+/// step exits on ANY path (normal completion, wait error, or panic
+/// inside `wait`), so a finished or dead handle never lingers into
+/// later steps for a deadline watcher or `kill()` to trip over. The
+/// explicit clear after `wait` in `run`/`run_argv` still empties the
+/// slot first on the happy path; this guard is the backstop.
+struct ActiveProcessClearGuard {
+    slot: Arc<Mutex<Option<Box<dyn BackgroundHandle>>>>,
+}
+
+impl Drop for ActiveProcessClearGuard {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub(super) fn run<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     cmd: &str,
@@ -275,27 +292,32 @@ pub(super) fn run<P: ProcessManager>(
         }
     };
 
-    // Register the handle for cancellation (only meaningful for background handles).
+    // Register the handle for cancellation (only meaningful for
+    // background handles), checking the cancel token while holding
+    // the registration lock: a signal that lands during spawn sets
+    // the token first and then blocks on this lock, so either the
+    // check below sees it and kills our own handle, or the signal
+    // runs after registration and finds the handle in the slot.
+    // There is no lost-kill window between the two.
     {
+        use std::sync::atomic::Ordering;
         let mut guard = cx
             .state
             .active_process
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(Box::new(handle.clone()));
-    }
-
-    // Cancellation landing between spawn and registration would miss
-    // this handle the same way: re-check now that registration is
-    // visible, killing our own handle (double-kill safe: reaped PIDs
-    // zero out) instead of waiting out the child.
-    {
-        use std::sync::atomic::Ordering;
         if cx.state.cancel_token.load(Ordering::SeqCst) {
+            // Clear the registration before returning so the dead
+            // handle never lingers into later steps.
+            *guard = None;
             let _ = handle.kill();
             return Err(diag::eval_run_cancelled(cmd));
         }
     }
+    let _clear_guard = ActiveProcessClearGuard {
+        slot: Arc::clone(&cx.state.active_process),
+    };
 
     // Wait for the process to complete.
     let status = handle.wait();
@@ -404,24 +426,28 @@ pub(super) fn run_argv<P: ProcessManager>(
         }
     };
 
-    // Register the handle for cancellation (only meaningful for background handles).
+    // Register the handle for cancellation (only meaningful for
+    // background handles), checking the token under the lock exactly
+    // as in [`run`]: no lost-kill window between spawn and register.
     {
+        use std::sync::atomic::Ordering;
         let mut guard = cx
             .state
             .active_process
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(Box::new(handle.clone()));
-    }
-
-    // Same post-registration re-check as [`run`].
-    {
-        use std::sync::atomic::Ordering;
         if cx.state.cancel_token.load(Ordering::SeqCst) {
+            // Clear the registration before returning so the dead
+            // handle never lingers into later steps.
+            *guard = None;
             let _ = handle.kill();
             return Err(diag::eval_run_argv_cancelled(argv));
         }
     }
+    let _clear_guard = ActiveProcessClearGuard {
+        slot: Arc::clone(&cx.state.active_process),
+    };
 
     // Wait for the process to complete.
     let status = handle.wait();
@@ -5422,9 +5448,10 @@ fn arm_deadline<P: ProcessManager>(
                 watcher_fired.store(true, Ordering::SeqCst);
                 cancel_token.store(true, Ordering::SeqCst);
                 cancel_hub.mark_cancelled();
-                if let Ok(mut guard) = active_process.lock()
-                    && let Some(proc) = guard.as_mut()
-                {
+                let mut guard = active_process
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(proc) = guard.as_mut() {
                     let _ = proc.kill();
                 }
                 return;

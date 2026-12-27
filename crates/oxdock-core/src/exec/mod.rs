@@ -1,4 +1,5 @@
 mod args;
+mod captured;
 // `capture`, `exit`, `fs_ops`, plus `function_names` live in
 // `oxdock-exec`. The re-exports keep every `super::` path resolving
 // while the code has one owner. The `CHUNK_SIZE` buffer policy also
@@ -35,6 +36,7 @@ pub use self::remote::{
 pub use self::args::{
     json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
 };
+pub use self::captured::{ExecOutput, SpawnedExec, run_steps_captured, spawn_steps_captured};
 pub use self::closure::{
     ClosureGraph, DryRunInput, DryRunStep, HostModId, ImportDirective, ImportSiteId, LoweredStep,
     UnitId, dry_run_listing,
@@ -397,6 +399,20 @@ pub(crate) fn new_state<P: ProcessManager>(
     let worker_counter = io.worker_counter();
     let entry_seed_envs = (*seed).clone();
     let entry_cwd = cwd.clone();
+    // Caller-staged cancellation cells (spawn handles) win over fresh
+    // ones so an outside owner can interrupt this run.
+    let cancel_token = io
+        .cancel_token()
+        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let cancel_hub = io.cancel_hub().unwrap_or_else(|| {
+        Arc::new(oxdock_process::CancelHub::with_counter(Arc::clone(
+            &worker_counter,
+        )))
+    });
+    let active_process = io
+        .active_process()
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
+    let cancellable = io.cancellable();
     let mut state = ExecState {
         fs,
         cargo_scratch,
@@ -414,15 +430,15 @@ pub(crate) fn new_state<P: ProcessManager>(
         exact_stdout: exact_stdout.clone(),
         var_scopes: Vec::new(),
         const_scopes: Vec::new(),
-        cancel_token: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        cancel_hub: std::sync::Arc::new(oxdock_process::CancelHub::with_counter(worker_counter)),
-        active_process: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        cancel_token,
+        cancel_hub,
+        active_process,
         named_tasks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         next_task_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         live_tasks: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         inside_async: false,
         keeper_expiry: None,
-        cancellable: false,
+        cancellable,
         reap_floor: None,
         functions: self::native::FunctionRegistry::with_builtins(),
         entry_file: None,
