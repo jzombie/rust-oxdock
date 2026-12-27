@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Fixed
 
 - Captured runs (#465): capture tempdirs are deleted with the last owner in any drop order; worker panics surface as a stderr message plus reserved exit code 101; `active_process` registrations are cleared on every exit path from `RUN`/`RUN_ARGV` (including panics), so finished handles never linger into later steps.
+- `UNARCHIVE` materializes in-tree symlink and hardlink members instead of refusing all links (#468): relative symlink targets that resolve inside the destination are created verbatim (extracted trees stay relocatable), hardlink members link to the already-extracted target file, and `ARCHIVE` packs symlink members as links so round-trips preserve them. Absolute or escaping symlink targets, hardlinks to missing or non-file targets, and writes through extracted symlink ancestors still fail closed naming the member. Rust note: `StreamedEntry` gains a `Hardlink` variant distinct from `Symlink`; exhaustive matches must add an arm. The `WorkspaceFs` trait gains `symlink_with_target`, `hard_link`, `read_link`, and `file_link_id` (with the `FileLinkId` and `SymlinkTargetKind` types).
 
 ## [0.59.0-alpha] - 2026-12-25
 

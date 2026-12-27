@@ -3560,10 +3560,11 @@ fn unarchive_rejects_garbage_cap() {
 }
 
 #[test]
-fn archive_refuses_nested_symlink_in_tree() {
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn archive_packs_nested_symlink_as_link() {
     // The top-level source is a plain dir; the link hides one level
-    // down. The walk must probe every descendant listing entry, not
-    // just the source.
+    // down, with a relative in-tree target. The walk probes every
+    // descendant listing entry and packs the link as a link.
     let temp = GuardedPath::tempdir().unwrap();
     let root = temp.as_guarded_path().clone();
     if !can_create_symlinks(root.as_path()) {
@@ -3575,18 +3576,189 @@ fn archive_refuses_nested_symlink_in_tree() {
     let sub = root.join("bundle/sub").unwrap();
     resolver.create_dir_all(&sub).unwrap();
     let link = root.join("bundle/sub/link.txt").unwrap();
-    resolver.symlink(&target, &link).unwrap();
-    let steps = vec![step(StepKind::Archive {
-        src: "bundle".into(),
-        dst: "bundle.tar.gz".into(),
-        raw: false,
-    })];
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../real.txt", link.as_path()).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file("../real.txt", link.as_path()).unwrap();
+    #[cfg(not(any(unix, windows)))]
+    let _ = &link;
+    let steps = vec![
+        step(StepKind::Archive {
+            src: "bundle".into(),
+            dst: "bundle.tar.gz".into(),
+            raw: false,
+        }),
+        step(StepKind::Unarchive {
+            src: "bundle.tar.gz".into(),
+            dst: "restored".into(),
+            max_bytes: None,
+        }),
+    ];
     let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
-    let err = run_expect_err(fs, &steps, MockProcessManager::default());
+    run_steps_with_manager(fs, &steps, MockProcessManager::default(), ExecIo::new())
+        .expect("nested symlink round trip");
+    let restored_link = root.join("restored/sub/link.txt").unwrap();
     assert!(
-        err.chain()
-            .any(|c| c.to_string().contains("refuses to pack symlink")),
-        "unexpected chain: {err:#}"
+        std::fs::symlink_metadata(root.as_path().join("restored/sub/link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "nested link must restore as a symlink, not a copy"
+    );
+    assert_eq!(
+        resolver.read_to_string(&restored_link).unwrap(),
+        "real",
+        "restored link must read through to its target"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn push_refuses_in_root_symlink_ancestor_on_host() {
+    // Host `GuardedPath::join` canonicalizes through an in-root
+    // symlink ancestor, so the ancestor walk must probe each level
+    // no-follow (`read_link`) instead of trusting joined paths.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    if !can_create_symlinks(root.as_path()) {
+        return;
+    }
+    let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
+    let real_dir = root.join("real_dir").unwrap();
+    resolver.create_dir_all(&real_dir).unwrap();
+    let file = real_dir.join("file.txt").unwrap();
+    resolver.write_file(&file, b"x").unwrap();
+    let link_dir = root.join("link_dir").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(real_dir.as_path(), link_dir.as_path()).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(real_dir.as_path(), link_dir.as_path()).unwrap();
+    #[cfg(not(any(unix, windows)))]
+    let _ = &link_dir;
+    #[cfg(any(unix, windows))]
+    {
+        assert!(
+            super::remote::apply_push_hardlink(
+                &resolver,
+                &root,
+                "link_dir/new.txt",
+                "real_dir/file.txt",
+            )
+            .is_err(),
+            "in-root symlink ancestor must refuse hardlink push"
+        );
+        assert!(
+            super::remote::apply_push_symlink(&resolver, &root, "link_dir/newlink", "file.txt",)
+                .is_err(),
+            "in-root symlink ancestor must refuse symlink push"
+        );
+        // A pre-existing symlink at the final slot pointing at
+        // `target_rel` refuses: host `join` canonicalizes `dst`
+        // onto `src`, so this must not take the self-link no-op.
+        let alias = real_dir.join("alias.txt").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file.txt", alias.as_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("file.txt", alias.as_path()).unwrap();
+        assert!(
+            super::remote::apply_push_hardlink(
+                &resolver,
+                &root,
+                "real_dir/alias.txt",
+                "real_dir/file.txt",
+            )
+            .is_err(),
+            "pre-existing symlink at final slot must refuse hardlink push"
+        );
+        assert_eq!(
+            resolver.read_to_string(&file).unwrap(),
+            "x",
+            "refused alias push must not disturb src"
+        );
+        // Equivalent-spelling self-link no-ops without deleting src.
+        assert!(
+            super::remote::apply_push_hardlink(
+                &resolver,
+                &root,
+                "real_dir/file.txt",
+                "./real_dir/file.txt",
+            )
+            .is_ok(),
+            "equivalent self-link must no-op"
+        );
+        assert_eq!(
+            resolver.read_to_string(&file).unwrap(),
+            "x",
+            "self-link must not delete src"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn mock_archive_round_trip_preserves_links() {
+    // MockFs parity: the same ARCHIVE -> UNARCHIVE round trip the
+    // real resolver runs, through in-memory link/hardlink slots.
+    let fs = MockFs::new();
+    let root = fs.root().clone();
+    fs.create_dir_all(&root.join("bundle/sub").unwrap())
+        .unwrap();
+    let real = root.join("bundle/real.txt").unwrap();
+    fs.write_file(&real, b"real").unwrap();
+    fs.write_file(&root.join("bundle/sub/deep.txt").unwrap(), b"deep")
+        .unwrap();
+    let link = root.join("bundle/sub/link.txt").unwrap();
+    fs.symlink_with_target(
+        std::path::Path::new("../real.txt"),
+        oxdock_fs::SymlinkTargetKind::File,
+        &link,
+    )
+    .unwrap();
+    let hard = root.join("bundle/hard.txt").unwrap();
+    fs.hard_link(&real, &hard).unwrap();
+    assert_eq!(
+        fs.file_link_id(&real).unwrap(),
+        fs.file_link_id(&hard).unwrap(),
+        "seeded hardlink must share a link id"
+    );
+
+    let steps = vec![
+        step(StepKind::Archive {
+            src: "bundle".into(),
+            dst: "links.tar.gz".into(),
+            raw: false,
+        }),
+        step(StepKind::Unarchive {
+            src: "links.tar.gz".into(),
+            dst: "restored".into(),
+            max_bytes: None,
+        }),
+    ];
+    run_steps_with_manager(
+        Box::new(fs.clone()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("mock archive round trip");
+
+    let restored_link = root.join("restored/sub/link.txt").unwrap();
+    assert_eq!(
+        fs.entry_kind_no_follow(&restored_link).unwrap(),
+        EntryKind::Symlink,
+        "mock symlink must restore as a link slot"
+    );
+    assert_eq!(
+        fs.read_to_string(&restored_link).unwrap(),
+        "real",
+        "mock link must read through to its target"
+    );
+    assert_eq!(
+        fs.file_link_id(&root.join("restored/real.txt").unwrap())
+            .unwrap(),
+        fs.file_link_id(&root.join("restored/hard.txt").unwrap())
+            .unwrap(),
+        "mock hardlink member must restore sharing the inode"
     );
 }
 
@@ -3812,7 +3984,7 @@ fn unarchive_refuses_hostile_members() {
         header.set_size(0);
         header.set_cksum();
         builder
-            .append_link(&mut header, "link.txt", "target.txt")
+            .append_link(&mut header, "link.txt", "../outside.txt")
             .unwrap();
         builder.into_inner().unwrap();
     }

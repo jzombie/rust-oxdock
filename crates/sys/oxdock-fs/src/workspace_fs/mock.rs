@@ -21,13 +21,10 @@ struct MockWriteCursor {
 
 impl std::io::Write for MockWriteCursor {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // Append to mock state
+        // Append through the inode-sharing write path, so a
+        // hardlinked sibling observes the same bytes.
         let mut state = self.state.lock().expect("mock state poisoned");
-        if let Some(existing) = state.files.get_mut(&self.rel) {
-            existing.extend_from_slice(buf);
-        } else {
-            state.files.insert(self.rel.clone(), buf.to_vec());
-        }
+        state.write_at(&self.rel, buf, true);
         Ok(buf.len())
     }
 
@@ -73,6 +70,120 @@ enum MockCurrent {
 struct MockState {
     files: HashMap<String, Vec<u8>>,
     dirs: HashSet<String>,
+    /// Symlink slots: normalized rel -> verbatim target text
+    /// (forward slashes). File contents stay in `files`; a link
+    /// shadows no file entry (creation refuses existing paths).
+    links: HashMap<String, String>,
+    /// Hardlink identity: rel -> inode id. Siblings share the id;
+    /// writes propagate to every path carrying it.
+    inodes: HashMap<String, u64>,
+    /// Unix mode bits per final rel, recorded by
+    /// `set_permissions_mode_unix` (archive restore/stat parity).
+    modes: HashMap<String, u32>,
+    next_ino: u64,
+}
+
+impl MockState {
+    fn alloc_ino(&mut self) -> u64 {
+        let ino = self.next_ino.max(1);
+        self.next_ino = ino + 1;
+        ino
+    }
+
+    /// Chase `rel` through link slots component-wise (hop-capped,
+    /// escapes past the mock root resolve to `None`).
+    fn resolve_follow(&self, rel: &str) -> Option<String> {
+        let mut parts: Vec<String> = rel
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(str::to_string)
+            .collect();
+        let mut hops = 0u32;
+        loop {
+            let mut current = String::new();
+            let mut hit: Option<(usize, String)> = None;
+            for (idx, part) in parts.iter().enumerate() {
+                if !current.is_empty() {
+                    current.push('/');
+                }
+                current.push_str(part);
+                if let Some(target) = self.links.get(&current) {
+                    hit = Some((idx, target.clone()));
+                    break;
+                }
+            }
+            let Some((idx, target)) = hit else {
+                return Some(parts.join("/"));
+            };
+            hops += 1;
+            if hops > 32 {
+                return None;
+            }
+            let mut next: Vec<String> = if target.starts_with('/') {
+                Vec::new()
+            } else {
+                parts[..idx].to_vec()
+            };
+            for seg in target.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        next.pop()?;
+                    }
+                    other => next.push(other.to_string()),
+                }
+            }
+            next.extend(parts[idx + 1..].iter().cloned());
+            parts = next;
+        }
+    }
+
+    /// Whether a write that followed a link to `final_rel` may
+    /// land there: an existing file always may; a not-yet-existing
+    /// slot may only when its parent directory exists (host parity:
+    /// creating through a dangling link fails when the target's
+    /// parent is missing). Direct writes (`final_rel == rel`)
+    /// keep the mock's permissive seeding behavior.
+    fn followed_write_parent_missing(&self, rel: &str, final_rel: &str) -> bool {
+        if final_rel == rel || self.files.contains_key(final_rel) {
+            return false;
+        }
+        match final_rel.rfind('/') {
+            Some(idx) => !self.dirs.contains(&final_rel[..idx]),
+            None => false,
+        }
+    }
+
+    /// Write `contents` at `rel` (truncate or append), fanning
+    /// out to every path sharing the target's inode id.
+    fn write_at(&mut self, rel: &str, contents: &[u8], append: bool) {
+        let new_bytes = if append {
+            let mut base = self.files.get(rel).cloned().unwrap_or_default();
+            base.extend_from_slice(contents);
+            base
+        } else {
+            contents.to_vec()
+        };
+        match self.inodes.get(rel).copied() {
+            Some(ino) => {
+                let targets: Vec<String> = self
+                    .inodes
+                    .iter()
+                    .filter(|(_, id)| **id == ino)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for target in targets {
+                    self.files.insert(target, new_bytes.clone());
+                }
+            }
+            None => {
+                let ino = self.alloc_ino();
+                self.inodes.insert(rel.to_string(), ino);
+                self.modes.remove(rel);
+                self.files.insert(rel.to_string(), new_bytes);
+            }
+        }
+    }
 }
 
 impl MockFs {
@@ -92,6 +203,10 @@ impl MockFs {
             state: Arc::new(Mutex::new(MockState {
                 files: HashMap::new(),
                 dirs,
+                links: HashMap::new(),
+                inodes: HashMap::new(),
+                modes: HashMap::new(),
+                next_ino: 1,
             })),
         }
     }
@@ -189,9 +304,12 @@ impl WorkspaceFs for MockFs {
     fn file_len(&self, path: &GuardedPath) -> DiagnosticResult<Option<u64>> {
         let rel = self.relative_path(path);
         let state = self.state.lock().expect("mock state poisoned");
-        if let Some(bytes) = state.files.get(&rel) {
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::missing_file(path));
+        };
+        if let Some(bytes) = state.files.get(&final_rel) {
             Ok(Some(bytes.len() as u64))
-        } else if rel.is_empty() || state.dirs.contains(&rel) {
+        } else if final_rel.is_empty() || state.dirs.contains(&final_rel) {
             Ok(None)
         } else {
             Err(fs_diag::missing_file(path))
@@ -274,11 +392,13 @@ impl WorkspaceFs for MockFs {
 
     fn read_file(&self, path: &GuardedPath) -> DiagnosticResult<Vec<u8>> {
         let rel = self.relative_path(path);
-        self.state
-            .lock()
-            .expect("mock state poisoned")
+        let state = self.state.lock().expect("mock state poisoned");
+        let final_rel = state
+            .resolve_follow(&rel)
+            .ok_or_else(|| fs_diag::missing_file(path))?;
+        state
             .files
-            .get(&rel)
+            .get(&final_rel)
             .cloned()
             .ok_or_else(|| fs_diag::missing_file(path))
     }
@@ -298,8 +418,77 @@ impl WorkspaceFs for MockFs {
         Err(fs_diag::mock_unguarded_unsupported())
     }
 
-    fn read_dir_entries(&self, _path: &GuardedPath) -> DiagnosticResult<Vec<crate::DirEntry>> {
-        Err(fs_diag::mock_read_dir_unsupported())
+    fn read_dir_entries(&self, path: &GuardedPath) -> DiagnosticResult<Vec<crate::DirEntry>> {
+        let rel = self.relative_path(path);
+        let state = self.state.lock().expect("mock state poisoned");
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::mock_missing_path(path));
+        };
+        if !final_rel.is_empty() && !state.dirs.contains(&final_rel) {
+            return Err(fs_diag::mock_missing_path(path));
+        }
+        let mut children: std::collections::BTreeMap<String, EntryKind> =
+            std::collections::BTreeMap::new();
+        let push_child =
+            |key: &str,
+             kind: EntryKind,
+             children: &mut std::collections::BTreeMap<String, EntryKind>| {
+                let rest = if final_rel.is_empty() {
+                    key
+                } else if let Some(rest) = key.strip_prefix(&format!("{final_rel}/")) {
+                    rest
+                } else {
+                    return;
+                };
+                let Some(child) = rest.split('/').next() else {
+                    return;
+                };
+                if child.is_empty() {
+                    return;
+                }
+                children
+                    .entry(child.to_string())
+                    .and_modify(|existing| {
+                        if matches!(kind, EntryKind::Dir) {
+                            *existing = EntryKind::Dir;
+                        }
+                    })
+                    .or_insert(kind);
+            };
+        for dir in state.dirs.iter() {
+            push_child(dir, EntryKind::Dir, &mut children);
+        }
+        for file in state.files.keys() {
+            push_child(file, EntryKind::File, &mut children);
+        }
+        let mut exact_links: Vec<String> = Vec::new();
+        for link in state.links.keys() {
+            // Only links under `final_rel` belong to this listing;
+            // links elsewhere are skipped, never phantom children.
+            let Some(rest) = (if final_rel.is_empty() {
+                Some(link.as_str())
+            } else {
+                link.strip_prefix(&format!("{final_rel}/"))
+            }) else {
+                continue;
+            };
+            if rest.contains('/') {
+                // Implicit intermediate directories of nested links
+                // list as dirs, not symlinks.
+                push_child(link, EntryKind::Dir, &mut children);
+            } else {
+                exact_links.push(rest.to_string());
+            }
+        }
+        // Exact-child links win over implicit dir prefixes:
+        // a link is a leaf slot, never a directory to list.
+        for child in exact_links {
+            children.insert(child, EntryKind::Symlink);
+        }
+        Ok(children
+            .into_iter()
+            .map(|(name, kind)| crate::DirEntry::new(path.as_path().join(&name), kind))
+            .collect())
     }
 
     #[allow(clippy::disallowed_types)]
@@ -312,11 +501,14 @@ impl WorkspaceFs for MockFs {
 
     fn write_file(&self, path: &GuardedPath, contents: &[u8]) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
-        self.state
-            .lock()
-            .expect("mock state poisoned")
-            .files
-            .insert(rel, contents.to_vec());
+        let mut state = self.state.lock().expect("mock state poisoned");
+        let final_rel = state
+            .resolve_follow(&rel)
+            .ok_or_else(|| fs_diag::missing_file(path))?;
+        if state.followed_write_parent_missing(&rel, &final_rel) {
+            return Err(fs_diag::missing_file(path));
+        }
+        state.write_at(&final_rel, contents, false);
         Ok(())
     }
 
@@ -332,11 +524,13 @@ impl WorkspaceFs for MockFs {
     fn append_file(&self, path: &GuardedPath, contents: &[u8]) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if let Some(existing) = state.files.get_mut(&rel) {
-            existing.extend_from_slice(contents);
-        } else {
-            state.files.insert(rel, contents.to_vec());
+        let final_rel = state
+            .resolve_follow(&rel)
+            .ok_or_else(|| fs_diag::missing_file(path))?;
+        if state.followed_write_parent_missing(&rel, &final_rel) {
+            return Err(fs_diag::missing_file(path));
         }
+        state.write_at(&final_rel, contents, true);
         Ok(())
     }
 
@@ -354,13 +548,22 @@ impl WorkspaceFs for MockFs {
         Ok(Box::new(std::io::Cursor::new(data)))
     }
 
-    // Mock state holds no links, so plain opens are exact.
     fn open_read_nofollow(
         &self,
         path: &GuardedPath,
         expected_root: &GuardedPath,
     ) -> DiagnosticResult<Box<dyn std::io::Read + Send>> {
         let _ = expected_root;
+        let rel = self.relative_path(path);
+        {
+            let state = self.state.lock().expect("mock state poisoned");
+            if state.links.contains_key(&rel) {
+                return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+                    "too many levels of symbolic links: {}",
+                    path.display()
+                )));
+            }
+        }
         self.open_read(path)
     }
 
@@ -370,42 +573,62 @@ impl WorkspaceFs for MockFs {
         expected_root: &GuardedPath,
     ) -> DiagnosticResult<Box<dyn std::io::Write + Send>> {
         let _ = expected_root;
+        let rel = self.relative_path(path);
+        {
+            let state = self.state.lock().expect("mock state poisoned");
+            if state.links.contains_key(&rel) {
+                return Err(fs_diag::from_anyhow(anyhow::anyhow!(
+                    "too many levels of symbolic links: {}",
+                    path.display()
+                )));
+            }
+        }
         self.open_write(path)
     }
 
     fn open_write(&self, path: &GuardedPath) -> DiagnosticResult<Box<dyn std::io::Write + Send>> {
         let rel = self.relative_path(path);
-        // Create an empty file first
-        self.state
-            .lock()
-            .expect("mock state poisoned")
-            .files
-            .insert(rel.clone(), Vec::new());
-        // Return a cursor that will be flushed on drop
+        let mut state = self.state.lock().expect("mock state poisoned");
+        let final_rel = state
+            .resolve_follow(&rel)
+            .ok_or_else(|| fs_diag::missing_file(path))?;
+        if state.followed_write_parent_missing(&rel, &final_rel) {
+            return Err(fs_diag::missing_file(path));
+        }
+        // Truncate (through the inode-sharing write path).
+        state.write_at(&final_rel, &[], false);
         let state = self.state.clone();
-        Ok(Box::new(MockWriteCursor { state, rel }))
+        Ok(Box::new(MockWriteCursor {
+            state,
+            rel: final_rel,
+        }))
     }
 
     fn open_append(&self, path: &GuardedPath) -> DiagnosticResult<Box<dyn std::io::Write + Send>> {
         let rel = self.relative_path(path);
-        let _existing = self
-            .state
-            .lock()
-            .expect("mock state poisoned")
-            .files
-            .get(&rel)
-            .cloned()
-            .unwrap_or_default();
+        let state = self.state.lock().expect("mock state poisoned");
+        let final_rel = state
+            .resolve_follow(&rel)
+            .ok_or_else(|| fs_diag::missing_file(path))?;
+        if state.followed_write_parent_missing(&rel, &final_rel) {
+            return Err(fs_diag::missing_file(path));
+        }
         let state = self.state.clone();
-        Ok(Box::new(MockWriteCursor { state, rel }))
+        Ok(Box::new(MockWriteCursor {
+            state,
+            rel: final_rel,
+        }))
     }
 
     fn create_dir_all(&self, path: &GuardedPath) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::missing_file(path));
+        };
         state.dirs.insert(String::new());
         let mut prefix: Vec<String> = Vec::new();
-        for comp in self.split_components(&rel) {
+        for comp in self.split_components(&final_rel) {
             prefix.push(comp.clone());
             state.dirs.insert(prefix.join("/"));
         }
@@ -427,7 +650,10 @@ impl WorkspaceFs for MockFs {
     fn remove_file(&self, path: &GuardedPath) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if state.files.remove(&rel).is_some() {
+        if state.links.remove(&rel).is_some() {
+            Ok(())
+        } else if state.files.remove(&rel).is_some() {
+            state.inodes.remove(&rel);
             Ok(())
         } else {
             Err(fs_diag::mock_remove_no_file(path))
@@ -442,7 +668,10 @@ impl WorkspaceFs for MockFs {
     fn remove_dir_all(&self, path: &GuardedPath) -> DiagnosticResult<()> {
         let rel = self.relative_path(path);
         let mut state = self.state.lock().expect("mock state poisoned");
-        if !state.dirs.contains(&rel) && !state.files.contains_key(&rel) {
+        if !state.dirs.contains(&rel)
+            && !state.files.contains_key(&rel)
+            && !state.links.contains_key(&rel)
+        {
             return Err(fs_diag::mock_remove_no_dir(path));
         }
         let prefix = if rel.is_empty() {
@@ -456,6 +685,15 @@ impl WorkspaceFs for MockFs {
         state
             .dirs
             .retain(|d| !d.eq(&rel) && !d.starts_with(&prefix));
+        state
+            .links
+            .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
+        state
+            .inodes
+            .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
+        state
+            .modes
+            .retain(|p, _| !p.eq(&rel) && !p.starts_with(&prefix));
         Ok(())
     }
 
@@ -471,6 +709,7 @@ impl WorkspaceFs for MockFs {
             format!("{rel}/")
         };
         let has_children = state.files.keys().any(|p| p.starts_with(&prefix))
+            || state.links.keys().any(|p| p.starts_with(&prefix))
             || state.dirs.iter().any(|d| d.starts_with(&prefix));
         if has_children {
             return Err(fs_diag::mock_remove_not_empty(path));
@@ -479,10 +718,10 @@ impl WorkspaceFs for MockFs {
         Ok(())
     }
 
-    fn remove_link_if_symlink(&self, _cwd: &GuardedPath, _rel: &str) -> DiagnosticResult<bool> {
-        // The mock filesystem holds no symlinks, so no link ever stands
-        // at the lexical path: callers fall through to file/dir handling.
-        Ok(false)
+    fn remove_link_if_symlink(&self, cwd: &GuardedPath, rel: &str) -> DiagnosticResult<bool> {
+        let target_rel = self.normalize_rel(cwd, rel)?;
+        let mut state = self.state.lock().expect("mock state poisoned");
+        Ok(state.links.remove(&target_rel).is_some())
     }
 
     #[allow(clippy::disallowed_types)]
@@ -534,8 +773,158 @@ impl WorkspaceFs for MockFs {
         Err(fs_diag::mock_unguarded_unsupported())
     }
 
-    fn symlink(&self, _src: &GuardedPath, _dst: &GuardedPath) -> DiagnosticResult<()> {
-        Err(fs_diag::mock_symlink_unsupported())
+    fn symlink(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        let dst_rel = self.relative_path(dst);
+        let src_rel = self.relative_path(src);
+        let mut state = self.state.lock().expect("mock state poisoned");
+        if state.files.contains_key(&dst_rel)
+            || state.dirs.contains(&dst_rel)
+            || state.links.contains_key(&dst_rel)
+        {
+            return Err(fs_diag::symlink_dest_exists(dst));
+        }
+        let Some(final_src) = state.resolve_follow(&src_rel) else {
+            return Err(fs_diag::missing_file(src));
+        };
+        if !final_src.is_empty()
+            && !state.files.contains_key(&final_src)
+            && !state.dirs.contains(&final_src)
+        {
+            return Err(fs_diag::missing_file(src));
+        }
+        if src_rel == dst_rel {
+            return Err(fs_diag::symlink_self_link(dst));
+        }
+        // Target text relative to the link's parent, so mock
+        // links stay relocatable within the tree.
+        let dst_parts: Vec<&str> = dst_rel.split('/').collect();
+        let parent_parts = &dst_parts[..dst_parts.len().saturating_sub(1)];
+        let src_parts: Vec<&str> = final_src.split('/').filter(|s| !s.is_empty()).collect();
+        let mut common = 0;
+        while common < parent_parts.len()
+            && common < src_parts.len()
+            && parent_parts[common] == src_parts[common]
+        {
+            common += 1;
+        }
+        let mut target_parts: Vec<String> = Vec::new();
+        for _ in common..parent_parts.len() {
+            target_parts.push("..".to_string());
+        }
+        target_parts.extend(src_parts[common..].iter().map(|s| s.to_string()));
+        let target = if target_parts.is_empty() {
+            ".".to_string()
+        } else {
+            target_parts.join("/")
+        };
+        state.links.insert(dst_rel, target);
+        Ok(())
+    }
+
+    #[allow(clippy::disallowed_types)]
+    fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        _kind: crate::SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        let dst_rel = self.relative_path(dst);
+        let mut state = self.state.lock().expect("mock state poisoned");
+        if state.files.contains_key(&dst_rel)
+            || state.dirs.contains(&dst_rel)
+            || state.links.contains_key(&dst_rel)
+        {
+            return Err(fs_diag::symlink_dest_exists(dst));
+        }
+        state
+            .links
+            .insert(dst_rel, target.to_string_lossy().replace('\\', "/"));
+        Ok(())
+    }
+
+    fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        let src_rel = self.relative_path(src);
+        let dst_rel = self.relative_path(dst);
+        let mut state = self.state.lock().expect("mock state poisoned");
+        if state.files.contains_key(&dst_rel)
+            || state.dirs.contains(&dst_rel)
+            || state.links.contains_key(&dst_rel)
+        {
+            return Err(fs_diag::symlink_dest_exists(dst));
+        }
+        let Some(final_src) = state.resolve_follow(&src_rel) else {
+            return Err(fs_diag::missing_file(src));
+        };
+        let Some(bytes) = state.files.get(&final_src).cloned() else {
+            return Err(fs_diag::missing_file(src));
+        };
+        let ino = match state.inodes.get(&final_src).copied() {
+            Some(ino) => ino,
+            None => {
+                let ino = state.alloc_ino();
+                state.inodes.insert(final_src.clone(), ino);
+                ino
+            }
+        };
+        state.inodes.insert(dst_rel.clone(), ino);
+        state.files.insert(dst_rel, bytes);
+        Ok(())
+    }
+
+    #[allow(clippy::disallowed_types)]
+    fn read_link(&self, parent: &GuardedPath, leaf: &str) -> DiagnosticResult<std::path::PathBuf> {
+        let parent_rel = self.relative_path(parent);
+        let rel = if parent_rel.is_empty() {
+            leaf.to_string()
+        } else {
+            format!("{parent_rel}/{leaf}")
+        };
+        let state = self.state.lock().expect("mock state poisoned");
+        match state.links.get(&rel) {
+            Some(target) => Ok(std::path::PathBuf::from(target)),
+            None => {
+                let shown = parent.join(leaf).unwrap_or_else(|_| parent.clone());
+                Err(fs_diag::mock_missing_path(&shown))
+            }
+        }
+    }
+
+    fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<crate::FileLinkId>> {
+        let rel = self.relative_path(path);
+        let state = self.state.lock().expect("mock state poisoned");
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::missing_file(path));
+        };
+        if !state.files.contains_key(&final_rel) {
+            return Err(fs_diag::missing_file(path));
+        }
+        let Some(ino) = state.inodes.get(&final_rel).copied() else {
+            return Ok(None);
+        };
+        let links = state.inodes.values().filter(|id| **id == ino).count();
+        Ok(if links > 1 {
+            Some(crate::FileLinkId {
+                volume: 0,
+                file_id: u128::from(ino),
+            })
+        } else {
+            None
+        })
+    }
+
+    fn archive_member_stat(&self, path: &GuardedPath) -> DiagnosticResult<(u64, Option<u32>)> {
+        let rel = self.relative_path(path);
+        let state = self.state.lock().expect("mock state poisoned");
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::missing_file(path));
+        };
+        if let Some(bytes) = state.files.get(&final_rel) {
+            Ok((bytes.len() as u64, state.modes.get(&final_rel).copied()))
+        } else if final_rel.is_empty() || state.dirs.contains(&final_rel) {
+            Ok((0, None))
+        } else {
+            Err(fs_diag::missing_file(path))
+        }
     }
 
     fn install_file_atomic(
@@ -555,8 +944,17 @@ impl WorkspaceFs for MockFs {
         Err(fs_diag::mock_open_unsupported())
     }
 
-    fn set_permissions_mode_unix(&self, _path: &GuardedPath, _mode: u32) -> DiagnosticResult<()> {
-        Err(fs_diag::mock_perms_unsupported())
+    fn set_permissions_mode_unix(&self, path: &GuardedPath, mode: u32) -> DiagnosticResult<()> {
+        let rel = self.relative_path(path);
+        let mut state = self.state.lock().expect("mock state poisoned");
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::missing_file(path));
+        };
+        if !state.files.contains_key(&final_rel) && !state.dirs.contains(&final_rel) {
+            return Err(fs_diag::missing_file(path));
+        }
+        state.modes.insert(final_rel, mode);
+        Ok(())
     }
 
     #[allow(clippy::disallowed_types)]
@@ -571,9 +969,12 @@ impl WorkspaceFs for MockFs {
     fn entry_kind(&self, path: &GuardedPath) -> DiagnosticResult<EntryKind> {
         let rel = self.relative_path(path);
         let state = self.state.lock().expect("mock state poisoned");
-        if rel.is_empty() || state.dirs.contains(&rel) {
+        let Some(final_rel) = state.resolve_follow(&rel) else {
+            return Err(fs_diag::mock_missing_path(path));
+        };
+        if final_rel.is_empty() || state.dirs.contains(&final_rel) {
             Ok(EntryKind::Dir)
-        } else if state.files.contains_key(&rel) {
+        } else if state.files.contains_key(&final_rel) {
             Ok(EntryKind::File)
         } else {
             Err(fs_diag::mock_missing_path(path))
@@ -581,9 +982,17 @@ impl WorkspaceFs for MockFs {
     }
 
     fn entry_kind_no_follow(&self, path: &GuardedPath) -> DiagnosticResult<EntryKind> {
-        // The mock filesystem has no symlinks, so no-follow inspection
-        // coincides with following inspection.
-        self.entry_kind(path)
+        let rel = self.relative_path(path);
+        let state = self.state.lock().expect("mock state poisoned");
+        if rel.is_empty() || state.dirs.contains(&rel) {
+            Ok(EntryKind::Dir)
+        } else if state.links.contains_key(&rel) {
+            Ok(EntryKind::Symlink)
+        } else if state.files.contains_key(&rel) {
+            Ok(EntryKind::File)
+        } else {
+            Err(fs_diag::mock_missing_path(path))
+        }
     }
 
     #[allow(clippy::disallowed_types)]
@@ -701,4 +1110,92 @@ impl WorkspaceFs for MockFs {
 fn system_guarded(candidate: &Path) -> GuardedPath {
     let anchor = super::cache::system_anchor(candidate);
     GuardedPath::from_guarded_parts(anchor, candidate.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Writing through a dangling link whose target parent does not
+    // exist refuses (host parity); once the parent exists the
+    // create-through lands at the resolved slot.
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn write_through_dangling_link_requires_existing_parent() {
+        let fs = MockFs::new();
+        let root = fs.root().clone();
+        let link = root.join("dangle").expect("link path");
+        fs.symlink_with_target(
+            Path::new("nope/file.txt"),
+            crate::SymlinkTargetKind::File,
+            &link,
+        )
+        .expect("seed dangling link");
+        assert!(
+            fs.write_file(&link, b"x").is_err(),
+            "dangling write with missing parent must refuse"
+        );
+        let parent = root.join("nope").expect("parent path");
+        fs.create_dir_all(&parent).expect("create parent");
+        fs.write_file(&link, b"x").expect("create through link");
+        assert_eq!(fs.read_file(&link).expect("read through link"), b"x");
+    }
+
+    // A top-level symlink must not leak into subdirectory listings,
+    // and implicit parents of nested links list as directories.
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn subdirectory_listing_excludes_top_level_links() {
+        let fs = MockFs::new();
+        let root = fs.root().clone();
+        let sub = root.join("sub").expect("sub path");
+        fs.create_dir_all(&sub).expect("create sub");
+        let file = sub.join("f.txt").expect("file path");
+        fs.write_file(&file, b"x").expect("seed file");
+        let top = root.join("top_link").expect("top link path");
+        fs.symlink_with_target(Path::new("sub/f.txt"), crate::SymlinkTargetKind::File, &top)
+            .expect("seed top link");
+        let deep = sub.join("deep_link").expect("deep link path");
+        fs.symlink_with_target(Path::new("f.txt"), crate::SymlinkTargetKind::File, &deep)
+            .expect("seed deep link");
+
+        let names = |entries: &[crate::DirEntry]| -> Vec<(String, bool, bool)> {
+            entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        e.file_type().expect("entry kind").is_dir(),
+                        e.file_type().expect("entry kind").is_symlink(),
+                    )
+                })
+                .collect()
+        };
+        let sub_entries = fs.read_dir_entries(&sub).expect("list sub");
+        let sub_names = names(&sub_entries);
+        assert!(
+            !sub_names.iter().any(|(name, _, _)| name == "top_link"),
+            "top-level link leaked into sub listing: {sub_names:?}"
+        );
+        assert!(
+            sub_names
+                .iter()
+                .any(|(name, _, is_link)| name == "deep_link" && *is_link),
+            "deep link must list as symlink in sub: {sub_names:?}"
+        );
+        let root_entries = fs.read_dir_entries(&root).expect("list root");
+        let root_names = names(&root_entries);
+        assert!(
+            root_names
+                .iter()
+                .any(|(name, is_dir, _)| name == "sub" && *is_dir),
+            "sub must list as dir at root: {root_names:?}"
+        );
+        assert!(
+            root_names
+                .iter()
+                .any(|(name, _, is_link)| name == "top_link" && *is_link),
+            "top_link must list as symlink at root: {root_names:?}"
+        );
+    }
 }

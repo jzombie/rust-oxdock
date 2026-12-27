@@ -890,6 +890,17 @@ pub fn mock_symlink_unsupported() -> Diagnostic {
     )
 }
 
+pub const KEY_FS_MOCK_HARD_LINK_UNSUPPORTED: &str = "fs.mock.hard_link_unsupported";
+
+/// Mock hard link. Parameterless: the wording is fixed.
+pub fn mock_hard_link_unsupported() -> Diagnostic {
+    Diagnostic::new(
+        KEY_FS_MOCK_HARD_LINK_UNSUPPORTED,
+        "hard link unsupported".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 /// Mock unguarded open. Parameterless: the wording is fixed.
 pub fn mock_open_unsupported() -> Diagnostic {
     Diagnostic::new(
@@ -1177,6 +1188,7 @@ mod tests {
             mock_read_dir_unsupported().key(),
             mock_copy_unsupported().key(),
             mock_symlink_unsupported().key(),
+            mock_hard_link_unsupported().key(),
             mock_open_unsupported().key(),
             mock_perms_unsupported().key(),
             mock_missing_path(&file).key(),
@@ -1490,6 +1502,10 @@ mod tests {
         );
         assert_eq!(mock_copy_unsupported().message(), "copy unsupported");
         assert_eq!(mock_symlink_unsupported().message(), "symlink unsupported");
+        assert_eq!(
+            mock_hard_link_unsupported().message(),
+            "hard link unsupported"
+        );
         assert_eq!(mock_open_unsupported().message(), "open unsupported");
         assert_eq!(mock_perms_unsupported().message(), "perms unsupported");
         assert_eq!(

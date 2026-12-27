@@ -9,10 +9,11 @@ use oxdock_diagnostics::DiagnosticResult;
 use backend::Backend;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(not(miri))]
-pub type DirEntry = std::fs::DirEntry;
-#[cfg(not(miri))]
-pub type FileType = std::fs::FileType;
+// Directory entry carried across the fs trait boundary: one
+// constructible shape for host, mock, and synthetic backends
+// alike (mock/synthetic listings synthesize entries the host
+// `std::fs::DirEntry` cannot be constructed as), with the kind
+// pre-resolved by the listing backend (see `synthetic_entry`).
 
 /// Lift a bare `std::io::Error` into the single `from_anyhow` owner
 /// (transport via `anyhow::Error::from`, key reclaimed inside).
@@ -21,7 +22,6 @@ fn lift_io_err(err: std::io::Error) -> Diagnostic {
     fs_diag::from_anyhow(anyhow::Error::from(err))
 }
 
-#[cfg(miri)]
 #[allow(clippy::disallowed_types)]
 mod synthetic_entry {
     use super::EntryKind;
@@ -44,7 +44,7 @@ mod synthetic_entry {
         }
 
         pub fn is_symlink(&self) -> bool {
-            false
+            matches!(self.kind, EntryKind::Symlink)
         }
     }
 
@@ -98,7 +98,6 @@ mod synthetic_entry {
     }
 }
 
-#[cfg(miri)]
 pub use synthetic_entry::{DirEntry, FileType};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +107,25 @@ pub enum EntryKind {
     /// Link itself, never the target: only returned by no-follow inspection
     /// (`entry_kind_no_follow`). Following `entry_kind` never yields this.
     Symlink,
+}
+
+/// Identity of a multiply-linked file, for archive hardlink
+/// packing without inode/platform APIs at call sites: Unix
+/// `(dev, ino)`, Windows `(volume serial, file index)`, in-memory
+/// filesystems `(0, inode id)`. Only reported when the file has
+/// more than one link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct FileLinkId {
+    pub volume: u64,
+    pub file_id: u128,
+}
+
+/// Whether a symlink target is a file or a directory, for
+/// platforms whose symlink creation is kind-sensitive (Windows).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SymlinkTargetKind {
+    File,
+    Dir,
 }
 
 /// Reserved session scratch root (issue #131).

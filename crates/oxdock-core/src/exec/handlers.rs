@@ -1,5 +1,7 @@
 use oxdock_diagnostics::DiagnosticResult;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[allow(clippy::disallowed_types)]
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
@@ -7,9 +9,11 @@ use flate2::write::GzEncoder;
 use oxdock_fs::CopySourceRoot;
 use oxdock_fs::EXECUTABLE_MODE;
 use oxdock_fs::EntryKind;
+use oxdock_fs::FileLinkId;
 use oxdock_fs::GuardedPath;
 use oxdock_fs::PathResolver;
 use oxdock_fs::PolicyPath;
+use oxdock_fs::SymlinkTargetKind;
 use oxdock_fs::command_path;
 use oxdock_fs::to_forward_slashes;
 use oxdock_parser::constants::KEYWORD_RUN;
@@ -951,15 +955,47 @@ fn resolve_archive_src<P: ProcessManager>(
         .map_err(|e| diag::eval_archive_failed(src, dst, &e))
 }
 
-/// Collected packable tree: `(rel, guard)` files plus `(rel, guard)`
-/// dirs, all forward-slash relative and sorted for deterministic
-/// archives.
-type ArchiveTree = (Vec<(String, GuardedPath)>, Vec<(String, GuardedPath)>);
+/// Collected packable tree: files with stat metadata and link
+/// identity (hardlink dedup keys on it), dirs, and
+/// `(rel, target text)` symlinks, all forward-slash relative and
+/// sorted for deterministic archives.
+type ArchiveTree = (
+    Vec<ArchiveFile>,
+    Vec<(String, GuardedPath)>,
+    Vec<(String, String)>,
+);
+
+struct ArchiveFile {
+    rel: String,
+    guard: GuardedPath,
+    len: u64,
+    mode: u32,
+    link_id: Option<FileLinkId>,
+}
+
+/// Stat one packable file and query its link identity for
+/// cross-platform hardlink dedup at append time (the fs trait
+/// resolves platform file ids; no inode APIs at this layer).
+fn archive_file_meta(
+    fs: &dyn oxdock_fs::WorkspaceFs,
+    guard: &GuardedPath,
+    src: &str,
+    dst: &str,
+) -> oxdock_diagnostics::DiagnosticResult<(u64, u32, Option<FileLinkId>)> {
+    let (len, mode) = fs
+        .archive_member_stat(guard)
+        .map_err(|e| diag::eval_archive_failed(src, dst, &e))?;
+    let link_id = fs
+        .file_link_id(guard)
+        .map_err(|e| diag::eval_archive_failed(src, dst, &e))?;
+    Ok((len, mode.unwrap_or(0o644), link_id))
+}
 
 /// Collect one packable tree (see [`ArchiveTree`]). Sources arrive
 /// pre-probed ([`resolve_archive_src`]); every descendant is probed at
 /// visit time through its own listing entry, whose file type never
 /// follows links.
+#[allow(clippy::disallowed_types)]
 fn collect_archive_tree(
     fs: &dyn oxdock_fs::WorkspaceFs,
     src_abs: &GuardedPath,
@@ -980,11 +1016,23 @@ fn collect_archive_tree(
                 })?;
             let rel = sanitize_rel(&to_forward_slashes(&base))
                 .map_err(|err| diag::eval_archive_failed(src, dst, &err))?;
-            Ok((vec![(rel, src_abs.clone())], Vec::new()))
+            let (len, mode, link_id) = archive_file_meta(fs, src_abs, src, dst)?;
+            Ok((
+                vec![ArchiveFile {
+                    rel,
+                    guard: src_abs.clone(),
+                    len,
+                    mode,
+                    link_id,
+                }],
+                Vec::new(),
+                Vec::new(),
+            ))
         }
         EntryKind::Dir => {
             let mut files = Vec::new();
             let mut dirs = Vec::new();
+            let mut links = Vec::new();
             let mut stack = vec![(src_abs.clone(), String::new())];
             while let Some((dir_abs, dir_rel)) = stack.pop() {
                 // A swapped intermediate link would redirect the whole
@@ -1009,7 +1057,20 @@ fn collect_archive_tree(
                         .map(|kind| kind.is_symlink())
                         .unwrap_or(true);
                     if is_link {
-                        return Err(diag::eval_archive_refuses_symlink(src, dst, &child_rel));
+                        // Symlink members pack as links (target
+                        // text verbatim, read against the listing
+                        // parent plus this entry's leaf name),
+                        // never followed and never descended into.
+                        // Forward-slash normalized: tar members and
+                        // the virtual resolver speak `/` only, while
+                        // a Windows host link target carries `\`.
+                        let target = to_forward_slashes(
+                            &fs.read_link(&dir_abs, &name)
+                                .map_err(|e| diag::eval_archive_failed(src, dst, &e))?
+                                .to_string_lossy(),
+                        );
+                        links.push((child_rel, target));
+                        continue;
                     }
                     let child = dir_abs
                         .join(&name)
@@ -1022,16 +1083,26 @@ fn collect_archive_tree(
                             dirs.push((child_rel.clone(), child.clone()));
                             stack.push((child, child_rel));
                         }
-                        EntryKind::File => files.push((child_rel, child)),
+                        EntryKind::File => {
+                            let (len, mode, link_id) = archive_file_meta(fs, &child, src, dst)?;
+                            files.push(ArchiveFile {
+                                rel: child_rel,
+                                guard: child,
+                                len,
+                                mode,
+                                link_id,
+                            });
+                        }
                         EntryKind::Symlink => {
                             unreachable!("following entry_kind never reports symlinks")
                         }
                     }
                 }
             }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files.sort_by(|a, b| a.rel.cmp(&b.rel));
             dirs.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok((files, dirs))
+            links.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok((files, dirs, links))
         }
         EntryKind::Symlink => unreachable!("following entry_kind never reports symlinks"),
     }
@@ -1040,15 +1111,16 @@ fn collect_archive_tree(
 /// Append one collected tree to an open tar builder, opening each file
 /// only for its own append: file handles never accumulate, so archive
 /// size stays O(chunk) memory with O(1) open files.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn append_archive_tree<W: std::io::Write>(
     fs: &dyn oxdock_fs::WorkspaceFs,
     builder: &mut tar::Builder<W>,
-    files: &[(String, GuardedPath)],
-    dirs: &[(String, GuardedPath)],
+    tree: &ArchiveTree,
     src_abs: &GuardedPath,
     src: &str,
     dst: &str,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let (files, dirs, links) = tree;
     for (rel, guard) in dirs {
         let rel = sanitize_rel(rel).map_err(|err| diag::eval_archive_failed(src, dst, &err))?;
         let mode = fs
@@ -1066,23 +1138,64 @@ fn append_archive_tree<W: std::io::Write>(
                 diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?;
     }
-    for (rel, guard) in files {
-        let rel = sanitize_rel(rel).map_err(|err| diag::eval_archive_failed(src, dst, &err))?;
-        let (len, mode) = fs
-            .archive_member_stat(guard)
-            .map_err(|e| diag::eval_archive_failed(src, dst, &e))?;
+    // Link-identity dedup: a multiply-linked file whose
+    // FileLinkId was already packed becomes a 0-byte hardlink
+    // member to the first path, on every platform (the fs trait
+    // resolves platform file ids), so shared payloads cost one
+    // member header instead of another full copy in the archive.
+    let mut seen: std::collections::HashMap<FileLinkId, String> = std::collections::HashMap::new();
+    for file in files {
+        let rel =
+            sanitize_rel(&file.rel).map_err(|err| diag::eval_archive_failed(src, dst, &err))?;
+        let dedup_first = file.link_id.and_then(|id| seen.get(&id).cloned());
+        if let Some(first) = dedup_first {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(file.mode);
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, &rel, &first)
+                .map_err(|e| {
+                    diag::eval_archive_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&e.to_string()),
+                    )
+                })?;
+            continue;
+        }
+        if let Some(id) = file.link_id {
+            seen.insert(id, rel.clone());
+        }
         // Link-refusing open: a symlink planted after the listing
         // probe fails here instead of packing its target's bytes, and
         // the descriptor must stay under the packed tree.
         let mut reader = fs
-            .open_read_nofollow(guard, src_abs)
+            .open_read_nofollow(&file.guard, src_abs)
             .map_err(|e| diag::eval_archive_failed(src, dst, &e))?;
         let mut header = tar::Header::new_gnu();
-        header.set_mode(mode.unwrap_or(0o644));
-        header.set_size(len);
+        header.set_mode(file.mode);
+        header.set_size(file.len);
         header.set_cksum();
         builder
             .append_data(&mut header, &rel, &mut reader)
+            .map_err(|e| {
+                diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
+            })?;
+    }
+    for (rel, target) in links {
+        let rel = sanitize_rel(rel).map_err(|err| diag::eval_archive_failed(src, dst, &err))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o777);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        // append_link (not set_link_name) so targets longer than
+        // the ustar linkname field emit PAX/GNU extensions.
+        let target_path = Path::new(target);
+        builder
+            .append_link(&mut header, &rel, target_path)
             .map_err(|e| {
                 diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?;
@@ -1115,7 +1228,7 @@ pub(super) fn archive<P: ProcessManager>(
     if dst_abs.as_path().starts_with(src_abs.as_path()) && dst_abs.exists() {
         return Err(diag::eval_archive_destination_inside_tree(src, dst));
     }
-    let (files, dirs) = collect_archive_tree(cx.state.fs.as_ref(), &src_abs, src, dst)?;
+    let (files, dirs, links) = collect_archive_tree(cx.state.fs.as_ref(), &src_abs, src, dst)?;
     cx.state
         .fs
         .ensure_parent_dir(&dst_abs)
@@ -1130,8 +1243,7 @@ pub(super) fn archive<P: ProcessManager>(
         append_archive_tree(
             cx.state.fs.as_ref(),
             &mut builder,
-            &files,
-            &dirs,
+            &(files, dirs, links),
             &src_abs,
             src,
             dst,
@@ -1148,8 +1260,7 @@ pub(super) fn archive<P: ProcessManager>(
         append_archive_tree(
             cx.state.fs.as_ref(),
             &mut builder,
-            &files,
-            &dirs,
+            &(files, dirs, links),
             &src_abs,
             src,
             dst,
@@ -1167,6 +1278,223 @@ pub(super) fn archive<P: ProcessManager>(
     Ok(())
 }
 
+/// One member of the virtual tree `UNARCHIVE` builds during its
+/// stream pass: directories and files materialize inline, links
+/// are recorded and only materialized in the post-pass, once
+/// every target exists on disk to resolve against.
+enum VirtualNode {
+    Dir,
+    File,
+    Symlink(String),
+    Hardlink(String),
+}
+
+/// True when any ancestor of `rel` (sanitized) is a recorded link:
+/// members never write through a virtual symlink/hardlink slot.
+fn virtual_ancestor_is_link(tree: &BTreeMap<String, VirtualNode>, rel: &str) -> bool {
+    let mut current = String::new();
+    let mut parts = rel.split('/').peekable();
+    while parts.peek().is_some() {
+        let part = parts.next().expect("peeked");
+        if parts.peek().is_none() {
+            break;
+        }
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(part);
+        if matches!(
+            tree.get(&current),
+            Some(VirtualNode::Symlink(_) | VirtualNode::Hardlink(_))
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a link target against the virtual tree, step by step
+/// with a hop cap (cycles refuse). `start` is the already-resolved
+/// component stack (the link's parent for symlinks, the archive
+/// root for hardlinks); `target` is verbatim link text (symlink)
+/// or a sanitized member path (hardlink). Returns the final
+/// in-tree path, whether it is a directory, and the link members
+/// passed through (materialization dependencies), or `None` for
+/// absolute targets, escapes past the root, cycles, and targets
+/// the tree does not contain (dangling links refuse). Backslashes
+/// are separators here: tar link text is `/`-spelled, and a
+/// Windows-packed target must resolve the same way.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn resolve_virtual_target(
+    tree: &BTreeMap<String, VirtualNode>,
+    start: &[String],
+    target: &str,
+) -> Option<(String, bool, Vec<String>)> {
+    let target_owned = to_forward_slashes(target);
+    let target = target_owned.as_str();
+    let target_path = Path::new(target);
+    if target.is_empty() || target_path.is_absolute() || target.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<String> = start.to_vec();
+    let mut pending: std::collections::VecDeque<String> = target
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_string)
+        .collect();
+    let mut hops = 0u32;
+    let mut visited: Vec<String> = Vec::new();
+    while let Some(seg) = pending.pop_front() {
+        if seg == ".." {
+            stack.pop()?;
+            continue;
+        }
+        stack.push(seg);
+        let joined = stack.join("/");
+        match tree.get(&joined) {
+            Some(VirtualNode::Symlink(next)) => {
+                hops += 1;
+                if hops > 32 {
+                    return None;
+                }
+                visited.push(joined.clone());
+                let next_owned = to_forward_slashes(next);
+                let next_path = Path::new(next_owned.as_str());
+                if next_owned.is_empty() || next_path.is_absolute() || next_owned.starts_with('/') {
+                    return None;
+                }
+                stack.pop();
+                for part in next_owned
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    pending.push_front(part.to_string());
+                }
+            }
+            Some(VirtualNode::Hardlink(next)) => {
+                hops += 1;
+                if hops > 32 {
+                    return None;
+                }
+                visited.push(joined.clone());
+                let sanitized = sanitize_rel(next).ok()?;
+                stack.clear();
+                for part in sanitized
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    pending.push_front(part.to_string());
+                }
+            }
+            Some(VirtualNode::Dir | VirtualNode::File) | None => {}
+        }
+    }
+    let final_rel = stack.join("/");
+    match tree.get(&final_rel) {
+        Some(VirtualNode::Dir) => Some((final_rel, true, visited)),
+        Some(VirtualNode::File) => Some((final_rel, false, visited)),
+        _ => None,
+    }
+}
+
+/// Materialize one resolved link member. Ancestor slots are
+/// link-refused and the final slot is probed no-follow
+/// (`read_link` on parent+leaf, plus `entry_kind_no_follow`), so
+/// a pre-existing symlink at `rel` fails closed instead of being
+/// resolved through by `join` and overwritten at its target.
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::too_many_arguments
+)]
+fn materialize_unarchive_link(
+    fs: &dyn oxdock_fs::WorkspaceFs,
+    dst_abs: &GuardedPath,
+    src: &str,
+    dst: &str,
+    rel: &str,
+    target: &str,
+    final_rel: &str,
+    is_dir: bool,
+    is_hardlink: bool,
+) -> DiagnosticResult<()> {
+    // Probe before creating anything: link ancestors (full `rel`,
+    // final slot included) refuse, then the final slot is probed
+    // no-follow on parent+leaf, all before `join`/`ensure` can
+    // resolve or create through a pre-existing link.
+    let dest_exists = || {
+        diag::eval_unarchive_member_failed(
+            src,
+            dst,
+            &diag::eval_dispatch_fallback(&format!(
+                "destination already exists for member \"{rel}\""
+            )),
+        )
+    };
+    let (parent_rel, leaf) = match rel.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", rel),
+    };
+    PathResolver::refuse_link_ancestors(dst_abs, rel)
+        .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+    let parent_abs = if parent_rel.is_empty() {
+        dst_abs.clone()
+    } else {
+        dst_abs
+            .join(parent_rel)
+            .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?
+    };
+    if fs.read_link(&parent_abs, leaf).is_ok() {
+        return Err(dest_exists());
+    }
+    let link_abs = dst_abs
+        .join(rel)
+        .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+    fs.ensure_parent_dir(&link_abs)
+        .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+    if fs.entry_kind_no_follow(&link_abs).is_ok() {
+        return Err(dest_exists());
+    }
+    if is_hardlink {
+        if is_dir {
+            return Err(diag::eval_unarchive_member_failed(
+                src,
+                dst,
+                &diag::eval_dispatch_fallback(&format!(
+                    "hard link member \"{rel}\" -> \"{target}\" resolves to a directory"
+                )),
+            ));
+        }
+        let target_abs = dst_abs
+            .join(final_rel)
+            .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+        fs.hard_link(&target_abs, &link_abs)
+            .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+    } else {
+        let kind = if is_dir {
+            SymlinkTargetKind::Dir
+        } else {
+            SymlinkTargetKind::File
+        };
+        // Forward-slash target text (the archive spelling the
+        // resolver validated): the link stays relative and the
+        // extracted tree remains relocatable. The kind comes
+        // from resolution, so Windows creation is correct by
+        // construction.
+        let target_owned = to_forward_slashes(target);
+        fs.symlink_with_target(Path::new(&target_owned), kind, &link_abs)
+            .map_err(|e| diag::eval_unarchive_member_failed(src, dst, &e))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(super) fn unarchive<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     src: &str,
@@ -1203,6 +1531,11 @@ pub(super) fn unarchive<P: ProcessManager>(
     // before they extract. Deepest first, so restrictive parents settle
     // last with nothing left to write beneath them.
     let mut deferred_dir_modes: Vec<(GuardedPath, u32)> = Vec::new();
+    // Virtual tree recorded during the stream pass; link members
+    // materialize only in the post-pass below, once resolution
+    // against the full tree (hop-capped) has a verdict per link.
+    let mut virtual_tree: BTreeMap<String, VirtualNode> = BTreeMap::new();
+    let mut pending_links: Vec<(String, VirtualNode)> = Vec::new();
     // The expansion budget spans the whole archive, not one member: a
     // bomb split across many just-under-cap members must still trip it.
     let mut remaining = cap;
@@ -1221,6 +1554,29 @@ pub(super) fn unarchive<P: ProcessManager>(
                 PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
                     anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
+                if virtual_ancestor_is_link(&virtual_tree, &rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" traverses a symlink"
+                        )),
+                    )));
+                }
+                match virtual_tree.get(&rel) {
+                    None | Some(VirtualNode::Dir) => {
+                        virtual_tree.insert(rel.clone(), VirtualNode::Dir);
+                    }
+                    Some(_) => {
+                        return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                            src,
+                            dst,
+                            &diag::eval_dispatch_fallback(&format!(
+                                "member \"{rel}\" overwrites a non-directory entry"
+                            )),
+                        )));
+                    }
+                }
                 let dir = dst_abs.join(&rel).map_err(|e| {
                     anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
@@ -1236,6 +1592,29 @@ pub(super) fn unarchive<P: ProcessManager>(
                 PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
                     anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
+                if virtual_ancestor_is_link(&virtual_tree, &rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" traverses a symlink"
+                        )),
+                    )));
+                }
+                match virtual_tree.get(&rel) {
+                    None | Some(VirtualNode::File) => {
+                        virtual_tree.insert(rel.clone(), VirtualNode::File);
+                    }
+                    Some(_) => {
+                        return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                            src,
+                            dst,
+                            &diag::eval_dispatch_fallback(&format!(
+                                "member \"{rel}\" overwrites a non-file entry"
+                            )),
+                        )));
+                    }
+                }
                 let file = dst_abs.join(&rel).map_err(|e| {
                     anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
@@ -1281,14 +1660,195 @@ pub(super) fn unarchive<P: ProcessManager>(
                 })?;
             }
             StreamedEntry::Symlink { path, target } => {
-                return Err(anyhow::Error::from(diag::eval_unarchive_refuses_symlink(
-                    src, dst, &path, &target,
-                )));
+                // Record only: resolution against the complete
+                // virtual tree and materialization happen in the
+                // post-pass, so forward references and chains
+                // resolve step by step with a hop cap.
+                let rel = sanitize_rel(&path).map_err(|err| {
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &err))
+                })?;
+                PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
+                })?;
+                if virtual_ancestor_is_link(&virtual_tree, &rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" traverses a symlink"
+                        )),
+                    )));
+                }
+                if virtual_tree.contains_key(&rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" overwrites an existing entry"
+                        )),
+                    )));
+                }
+                virtual_tree.insert(rel.clone(), VirtualNode::Symlink(target.clone()));
+                pending_links.push((rel, VirtualNode::Symlink(target)));
+            }
+            StreamedEntry::Hardlink { path, target } => {
+                // Record only, like symlinks: the target member
+                // may appear later in the stream, so resolution
+                // runs in the post-pass against the full tree.
+                let rel = sanitize_rel(&path).map_err(|err| {
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &err))
+                })?;
+                PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
+                })?;
+                if virtual_ancestor_is_link(&virtual_tree, &rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" traverses a symlink"
+                        )),
+                    )));
+                }
+                if virtual_tree.contains_key(&rel) {
+                    return Err(anyhow::Error::from(diag::eval_unarchive_member_failed(
+                        src,
+                        dst,
+                        &diag::eval_dispatch_fallback(&format!(
+                            "member \"{rel}\" overwrites an existing entry"
+                        )),
+                    )));
+                }
+                virtual_tree.insert(rel.clone(), VirtualNode::Hardlink(target.clone()));
+                pending_links.push((rel, VirtualNode::Hardlink(target)));
             }
         }
         Ok(())
     })
     .map_err(|e| diag::eval_unarchive_failed(src, dst, &e))?;
+    // Link post-pass: every file and directory is on disk now, so
+    // each queued link resolves against the complete virtual tree
+    // (forward references and chains included, hop-capped) and
+    // materializes only when resolution lands on an in-tree
+    // file/dir node. Anything else refuses naming the member.
+    // Hardlinks materialize first (their source is the resolved
+    // real file); symlinks follow in dependency order so chained
+    // targets exist on disk first — the unprivileged-Windows
+    // hardlink fallback links against the real file, never a
+    // not-yet-created intermediate link.
+    struct ResolvedLink {
+        rel: String,
+        target: String,
+        final_rel: String,
+        is_dir: bool,
+        is_hardlink: bool,
+        deps: Vec<String>,
+    }
+    let mut resolved_links: Vec<ResolvedLink> = Vec::new();
+    let mut symlink_rels: BTreeSet<String> = BTreeSet::new();
+    for (rel, node) in &pending_links {
+        let (target, is_hardlink) = match node {
+            VirtualNode::Symlink(target) => (target.as_str(), false),
+            VirtualNode::Hardlink(target) => (target.as_str(), true),
+            VirtualNode::Dir | VirtualNode::File => continue,
+        };
+        if !is_hardlink {
+            symlink_rels.insert(rel.clone());
+        }
+        let resolved = if is_hardlink {
+            sanitize_rel(target)
+                .ok()
+                .and_then(|san| resolve_virtual_target(&virtual_tree, &[], &san))
+        } else {
+            let parent_len = rel.matches('/').count();
+            let start: Vec<String> = rel
+                .split('/')
+                .take(parent_len)
+                .map(str::to_string)
+                .collect();
+            resolve_virtual_target(&virtual_tree, &start, target)
+        };
+        let Some((final_rel, is_dir, deps)) = resolved else {
+            return Err(if is_hardlink {
+                diag::eval_unarchive_member_failed(
+                    src,
+                    dst,
+                    &diag::eval_dispatch_fallback(&format!(
+                        "hard link member \"{rel}\" -> \"{target}\" does not resolve inside the destination"
+                    )),
+                )
+            } else {
+                diag::eval_unarchive_refuses_symlink(src, dst, rel, target)
+            });
+        };
+        resolved_links.push(ResolvedLink {
+            rel: rel.clone(),
+            target: target.to_string(),
+            final_rel,
+            is_dir,
+            is_hardlink,
+            deps,
+        });
+    }
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    for link in resolved_links.iter().filter(|link| link.is_hardlink) {
+        materialize_unarchive_link(
+            fs,
+            &dst_abs,
+            src,
+            dst,
+            &link.rel,
+            &link.target,
+            &link.final_rel,
+            link.is_dir,
+            true,
+        )?;
+        done.insert(link.rel.clone());
+    }
+    let mut remaining: Vec<&ResolvedLink> = resolved_links
+        .iter()
+        .filter(|link| !link.is_hardlink)
+        .collect();
+    while !remaining.is_empty() {
+        let mut next: Vec<&ResolvedLink> = Vec::new();
+        let mut progressed = false;
+        for link in remaining.iter().copied() {
+            if link
+                .deps
+                .iter()
+                .all(|dep| !symlink_rels.contains(dep) || done.contains(dep))
+            {
+                materialize_unarchive_link(
+                    fs,
+                    &dst_abs,
+                    src,
+                    dst,
+                    &link.rel,
+                    &link.target,
+                    &link.final_rel,
+                    link.is_dir,
+                    false,
+                )?;
+                done.insert(link.rel.clone());
+                progressed = true;
+            } else {
+                next.push(link);
+            }
+        }
+        if !progressed {
+            // Unreachable (resolution refused cycles), but fail
+            // naming a member rather than looping.
+            let rel = &remaining[0].rel;
+            return Err(diag::eval_unarchive_member_failed(
+                src,
+                dst,
+                &diag::eval_dispatch_fallback(&format!(
+                    "symlink member \"{rel}\" does not resolve inside the destination"
+                )),
+            ));
+        }
+        remaining = next;
+    }
     for (dir, mode) in deferred_dir_modes.into_iter().rev() {
         restore_archive_mode(fs, &dir, mode)
             .map_err(|e| diag::eval_unarchive_restore_mode_failed(src, dst, &e))?;
