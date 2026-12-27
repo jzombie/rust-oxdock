@@ -14,8 +14,8 @@ use crate::diagnostics as render_diag;
 #[allow(clippy::disallowed_types)]
 use oxdock_fs::UnguardedPath;
 use oxdock_fs::{
-    CopySourceRoot, DirEntry, EntryKind, GuardedPath, PathResolver, WorkspaceFs,
-    WorkspaceSelection, to_forward_slashes,
+    CopySourceRoot, DirEntry, EntryKind, FileLinkId, GuardedPath, PathResolver, SymlinkTargetKind,
+    WorkspaceFs, WorkspaceSelection, to_forward_slashes,
 };
 
 /// Pipeline files the binary carries: entry, renderer, stage order,
@@ -53,6 +53,17 @@ const DIST: &[(&str, &[u8])] = &[
 fn embedded(rel: &str) -> Option<&'static [u8]> {
     DIST.iter()
         .find_map(|(path, bytes)| (*path == rel).then_some(*bytes))
+}
+
+/// Whether a workspace-relative path names an embedded virtual entry:
+/// a dist file itself or a directory prefix of one.
+fn is_embedded_rel(rel: &str) -> bool {
+    DIST.iter().any(|(path, _)| {
+        *path == rel
+            || path
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// Embedded pipeline bytes for a guarded path, when it names a dist file.
@@ -369,6 +380,58 @@ impl WorkspaceFs for EmbeddedFiles {
         self.inner.symlink(src, dst)
     }
 
+    // Link creation observes disk truth, reads observe overlay
+    // truth: an embedded-only `src` fails NotFound at the inner
+    // resolver, and a link at an embedded `dst` lands on disk
+    // underneath the overlay (inert; reads still serve embedded).
+    #[allow(clippy::disallowed_types)]
+    fn symlink_with_target(
+        &self,
+        target: &std::path::Path,
+        kind: SymlinkTargetKind,
+        dst: &GuardedPath,
+    ) -> DiagnosticResult<()> {
+        self.inner.symlink_with_target(target, kind, dst)
+    }
+
+    fn hard_link(&self, src: &GuardedPath, dst: &GuardedPath) -> DiagnosticResult<()> {
+        self.inner.hard_link(src, dst)
+    }
+
+    #[allow(clippy::disallowed_types)]
+    fn read_link(&self, parent: &GuardedPath, leaf: &str) -> DiagnosticResult<std::path::PathBuf> {
+        // An embedded virtual file or directory at parent/leaf is not
+        // a symlink, whatever a shadowed host entry underneath says:
+        // refuse from the overlay instead of leaking its target.
+        // Fail closed when the parent cannot be expressed relative
+        // to its root: that is not proof the leaf is non-embedded.
+        let abspath = format!("{}/{}", parent.display(), leaf);
+        let rel = parent.as_path().strip_prefix(parent.root());
+        let rel = match rel {
+            Ok(rel) => to_forward_slashes(&rel.to_string_lossy()),
+            Err(_) => return Err(render_diag::embedded_not_symlink(&abspath)),
+        };
+        let candidate = if rel.is_empty() {
+            leaf.to_string()
+        } else {
+            format!("{rel}/{leaf}")
+        };
+        if is_embedded_rel(&candidate) {
+            return Err(render_diag::embedded_not_symlink(&abspath));
+        }
+        self.inner.read_link(parent, leaf)
+    }
+
+    fn file_link_id(&self, path: &GuardedPath) -> DiagnosticResult<Option<FileLinkId>> {
+        // Embedded static bytes are never OS hardlinks: answer from
+        // the overlay so virtual files absent on disk do not fail
+        // NotFound and a shadowed host file's link id never leaks.
+        if embedded_for(path).is_some() {
+            return Ok(None);
+        }
+        self.inner.file_link_id(path)
+    }
+
     fn install_file_atomic(
         &self,
         src: &GuardedPath,
@@ -554,6 +617,90 @@ mod tests {
             "from disk"
         );
         assert_eq!(embedded.entry_kind(&path).expect("kind"), EntryKind::File);
+    }
+
+    #[test]
+    fn embedded_file_link_id_answers_from_overlay() {
+        // Virtual dist bytes are never OS hardlinks: link identity is
+        // None both when the dist path is absent from disk (delegating
+        // would fail NotFound) and when a multiply-linked host file
+        // sits underneath (delegating would leak the host link id into
+        // ARCHIVE as a bogus hardlink edge).
+        let (_temp, root, resolver) = fixture_root();
+        let (rel, _) = DIST[0];
+        let embedded = EmbeddedFiles::new(resolver.clone());
+        let path = root.join(rel).expect("join dist");
+        assert_eq!(
+            embedded.file_link_id(&path).expect("absent dist link id"),
+            None
+        );
+        write_rel(&resolver, &root, "payload.txt", b"host bytes");
+        let payload = root.join("payload.txt").expect("join payload");
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            resolver
+                .create_dir_all(&root.join(parent).expect("join dir"))
+                .expect("mkdir");
+        }
+        resolver.hard_link(&payload, &path).expect("hard link");
+        // No is_some() precondition: file_link_id may answer None on
+        // platforms without a stable file id. The overlay outcome
+        // below (None for a shadowed path) must hold either way.
+        let _ = resolver.file_link_id(&path).expect("host link id");
+        assert_eq!(
+            embedded.file_link_id(&path).expect("shadowed link id"),
+            None,
+            "overlay must not leak the shadowed host link id"
+        );
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "requires symlink support; Miri synthetic fs cannot create symlinks"
+    )]
+    #[test]
+    fn read_link_refuses_symlink_shadowed_by_embedded_entry() {
+        // A host symlink under an embedded virtual file must not leak
+        // its target through the overlay: the virtual entry is a
+        // regular file, never a symlink.
+        let (_temp, root, resolver) = fixture_root();
+        let (rel, _) = DIST[0];
+        let (parent_rel, leaf) = rel.rsplit_once('/').expect("dist parent/leaf");
+        let parent = root.join(parent_rel).expect("join parent");
+        resolver.create_dir_all(&parent).expect("mkdir");
+        let path = parent.join(leaf).expect("join leaf");
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        std::os::unix::fs::symlink("plain.txt", path.as_path()).expect("symlink");
+        let embedded = EmbeddedFiles::new(resolver);
+        let err = embedded
+            .read_link(&parent, leaf)
+            .expect_err("shadowed host symlink target must not leak through the overlay");
+        assert_eq!(err.key(), render_diag::KEY_EMBEDDED_NOT_SYMLINK);
+        assert_eq!(
+            err.message(),
+            format!("not a symlink: {}/{}", parent.display(), leaf)
+        );
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "requires symlink support; Miri synthetic fs cannot create symlinks"
+    )]
+    #[test]
+    fn read_link_delegates_non_embedded_symlink() {
+        // Positive path: a host symlink outside the embedded tree
+        // still delegates and returns its verbatim target.
+        let (_temp, root, resolver) = fixture_root();
+        write_rel(&resolver, &root, "plain.txt", b"target");
+        let path = root.join("plain_link").expect("join leaf");
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        std::os::unix::fs::symlink("plain.txt", path.as_path()).expect("symlink");
+        let embedded = EmbeddedFiles::new(resolver);
+        #[allow(clippy::disallowed_types)]
+        let target: std::path::PathBuf =
+            embedded.read_link(&root, "plain_link").expect("read link");
+        assert_eq!(target.to_string_lossy(), "plain.txt");
     }
 
     #[cfg(unix)]

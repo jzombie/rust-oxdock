@@ -136,8 +136,13 @@ fn run_prepared(
     };
     match mode {
         CommandMode::Foreground => {
-            let mut handle =
-                spawn_child_with_streams(command, stdin_stream, stdout_stream, stderr_stream)?;
+            let mut handle = spawn_child_with_streams(
+                command,
+                stdin_stream,
+                stdout_stream,
+                stderr_stream,
+                false,
+            )?;
             let status = handle
                 .wait()
                 .map_err(|err| proc_diag::run_wait_failed(&*command, &err))?;
@@ -163,8 +168,17 @@ fn run_prepared(
                 use std::os::unix::process::CommandExt;
                 command.process_group(0);
             }
-            let handle =
-                spawn_child_with_streams(command, stdin_stream, stdout_stream, stderr_stream)?;
+            // Supervised: `ChildHandle` arms parent-death enforcement
+            // (Unix pipe supervisor / Windows job kill-on-close) so the
+            // tree cannot outlive this process as orphans when it dies
+            // without unwinding (SIGKILL, crash, shell kill).
+            let handle = spawn_child_with_streams(
+                command,
+                stdin_stream,
+                stdout_stream,
+                stderr_stream,
+                true,
+            )?;
             Ok(CommandResult::Background(handle))
         }
     }
@@ -214,6 +228,7 @@ fn spawn_child_with_streams(
     stdin: Option<SharedInput>,
     stdout: Option<SharedOutput>,
     stderr: Option<SharedOutput>,
+    supervised: bool,
 ) -> DiagnosticResult<ChildHandle> {
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
@@ -290,7 +305,7 @@ fn spawn_child_with_streams(
         io_threads.push(thread);
     }
 
-    ChildHandle::new(child, stdin_thread, io_threads)
+    ChildHandle::new(child, stdin_thread, io_threads, supervised)
 }
 
 #[cfg(test)]

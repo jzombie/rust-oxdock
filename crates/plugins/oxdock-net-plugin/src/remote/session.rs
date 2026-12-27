@@ -706,6 +706,20 @@ impl MuxioSession {
                 oxdock_core::apply_push_symlink(fs, &root, &host_rel, &target)
                     .map_err(anyhow::Error::from)
             }
+            tar::StreamedEntry::Hardlink { path, target } => {
+                // A hardlink target is an archive-root-relative
+                // member path (not link-parent-relative like a
+                // symlink target), so it maps through the push
+                // declarations on its own before linking.
+                let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
+                    anyhow::Error::from(net_diag::remote_undeclared_path(&request.target, &path))
+                })?;
+                let host_target = map_push_path(&request.push_decls, &target).ok_or_else(|| {
+                    anyhow::Error::from(net_diag::remote_undeclared_path(&request.target, &target))
+                })?;
+                oxdock_core::apply_push_hardlink(fs, &root, &host_rel, &host_target)
+                    .map_err(anyhow::Error::from)
+            }
         })?;
         Ok(())
     }

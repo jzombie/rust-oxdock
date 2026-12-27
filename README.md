@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.59.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.60.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -65,11 +65,11 @@ On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager
 For a reproducible install, pin an explicit release:
 
 ```sh
-curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.59.0-alpha/install.sh | bash
+curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v0.60.0-alpha/install.sh | bash
 ```
 
 ```sh
-powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.59.0-alpha/install.ps1) | iex"
+powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/download/v0.60.0-alpha/install.ps1) | iex"
 ```
 
 </details>
@@ -88,7 +88,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.59.0-alpha
+cargo install oxdock@0.60.0-alpha
 ```
 
 From a local checkout:
@@ -102,7 +102,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.59.0-alpha
+cargo add oxdock@0.60.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -4277,8 +4277,9 @@ default (`--raw` writes an uncompressed tar instead).
 A lone file packs as a single top-level entry under its
 basename; a directory recurses, preserving empty dirs. Source
 modes ride in the headers on Unix, so system `tar` restores
-them elsewhere. Symlink sources refuse: archives cross trust
-boundaries, so links never resolve into member bytes. Hashing
+them elsewhere. Symlink members pack as links with their
+target text verbatim (never resolved into member bytes);
+a symlink source root itself refuses. Hashing
 stays with `HASH_SHA256`, which reads the finished archive
 like any other file.
 
@@ -4351,8 +4352,13 @@ instead of filling the disk, and `--max-bytes` moves the
 ceiling either way (plain integer bytes). The tripped member
 stays truncated on disk while the step fails loudly.
 
-Symlink and special members refuse naming the entry, and
-absolute or escaping paths fail closed before any byte
+Symlink members materialize with their target text
+verbatim when the target is relative and resolves
+inside the destination; absolute or escaping targets
+refuse naming the entry, as do special members.
+Hardlink members link to the already-extracted target
+file inside the destination. Absolute or escaping
+paths fail closed before any byte
 lands: the member sanitizer plus the destination join check
 form two independent walls. Unix modes recorded in the
 headers restore on unpack; other platforms land default
@@ -9239,8 +9245,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.59.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.59.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.60.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.60.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -9252,7 +9258,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.59.0-alpha"
+    "alpha OxDock 0.60.0-alpha"
 );
 ```
 
@@ -10028,13 +10034,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.59.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.60.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.59.0-alpha",
+  version = "0.60.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }
