@@ -228,8 +228,9 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
     Ok(())
 }
 
-/// The prepare workflow declares staging_branch and release_oxfile
-/// under both triggers, and nothing else: bins, artifacts, targets,
+/// The prepare workflow declares staging_branch, release_oxfile,
+/// and pre_build_artifact under both triggers, and nothing else:
+/// bins, artifacts, targets,
 /// and binaries left with the deleted preset. A caller-side input
 /// missing from either trigger fails here instead of silently
 /// ignoring the downstream's declaration.
@@ -242,7 +243,7 @@ fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
     let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
-        for input in ["release_oxfile", "staging_branch"] {
+        for input in ["release_oxfile", "staging_branch", "pre_build_artifact"] {
             let path = format!("{trigger}.{input}");
             assert!(
                 children.contains_key(&path),
@@ -300,7 +301,6 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "matrix_json != '[]'",
         "run: oxdock ${{",
         "if [ \"${{ needs.resolve",
-        "OXDOCK_",
         "IS_PRESET",
         "ALLOW_PRESET",
         "HAS_TARBALL",
@@ -312,6 +312,19 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
             !text.contains(banned),
             "the pipeline must not match artifacts by substring, bare glob, interpolated shell, or preset plumbing: {banned}"
         );
+    }
+    // The pre-build hook contract stages its artifact dir in
+    // this one env var; no other OXDOCK_ plumbing may grow
+    // here. Scan whole [A-Z0-9_] identifiers so a longer name
+    // sharing the prefix cannot slip through a substring strip.
+    let is_ident_char = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    for token in text.split(|c| !is_ident_char(c)) {
+        if token.starts_with("OXDOCK_") {
+            assert_eq!(
+                token, "OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+                "the pipeline must not grow new OXDOCK_ env plumbing beyond the pre-build artifact dir"
+            );
+        }
     }
     assert!(
         text.contains("needs.resolve.outputs.has_artifacts == 'true'"),
@@ -365,6 +378,96 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         text.contains("if-no-files-found: error"),
         "empty leg uploads must fail the build"
     );
+    Ok(())
+}
+
+/// The optional caller pre-build hook is generic machinery: legs
+/// detect `.oxdock/hooks/pre-build.oxfile`, fail closed when
+/// `pre_build_artifact` is set without the hook, stage the named
+/// artifact workspace-relative for the hook, run it before
+/// DO_BUILD, and clean both staging paths afterwards. The
+/// wrapper declares and forwards the input, and no
+/// caller-specific names may appear in the generic pipeline.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/generic-prepare-release.yml from the repository checkout layout"
+)]
+fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
+    let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    for required in [
+        "- name: Detect pre-build hook",
+        "id: pre-build-hook",
+        "if [ -f .oxdock/hooks/pre-build.oxfile ]; then",
+        "echo \"present=true\" >> \"$GITHUB_OUTPUT\"",
+        "pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout",
+        "steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != ''",
+        "- name: Clear stale pre-build artifact staging",
+        "rm -rf \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8",
+        "name: ${{ inputs.pre_build_artifact }}",
+        "path: ${{ runner.temp }}/oxdock-pre-build-artifact",
+        "if: ${{ steps.pre-build-hook.outputs.present == 'true' }}",
+        "mv \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
+        "export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact",
+        "unset OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+        "oxdock .oxdock/hooks/pre-build.oxfile",
+        "if: ${{ always() && steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}",
+        "rm -rf .oxdock-pre-build-artifact \"$PRE_BUILD_ARTIFACT_DIR\"",
+        "oxdock --call DO_BUILD \"$SCRIPT_PATH\"",
+    ] {
+        assert!(
+            text.contains(required),
+            "pre-build hook contract must include {required}"
+        );
+    }
+    for banned in ["docker-embed", "prebuilt-containers"] {
+        assert!(
+            !text.contains(banned),
+            "generic pipeline must stay caller-agnostic: {banned}"
+        );
+    }
+    let detect = text
+        .find("- name: Detect pre-build hook")
+        .expect("detect step");
+    let build_job = text.find("\n  build:\n").expect("build job");
+    assert!(build_job < detect, "build job must precede the detect step");
+    let bootstrap = build_job
+        + text[build_job..detect]
+            .find("bootstrap-engine.sh")
+            .expect("leg bootstrap before detect");
+    let clear_stale = text
+        .find("- name: Clear stale pre-build artifact staging")
+        .expect("clear-stale step");
+    let download = text
+        .find("- name: Download pre-build artifact")
+        .expect("download step");
+    let run_hook = text.find("- name: Run pre-build hook").expect("run step");
+    let cleanup = text
+        .find("- name: Remove pre-build artifact staging")
+        .expect("cleanup step");
+    let do_build = text
+        .find("oxdock --call DO_BUILD")
+        .expect("DO_BUILD invocation");
+    assert!(
+        bootstrap < detect
+            && detect < clear_stale
+            && clear_stale < download
+            && download < run_hook
+            && run_hook < cleanup
+            && cleanup < do_build,
+        "hook must run after engine bootstrap and download and finish, cleanup included, before DO_BUILD"
+    );
+    let wrapper = read_repo(".github/workflows/generic-release.yml")?;
+    for required in [
+        "      pre_build_artifact:",
+        "pre_build_artifact: ${{ inputs.pre_build_artifact }}",
+    ] {
+        assert!(
+            wrapper.contains(required),
+            "generic-release.yml must declare and forward pre_build_artifact: {required}"
+        );
+    }
     Ok(())
 }
 
