@@ -761,7 +761,7 @@ fn lexical_normalize(rel: &std::path::Path, mut base: std::path::PathBuf) -> std
 }
 
 /// Lock `target` for a materialize transaction. The advisory lock
-/// file lives in host temp storage (see [`materialize_lock_path`]),
+/// file lives in host temp storage (see `materialize_lock_path`),
 /// never inside `target`, and acquiring it creates nothing in the
 /// target tree: callers that need the directory itself create it
 /// through their resolver before or during the transaction. The

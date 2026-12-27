@@ -734,6 +734,8 @@ fn walk(
         let span = tt.span();
         let prev_end_before = *last_span_end;
         let prev_nondegenerate = prev_token_span.is_some_and(|(start, end)| start != end);
+        let prev_aliased =
+            prev_token_span.is_some_and(|(start, end)| start == span.start() && end == span.end());
         prev_token_span = Some((span.start(), span.end()));
         let glue_after_hash = glued_hash_end
             .take()
@@ -865,6 +867,10 @@ fn walk(
         }
         match tt {
             TokenTree::Group(g) => {
+                // Captured before `on_group` resets: a trailing `:`
+                // continues an expression only inside a declaration
+                // type (`LET $x:`), which the bracket arm consults.
+                let decl_in_type = decl.phase == DeclPhase::InType;
                 decl.on_group();
                 block_run.clear();
                 if let Some((open, close)) = delim_pair(g.delimiter()) {
@@ -962,7 +968,17 @@ fn walk(
                             // syntactic so it also holds for synthetic spans
                             // (e.g. `quote!`), where line numbers carry no signal.
                             let trimmed_here = line.trim_end();
-                            let continues_expr = line_continues_expr(trimmed_here);
+                            // A trailing `:` continues the expression
+                            // only for a declaration type (`LET $x:`)
+                            // or outside statement context (map-literal
+                            // values). At statement level a value colon
+                            // (`EXPAND a=:`) ends the statement, and a
+                            // bracket on the next line is the following
+                            // statement's guard, not a list literal.
+                            let continues_expr = line_continues_expr(trimmed_here)
+                                && (!trimmed_here.ends_with(':')
+                                    || decl_in_type
+                                    || !statement_context);
                             // A bracket opening on a later line than the
                             // previous token starts a new statement (a
                             // leading guard), even right after a bare
@@ -1393,12 +1409,15 @@ fn walk(
                     // streams where every token reports the same
                     // position) carry no line signal: fall back to
                     // splitting, preserving the old behavior there.
+                    // Degeneracy is a zero-width or aliased predecessor,
+                    // never mere adjacency: real tokens butt joint
+                    // (`K:IF` in an EXPAND override) with no gap, and
+                    // the keyword there is an argument, not a statement.
                     let new_line = last_span_end
                         .map(|prev| span.start().line > prev.line)
                         .unwrap_or(false);
-                    let spans_degenerate = last_span_end
-                        .map(|prev| prev == span.start())
-                        .unwrap_or(false);
+                    let spans_degenerate =
+                        last_span_end.is_some() && (!prev_nondegenerate || prev_aliased);
                     should_finalize = !line_is_run_context(trimmed)
                         && !line_awaits_inner_command(trimmed)
                         && (new_line || spans_degenerate);

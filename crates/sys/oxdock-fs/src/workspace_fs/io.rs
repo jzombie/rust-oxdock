@@ -884,9 +884,14 @@ impl PathResolver {
                 target.display(),
                 guarded_dst.display()
             );
+            // Link text with forward slashes (`../real.txt` from an
+            // archive) creates but cannot be opened on Windows
+            // (ERROR_INVALID_NAME, os 123): re-spell the target with
+            // native separators, components unchanged.
+            let native_target: std::path::PathBuf = target.components().collect();
             let attempt = match kind {
-                SymlinkTargetKind::Dir => symlink_dir(target, guarded_dst.as_path()),
-                SymlinkTargetKind::File => symlink_file(target, guarded_dst.as_path()),
+                SymlinkTargetKind::Dir => symlink_dir(&native_target, guarded_dst.as_path()),
+                SymlinkTargetKind::File => symlink_file(&native_target, guarded_dst.as_path()),
             };
             match attempt {
                 Ok(()) => Ok(()),
@@ -899,7 +904,10 @@ impl PathResolver {
                     // must re-validate containment: resolve the
                     // candidate through the guard and require a
                     // regular in-root file before linking.
-                    let Some(candidate) = guarded_dst.as_path().parent().map(|p| p.join(target))
+                    let Some(candidate) = guarded_dst
+                        .as_path()
+                        .parent()
+                        .map(|p| p.join(&native_target))
                     else {
                         return Err(lift_io_err(err).with_contexts(vec![context]));
                     };
