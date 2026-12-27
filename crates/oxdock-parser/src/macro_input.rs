@@ -578,10 +578,12 @@ fn finalize_open_hash_comment(
 /// depth across lines until the assignment `=`, which splits from
 /// a preceding `>` only when that `>` closed the outermost generic.
 /// Any other token, group, literal, or newline before the `:`
-/// resets the prefix; inside the type, any punctuation outside
-/// `:`, `<`, `>`, `,`, `?` resets. Map keys, command arguments, and
-/// value expressions therefore never enter the state, and their
-/// `>=` survives verbatim.
+/// resets the prefix; inside the type, tokens valid in type
+/// spellings (literals, `|`, `.`, and field-default `=`/`-` while
+/// a generic is open) stay in type, while other punctuation
+/// resets. Map keys, command arguments, and value expressions
+/// therefore never enter the state, and their `>=` survives
+/// verbatim.
 #[derive(Default, PartialEq, Eq)]
 enum DeclPhase {
     #[default]
@@ -655,6 +657,20 @@ impl DeclTypeState {
                     }
                 }
                 ':' | ',' | '?' => {}
+                // Unions (`STRING | INT`, literal unions) and the
+                // open-record rest marker (`...`) stay inside the
+                // type at any depth; the type has not closed, so
+                // no assignment is pending.
+                '|' | '.' => {
+                    self.awaiting_assign = false;
+                }
+                // Field defaults inside a generic (`MAP<n: INT =
+                // -1>`): `=` and `-` are type syntax while a
+                // generic is open. At depth zero `=` is the
+                // assignment separator and resets below.
+                '=' | '-' if self.angle_depth > 0 => {
+                    self.awaiting_assign = false;
+                }
                 _ => self.reset(),
             },
             DeclPhase::Idle => {}
@@ -666,9 +682,18 @@ impl DeclTypeState {
         self.reset();
     }
 
-    /// A literal token never continues a declaration prefix or type.
+    /// A literal token never continues a declaration prefix, but
+    /// inside a type it is a union member or field default
+    /// (`"full" | "prose"`, `MAP<n: INT = -1>`): stay in type with
+    /// no assignment pending (the following `=` needs no split,
+    /// and a later `>` re-arms it).
     fn on_literal(&mut self) {
-        self.reset();
+        match self.phase {
+            DeclPhase::InType => {
+                self.awaiting_assign = false;
+            }
+            _ => self.reset(),
+        }
     }
 
     /// Newlines abandon an incomplete prefix; a type annotation may
@@ -1820,6 +1845,53 @@ mod tests {
             script.contains("> ="),
             "outer close did not split: {script:?}"
         );
+    }
+
+    #[test]
+    fn union_and_default_type_spellings_split_assignment() {
+        // Type-internal tokens (union `|`, literal-union members,
+        // the `...` rest marker, field-default `=`/`-`) must not
+        // reset the declaration state before the outermost `>`:
+        // the assignment `=` after it still splits off the close.
+        // Compact token text (lexes `>=` jointly) against the
+        // spaced string pathway, which is the only spelling the
+        // text parser itself accepts.
+        for (text, spaced) in [
+            (
+                "LET $x: LIST<STRING | PIPE>=[];",
+                "LET $x: LIST<STRING | PIPE> = []",
+            ),
+            (
+                "LET $x: LIST<\"full\" | \"prose\">=[];",
+                "LET $x: LIST<\"full\" | \"prose\"> = []",
+            ),
+            (
+                "LET $x: MAP<k: STRING, ...>={};",
+                "LET $x: MAP<k: STRING, ...> = {}",
+            ),
+            (
+                "LET $x: MAP<k: INT = -1>={};",
+                "LET $x: MAP<k: INT = -1> = {}",
+            ),
+            (
+                "LET $x: LIST<STRING> | LIST<INT>=[];",
+                "LET $x: LIST<STRING> | LIST<INT> = []",
+            ),
+            (
+                "LET $x: \"full\" | \"prose\"=\"full\";",
+                "LET $x: \"full\" | \"prose\" = \"full\"",
+            ),
+        ] {
+            let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
+            let script = script_from_braced_tokens(&ts);
+            assert!(
+                !script.contains(">="),
+                "type close fused with assignment: {script:?} (from {text:?})"
+            );
+            let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
+            let string = crate::parse_script(spaced, mock_lower).expect("string parse");
+            assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
+        }
     }
 
     #[test]

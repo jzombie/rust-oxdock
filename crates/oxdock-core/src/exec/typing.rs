@@ -341,15 +341,25 @@ pub(crate) fn plan_coercion_for(
         // Closed string sets: a `STRING` word decides by value at
         // runtime (`VerifyShape` re-checks membership), a literal
         // set widens to `STRING` by identity, and a subset set
-        // widens to a superset set by identity. The reverse
-        // widening never plans: `STRING` into a set decides by
-        // value, never by shape.
+        // widens to a superset set by identity. Narrowing a set
+        // to a non-empty proper subset also plans `VerifyShape`
+        // (membership decides by value at runtime, like `STRING`
+        // into a set), so a narrower set is never rejected where
+        // `STRING` is accepted; disjoint or non-subset sets never
+        // plan.
         (TypeTag::String, TypeTag::LiteralUnion(..)) => Some(CoercionOp::VerifyShape),
         (TypeTag::LiteralUnion(..), TypeTag::String) => Some(CoercionOp::Identity),
         (TypeTag::LiteralUnion(_, subset), TypeTag::LiteralUnion(_, superset))
             if subset.iter().all(|member| superset.contains(member)) =>
         {
             Some(CoercionOp::Identity)
+        }
+        (TypeTag::LiteralUnion(_, superset), TypeTag::LiteralUnion(_, subset))
+            if !subset.is_empty()
+                && subset.iter().all(|member| superset.contains(member))
+                && superset.iter().any(|member| !subset.contains(member)) =>
+        {
+            Some(CoercionOp::VerifyShape)
         }
         (TypeTag::ListOf(_), TypeTag::List)
         | (TypeTag::Record(..), TypeTag::Map)

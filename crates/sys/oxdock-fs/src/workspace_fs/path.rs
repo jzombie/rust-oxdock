@@ -1214,19 +1214,44 @@ pub struct FileLock {
     _file: Option<File>,
 }
 
-/// Per-user temp lock file path for `key`: `<temp_dir>/<prefix>-<euid>/<key>.lock`
-/// on Unix, `<temp_dir>/<prefix>/<key>.lock` elsewhere. The per-user
-/// directory is created and hardened here (the `crates/sys` boundary
-/// owns UID lookup and `unsafe`) so callers never touch `libc` or
-/// guess at shared-`/tmp` safety: on Unix the directory must be a
-/// real directory (never a symlink) owned by the effective UID with
-/// no group/other permission bits; a directory owned by another UID
-/// or reached through a symlink is a loud error, never silently
-/// followed. `prefix` and `key` are single path components (no
-/// separators, `.`/`..`, or NUL). The lock file itself is not created
-/// or opened here; pair the returned path with [`lock_file_exclusive`],
-/// which opens with `O_NOFOLLOW` on Unix. Under Miri this is pure
-/// path arithmetic with no filesystem access.
+/// Per-user temp lock file path for `key`.
+///
+/// ## Path layout
+/// - Unix: `<base>/<prefix>-<euid>/<key>.lock`
+///   - `<base>` is a usable `XDG_RUNTIME_DIR` when one is set.
+///   - Otherwise `<base>` is the system temp dir (shared `/tmp`).
+/// - Windows: `<temp_dir>/<prefix>-<username>/<key>.lock`
+///   - `<username>` comes from `GetUserNameW`, never the env.
+/// - Elsewhere: `<temp_dir>/<prefix>/<key>.lock`.
+///
+/// ## Directory rules
+/// - The per-user dir is created and hardened here, so callers
+///   never touch `libc` or guess at shared-`/tmp` safety.
+/// - Unix: real dir (never a symlink), owned by the euid, no
+///   group/other bits. Ours-but-loose dirs tighten to `0700`.
+/// - Windows: real dir, no reparse point.
+/// - Refused dirs fail loudly with the keyed
+///   [`crate::diagnostics::lock_dir_refused`]; never followed.
+///
+/// ## Shared-temp fallback (Unix, no usable `XDG_RUNTIME_DIR`)
+/// - The primary `<prefix>-<euid>` name is predictable, so any
+///   local UID can squat it in sticky world-writable `/tmp`.
+/// - A refused primary therefore does not brick every build:
+///   a discovered-or-created owner-only sibling under
+///   `<prefix>-<euid>-*` is used instead (see
+///   `ensure_unix_temp_lock_dir`).
+/// - Refusal surfaces only when no sibling is usable either.
+/// - Under a usable `XDG_RUNTIME_DIR` there is no fallback: the
+///   base is already private to this UID, so a squat there is a
+///   same-UID attack and stays a loud refusal.
+///
+/// ## Arguments and pairing
+/// - `prefix` and `key` are single path components: no
+///   separators, `.`/`..`, or NUL.
+/// - The lock file itself is not created here. Pair the returned
+///   path with [`lock_file_exclusive`] (Unix `O_NOFOLLOW`,
+///   Windows reparse refusal).
+/// - Under Miri: pure path arithmetic, no filesystem access.
 #[cfg_attr(miri, allow(dead_code))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub fn lock_user_temp_key(prefix: &str, key: &str) -> DiagnosticResult<PathBuf> {
@@ -1244,12 +1269,35 @@ pub fn lock_user_temp_key(prefix: &str, key: &str) -> DiagnosticResult<PathBuf> 
         }
     }
     #[cfg(all(unix, not(miri)))]
-    let dir_name = format!("{prefix}-{}", unsafe { libc::geteuid() });
-    #[cfg(not(all(unix, not(miri))))]
-    let dir_name = prefix.to_string();
-    let dir = std::env::temp_dir().join(dir_name);
-    #[cfg(all(unix, not(miri)))]
-    ensure_secure_lock_dir(&dir)?;
+    let dir = {
+        let euid = unsafe { libc::geteuid() };
+        let dir_name = format!("{prefix}-{euid}");
+        let xdg_base = std::env::var_os("XDG_RUNTIME_DIR").and_then(|raw| {
+            if raw.is_empty() {
+                return None;
+            }
+            let base = PathBuf::from(raw);
+            (base.is_absolute() && xdg_runtime_dir_usable(&base)).then_some(base)
+        });
+        match xdg_base {
+            // Private base: squatting the subdir needs this UID,
+            // so refusal stays loud (no fallback).
+            Some(base) => {
+                let dir = base.join(&dir_name);
+                ensure_secure_lock_dir(&dir)?;
+                dir
+            }
+            // Shared temp: a squatted primary falls back to an
+            // owner-only sibling instead of bricking builds.
+            None => ensure_unix_temp_lock_dir(prefix, euid)?,
+        }
+    };
+    #[cfg(all(windows, not(miri)))]
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", windows_lock_user_suffix()));
+    #[cfg(not(any(all(unix, not(miri)), all(windows, not(miri)))))]
+    let dir = std::env::temp_dir().join(prefix);
+    #[cfg(all(windows, not(miri)))]
+    ensure_windows_lock_dir(&dir)?;
     Ok(dir.join(format!("{key}.lock")))
 }
 
@@ -1286,17 +1334,13 @@ fn validate_secure_lock_dir(dir: &Path, euid: u32) -> DiagnosticResult<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let md = std::fs::symlink_metadata(dir).map_err(lift_io_err)?;
     if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(fs_diag::from_anyhow(anyhow::anyhow!(
-            "user lock directory {} is not a real directory",
-            dir.display()
-        )));
+        return Err(fs_diag::lock_dir_refused(dir, "is not a real directory"));
     }
     if md.uid() != euid {
-        return Err(fs_diag::from_anyhow(anyhow::anyhow!(
-            "user lock directory {} is owned by another user (uid {} != {euid})",
-            dir.display(),
-            md.uid()
-        )));
+        return Err(fs_diag::lock_dir_refused(
+            dir,
+            &format!("is owned by another user (uid {} != {euid})", md.uid()),
+        ));
     }
     if md.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -1307,24 +1351,207 @@ fn validate_secure_lock_dir(dir: &Path, euid: u32) -> DiagnosticResult<()> {
             || md.uid() != euid
             || md.permissions().mode() & 0o077 != 0
         {
-            return Err(fs_diag::from_anyhow(anyhow::anyhow!(
-                "could not secure user lock directory {} to owner-only permissions",
-                dir.display()
-            )));
+            return Err(fs_diag::lock_dir_refused(
+                dir,
+                "could not be secured to owner-only permissions",
+            ));
         }
     }
     Ok(())
 }
 
-/// Take the exclusive advisory lock on `path`, creating the file (and
-/// its parent directories) when needed. Polls without stealing: a
-/// live holder is waited out, a dead holder's lock is already gone.
-/// When the file exists but is read-only, falls back to a read-only
-/// handle, which still locks on Unix. On Unix the file is opened with
-/// `O_NOFOLLOW`, so a pre-planted symlink at `path` fails loudly
-/// instead of redirecting the lock onto an unrelated victim file.
-/// Under Miri the lock is a no-op success (synthetic filesystems
-/// have no host lock surface).
+/// Ensure the shared-temp Unix lock dir for `prefix`/`euid`.
+///
+/// - Primary `<temp>/<prefix>-<euid>` wins when usable.
+/// - A refused primary (squatted symlink/file/other-owned dir)
+///   falls back to an owner-only sibling instead of failing:
+///   the primary name is predictable to every local UID, so
+///   refusing outright lets one squat brick all builds.
+/// - Fallback order: bounded sorted scan of existing
+///   `<prefix>-<euid>-*` siblings (first valid wins, so peer
+///   processes converge on one dir), then up to three fresh
+///   `0700` creations (`<prefix>-<euid>-<pid>-<n>-<nanos>`).
+/// - The original refusal surfaces only when nothing is usable.
+#[cfg(all(unix, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn ensure_unix_temp_lock_dir(prefix: &str, euid: u32) -> DiagnosticResult<PathBuf> {
+    let base = std::env::temp_dir();
+    let primary = base.join(format!("{prefix}-{euid}"));
+    let primary_err = match ensure_secure_lock_dir(&primary) {
+        Ok(()) => return Ok(primary),
+        Err(err) if err.key() == fs_diag::KEY_LOCK_DIR_REFUSED => err,
+        Err(err) => return Err(err),
+    };
+    if let Some(dir) = find_unix_lock_fallback(&base, prefix, euid) {
+        return Ok(dir);
+    }
+    Err(primary_err)
+}
+
+/// Discover or create a usable owner-only fallback sibling
+/// under `base` for `prefix`/`euid` (see
+/// [`ensure_unix_temp_lock_dir`]). `None` when the scan finds
+/// nothing valid and fresh creation keeps failing.
+#[cfg(all(unix, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn find_unix_lock_fallback(base: &Path, prefix: &str, euid: u32) -> Option<PathBuf> {
+    // Bounded scan: sibling names are attacker-fillable, so cap
+    // the validations per call regardless of directory size.
+    const MAX_SCAN: usize = 256;
+    let stem = format!("{prefix}-{euid}-");
+    let mut names: Vec<String> = match std::fs::read_dir(base) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with(&stem).then_some(name)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort_unstable();
+    names.truncate(MAX_SCAN);
+    for name in names {
+        let candidate = base.join(&name);
+        if ensure_secure_lock_dir(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    // Nothing discovered (first victim after a squat, or peer
+    // dirs all invalid): create a fresh unpredictable sibling.
+    // Later processes discover it via the scan above.
+    for _ in 0..3 {
+        #[allow(clippy::disallowed_methods)]
+        let pid = std::process::id();
+        let n = CANDIDATE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("{stem}{pid}-{n}-{nanos}"));
+        match ensure_secure_lock_dir(&candidate) {
+            Ok(()) => return Some(candidate),
+            Err(err) if err.key() == fs_diag::KEY_LOCK_DIR_REFUSED => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether `XDG_RUNTIME_DIR` is usable as the lock parent: a real
+/// (non-symlink) directory owned by the effective UID with no
+/// group/other bits. Anything else (unset handled by the caller,
+/// relative, loose, other-owned, unreachable) falls back to the
+/// system temp dir rather than failing the lock outright.
+#[cfg(all(unix, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn xdg_runtime_dir_usable(base: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let euid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(base) {
+        Ok(md) => {
+            md.is_dir()
+                && !md.file_type().is_symlink()
+                && md.uid() == euid
+                && md.permissions().mode() & 0o077 == 0
+        }
+        Err(_) => false,
+    }
+}
+
+/// Per-user suffix for the Windows lock directory.
+///
+/// - Source: `GetUserNameW` (the logon session's account name).
+/// - Never the `USERNAME` env var: any process can set that,
+///   which would aim the lock dir at another account's space.
+/// - Reduced to plain path-safe characters; `user` on failure.
+/// - A squatted directory under another account's name is
+///   refused by the reparse/real-dir validation in
+///   [`ensure_windows_lock_dir`]; same-account peers share the
+///   directory by design (single-user machine semantics).
+#[cfg(all(windows, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn windows_lock_user_suffix() -> String {
+    use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+    let raw = if ok != 0 {
+        let end = buf.iter().position(|ch| *ch == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    } else {
+        String::new()
+    };
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        "user".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Create the Windows lock `dir`, or validate an existing one:
+/// it must be a real directory carrying no reparse point
+/// (symlink/junction), refused with the same keyed diagnostic as
+/// the Unix squat cases.
+#[cfg(all(windows, not(miri)))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn ensure_windows_lock_dir(dir: &Path) -> DiagnosticResult<()> {
+    fn validate(dir: &Path) -> DiagnosticResult<()> {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x0000_0400;
+        let md = std::fs::symlink_metadata(dir).map_err(lift_io_err)?;
+        if md.file_type().is_symlink() || md.file_attributes() & REPARSE_POINT != 0 || !md.is_dir()
+        {
+            return Err(fs_diag::lock_dir_refused(dir, "is not a real directory"));
+        }
+        Ok(())
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => validate(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => validate(dir),
+            Err(err) => Err(lift_io_err(err)),
+        },
+        Err(err) => Err(lift_io_err(err)),
+    }
+}
+
+/// Map one lock-file open failure.
+///
+/// - Unix `ELOOP` (planted symlink under `O_NOFOLLOW`) becomes
+///   the keyed [`crate::diagnostics::lock_file_refused`].
+/// - Everything else stays an ordinary I/O failure.
+#[cfg(not(miri))]
+#[allow(clippy::disallowed_types)]
+fn lock_open_error(path: &Path, err: std::io::Error) -> Diagnostic {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return fs_diag::lock_file_refused(path, "is a symlink");
+    }
+    #[allow(unused_variables)]
+    let _ = path;
+    lift_io_err(err)
+}
+
+/// Take the exclusive advisory lock on `path`.
+///
+/// - Creates the file (and parents) when needed.
+/// - Polls without stealing: a live holder is waited out; a
+///   dead holder's lock is already gone.
+/// - Read-only existing file falls back to a read-only handle,
+///   which still locks on Unix.
+/// - Planted link at `path` refuses loudly, never locks the
+///   link's target file:
+///   - Unix: `O_NOFOLLOW` open, `ELOOP` keyed as
+///     [`crate::diagnostics::lock_file_refused`].
+///   - Windows: `FILE_FLAG_OPEN_REPARSE_POINT` open, reparse
+///     detected by handle attributes, same key.
+/// - Under Miri: no-op success (no host lock surface).
 #[cfg(not(miri))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub fn lock_file_exclusive(path: &Path) -> DiagnosticResult<FileLock> {
@@ -1344,6 +1571,14 @@ pub fn lock_file_exclusive(path: &Path) -> DiagnosticResult<FileLock> {
         use std::os::unix::fs::OpenOptionsExt;
         primary.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a planted link itself
+        // so the post-open attribute check below can refuse it
+        // instead of locking the target it points at.
+        primary.custom_flags(0x0020_0000);
+    }
     let file = match primary.open(path) {
         Ok(file) => file,
         Err(err)
@@ -1359,10 +1594,38 @@ pub fn lock_file_exclusive(path: &Path) -> DiagnosticResult<FileLock> {
                 use std::os::unix::fs::OpenOptionsExt;
                 fallback.custom_flags(libc::O_NOFOLLOW);
             }
-            fallback.open(path).map_err(lift_io_err)?
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                fallback.custom_flags(0x0020_0000);
+            }
+            fallback
+                .open(path)
+                .map_err(|err| lock_open_error(path, err))?
         }
-        Err(err) => return Err(lift_io_err(err)),
+        Err(err) => return Err(lock_open_error(path, err)),
     };
+    // Windows parity with Unix `O_NOFOLLOW`: the open above used
+    // `FILE_FLAG_OPEN_REPARSE_POINT`, so a planted link opened
+    // itself; refuse it by handle attributes instead of locking
+    // the file the link points at.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // FILE_ATTRIBUTE_REPARSE_POINT.
+        const REPARSE_POINT: u32 = 0x0000_0400;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(lift_io_err(std::io::Error::last_os_error()));
+        }
+        if info.dwFileAttributes & REPARSE_POINT != 0 {
+            return Err(fs_diag::lock_file_refused(path, "is a reparse point"));
+        }
+    }
     let deadline = std::time::Instant::now() + FILE_LOCK_TIMEOUT;
     loop {
         if try_lock_file(&file)? {
@@ -1510,15 +1773,36 @@ mod tests {
     #[test]
     #[cfg(all(unix, not(miri)))]
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-    fn lock_user_temp_key_rejects_symlinked_dir() {
+    fn lock_user_temp_key_falls_back_when_primary_symlinked() {
+        // Shared-temp squat of the predictable primary name must
+        // not brick builds: the call succeeds via an owner-only
+        // sibling (or the private XDG subdir on hosts that have
+        // one), never through the planted link.
+        use std::os::unix::fs::MetadataExt;
         let prefix = unique_lock_test_prefix("locklink");
         let euid = unsafe { libc::geteuid() };
         let link = std::env::temp_dir().join(format!("{prefix}-{euid}"));
         let target = GuardedPath::tempdir().expect("tempdir");
         std::os::unix::fs::symlink(target.as_guarded_path().as_path(), &link).expect("symlink");
         let result = lock_user_temp_key(&prefix, "deadbeef");
+        let again = lock_user_temp_key(&prefix, "deadbeef");
         let _ = std::fs::remove_file(&link);
-        assert!(result.is_err(), "symlinked lock dir must be rejected");
+        let path = result.expect("squatted primary must fall back, not fail");
+        assert_eq!(again.expect("second call"), path, "fallback must converge");
+        let dir = path.parent().expect("parent");
+        assert_ne!(dir, link.as_path(), "must not use the planted link");
+        let md = std::fs::symlink_metadata(dir).expect("dir metadata");
+        assert!(
+            !md.file_type().is_symlink() && md.is_dir(),
+            "fallback must be a real directory"
+        );
+        assert_eq!(md.uid(), euid, "fallback owned by euid");
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o077,
+            0,
+            "fallback has no group/other bits"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1535,9 +1819,14 @@ mod tests {
         let result = lock_file_exclusive(&path);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            result.is_err(),
-            "O_NOFOLLOW must refuse a symlinked lock file"
+        let err = match result {
+            Ok(_) => panic!("O_NOFOLLOW must refuse a symlinked lock file"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.key(),
+            fs_diag::KEY_LOCK_FILE_REFUSED,
+            "planted lock-file link must surface the keyed refusal"
         );
         assert_eq!(
             std::fs::read(&victim_file).expect("victim read"),

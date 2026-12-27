@@ -30,6 +30,7 @@ use oxdock_parser::{
 };
 use oxdock_pipe::PipeInner;
 use oxdock_process::ProcessManager;
+use oxdock_utils::tar::sanitize_rel;
 
 use super::diagnostics as diag;
 use super::io::write_stdout;
@@ -415,6 +416,18 @@ pub fn apply_push_file(
     rel: &str,
     reader: &mut dyn Read,
 ) -> DiagnosticResult<()> {
+    // Sanitize at the public boundary: backslash or escaping
+    // spellings fail closed here instead of splitting differently
+    // in the ancestor walk below (`/`-only) and in host joins.
+    let rel_buf = sanitize_rel(rel)?;
+    let rel = rel_buf.as_str();
+    refuse_push_link_ancestors(fs, root, rel)?;
+    // A symlink planted at the final slot (by an earlier push in
+    // this session, say) is removed no-follow before the joined
+    // path can resolve through it, so re-pushes update in place
+    // instead of writing through the link into its target.
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    fs.remove_link_if_symlink(&parent_abs, &leaf)?;
     let path = root.join(rel)?;
     if let Some(parent) = parent_rel(rel) {
         let dir = root.join(&parent)?;
@@ -448,6 +461,14 @@ pub fn apply_push_dir(
     if rel.is_empty() {
         return Ok(());
     }
+    // Same boundary rules as the file/link pushes: sanitize,
+    // refuse link ancestors, and drop a final-slot symlink
+    // no-follow so `create_dir_all` cannot act through it.
+    let rel_buf = sanitize_rel(rel)?;
+    let rel = rel_buf.as_str();
+    refuse_push_link_ancestors(fs, root, rel)?;
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    fs.remove_link_if_symlink(&parent_abs, &leaf)?;
     let path = root.join(rel)?;
     fs.create_dir_all(&path)?;
     Ok(())
@@ -630,9 +651,18 @@ pub fn apply_push_symlink(
     rel: &str,
     target: &str,
 ) -> DiagnosticResult<()> {
-    let dst = root
-        .join(rel)
-        .map_err(|err| super::diagnostics::eval_remote_push_destination_escapes(rel, &err))?;
+    // Sanitize at the public boundary (see `apply_push_file`).
+    let rel_buf = sanitize_rel(rel)?;
+    let rel = rel_buf.as_str();
+    refuse_push_link_ancestors(fs, root, rel)?;
+    // Idempotent re-push, ordered before any `join`:
+    // - no `join(rel)` yet: on the host resolver it would
+    //   canonicalize through a planted final symlink (even one
+    //   pointing outside the root) and abort before unlinking.
+    // - the final slot is removed no-follow (parent+leaf), so
+    //   the joins below cannot resolve through the old link.
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    fs.remove_link_if_symlink(&parent_abs, &leaf)?;
     // Join-then-guard is the whole verdict: `GuardedPath::join`
     // normalizes `..` lexically and rejects escapes, so chains like
     // `a/b/c/d/../../../../etc/passwd` fail here instead of passing a
@@ -647,16 +677,9 @@ pub fn apply_push_symlink(
         root.join(target)
             .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?
     };
-    refuse_push_link_ancestors(fs, root, rel)?;
-    // A pre-existing symlink at the final slot refuses instead of
-    // being removed through the joined path (which resolves to
-    // the symlink's target file on the host resolver).
-    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
-    if fs.read_link(&parent_abs, &leaf).is_ok() {
-        return Err(diag::eval_dispatch_fallback(&format!(
-            "symlink destination \"{rel}\" is an existing symlink"
-        )));
-    }
+    let dst = root
+        .join(rel)
+        .map_err(|err| super::diagnostics::eval_remote_push_destination_escapes(rel, &err))?;
     match fs.entry_kind_no_follow(&dst) {
         Ok(EntryKind::Dir) => {
             return Err(super::diagnostics::eval_remote_push_symlink_over_dir(rel));
@@ -697,9 +720,45 @@ fn refuse_push_link_ancestors(
                 "push path \"{rel}\" traverses symlink \"{part}\""
             )));
         }
-        current = current.join(part)?;
+        // Second probe in case a backend answers `read_link`
+        // errors for a slot that is in fact a link; a missing slot
+        // (entry-kind error) advances the walk lexically, and the
+        // create/open that follows still fails loudly there.
+        let joined = current.join(part)?;
+        if matches!(fs.entry_kind_no_follow(&joined), Ok(EntryKind::Symlink)) {
+            return Err(diag::eval_dispatch_fallback(&format!(
+                "push path \"{rel}\" traverses symlink \"{part}\""
+            )));
+        }
+        current = joined;
     }
     Ok(())
+}
+
+/// Whether the final slot (`parent`/`leaf`) is itself a link.
+///
+/// - Primary probe: `read_link(parent, leaf)` (no-follow).
+/// - Fallback probe: joined `entry_kind_no_follow` reports
+///   `Symlink` (dangling links keep a lexical joined guard).
+/// - The joined probe alone is untrustworthy: `join`
+///   canonicalizes an existing final link onto its target, so
+///   an inside-pointing link would probe as the target kind.
+fn push_final_slot_is_link(
+    fs: &dyn oxdock_fs::WorkspaceFs,
+    root: &GuardedPath,
+    parent: &GuardedPath,
+    leaf: &str,
+    rel: &str,
+) -> bool {
+    if fs.read_link(parent, leaf).is_ok() {
+        return true;
+    }
+    matches!(
+        root.join(rel)
+            .ok()
+            .and_then(|guard| fs.entry_kind_no_follow(&guard).ok()),
+        Some(EntryKind::Symlink)
+    )
 }
 
 /// Split a push `rel` into its parent guard and leaf name for
@@ -726,33 +785,51 @@ pub fn apply_push_hardlink(
     rel: &str,
     target_rel: &str,
 ) -> DiagnosticResult<()> {
+    // Sanitize both member paths at the public boundary (see
+    // `apply_push_file`). No `join` runs until every planted
+    // link at the involved slots has been probed or removed:
+    // on the host resolver a join canonicalizes through links.
+    let rel_buf = sanitize_rel(rel)?;
+    let rel = rel_buf.as_str();
+    let target_buf = sanitize_rel(target_rel)?;
+    let target_rel = target_buf.as_str();
+    refuse_push_link_ancestors(fs, root, rel)?;
+    refuse_push_link_ancestors(fs, root, target_rel)?;
+    // Source final slot must not be a link: the ancestor walk
+    // covers proper ancestors only, and a joined source would
+    // canonicalize through a final symlink onto its target.
+    let (target_parent, target_leaf) = push_parent_and_leaf(root, target_rel)?;
+    if push_final_slot_is_link(fs, root, &target_parent, &target_leaf, target_rel) {
+        return Err(diag::eval_dispatch_fallback(&format!(
+            "hardlink source \"{target_rel}\" is a symlink"
+        )));
+    }
+    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
+    // Self-link no-op, decided on sanitized strings (no join yet):
+    // - `sanitize_rel` maps `./a/b.txt` and `a/b.txt` to one
+    //   spelling, so string equality is path equality here.
+    // - Equal strings share the slot probed above: not a link.
+    // - Removing `dst` first would delete `src`, so a regular
+    //   file already in place returns before the unlink below.
+    // - The join here is safe: ancestors verified non-link and
+    //   the final slot verified non-link above.
+    if rel == target_rel {
+        let src = root
+            .join(target_rel)
+            .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?;
+        if matches!(fs.entry_kind_no_follow(&src), Ok(EntryKind::File)) {
+            return Ok(());
+        }
+    }
+    // Idempotent re-push: drop a final-slot symlink no-follow,
+    // then join so no later operation resolves through it.
+    fs.remove_link_if_symlink(&parent_abs, &leaf)?;
     let dst = root
         .join(rel)
         .map_err(|err| super::diagnostics::eval_remote_push_destination_escapes(rel, &err))?;
     let src = root
         .join(target_rel)
         .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?;
-    refuse_push_link_ancestors(fs, root, rel)?;
-    refuse_push_link_ancestors(fs, root, target_rel)?;
-    // A pre-existing symlink at the final slot refuses instead of
-    // being removed through the joined path (which resolves to
-    // the symlink's target file on the host resolver). Probed
-    // before the self-link check below: a symlink at `rel`
-    // pointing at `target_rel` canonicalizes `dst` onto `src`
-    // on the host resolver and must refuse, not no-op.
-    let (parent_abs, leaf) = push_parent_and_leaf(root, rel)?;
-    if fs.read_link(&parent_abs, &leaf).is_ok() {
-        return Err(diag::eval_dispatch_fallback(&format!(
-            "hard link destination \"{rel}\" is an existing symlink"
-        )));
-    }
-    // Self-link is a no-op when the source regular file is
-    // already in place; removing `dst` first would delete `src`.
-    // Compared on the joined guards, so equivalent spellings
-    // (`a/b.txt` vs `./a/b.txt`) still short-circuit.
-    if dst == src && matches!(fs.entry_kind_no_follow(&src), Ok(EntryKind::File)) {
-        return Ok(());
-    }
     // Replace an existing non-directory destination; a directory
     // destination falls through to `hard_link`, which refuses it.
     if matches!(fs.entry_kind_no_follow(&dst), Ok(kind) if kind != EntryKind::Dir) {

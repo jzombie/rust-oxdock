@@ -5,13 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
-## [Unreleased]
+## [0.60.0-alpha] - 2026-12-27
 
 ### Added
 
 - `oxdock_exec!` and `oxdock_spawn!` (#465): run OxDock DSL steps from Rust without runner boilerplate. Both take a guarded workspace root and optional explicit script `args:` (host argv is never staged implicitly) before the DSL block, and return `DiagnosticResult<ExecOutput>` / `DiagnosticResult<SpawnedExec>`. `ExecOutput` (in `oxdock-core`, re-exported as `oxdock::ExecOutput`) carries temp-file backed `stdout`/`stderr` handles, `exit_code`, and `stdout_string`/`stderr_string`/`stdout_bytes`/`stderr_bytes` accessors; nonzero exits return `Ok` with the diagnostic appended to stderr. `SpawnedExec` handles long-lived scripts with `try_wait`, `wait`, and `kill`, joining its worker thread on completion, kill, and drop. Expansions are self-contained: they need the `oxdock` facade crate in the caller's extern prelude (for `::oxdock::` paths) but no `oxdock_parser`/`oxdock_core` imports.
 - Embed `root:` field (#465): `oxdock_embed!` accepts `root: "<path>"`, `root: env!("CARGO_MANIFEST_DIR")`, or `root: guarded_root_from_cargo!()` (new in `oxdock-fs`, alongside `guarded_root_from_path`). Fingerprints resolve inputs through the execution root, so the same inputs hash identically regardless of where the workspace root sits relative to the manifest.
 - `oxdock_fs::lock_user_temp_key(prefix, key)` returns a per-user temp lock file path (`<temp>/<prefix>-<euid>/<key>.lock` on Unix), creating and hardening the lock directory owner-only inside `oxdock-fs`.
+- Supervised spawned process trees die with their owner (#472): background `RUN` and `CommandBuilder` spawns arm parent-death enforcement (Unix pipe supervisor, Windows kill-on-close job), so owner death without unwinding kills the tree instead of orphaning it. Foreground spawns are unchanged; enforcement stands down at reap/kill/drop, and a failed arm fails the spawn with the child reaped.
 
 ### Changed
 
