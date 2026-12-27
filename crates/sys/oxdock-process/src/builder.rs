@@ -146,11 +146,19 @@ impl CommandBuilder {
 
         #[cfg(not(miri))]
         {
+            // Supervised spawn: own process group, so tree teardown and
+            // the parent-death supervisor in `ChildHandle` can signal
+            // the whole tree by pgid (the leader pid).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let child = self
                 .inner
                 .spawn()
                 .map_err(|e| proc_diag::spawn_failed(&self.inner, &e))?;
-            ChildHandle::new(child, None, Vec::new())
+            ChildHandle::new(child, None, Vec::new(), true)
         }
     }
 
@@ -172,6 +180,11 @@ impl CommandBuilder {
         {
             self.inner.stdin(Stdio::piped());
             self.inner.stdout(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let mut child = self
                 .inner
                 .spawn()
@@ -184,7 +197,7 @@ impl CommandBuilder {
                 .stdout
                 .take()
                 .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stdout"))?;
-            let handle = ChildHandle::new(child, None, Vec::new())?;
+            let handle = ChildHandle::new(child, None, Vec::new(), true)?;
             Ok(PipedChild {
                 handle,
                 stdin,
@@ -210,6 +223,11 @@ impl CommandBuilder {
             self.inner.stdin(Stdio::piped());
             self.inner.stdout(Stdio::piped());
             self.inner.stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                self.inner.process_group(0);
+            }
             let mut child = self
                 .inner
                 .spawn()
@@ -226,7 +244,7 @@ impl CommandBuilder {
                 .stderr
                 .take()
                 .ok_or_else(|| proc_diag::spawn_pipe_half_missing(&self.inner, "stderr"))?;
-            let handle = ChildHandle::new(child, None, Vec::new())?;
+            let handle = ChildHandle::new(child, None, Vec::new(), true)?;
             Ok(PipedChild {
                 handle,
                 stdin,
