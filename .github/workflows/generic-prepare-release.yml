@@ -28,7 +28,9 @@
 # installer copies, release notes) lives under
 # $RUNNER_TEMP/oxdock-release, never in $GITHUB_WORKSPACE, so
 # clean-tree publishers (np, release-it, goreleaser, hatch) and
-# npm's file packing never see pipeline scratch.
+# npm's file packing never see pipeline scratch. The exception
+# is the pre-build hook artifact at `.oxdock-pre-build-artifact`:
+# downloaded there for the hook, removed before DO_BUILD.
 #
 # Phase contract: prepare owns the secret-free invariants (engine
 # bootstrap, resolve-contract validation, matrix fan-out, artifact
@@ -784,18 +786,14 @@ jobs:
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
-      # Optional caller pre-build hook: when the caller
-      # checkout ships `.oxdock/hooks/pre-build.oxfile`, run
-      # it after engine setup (so the bootstrapped `oxdock`
-      # binary is on PATH) and before DO_BUILD. The caller
-      # names the artifact to stage for the hook via the
-      # pre_build_artifact input (its producing job is a
-      # caller-side prerequisite of this call, so the
-      # artifact exists by the time any leg starts); a
-      # missing artifact fails here instead of mid-build
-      # inside DO_BUILD. Setting the input without shipping
-      # the hook fails closed in the detect step. Callers
-      # without the hook build exactly as before.
+      # Optional caller pre-build hook:
+      # - ships as `.oxdock/hooks/pre-build.oxfile` in the caller checkout.
+      # - runs after engine setup, before DO_BUILD.
+      # - `pre_build_artifact` stages its artifact at `.oxdock-pre-build-artifact`.
+      # - malformed artifact name, symlinked path chain, non-regular
+      #   hook entry, tracked staging path, or input without hook
+      #   fails closed in detect (next step).
+      # - no hook: build exactly as before.
       - name: Detect pre-build hook
         id: pre-build-hook
         shell: bash
@@ -803,52 +801,74 @@ jobs:
           PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}
         run: |
           set -euo pipefail
+          non_space="$(printf '%s' "$PRE_BUILD_ARTIFACT" | tr -d '[:space:]')"
+          if [ -n "$PRE_BUILD_ARTIFACT" ] && [ -z "$non_space" ]; then
+            echo "::error::pre_build_artifact must not be whitespace-only" >&2
+            exit 1
+          fi
+          if [ -n "$PRE_BUILD_ARTIFACT" ]; then
+            case "$PRE_BUILD_ARTIFACT" in
+              [[:space:]]*|*[[:space:]])
+                echo "::error::pre_build_artifact must not have leading or trailing whitespace" >&2
+                exit 1
+                ;;
+              *[[:cntrl:]]*)
+                echo "::error::pre_build_artifact must not contain control characters" >&2
+                exit 1
+                ;;
+              *'..'*)
+                echo "::error::pre_build_artifact must not contain '..'" >&2
+                exit 1
+                ;;
+              *[/\\:*?]*|*'"'*|*'<'*|*'>'*|*'|'*)
+                echo "::error::pre_build_artifact contains characters that are invalid in artifact names" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          if [ -L .oxdock ] || [ -L .oxdock/hooks ] || [ -L .oxdock/hooks/pre-build.oxfile ]; then
+            echo "::error::.oxdock/hooks/pre-build.oxfile must not be reached through a symlink in the caller checkout" >&2
+            exit 1
+          fi
           if [ -f .oxdock/hooks/pre-build.oxfile ]; then
+            if [ -n "$PRE_BUILD_ARTIFACT" ] && git ls-files --error-unmatch ':(icase).oxdock-pre-build-artifact' >/dev/null 2>&1; then
+              echo "::error::.oxdock-pre-build-artifact is tracked by git in the caller checkout: refusing to stage over a caller-owned path" >&2
+              exit 1
+            fi
             echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ -e .oxdock/hooks/pre-build.oxfile ]; then
+            echo "::error::.oxdock/hooks/pre-build.oxfile exists but is not a regular file in the caller checkout" >&2
+            exit 1
           elif [ -n "$PRE_BUILD_ARTIFACT" ]; then
-            echo "::error::pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout"
+            echo "::error::pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout" >&2
             exit 1
           fi
 
       - name: Clear stale pre-build artifact staging
         if: ${{ steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
         shell: bash
-        env:
-          PRE_BUILD_ARTIFACT_DIR: ${{ format('{0}/oxdock-pre-build-artifact', runner.temp) }}
         run: |
           set -euo pipefail
-          # Git Bash MSYS2 path conversion guard, as in
-          # the bootstrap step above.
-          PRE_BUILD_ARTIFACT_DIR="${PRE_BUILD_ARTIFACT_DIR//\\//}"
-          rm -rf "$PRE_BUILD_ARTIFACT_DIR" .oxdock-pre-build-artifact
+          rm -rf .oxdock-pre-build-artifact
 
       - name: Download pre-build artifact
         if: ${{ steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ inputs.pre_build_artifact }}
-          path: ${{ runner.temp }}/oxdock-pre-build-artifact
+          path: .oxdock-pre-build-artifact
 
       - name: Run pre-build hook
         if: ${{ steps.pre-build-hook.outputs.present == 'true' }}
         shell: bash
         env:
-          PRE_BUILD_ARTIFACT_DIR: ${{ inputs.pre_build_artifact != '' && format('{0}/oxdock-pre-build-artifact', runner.temp) || '' }}
+          PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}
         run: |
           set -euo pipefail
-          # The hook's DSL resolves paths under the
-          # workspace, so move (not copy) the download to
-          # the workspace-relative path the hook receives;
-          # the cleanup step below removes it afterwards,
-          # so DO_BUILD never observes the bundle. No
-          # download means the variable is unset for the
-          # hook, never inherited from the ambient env.
-          if [ -n "$PRE_BUILD_ARTIFACT_DIR" ]; then
-            # Git Bash MSYS2 path conversion guard, as in
-            # the bootstrap step above.
-            PRE_BUILD_ARTIFACT_DIR="${PRE_BUILD_ARTIFACT_DIR//\\//}"
-            rm -rf .oxdock-pre-build-artifact
-            mv "$PRE_BUILD_ARTIFACT_DIR" .oxdock-pre-build-artifact
+          # Hook env:
+          # - configured artifact: export the staging dir.
+          # - no artifact: unset, never inherit ambient env.
+          if [ -n "$PRE_BUILD_ARTIFACT" ]; then
             export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact
           else
             unset OXDOCK_PRE_BUILD_ARTIFACT_DIR
@@ -858,12 +878,9 @@ jobs:
       - name: Remove pre-build artifact staging
         if: ${{ always() && steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
         shell: bash
-        env:
-          PRE_BUILD_ARTIFACT_DIR: ${{ format('{0}/oxdock-pre-build-artifact', runner.temp) }}
         run: |
           set -euo pipefail
-          PRE_BUILD_ARTIFACT_DIR="${PRE_BUILD_ARTIFACT_DIR//\\//}"
-          rm -rf .oxdock-pre-build-artifact "$PRE_BUILD_ARTIFACT_DIR"
+          rm -rf .oxdock-pre-build-artifact
 
       - name: Pick the release script
         id: script

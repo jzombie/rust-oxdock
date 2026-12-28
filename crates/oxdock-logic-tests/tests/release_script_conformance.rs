@@ -383,11 +383,14 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 
 /// The optional caller pre-build hook is generic machinery: legs
 /// detect `.oxdock/hooks/pre-build.oxfile`, fail closed when
-/// `pre_build_artifact` is set without the hook, stage the named
-/// artifact workspace-relative for the hook, run it before
-/// DO_BUILD, and clean both staging paths afterwards. The
-/// wrapper declares and forwards the input, and no
-/// caller-specific names may appear in the generic pipeline.
+/// `pre_build_artifact` is set without the hook or carries a
+/// malformed name, any component of the hook path is a symlink,
+/// the hook entry is not a regular file, or the staging path is
+/// tracked by git under any casing, stage the named artifact
+/// directly workspace-relative for the hook, run it before
+/// DO_BUILD, and clean the staging path afterwards. The wrapper
+/// and its render template declare and forward the input, and
+/// no caller-specific names may appear in the generic pipeline.
 #[test]
 #[cfg_attr(
     miri,
@@ -398,22 +401,33 @@ fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
     for required in [
         "- name: Detect pre-build hook",
         "id: pre-build-hook",
+        "non_space=\"$(printf '%s' \"$PRE_BUILD_ARTIFACT\" | tr -d '[:space:]')\"",
+        "pre_build_artifact must not be whitespace-only",
+        "pre_build_artifact must not have leading or trailing whitespace",
+        "pre_build_artifact must not contain control characters",
+        "pre_build_artifact must not contain '..'",
+        "*[/\\\\:*?]*",
+        "pre_build_artifact contains characters that are invalid in artifact names",
+        "if [ -L .oxdock ] || [ -L .oxdock/hooks ] || [ -L .oxdock/hooks/pre-build.oxfile ]; then",
+        ".oxdock/hooks/pre-build.oxfile must not be reached through a symlink in the caller checkout",
         "if [ -f .oxdock/hooks/pre-build.oxfile ]; then",
+        "git ls-files --error-unmatch ':(icase).oxdock-pre-build-artifact'",
+        ".oxdock-pre-build-artifact is tracked by git in the caller checkout",
         "echo \"present=true\" >> \"$GITHUB_OUTPUT\"",
-        "pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout",
+        "elif [ -e .oxdock/hooks/pre-build.oxfile ]; then",
+        ".oxdock/hooks/pre-build.oxfile exists but is not a regular file in the caller checkout",
+        "pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout\" >&2",
         "steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != ''",
         "- name: Clear stale pre-build artifact staging",
-        "rm -rf \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
+        "rm -rf .oxdock-pre-build-artifact",
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8",
         "name: ${{ inputs.pre_build_artifact }}",
-        "path: ${{ runner.temp }}/oxdock-pre-build-artifact",
+        "path: .oxdock-pre-build-artifact",
         "if: ${{ steps.pre-build-hook.outputs.present == 'true' }}",
-        "mv \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
         "export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact",
         "unset OXDOCK_PRE_BUILD_ARTIFACT_DIR",
         "oxdock .oxdock/hooks/pre-build.oxfile",
         "if: ${{ always() && steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}",
-        "rm -rf .oxdock-pre-build-artifact \"$PRE_BUILD_ARTIFACT_DIR\"",
         "oxdock --call DO_BUILD \"$SCRIPT_PATH\"",
     ] {
         assert!(
@@ -421,10 +435,22 @@ fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
             "pre-build hook contract must include {required}"
         );
     }
-    for banned in ["docker-embed", "prebuilt-containers"] {
+    // One staging path only: no runner.temp hop, no move into
+    // the workspace, and no per-step staging-dir plumbing.
+    for banned in [
+        "docker-embed",
+        "prebuilt-containers",
+        "path: ${{ runner.temp }}/oxdock-pre-build-artifact",
+        "format('{0}/oxdock-pre-build-artifact', runner.temp)",
+        "mv \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
+        "PRE_BUILD_ARTIFACT_DIR:",
+        "${PRE_BUILD_ARTIFACT_DIR//",
+        "git ls-files --error-unmatch .oxdock-pre-build-artifact",
+        "[ ! -L .oxdock/hooks/pre-build.oxfile ]",
+    ] {
         assert!(
             !text.contains(banned),
-            "generic pipeline must stay caller-agnostic: {banned}"
+            "generic pipeline must not include {banned}"
         );
     }
     let detect = text
@@ -459,13 +485,40 @@ fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
         "hook must run after engine bootstrap and download and finish, cleanup included, before DO_BUILD"
     );
     let wrapper = read_repo(".github/workflows/generic-release.yml")?;
+    // Structural declaration check: the input must nest under
+    // the inputs of every trigger the wrapper declares, not
+    // merely appear once somewhere in the file.
+    let (wrapper_children, _) = scan_workflow_header(&wrapper);
+    let triggers = wrapper_children
+        .get("on")
+        .expect("generic-release.yml must declare triggers");
+    assert!(
+        !triggers.is_empty(),
+        "generic-release.yml must declare at least one trigger"
+    );
+    for trigger in triggers {
+        let path = format!("on.{trigger}.inputs.pre_build_artifact");
+        assert!(
+            wrapper_children.contains_key(&path),
+            "generic-release.yml must nest pre_build_artifact under on.{trigger}.inputs"
+        );
+    }
+    assert!(
+        wrapper.contains("pre_build_artifact: ${{ inputs.pre_build_artifact }}"),
+        "generic-release.yml must forward pre_build_artifact to prepare"
+    );
+    // The rendered wrapper is generated from its template, so
+    // the template must declare and forward the same input:
+    // an edit to either file alone would otherwise drift silently.
+    let template =
+        read_repo(".oxdock/template/github-actions/generic-release/generic-release.yml.tmpl")?;
     for required in [
         "      pre_build_artifact:",
-        "pre_build_artifact: ${{ inputs.pre_build_artifact }}",
+        "pre_build_artifact: $\\{{ inputs.pre_build_artifact }}",
     ] {
         assert!(
-            wrapper.contains(required),
-            "generic-release.yml must declare and forward pre_build_artifact: {required}"
+            template.contains(required),
+            "generic-release.yml.tmpl must declare and forward pre_build_artifact: {required}"
         );
     }
     Ok(())
