@@ -3531,6 +3531,19 @@ fn type_of(
     ASSERT_EQ LEN($problems) 0
     "###
 )]
+#[example(
+    name = "every problem is listed",
+    code = r###"
+    # Every problem returns as one string, rooted at the prefix.
+    IMPORT [STD]
+    LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
+    ASSERT_EQ LEN($problems) 4
+    ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
+    ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
+    ASSERT_EQ $problems.2 "workspace.metadata.release.github: expected JSON object (table)"
+    ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
+    "###
+)]
 fn sealed_validate(
     /// Sealed schema id, for example `oxdock.release`.
     schema_id: String,
