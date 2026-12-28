@@ -1166,6 +1166,52 @@ ASSERT_EQ $m.a 1
 ASSERT_EQ $m.b 2
 ```
 
+### STD::NORMALIZE_DIR
+
+Normalize a directory spelling for comparison (`NORMALIZE_DIR`).
+
+Pure lexical surgery with no filesystem access: backslashes
+become slashes first, so Windows spellings compare like POSIX
+ones, then empty and `.` segments drop, collapsing trailing or
+repeated slashes, a leading `./`, and interior `a/./b`. An
+empty, all-slash, or all-dot spelling binds `""`. `..` segments
+stay verbatim. Leading roots drop with the empty segments:
+`/a/b` binds `a/b` and `//server/share/a` binds
+`server/share/a`, while a drive segment stays ordinary text
+(`C:/foo` binds `C:/foo`, bare `C:/` binds `C:`). Binds `STRING`
+because the result is a comparison key, not a path to consume.
+Runs in templates like every pure builtin.
+
+
+**Signature:** `STD::NORMALIZE_DIR($path: STRING|PATH): STRING`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Directory spelling to normalize for comparison.
+
+**Returns:** `STRING`
+
+**Examples:**
+
+**Example: normalize directory spelling**
+
+```oxdock
+# Windows spellings compare like POSIX ones.
+IMPORT [STD]
+LET $win: STRING = NORMALIZE_DIR("some-dir\\\\sub")
+ASSERT_EQ $win "some-dir/sub"
+
+# Empty and dot segments drop around the kept segments.
+LET $messy: STRING = NORMALIZE_DIR("./some-dir//sub/./")
+ASSERT_EQ $messy "some-dir/sub"
+
+# Empty, all-slash, and all-dot spellings normalize to empty.
+LET $root: STRING = NORMALIZE_DIR("/./")
+ASSERT_EQ $root ""
+```
+
 ### STD::PARSE_ARGS
 
 Parse an argv tail against TYPE FLAGS.
@@ -1632,7 +1678,7 @@ ASSERT_EQ $rejoined $deep
 # Stored text renders verbatim: forward-slash parent, native join separator.
 LET $rejoined_text: STRING = $rejoined
 [family:unix] ASSERT_EQ $rejoined_text "some-dir/sub/some-file"
-[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\\some-file"
+[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\\\\some-file"
 ```
 
 ### STD::PATH_JOIN
@@ -1664,18 +1710,18 @@ re-canonicalize on expansion.
 
 ```oxdock
 # Directory and file stem join with the native separator.
-# Source `\\` is one backslash at runtime; `/` works on Windows
+# Source `\\\\` is one backslash at runtime; `/` works on Windows
 # too, native just reads better there.
 IMPORT [STD]
 LET $p: PATH = PATH_JOIN("some-dir", "some-file")
 LET $text: STRING = $p
 [family:unix] ASSERT_EQ $text "some-dir/some-file"
-[family:windows] ASSERT_EQ $text "some-dir\\some-file"
+[family:windows] ASSERT_EQ $text "some-dir\\\\some-file"
 
 # Pure joins run inside placeholders and render native text.
 LET $msg: STRING = 'path:\{{ PATH_JOIN("some-dir", "some-file") }}'
 [family:unix] ASSERT_EQ $msg "path:some-dir/some-file"
-[family:windows] ASSERT_EQ $msg "path:some-dir\\some-file"
+[family:windows] ASSERT_EQ $msg "path:some-dir\\\\some-file"
 ```
 
 ### STD::PATH_REL
@@ -2280,7 +2326,7 @@ which makes uppercase and lowercase letters match each other.
 ```oxdock
 # Index zero is the full match; groups follow in order.
 IMPORT [STD]
-LET $caps: LIST<STRING> = TEXT_EXTRACT("abc123", "([a-z]+)(\\d+)")
+LET $caps: LIST<STRING> = TEXT_EXTRACT("abc123", "([a-z]+)(\\\\d+)")
 ASSERT_EQ $caps.0 "abc123"
 ASSERT_EQ $caps.1 "abc"
 ASSERT_EQ $caps.2 "123"
@@ -2527,11 +2573,11 @@ letters match each other.
 ```oxdock
 # Regex matches report true; misses report false.
 IMPORT [STD]
-LET $hit: BOOL = TEXT_MATCH("abc123", "\\d+")
+LET $hit: BOOL = TEXT_MATCH("abc123", "\\\\d+")
 ASSERT_EQ $hit true
 
 # A miss is false, not a failure.
-LET $miss: BOOL = TEXT_MATCH("abc", "^\\d+$")
+LET $miss: BOOL = TEXT_MATCH("abc", "^\\\\d+$")
 ASSERT_EQ $miss false
 ```
 
@@ -2628,7 +2674,7 @@ The literal counterpart is `TEXT_REPLACE`.
 ```oxdock
 # Capture groups expand in the replacement.
 IMPORT [STD]
-LET $swapped: STRING = TEXT_REPLACE_REGEX("2026-10-13", "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1")
+LET $swapped: STRING = TEXT_REPLACE_REGEX("2026-10-13", "(\\\\d+)-(\\\\d+)-(\\\\d+)", "$3/$2/$1")
 ASSERT_EQ $swapped "13/10/2026"
 ```
 
@@ -2642,7 +2688,7 @@ WITH_IO [stdout=$cap] {
     ECHO "2026-10-13"
 }
 LET $trimmed: PIPE = TEXT_TRIM($cap)
-LET $out: PIPE = TEXT_REPLACE_REGEX($trimmed, "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1")
+LET $out: PIPE = TEXT_REPLACE_REGEX($trimmed, "(\\\\d+)-(\\\\d+)-(\\\\d+)", "$3/$2/$1")
 WITH_IO [stdin=$out] READ_LINE $line
 ASSERT_EQ $line "13/10/2026"
 ```
@@ -2652,7 +2698,7 @@ ASSERT_EQ $line "13/10/2026"
 ```oxdock
 # String inputs run inside placeholders too.
 IMPORT [STD]
-LET $msg: STRING = 'swapped:\{{ STD::TEXT_REPLACE_REGEX("2026-10-13", "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1") }}'
+LET $msg: STRING = 'swapped:\{{ STD::TEXT_REPLACE_REGEX("2026-10-13", "(\\\\d+)-(\\\\d+)-(\\\\d+)", "$3/$2/$1") }}'
 ASSERT_EQ $msg "swapped:13/10/2026"
 ```
 

@@ -1907,6 +1907,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             PathJoin::registration(),
             PathBase::registration(),
             PathDir::registration(),
+            NormalizeDir::registration(),
             PathRel::registration(),
             TextToUpper::registration(),
             TextToLower::registration(),
@@ -5535,6 +5536,47 @@ fn path_dir(
     let text = super::args::string_or_path_text(&path)?;
     let dir = oxdock_fs::path_dir(&text).map_err(|e| std_diag::std_path_dir_failed(&e))?;
     Ok(super::args::path_value(&dir))
+}
+
+/// Normalize a directory spelling for comparison (`NORMALIZE_DIR`).
+///
+/// Pure lexical surgery with no filesystem access: backslashes
+/// become slashes first, so Windows spellings compare like POSIX
+/// ones, then empty and `.` segments drop, collapsing trailing or
+/// repeated slashes, a leading `./`, and interior `a/./b`. An
+/// empty, all-slash, or all-dot spelling binds `""`. `..` segments
+/// stay verbatim. Leading roots drop with the empty segments:
+/// `/a/b` binds `a/b` and `//server/share/a` binds
+/// `server/share/a`, while a drive segment stays ordinary text
+/// (`C:/foo` binds `C:/foo`, bare `C:/` binds `C:`). Binds `STRING`
+/// because the result is a comparison key, not a path to consume.
+/// Runs in templates like every pure builtin.
+///
+#[oxdock_func(pure, returns = TypeTag::String)]
+#[example(
+    name = "normalize directory spelling",
+    code = r###"
+    # Windows spellings compare like POSIX ones.
+    IMPORT [STD]
+    LET $win: STRING = NORMALIZE_DIR("some-dir\\sub")
+    ASSERT_EQ $win "some-dir/sub"
+
+    # Empty and dot segments drop around the kept segments.
+    LET $messy: STRING = NORMALIZE_DIR("./some-dir//sub/./")
+    ASSERT_EQ $messy "some-dir/sub"
+
+    # Empty, all-slash, and all-dot spellings normalize to empty.
+    LET $root: STRING = NORMALIZE_DIR("/./")
+    ASSERT_EQ $root ""
+    "###
+)]
+fn normalize_dir(
+    /// Directory spelling to normalize for comparison.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    Ok(Value::string(oxdock_fs::normalize_dir_spelling(&text)))
 }
 
 /// Lexical relativization (`PATH_REL`): remainder of a path below a base.

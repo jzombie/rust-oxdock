@@ -880,6 +880,46 @@ pub fn path_dir(path: &str) -> DiagnosticResult<String> {
     }
 }
 
+/// Segments of an already slash-normalized spelling with empty and
+/// `.` segments dropped. The one owner for that segment rule:
+/// `normalize_dir_spelling` joins these segments verbatim, and
+/// `path_rel` prefix-checks them, rejecting `..` itself.
+fn clean_segments(normalized: &str) -> Vec<&str> {
+    normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect()
+}
+
+/// Root prefix of a slash-normalized spelling, kept apart from its
+/// cleaned segments: a drive root (`C:/`), a UNC root (`//`), or a
+/// plain root (`/`). Empty when the spelling is relative.
+fn slash_root(slashed: &str) -> (&str, &str) {
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        (&slashed[..3], &slashed[3..])
+    } else if slashed.starts_with("//") && !slashed.starts_with("///") {
+        ("//", slashed.trim_start_matches('/'))
+    } else if slashed.starts_with('/') {
+        ("/", slashed.trim_start_matches('/'))
+    } else {
+        ("", slashed)
+    }
+}
+
+/// Directory spelling normalized for comparison (`NORMALIZE_DIR`).
+/// Pure string surgery: backslashes become slashes first, then empty
+/// and `.` segments drop, so trailing or repeated slashes, a leading
+/// `./`, and interior `a/./b` collapse. Empty, all-slash, and all-dot
+/// spellings bind `""`. `..` segments stay verbatim. Leading roots
+/// drop with the empty segments: `/a/b` binds `a/b` and
+/// `//server/share/a` binds `server/share/a`. A drive segment stays
+/// ordinary text, so `C:/foo` binds `C:/foo` and bare `C:/` binds
+/// `C:`.
+pub fn normalize_dir_spelling(path: &str) -> String {
+    clean_segments(&to_forward_slashes(path)).join("/")
+}
+
 /// Lexical relativization (`PATH_REL`): remainder of `path` below `base`.
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes, trim trailing slashes (root stays `/`), split
@@ -906,10 +946,7 @@ pub fn path_rel(base: &str, path: &str) -> DiagnosticResult<String> {
     let split = |s: &str| -> DiagnosticResult<(bool, Vec<String>)> {
         let absolute = s.starts_with('/');
         let mut segs = Vec::new();
-        for seg in s.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
+        for seg in clean_segments(s) {
             // `..` never relativizes: it escapes the base lexically, so
             // fail closed naming both sides instead of emitting `../`.
             if seg == ".." {
@@ -950,12 +987,24 @@ pub fn join_native(dir: &str, name: &str) -> String {
 
 /// Convert a guarded path into a stable, forward-slash string suitable for
 /// serialization, embedding, logging, or CLI output. This strips Windows
-/// verbatim prefixes and ensures separators are `/`.
+/// verbatim prefixes, ensures separators are `/`, and drops empty and
+/// `.` segments through the same `clean_segments` core as
+/// `NORMALIZE_DIR`. The root (`/`, `//`, or drive) stays rooted, and
+/// an empty relative result binds `.`.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub fn normalized_path(path: &GuardedPath) -> String {
-    let cmd = command_path(path);
-    let s = cmd.to_string_lossy();
-    to_forward_slashes(&s)
+    let slashed = to_forward_slashes(&command_path(path).to_string_lossy());
+    let (root, rest) = slash_root(&slashed);
+    let cleaned = clean_segments(rest).join("/");
+    if cleaned.is_empty() {
+        if root.is_empty() {
+            ".".to_string()
+        } else {
+            root.to_string()
+        }
+    } else {
+        format!("{root}{cleaned}")
+    }
 }
 
 /// Backward-compatible alias for `normalized_path`. Prefer `normalized_path`
@@ -2117,6 +2166,46 @@ mod tests {
         }
     }
 
+    /// The shared clean-segments core drops empty and `.` segments
+    /// from guarded serializations too, while a relative dot path
+    /// still binds `.`.
+    #[test]
+    fn normalized_path_drops_dot_segments() {
+        #[cfg(not(miri))]
+        {
+            let tmp = GuardedPath::tempdir().expect("tempdir");
+            let root_buf = tmp.as_guarded_path().root().to_path_buf();
+            #[allow(clippy::disallowed_types)]
+            let guard = GuardedPath::from_guarded_parts(
+                root_buf.clone(),
+                std::path::PathBuf::from("./foo/./bar//baz"),
+            );
+            assert_eq!(normalized_path(&guard), "foo/bar/baz");
+            #[allow(clippy::disallowed_types)]
+            let dot =
+                GuardedPath::from_guarded_parts(root_buf.clone(), std::path::PathBuf::from("."));
+            assert_eq!(normalized_path(&dot), ".");
+            // Rooted spellings keep their root through the same core:
+            // plain, triple-slash, UNC, and drive spellings.
+            for (spelling, expected) in [
+                ("/", "/"),
+                ("/./", "/"),
+                ("///foo/./bar", "/foo/bar"),
+                ("//server/share/./foo", "//server/share/foo"),
+                ("C:/.", "C:/"),
+                ("C:/foo/./bar/", "C:/foo/bar"),
+                ("C:\\foo\\bar", "C:/foo/bar"),
+            ] {
+                #[allow(clippy::disallowed_types)]
+                let guarded = GuardedPath::from_guarded_parts(
+                    root_buf.clone(),
+                    std::path::PathBuf::from(spelling),
+                );
+                assert_eq!(normalized_path(&guarded), expected, "path {spelling:?}");
+            }
+        }
+    }
+
     #[cfg_attr(
         miri,
         ignore = "GuardedPath::tempdir relies on OS tempdirs; blocked under Miri isolation"
@@ -2537,5 +2626,60 @@ mod tests {
             path_dir(&drive_parent).expect("parent of drive root"),
             "C:/"
         );
+    }
+
+    /// Directory spellings normalize for comparison: backslashes
+    /// become slashes, empty and `.` segments drop (leading roots
+    /// drop with them), `..` stays verbatim, empty or all-slash or
+    /// all-dot spellings bind the empty string, and a drive segment
+    /// stays ordinary text (`C:/` binds `C:`).
+    #[test]
+    fn normalize_dir_spelling_drops_empty_and_dot_segments() {
+        for (input, expected) in [
+            ("", ""),
+            ("/", ""),
+            ("///", ""),
+            (".", ""),
+            ("./", ""),
+            ("/./", ""),
+            ("a/b", "a/b"),
+            ("a/b/", "a/b"),
+            ("a//b//", "a/b"),
+            ("./a/b", "a/b"),
+            ("a/./b/./c", "a/b/c"),
+            ("/a/b/", "a/b"),
+            ("a\\b\\", "a/b"),
+            ("\\a\\b", "a/b"),
+            ("C:\\foo\\bar", "C:/foo/bar"),
+            ("../a/./b", "../a/b"),
+            ("..\\a", "../a"),
+            ("C:\\", "C:"),
+            ("\\\\server\\share\\a", "server/share/a"),
+        ] {
+            assert_eq!(
+                normalize_dir_spelling(input),
+                expected,
+                "normalize {input:?}"
+            );
+        }
+    }
+
+    /// Every root branch splits exactly: plain, triple-slash
+    /// collapse, UNC, drive, and relative spellings.
+    #[test]
+    fn slash_root_splits_each_root_branch() {
+        for (input, root, rest) in [
+            ("/", "/", ""),
+            ("/./", "/", "./"),
+            ("///foo/./bar", "/", "foo/./bar"),
+            ("//server/share/./foo", "//", "server/share/./foo"),
+            ("//", "//", ""),
+            ("C:/.", "C:/", "."),
+            ("C:/foo/./bar/", "C:/", "foo/./bar/"),
+            ("a/b", "", "a/b"),
+            ("C:foo", "", "C:foo"),
+        ] {
+            assert_eq!(slash_root(input), (root, rest), "root of {input:?}");
+        }
     }
 }
