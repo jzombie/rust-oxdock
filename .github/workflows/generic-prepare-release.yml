@@ -790,69 +790,30 @@ jobs:
       # - ships as `.oxdock/hooks/pre-build.oxfile` in the caller checkout.
       # - runs after engine setup, before DO_BUILD.
       # - `pre_build_artifact` stages its artifact at `.oxdock-pre-build-artifact`.
-      # - malformed artifact name, symlinked path chain, non-regular
-      #   hook entry, tracked staging path, or input without hook
-      #   fails closed in detect (next step).
+      # - validation, path-chain probes, the tracked check, and
+      #   staging cleanup live in `prepare-release/pre-build-hook.oxfile`, the
+      #   single owner behind the DETECT/CLEANUP entries below.
+      # - the Run step executes the hook directly (top-level process), so
+      #   its INHERIT_ENV sees the full runner environment, unstripped.
       # - no hook: build exactly as before.
       - name: Detect pre-build hook
         id: pre-build-hook
         shell: bash
         env:
           PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: |
           set -euo pipefail
-          non_space="$(printf '%s' "$PRE_BUILD_ARTIFACT" | tr -d '[:space:]')"
-          if [ -n "$PRE_BUILD_ARTIFACT" ] && [ -z "$non_space" ]; then
-            echo "::error::pre_build_artifact must not be whitespace-only" >&2
-            exit 1
-          fi
-          if [ -n "$PRE_BUILD_ARTIFACT" ]; then
-            case "$PRE_BUILD_ARTIFACT" in
-              [[:space:]]*|*[[:space:]])
-                echo "::error::pre_build_artifact must not have leading or trailing whitespace" >&2
-                exit 1
-                ;;
-              *[[:cntrl:]]*)
-                echo "::error::pre_build_artifact must not contain control characters" >&2
-                exit 1
-                ;;
-              *'..'*)
-                echo "::error::pre_build_artifact must not contain '..'" >&2
-                exit 1
-                ;;
-              *[/\\:*?]*|*'"'*|*'<'*|*'>'*|*'|'*)
-                echo "::error::pre_build_artifact contains characters that are invalid in artifact names" >&2
-                exit 1
-                ;;
-            esac
-          fi
-          if [ -L .oxdock ] || [ -L .oxdock/hooks ] || [ -L .oxdock/hooks/pre-build.oxfile ]; then
-            echo "::error::.oxdock/hooks/pre-build.oxfile must not be reached through a symlink in the caller checkout" >&2
-            exit 1
-          fi
-          if [ -f .oxdock/hooks/pre-build.oxfile ]; then
-            if [ -n "$PRE_BUILD_ARTIFACT" ] && git ls-files --error-unmatch ':(icase).oxdock-pre-build-artifact' >/dev/null 2>&1; then
-              echo "::error::.oxdock-pre-build-artifact is tracked by git in the caller checkout: refusing to stage over a caller-owned path" >&2
-              exit 1
-            fi
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          elif [ -e .oxdock/hooks/pre-build.oxfile ]; then
-            echo "::error::.oxdock/hooks/pre-build.oxfile exists but is not a regular file in the caller checkout" >&2
-            exit 1
-          elif [ -n "$PRE_BUILD_ARTIFACT" ]; then
-            echo "::error::pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout" >&2
-            exit 1
-          fi
-
-      - name: Clear stale pre-build artifact staging
-        if: ${{ steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf .oxdock-pre-build-artifact
+          # MSYS2 path guard, as in Pick the release script below.
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          GITHUB_OUTPUT="${GITHUB_OUTPUT//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE GITHUB_OUTPUT
+          oxdock --call DETECT "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile"
 
       - name: Download pre-build artifact
-        if: ${{ steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
+        if: ${{ steps.pre-build-hook.outputs.download == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ inputs.pre_build_artifact }}
@@ -862,13 +823,10 @@ jobs:
         if: ${{ steps.pre-build-hook.outputs.present == 'true' }}
         shell: bash
         env:
-          PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}
+          STAGE_ARTIFACT: ${{ steps.pre-build-hook.outputs.download }}
         run: |
           set -euo pipefail
-          # Hook env:
-          # - configured artifact: export the staging dir.
-          # - no artifact: unset, never inherit ambient env.
-          if [ -n "$PRE_BUILD_ARTIFACT" ]; then
+          if [ "$STAGE_ARTIFACT" = "true" ]; then
             export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact
           else
             unset OXDOCK_PRE_BUILD_ARTIFACT_DIR
@@ -876,11 +834,17 @@ jobs:
           oxdock .oxdock/hooks/pre-build.oxfile
 
       - name: Remove pre-build artifact staging
-        if: ${{ always() && steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}
+        if: ${{ always() && steps.pre-build-hook.outputs.download == 'true' }}
         shell: bash
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: |
           set -euo pipefail
-          rm -rf .oxdock-pre-build-artifact
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE
+          oxdock --call CLEANUP "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile"
 
       - name: Pick the release script
         id: script

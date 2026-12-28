@@ -381,16 +381,17 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
     Ok(())
 }
 
-/// The optional caller pre-build hook is generic machinery: legs
-/// detect `.oxdock/hooks/pre-build.oxfile`, fail closed when
-/// `pre_build_artifact` is set without the hook or carries a
-/// malformed name, any component of the hook path is a symlink,
-/// the hook entry is not a regular file, or the staging path is
-/// tracked by git under any casing, stage the named artifact
-/// directly workspace-relative for the hook, run it before
-/// DO_BUILD, and clean the staging path afterwards. The wrapper
-/// and its render template declare and forward the input, and
-/// no caller-specific names may appear in the generic pipeline.
+/// The optional caller pre-build hook is generic machinery:
+/// DETECT owns validation, path-chain probes, the tracked
+/// check, and stale clearing in `prepare-release/pre-build-hook.oxfile`;
+/// the YAML wires DETECT and CLEANUP to that script and runs
+/// the caller hook directly as a top-level process, so its
+/// INHERIT_ENV sees the full runner environment and no probe
+/// lives in the workflow. The wrapper and its render template
+/// declare and forward the input, and no caller-specific names
+/// may appear in the generic pipeline. Executed
+/// DETECT/CLEANUP boundary cases live with the other script
+/// suites in `release_oxdock_conformance`.
 #[test]
 #[cfg_attr(
     miri,
@@ -398,59 +399,87 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 )]
 fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
     let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    let script_path =
+        "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile";
     for required in [
         "- name: Detect pre-build hook",
         "id: pre-build-hook",
-        "non_space=\"$(printf '%s' \"$PRE_BUILD_ARTIFACT\" | tr -d '[:space:]')\"",
-        "pre_build_artifact must not be whitespace-only",
-        "pre_build_artifact must not have leading or trailing whitespace",
-        "pre_build_artifact must not contain control characters",
-        "pre_build_artifact must not contain '..'",
-        "*[/\\\\:*?]*",
-        "pre_build_artifact contains characters that are invalid in artifact names",
-        "if [ -L .oxdock ] || [ -L .oxdock/hooks ] || [ -L .oxdock/hooks/pre-build.oxfile ]; then",
-        ".oxdock/hooks/pre-build.oxfile must not be reached through a symlink in the caller checkout",
-        "if [ -f .oxdock/hooks/pre-build.oxfile ]; then",
-        "git ls-files --error-unmatch ':(icase).oxdock-pre-build-artifact'",
-        ".oxdock-pre-build-artifact is tracked by git in the caller checkout",
-        "echo \"present=true\" >> \"$GITHUB_OUTPUT\"",
-        "elif [ -e .oxdock/hooks/pre-build.oxfile ]; then",
-        ".oxdock/hooks/pre-build.oxfile exists but is not a regular file in the caller checkout",
-        "pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout\" >&2",
-        "steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != ''",
-        "- name: Clear stale pre-build artifact staging",
-        "rm -rf .oxdock-pre-build-artifact",
+        "PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}",
+        &format!("oxdock --call DETECT \"{script_path}\""),
+        "GITHUB_OUTPUT=\"${GITHUB_OUTPUT//",
+        "export PIPELINE_DIR GITHUB_WORKSPACE GITHUB_OUTPUT",
+        "- name: Download pre-build artifact",
+        "if: ${{ steps.pre-build-hook.outputs.download == 'true' }}",
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8",
         "name: ${{ inputs.pre_build_artifact }}",
         "path: .oxdock-pre-build-artifact",
+        "- name: Run pre-build hook",
         "if: ${{ steps.pre-build-hook.outputs.present == 'true' }}",
+        "STAGE_ARTIFACT: ${{ steps.pre-build-hook.outputs.download }}",
         "export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact",
         "unset OXDOCK_PRE_BUILD_ARTIFACT_DIR",
         "oxdock .oxdock/hooks/pre-build.oxfile",
-        "if: ${{ always() && steps.pre-build-hook.outputs.present == 'true' && inputs.pre_build_artifact != '' }}",
+        "- name: Remove pre-build artifact staging",
+        "if: ${{ always() && steps.pre-build-hook.outputs.download == 'true' }}",
+        &format!("oxdock --call CLEANUP \"{script_path}\""),
         "oxdock --call DO_BUILD \"$SCRIPT_PATH\"",
     ] {
         assert!(
             text.contains(required),
-            "pre-build hook contract must include {required}"
+            "pre-build hook wiring must include {required}"
         );
     }
-    // One staging path only: no runner.temp hop, no move into
-    // the workspace, and no per-step staging-dir plumbing.
+    // One owner: validation, probes, and staging removal live
+    // in the script, so the workflow carries none of the old
+    // inline shell and no step restates the artifact gate.
     for banned in [
         "docker-embed",
         "prebuilt-containers",
+        "non_space=",
+        "[[:cntrl:]]",
+        "git ls-files",
+        "inputs.pre_build_artifact != ''",
+        "Clear stale pre-build artifact staging",
         "path: ${{ runner.temp }}/oxdock-pre-build-artifact",
-        "format('{0}/oxdock-pre-build-artifact', runner.temp)",
         "mv \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
-        "PRE_BUILD_ARTIFACT_DIR:",
-        "${PRE_BUILD_ARTIFACT_DIR//",
-        "git ls-files --error-unmatch .oxdock-pre-build-artifact",
-        "[ ! -L .oxdock/hooks/pre-build.oxfile ]",
+        "--call RUN",
     ] {
         assert!(
             !text.contains(banned),
             "generic pipeline must not include {banned}"
+        );
+    }
+    let script = read_repo(".github/scripts/internal/prepare-release/pre-build-hook.oxfile")?;
+    for required in [
+        "FUNC DETECT(): VOID",
+        "FUNC CLEANUP(): VOID",
+        "EXPORT [FUNC DETECT, FUNC CLEANUP]",
+        "PATH_TYPE(PATH_JOIN($ws, \".oxdock\"))",
+        "PATH_TYPE(PATH_JOIN($ws, \".oxdock/hooks\"))",
+        "IF $dot_kind != \"dir\"",
+        "IF $hooks_kind != \"dir\"",
+        "FAIL_IF_MISSING_HOOK($raw)",
+        ":(icase).oxdock-pre-build-artifact",
+        "APPEND_LINE $gh_out \"present=true\"",
+        "APPEND_LINE $gh_out \"download=true\"",
+    ] {
+        assert!(
+            script.contains(required),
+            "prepare-release/pre-build-hook.oxfile must own {required}"
+        );
+    }
+    // The caller hook is never nested through this script: a
+    // nested spawn starts with a cleared environment and would
+    // strip the runner variables its INHERIT_ENV expects. The
+    // workflow Run step executes it directly instead.
+    for banned in [
+        "FUNC RUN",
+        "ENV OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+        "RUN [\"oxdock\", \".oxdock/hooks/pre-build.oxfile\"]",
+    ] {
+        assert!(
+            !script.contains(banned),
+            "prepare-release/pre-build-hook.oxfile must not nest the caller hook: {banned}"
         );
     }
     let detect = text
@@ -462,9 +491,6 @@ fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
         + text[build_job..detect]
             .find("bootstrap-engine.sh")
             .expect("leg bootstrap before detect");
-    let clear_stale = text
-        .find("- name: Clear stale pre-build artifact staging")
-        .expect("clear-stale step");
     let download = text
         .find("- name: Download pre-build artifact")
         .expect("download step");
@@ -477,8 +503,7 @@ fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
         .expect("DO_BUILD invocation");
     assert!(
         bootstrap < detect
-            && detect < clear_stale
-            && clear_stale < download
+            && detect < download
             && download < run_hook
             && run_hook < cleanup
             && cleanup < do_build,
