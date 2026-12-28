@@ -28,12 +28,16 @@ use oxdock_fs::PathResolver;
 /// Token kinds the audits match on. Identifiers carry their source
 /// spelling with raw-identifier prefixes stripped (`r#parse_spelling`
 /// matches as `parse_spelling`), so raw-identifier syntax cannot evade
-/// identifier matching. All other characters surface as single-char
-/// symbols, which keeps `.` and `::` path access detectable across
-/// whitespace and newlines.
+/// identifier matching. String literals keep their full source
+/// spelling as one `Str` token, so audits can pin literal arguments
+/// (for example a sealed lock path) instead of seeing them lexed
+/// away. All other characters surface as single-char symbols, which
+/// keeps `.` and `::` path access detectable across whitespace and
+/// newlines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Ident(String),
+    Str(String),
     Sym(char),
 }
 
@@ -192,12 +196,15 @@ fn skip_string(bytes: &[u8], open: &StringOpen) -> usize {
     j
 }
 
-/// Tokenize Rust source into identifiers and symbols, stripping line
-/// comments, nested block comments, string and byte and C-string
-/// literals (all Edition 2024 forms), char literals, and byte chars.
-/// Lifetimes (`'a`, `'static`) never trigger char-literal scanning.
-/// Raw identifiers normalize to their bare spelling. Line numbers are
-/// 1-based and preserved through skipped spans for failure reports.
+/// Tokenize Rust source into identifiers, string literals, and
+/// symbols, stripping line comments, nested block comments, char
+/// literals, and byte chars. String, byte-string, and C-string
+/// literals (all Edition 2024 forms) surface as one `Str` token
+/// carrying the full source spelling; their contents never lex as
+/// identifiers or symbols. Lifetimes (`'a`, `'static`) never trigger
+/// char-literal scanning. Raw identifiers normalize to their bare
+/// spelling. Line numbers are 1-based and preserved through skipped
+/// spans for failure reports.
 fn lex(source: &str) -> Vec<(usize, Tok)> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
@@ -241,6 +248,7 @@ fn lex(source: &str) -> Vec<(usize, Tok)> {
         }
         if let Some(open) = string_open(bytes, i) {
             let end = skip_string(bytes, &open);
+            out.push((line, Tok::Str(source[i..end].to_string())));
             line += bytes[i..end].iter().filter(|b| **b == b'\n').count();
             i = end;
             continue;
@@ -665,18 +673,91 @@ fn is_crate_doc_include(tokens: &[CTok]) -> bool {
         && matches!(tokens.get(7).map(|t| &t.2), Some(Tok::Sym('(')))
 }
 
+/// A sealed lock path literal: a plain quoted string naming one
+/// flat file under the crate-root `schemas/` directory. The stem
+/// is checked against the schema-id allowlist on the raw source
+/// spelling, so escape sequences and backslash separators, which
+/// `rustc` would unescape or resolve as separators before
+/// `include_str!` opens the file, never reach the path.
+fn is_sealed_lock_path(literal: &str) -> bool {
+    let Some(path) = literal
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let Some(stem) = path
+        .strip_prefix("../../schemas/")
+        .and_then(|rest| rest.strip_suffix(".schema.json"))
+    else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.ends_with('.')
+        && !stem.contains("..")
+        && stem.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// The sealed lock embed as one exact shape per site:
+/// `const NAME_SCHEMA_LOCK: &str =
+/// include_str!("../../schemas/<id>.schema.json");`
+/// Every production `include_str` in `sealed_schemas.rs` must match
+/// it individually, so several sealed schemas may embed their locks
+/// side by side and each site is still pinned.
+fn is_sealed_lock_include(tokens: &[CTok], idx: usize) -> bool {
+    let Some(start) = idx.checked_sub(6) else {
+        return false;
+    };
+    let Some(window) = tokens.get(start..=idx + 5) else {
+        return false;
+    };
+    let toks: Vec<&Tok> = window.iter().map(|(_, _, tok)| tok).collect();
+    matches!(
+        toks.as_slice(),
+        [
+            Tok::Ident(kw),
+            Tok::Ident(name),
+            Tok::Sym(':'),
+            Tok::Sym('&'),
+            Tok::Ident(ty),
+            Tok::Sym('='),
+            Tok::Ident(inc),
+            Tok::Sym('!'),
+            Tok::Sym('('),
+            Tok::Str(literal),
+            Tok::Sym(')'),
+            Tok::Sym(';'),
+        ] if kw == "const"
+            && name
+                .strip_suffix("_SCHEMA_LOCK")
+                .is_some_and(|prefix| !prefix.is_empty())
+            && ty == "str"
+            && inc == "include_str"
+            && is_sealed_lock_path(literal)
+    )
+}
+
 /// Audit 1 (zero legacy raw execution): banned identifiers in any
 /// span of every `exec/` file. Covers the
 /// deleted raw `&[Step]` drivers and out-of-directory inclusion
 /// macros that would smuggle code past the directory scan.
-fn audit_legacy_execution(tokens: &[CTok]) -> Vec<String> {
+fn audit_legacy_execution(rel: &str, tokens: &[CTok]) -> Vec<String> {
     // `include!` pulls code into the module, so it stays banned in
     // every span: an out-of-directory file would otherwise ride into
     // `exec/` unscanned. `include_str!` and `include_bytes!` load
     // data, never code; they stay banned in production spans while
     // test spans may load fixture text (as `tests.rs` does to audit
-    // handler sources). The one production exemption is the
-    // crate-doc import (`#![doc = include_str!(...)]` first tokens).
+    // handler sources). Production exemptions, each one exact shape:
+    // - The crate-doc import (`#![doc = include_str!(...)]` first tokens).
+    // - The sealed lock embeds in `sealed_schemas.rs`: every
+    //   production `include_str` there must be one exact
+    //   `const NAME_SCHEMA_LOCK: &str =
+    //   include_str!("../../schemas/<id>.schema.json");` site.
+    //   The `SEALED_VALIDATE` rolling locks are data committed
+    //   beside the crate, verified on every call, never code.
     let banned_both = [
         "execute_steps",
         "execute_single_step",
@@ -699,6 +780,9 @@ fn audit_legacy_execution(tokens: &[CTok]) -> Vec<String> {
             continue;
         }
         if idx == 5 && is_crate_doc_include(tokens) {
+            continue;
+        }
+        if rel == "sealed_schemas.rs" && is_sealed_lock_include(tokens, idx) {
             continue;
         }
         out.push(format!("Audit 1: banned `include_str` at line {line}"));
@@ -1068,7 +1152,7 @@ fn audit_step_ctx(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// Run every audit over one classified file.
 fn audit_exec_file(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    out.extend(audit_legacy_execution(tokens));
+    out.extend(audit_legacy_execution(rel, tokens));
     out.extend(audit_fold_markers(rel, tokens));
     out.extend(audit_resolution(rel, tokens));
     out.extend(audit_single_owners(rel, tokens));
@@ -1574,6 +1658,25 @@ fn lexer_survives_trailing_backslash_at_eof() {
     );
 }
 
+/// A string literal surfaces as one `Str` token carrying its full
+/// source spelling, so audits can pin literal arguments.
+#[test]
+fn lexer_preserves_string_literal_spelling() {
+    let toks = lex("let p = \"../../schemas/oxdock.release.schema.json\";");
+    let strings: Vec<&str> = toks
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Tok::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        strings,
+        vec!["\"../../schemas/oxdock.release.schema.json\""],
+        "literal spelling kept: {strings:?}"
+    );
+}
+
 /// Char and byte-char escapes of every width scan as one literal:
 /// `\xNN` hex, `\u{...}`, and multibyte UTF-8 scalars never leak
 /// trailing bytes as tokens, and lifetimes still lex as lifetimes.
@@ -1839,4 +1942,74 @@ fn audit_accepts_comments_mentioning_banned_tokens() {
     let src = "// scope_enter, resolve_tag, and AliasTargets are discussed here\nfn f() {}";
     let v = audit_exec_file("handlers.rs", &classified(src));
     assert!(v.is_empty(), "comments pass: {v:?}");
+}
+
+/// The sealed lock embed stays exempt in `sealed_schemas.rs` only:
+/// the exact `const *_SCHEMA_LOCK` shape with a lock path.
+#[test]
+fn audit_accepts_sealed_lock_include_only_in_sealed_schemas() {
+    let src = "const RELEASE_SCHEMA_LOCK: &str = \
+               include_str!(\"../../schemas/oxdock.release.schema.json\");";
+    let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+    assert!(v.is_empty(), "sealed lock embed passes: {v:?}");
+    let v = audit_exec_file("handlers.rs", &classified(src));
+    assert!(
+        v.iter().any(|s| s.contains("include_str")),
+        "same embed elsewhere flagged: {v:?}"
+    );
+}
+
+/// Several sealed schemas embed their locks side by side: every
+/// site matching the exact shape passes on its own.
+#[test]
+fn audit_accepts_multiple_sealed_lock_includes() {
+    let src = "const RELEASE_SCHEMA_LOCK: &str = \
+               include_str!(\"../../schemas/oxdock.release.schema.json\");\n\
+               const SECOND_SCHEMA_LOCK: &str = \
+               include_str!(\"../../schemas/oxdock.second.schema.json\");";
+    let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+    assert!(v.is_empty(), "multiple lock embeds pass: {v:?}");
+}
+
+/// Any `include_str` in `sealed_schemas.rs` beyond the exact lock
+/// shape fails Audit 1: a non-`const` binding, a path outside
+/// `../../schemas/*.schema.json`, an escape or backslash traversal
+/// in the path stem, a name without a non-empty `_SCHEMA_LOCK`
+/// prefix, a method chain, or a missing terminator.
+#[test]
+fn audit_rejects_include_str_beyond_the_sealed_lock_shape() {
+    for src in [
+        "fn f() { let s = include_str!(\"fixture.json\"); }",
+        "const X_SCHEMA_LOCK: &str = include_str!(\"../../Cargo.toml\");",
+        "const X_SCHEMA_LOCK: &str = include_str!(\"schemas/x.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.json\");",
+        "const X_SCHEMA_LOCK: &str = \
+         include_str!(\"../../schemas/nested/x.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = \
+         include_str!(\"../../schemas/\\x2e\\x2e\\x2fx.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = \
+         include_str!(\"../../schemas/\\u{2e}\\u{2e}\\u{2f}out.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = \
+         include_str!(\"../../schemas/..\\\\x.schema.json\");",
+        "const OTHER: &str = include_str!(\"../../schemas/x.schema.json\");",
+        "const _SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = \
+         include_str!(\"../../schemas/x.schema.json\").trim_ascii();",
+        "const X_SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\")",
+    ] {
+        let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+        assert!(
+            v.iter().any(|s| s.contains("include_str")),
+            "off-shape include flagged: {src} -> {v:?}"
+        );
+    }
+    // One exact embed does not license a second off-shape site.
+    let src = "const X_SCHEMA_LOCK: &str = \
+               include_str!(\"../../schemas/x.schema.json\");\n\
+               fn f() { let s = include_str!(\"../../Cargo.toml\"); }";
+    let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+    assert!(
+        v.iter().any(|s| s.contains("include_str")),
+        "second off-shape include flagged: {v:?}"
+    );
 }
