@@ -44,74 +44,64 @@ license = "Apache-2.0"
 repository = "https://github.com/jzombie/rust-oxdock"
 publish = true
 
-# Release inputs: the whole reusable release pipeline configures
-# from this table. Target to runner mapping lives in
-# .github/scripts/release/helpers/rust-helpers.oxfile; every key
-# below is optional for downstream repos (defaults in parens):
-#   release_branch: staging branch real publishes dispatch from
-#     (default "pre-release"; dispatch input wins)
-#   release_bins: products to build (required when shipping bins)
-#   release_targets: triples or triple@os specs (default five)
-#   release_artifacts: "tarball" and/or "raw" per leg
-#     (default ["tarball"])
-#   release_build_args: extra cargo build flags
-#     (default ["--all-features"] in oxdock-release.oxfile)
-#   release_first_leg_assets: workspace-relative files staged on
-#     the first leg only, beside its artifacts (default none;
-#     requires non-empty release_bins)
-#   release_installer_variant: "generic" or "oxdock" generates
-#     install.sh/install.ps1 (plus install.oxfile for oxdock) on
-#     the first leg from the pipeline's oxdock-installer crate
-#     (default none; requires the tarball format and bins).
-#     The crate also emits INSTALL.md beside
-#     the scripts, gated to built platforms it can select;
-#     resolve composes it into the final notes (previewed in
-#     the resolve summary), staging verifies the leg file
-#     matches, and the sweep attaches it like the scripts
-#   release_installer_latest_base / release_installer_tag_base:
-#     download directory URLs on any host (defaults derived from
-#     the [workspace.package] repository URL as
-#     <repo>/releases/latest/download and <repo>/releases/download)
-#   release_installer_product: product override (default first
-#     release_bins entry)
-#   release_notes_addendum: markdown composed above the
-#     changelog body in the release notes (below the install
-#     section when one ships; default none, present-but-blank
-#     fails at resolve)
-#   release_usage_commands: list of {title, command} tables;
-#     each shell command runs once at resolve on the resolve
-#     runner and its stdout is embedded under a ## Usage
-#     heading in the release notes (below the install section
-#     when one ships; the command itself is not shown; titles
-#     are arbitrary headings, not validated against
-#     release_bins; default none; a blank title or command, a
-#     newline in a title or command, a duplicate title, a
-#     failed capture, empty output, or blank
-#     RUNNER_OS/RUNNER_ARCH fails at resolve)
-#   release_publish_crates_io: cargo publish in finalize
-#     (default false; opt-in so repos never publish by accident)
-#   release_github_release: tag and GitHub Release in finalize
-#     (default true; false is registry-only. Both toggles false
-#     fails at resolve: nothing would publish or release)
+# Release config. Closed schema: unknown keys fail at resolve.
+#
+# Flat defaults:
+# - release_branch: "pre-release"
+#      staging branch real publishes dispatch from.
+# - release_notes_addendum: none
+#      markdown composed into release notes above the changelog.
+# - release_usage_commands: none
+#      shell commands whose stdout forms the Usage section.
 [workspace.metadata.release]
 release_branch = "pre-release"
-release_bins = ["oxdock", "oxdock-render"]
-release_targets = [
+release_usage_commands = [
+    { title = "oxdock", command = "cargo run --locked -p oxdock --all-features -- -h" },
+    { title = "oxdock-render", command = "cargo run --locked -p oxdock-render --all-features -- -h" },
+]
+
+# Cargo defaults:
+# - build_args: ["--all-features"]
+#      extra flags passed to cargo build.
+# - publish_crates_io: false
+#      run cargo publish in finalize.
+# - skip_verify: false
+#      add --no-verify to the publish probe and live rounds.
+[workspace.metadata.release.cargo]
+build_args = ["--all-features"]
+publish_crates_io = true
+
+# GitHub defaults:
+# - release: true
+#      tag and cut the GitHub release in finalize.
+# - bins: none
+#      products to build into release assets; required when shipping.
+# - targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+#      build-matrix triples or triple@os specs.
+# - artifacts: ["tarball"]
+#      per-leg formats, "tarball" and/or "raw".
+# - first_leg_assets: none
+#      files staged beside the first leg artifacts.
+# - installer_variant: none
+#      "generic" or "oxdock" installer scripts to generate.
+# - installer_latest_base: <repository>/releases/latest/download
+#      latest download directory URL.
+# - installer_tag_base: <repository>/releases/download
+#      per-tag download directory URL.
+# - installer_product: first bins entry
+#      installer product name.
+[workspace.metadata.release.github]
+release = true
+bins = ["oxdock", "oxdock-render"]
+targets = [
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 ]
-release_artifacts = ["tarball"]
-release_build_args = ["--all-features"]
-release_installer_variant = "oxdock"
-release_publish_crates_io = true
-release_github_release = true
-release_usage_commands = [
-    { title = "oxdock", command = "cargo run --locked -p oxdock --all-features -- -h" },
-    { title = "oxdock-render", command = "cargo run --locked -p oxdock-render --all-features -- -h" },
-]
+artifacts = ["tarball"]
+installer_variant = "oxdock"
 
 # Promotion to main (separate from the release config above): the staging
 # branch promotions originate from, the branch promotions target, and the

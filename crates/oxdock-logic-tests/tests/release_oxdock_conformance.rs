@@ -459,7 +459,7 @@ fn manifest_with_bins(bins: &str) -> String {
             version = "9.9.9-t"
 
             [workspace.metadata.release]
-            release_bins = [{bins}]
+            github.bins = [{bins}]
         "#},
         bins = bins
     )
@@ -503,7 +503,7 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
         version = "9.9.9-t"
 
         [workspace.metadata.release]
-        release_bins = ["oxdock", "oxdock-render"]
+        github.bins = ["oxdock", "oxdock-render"]
     "#};
     let run = oxdock_harness(manifest)?;
     let plan = run.execute()?;
@@ -538,9 +538,9 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
 
 /// OxDock's resolve reads the whole manifest surface: raw-only
 /// formats pass the single-binary raw check at resolve, and
-/// release_github_release=false rides the plan to the contract
+/// github.release=false rides the plan to the contract
 /// gate (finalize then skips tag and release creation) while
-/// release_publish_crates_io=true rides it too (the wrapper
+/// cargo.publish_crates_io=true rides it too (the wrapper
 /// then permits its crates.io OIDC exchange in finalize).
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -552,10 +552,10 @@ fn oxdock_resolve_reads_full_manifest_config() -> Result<()> {
         version = "9.9.9-t"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
-        release_artifacts = ["raw"]
-        release_github_release = false
-        release_publish_crates_io = true
+        github.bins = ["demo"]
+        github.artifacts = ["raw"]
+        github.release = false
+        cargo.publish_crates_io = true
     "#};
     let run = oxdock_harness(manifest)?;
     run.manager.respond(
@@ -597,13 +597,13 @@ fn oxdock_manifest(extra: &str) -> String {
 }
 
 /// Library-only repos resolve through OxDock's own file with no
-/// script edits: no release_bins key means zero legs, and the
+/// script edits: no github.bins key means zero legs, and the
 /// notes-only plan still carries version, branch, and toggle.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 #[cfg(feature = "markdown")]
 fn oxdock_resolve_library_only_has_no_legs() -> Result<()> {
-    let run = oxdock_harness(&oxdock_manifest("release_publish_crates_io = true\n"))?;
+    let run = oxdock_harness(&oxdock_manifest("cargo.publish_crates_io = true\n"))?;
     let plan = run.execute()?;
     assert_eq!(
         plan,
@@ -634,13 +634,13 @@ fn oxdock_resolve_library_only_has_no_legs() -> Result<()> {
 fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
     for extra in [
         indoc::indoc! {r#"
-            release_bins = ["demo"]
-            release_github_release = false
-            release_publish_crates_io = false
+            github.bins = ["demo"]
+            github.release = false
+            cargo.publish_crates_io = false
         "#},
         indoc::indoc! {r#"
-            release_bins = ["demo"]
-            release_github_release = false
+            github.bins = ["demo"]
+            github.release = false
         "#},
     ] {
         let run = oxdock_harness(&oxdock_manifest(extra))?;
@@ -652,20 +652,20 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
         );
     }
     let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
-            release_publish_crates_io = true
-            release_first_leg_assets = ["install.sh"]
+            cargo.publish_crates_io = true
+            github.first_leg_assets = ["install.sh"]
         "#}))?;
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
     assert!(
-        rendered.contains("requires non-empty release_bins"),
+        rendered.contains("requires non-empty github.bins"),
         "assets without bins must fail at resolve: {rendered}"
     );
     for directory in [false, true] {
         let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
-                release_bins = ["demo"]
-                release_publish_crates_io = true
-                release_first_leg_assets = ["install.sh"]
+                github.bins = ["demo"]
+                cargo.publish_crates_io = true
+                github.first_leg_assets = ["install.sh"]
             "#}))?;
         if directory {
             let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
@@ -679,9 +679,9 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
         );
     }
     let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
-            release_bins = ["demo"]
-            release_publish_crates_io = true
-            release_build_args = ["not-a-flag"]
+            github.bins = ["demo"]
+            cargo.publish_crates_io = true
+            cargo.build_args = ["not-a-flag"]
         "#}))?;
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
@@ -690,8 +690,8 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
         "bad build args must fail at resolve: {rendered}"
     );
     let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
-            release_bins = ["demo"]
-            release_publish_crates_io = "maybe"
+            github.bins = ["demo"]
+            cargo.publish_crates_io = "maybe"
         "#}))?;
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
@@ -699,6 +699,164 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
         rendered.contains("BOOL") || rendered.contains("EXIT requested"),
         "unconvertible publish toggle must fail at resolve: {rendered}"
     );
+    let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
+            github.bins = ["demo"]
+            cargo.publish_crates_io = true
+            cargo.skip_verify = "maybe"
+        "#}))?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("BOOL") || rendered.contains("EXIT requested"),
+        "unconvertible skip_verify must fail at resolve: {rendered}"
+    );
+    Ok(())
+}
+
+/// The release schema is closed: outdated flat keys, typos, and
+/// unknown group keys all fail at resolve in one diagnostic naming
+/// every unknown key, before any staging or build work runs. There
+/// is no alias path: yesterday's flat keys are simply unknown.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_rejects_unknown_release_keys_listing_every_unknown() -> Result<()> {
+    let run = oxdock_harness(indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "9.9.9-t"
+
+            [workspace.metadata.release]
+            release_bins = ["demo"]
+            release_publish_crates_io = true
+            typo_key = true
+            cargo.publish_arg = true
+            github.bogus_key = true
+        "#})?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    let rendered = format!("{chain}{stderr}");
+    for unknown in [
+        "workspace.metadata.release.release_bins",
+        "workspace.metadata.release.release_publish_crates_io",
+        "workspace.metadata.release.typo_key",
+        "workspace.metadata.release.cargo.publish_arg",
+        "workspace.metadata.release.github.bogus_key",
+    ] {
+        assert!(
+            rendered.contains(unknown),
+            "one diagnostic must name every unknown key ({unknown}): {rendered}"
+        );
+    }
+    assert!(
+        run.manager.calls().is_empty(),
+        "unknown keys must fail before any staging or build work"
+    );
+    Ok(())
+}
+
+/// ASSERT_RELEASE_SCHEMA through the library harness (no markdown
+/// feature needed): workspace and single-crate package prefixes,
+/// dual-table rejection, and non-table groups reported in the same
+/// diagnostic as every other unknown key.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let workspace_unknowns = manifest_value(
+        true,
+        vec![
+            ("release_bins", list_value(&["demo"])),
+            ("cargo.bogus", oxdock_core::Value::bool(true)),
+            ("github.nope", oxdock_core::Value::bool(true)),
+        ],
+    );
+    let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![workspace_unknowns]);
+    let rendered = format!("{chain}{stderr}");
+    for unknown in [
+        "workspace.metadata.release.release_bins",
+        "workspace.metadata.release.cargo.bogus",
+        "workspace.metadata.release.github.nope",
+    ] {
+        assert!(
+            rendered.contains(unknown),
+            "workspace diagnostic must name {unknown}: {rendered}"
+        );
+    }
+    let package_unknowns = manifest_value(
+        false,
+        vec![
+            ("release_bins", list_value(&["demo"])),
+            ("cargo.bogus", oxdock_core::Value::bool(true)),
+        ],
+    );
+    let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![package_unknowns]);
+    let rendered = format!("{chain}{stderr}");
+    for unknown in [
+        "package.metadata.release.release_bins",
+        "package.metadata.release.cargo.bogus",
+    ] {
+        assert!(
+            rendered.contains(unknown),
+            "package diagnostic must name {unknown}: {rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("workspace.metadata.release.release_bins"),
+        "package diagnostic must not invent a workspace path: {rendered}"
+    );
+    use std::collections::BTreeMap;
+    let empty_release = || oxdock_core::Value::map(BTreeMap::new());
+    let mut ws_metadata = BTreeMap::new();
+    ws_metadata.insert("release".to_string(), empty_release());
+    let mut ws = BTreeMap::new();
+    ws.insert("metadata".to_string(), oxdock_core::Value::map(ws_metadata));
+    let mut pkg_metadata = BTreeMap::new();
+    pkg_metadata.insert("release".to_string(), empty_release());
+    let mut pkg = BTreeMap::new();
+    pkg.insert(
+        "metadata".to_string(),
+        oxdock_core::Value::map(pkg_metadata),
+    );
+    let mut dual = BTreeMap::new();
+    dual.insert("workspace".to_string(), oxdock_core::Value::map(ws));
+    dual.insert("package".to_string(), oxdock_core::Value::map(pkg));
+    let (chain, stderr) =
+        run.call_err("ASSERT_RELEASE_SCHEMA", vec![oxdock_core::Value::map(dual)]);
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("both workspace.metadata.release and package.metadata.release"),
+        "dual release tables must fail closed naming both: {rendered}"
+    );
+    let non_tables = manifest_value(
+        true,
+        vec![
+            ("release_bins", list_value(&["demo"])),
+            ("cargo", oxdock_core::Value::bool(true)),
+            ("github", oxdock_core::Value::bool(false)),
+        ],
+    );
+    let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![non_tables]);
+    let rendered = format!("{chain}{stderr}");
+    for unknown in [
+        "workspace.metadata.release.release_bins",
+        "workspace.metadata.release.cargo (not a table)",
+        "workspace.metadata.release.github (not a table)",
+    ] {
+        assert!(
+            rendered.contains(unknown),
+            "non-table groups must share the diagnostic ({unknown}): {rendered}"
+        );
+    }
+    let legal = manifest_value(
+        false,
+        vec![
+            ("release_branch", str_value("hotfix")),
+            ("cargo.skip_verify", oxdock_core::Value::bool(true)),
+            ("github.bins", list_value(&["demo"])),
+            ("github.release", oxdock_core::Value::bool(true)),
+        ],
+    );
+    run.call("ASSERT_RELEASE_SCHEMA", vec![legal])?;
     Ok(())
 }
 
@@ -929,16 +1087,29 @@ fn engine_path(path: &GuardedPath) -> String {
 }
 
 /// Minimal manifest value carrying just metadata.release overrides
-/// for the library tests. Set `workspace` false for the
-/// single-crate [package.metadata.release] shape.
+/// for the library tests. Dotted keys (`github.bins`,
+/// `github.release`) nest under their group table; flat keys stay
+/// flat. Set `workspace` false for the single-crate
+/// [package.metadata.release] shape.
 fn manifest_value(
     workspace: bool,
     release_keys: Vec<(&str, oxdock_core::Value)>,
 ) -> oxdock_core::Value {
     use std::collections::BTreeMap;
     let mut release = BTreeMap::new();
+    let mut groups: BTreeMap<String, BTreeMap<String, oxdock_core::Value>> = BTreeMap::new();
     for (key, value) in release_keys {
-        release.insert(key.to_string(), value);
+        if let Some((group, sub)) = key.split_once('.') {
+            groups
+                .entry(group.to_string())
+                .or_default()
+                .insert(sub.to_string(), value);
+        } else {
+            release.insert(key.to_string(), value);
+        }
+    }
+    for (group, subtable) in groups {
+        release.insert(group, oxdock_core::Value::map(subtable));
     }
     let mut metadata = BTreeMap::new();
     metadata.insert("release".to_string(), oxdock_core::Value::map(release));
@@ -962,7 +1133,7 @@ fn manifest_value(
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_resolve_bins_reads_manifest_and_dedupes() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("release_bins", list_value(&["demo", "other"]))]);
+    let manifest = manifest_value(true, vec![("github.bins", list_value(&["demo", "other"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -1262,7 +1433,7 @@ fn rust_lib_resolve_installer_cargo_gates_on_publish() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("release_artifacts", list_value(&["raw"]))]);
+    let manifest = manifest_value(true, vec![("github.artifacts", list_value(&["raw"]))]);
     let formats = run.call(
         "RESOLVE_FORMATS",
         vec![
@@ -1309,7 +1480,7 @@ fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
             vec![
                 manifest_value(
                     true,
-                    vec![("release_artifacts", oxdock_core::Value::list(vec![]))],
+                    vec![("github.artifacts", oxdock_core::Value::list(vec![]))],
                 ),
                 str_value(""),
                 oxdock_core::Value::bool(true),
@@ -1347,7 +1518,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("release_build_args", list_value(&["--no-default-features"]))],
+                vec![("cargo.build_args", list_value(&["--no-default-features"]))],
             ),
             list_value(&["--all-features"]),
         ],
@@ -1362,7 +1533,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("release_build_args", oxdock_core::Value::list(vec![]))],
+                vec![("cargo.build_args", oxdock_core::Value::list(vec![]))],
             ),
             list_value(&["--all-features"]),
         ],
@@ -1388,7 +1559,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         let (_, stderr) = run.call_err(
             "RESOLVE_BUILD_ARGS",
             vec![
-                manifest_value(true, vec![("release_build_args", list_value(&[bad]))]),
+                manifest_value(true, vec![("cargo.build_args", list_value(&[bad]))]),
                 list_value(&[]),
             ],
         );
@@ -1401,7 +1572,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
 }
 
 /// Want-bins derives from the manifest alone: absent or empty
-/// release_bins means library-only (false), a declared product
+/// github.bins means library-only (false), a declared product
 /// means true, and a non-list value fails closed at the binding.
 /// Both manifest shapes answer identically.
 #[test]
@@ -1410,34 +1581,34 @@ fn rust_lib_resolve_want_bins_derives_from_manifest() -> Result<()> {
     let run = rust_lib_harness()?;
     for workspace in [true, false] {
         let got = run.call("RESOLVE_WANT_BINS", vec![manifest_value(workspace, vec![])])?;
-        assert_eq!(got, serde_json::json!(false), "absent release_bins");
+        assert_eq!(got, serde_json::json!(false), "absent github.bins");
         let got = run.call(
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("release_bins", oxdock_core::Value::list(vec![]))],
+                vec![("github.bins", oxdock_core::Value::list(vec![]))],
             )],
         )?;
-        assert_eq!(got, serde_json::json!(false), "empty release_bins");
+        assert_eq!(got, serde_json::json!(false), "empty github.bins");
         let got = run.call(
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("release_bins", list_value(&["demo"]))],
+                vec![("github.bins", list_value(&["demo"]))],
             )],
         )?;
-        assert_eq!(got, serde_json::json!(true), "declared release_bins");
+        assert_eq!(got, serde_json::json!(true), "declared github.bins");
         let (chain, stderr) = run.call_err(
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("release_bins", str_value("demo"))],
+                vec![("github.bins", str_value("demo"))],
             )],
         );
         let rendered = format!("{chain}{stderr}");
         assert!(
             rendered.contains("LIST") || rendered.contains("EXIT requested"),
-            "non-list release_bins must fail closed: {rendered}"
+            "non-list github.bins must fail closed: {rendered}"
         );
     }
     Ok(())
@@ -1461,7 +1632,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
         vec![manifest_value(
             true,
             vec![(
-                "release_first_leg_assets",
+                "github.first_leg_assets",
                 list_value(&["install.sh", "extras/NOTICE.txt"]),
             )],
         )],
@@ -1483,7 +1654,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
             "RESOLVE_FIRST_LEG_ASSETS",
             vec![manifest_value(
                 true,
-                vec![("release_first_leg_assets", list_value(&[bad]))],
+                vec![("github.first_leg_assets", list_value(&[bad]))],
             )],
         );
         assert!(
@@ -1502,7 +1673,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
             "RESOLVE_FIRST_LEG_ASSETS",
             vec![manifest_value(
                 true,
-                vec![("release_first_leg_assets", list_value(&[bad]))],
+                vec![("github.first_leg_assets", list_value(&[bad]))],
             )],
         );
         assert!(
@@ -1515,7 +1686,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
         vec![manifest_value(
             true,
             vec![(
-                "release_first_leg_assets",
+                "github.first_leg_assets",
                 list_value(&["a/NOTICE", "b/NOTICE"]),
             )],
         )],
@@ -1560,7 +1731,7 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
             "RESOLVE_PUBLISH_CRATES_IO",
             vec![manifest_value(
                 true,
-                vec![("release_publish_crates_io", oxdock_core::Value::bool(given))],
+                vec![("cargo.publish_crates_io", oxdock_core::Value::bool(given))],
             )],
         )?;
         assert_eq!(got, serde_json::json!(want), "explicit publish={given}");
@@ -1576,7 +1747,7 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
             "RESOLVE_GITHUB_RELEASE",
             vec![manifest_value(
                 true,
-                vec![("release_github_release", oxdock_core::Value::bool(given))],
+                vec![("github.release", oxdock_core::Value::bool(given))],
             )],
         )?;
         assert_eq!(
@@ -1585,21 +1756,33 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
             "explicit github_release={given}"
         );
     }
+    let skip_off = run.call("RESOLVE_SKIP_VERIFY", vec![manifest_value(true, vec![])])?;
+    assert_eq!(
+        skip_off,
+        serde_json::json!(false),
+        "absent skip_verify key defaults off (cargo verifies)"
+    );
+    for (given, want) in [(true, true), (false, false)] {
+        let got = run.call(
+            "RESOLVE_SKIP_VERIFY",
+            vec![manifest_value(
+                true,
+                vec![("cargo.skip_verify", oxdock_core::Value::bool(given))],
+            )],
+        )?;
+        assert_eq!(got, serde_json::json!(want), "explicit skip_verify={given}");
+    }
     // String spellings ride the same engine BOOL binding every
     // typed BOOL parameter uses; unconvertible values fail there.
     for (func, key, given, want) in [
         (
             "RESOLVE_PUBLISH_CRATES_IO",
-            "release_publish_crates_io",
+            "cargo.publish_crates_io",
             "true",
             true,
         ),
-        (
-            "RESOLVE_GITHUB_RELEASE",
-            "release_github_release",
-            "false",
-            false,
-        ),
+        ("RESOLVE_GITHUB_RELEASE", "github.release", "false", false),
+        ("RESOLVE_SKIP_VERIFY", "cargo.skip_verify", "true", true),
     ] {
         let got = run.call(
             func,
@@ -1645,7 +1828,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("release_installer_product", str_value("oxdock-render"))],
+                vec![("github.installer_product", str_value("oxdock-render"))],
             ),
             bins(),
             str_value("generic"),
@@ -1661,7 +1844,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("release_installer_product", str_value("custom"))],
+                vec![("github.installer_product", str_value("custom"))],
             ),
             list_value(&[]),
             str_value("generic"),
@@ -1677,7 +1860,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("release_installer_product", str_value("oxdock-render"))],
+                vec![("github.installer_product", str_value("oxdock-render"))],
             ),
             bins(),
             str_value("oxdock"),
@@ -1704,7 +1887,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
     let (chain, stderr) = run.call_err(
         "RESOLVE_INSTALLER_PRODUCT",
         vec![
-            manifest_value(true, vec![("release_installer_product", str_value("  "))]),
+            manifest_value(true, vec![("github.installer_product", str_value("  "))]),
             bins(),
             str_value("generic"),
         ],
@@ -1868,9 +2051,9 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
             repository = "https://github.com/acme/demo"
 
             [workspace.metadata.release]
-            release_bins = ["oxdock", "oxdock-render"]
-            release_publish_crates_io = true
-            release_installer_variant = "oxdock"
+            github.bins = ["oxdock", "oxdock-render"]
+            cargo.publish_crates_io = true
+            github.installer_variant = "oxdock"
         "#})?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -2012,9 +2195,9 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
             repository = "git@git.example.com:/acme/demo.git"
 
             [workspace.metadata.release]
-            release_bins = ["demo"]
-            release_publish_crates_io = true
-            release_installer_variant = "generic"
+            github.bins = ["demo"]
+            cargo.publish_crates_io = true
+            github.installer_variant = "generic"
         "#})?;
     // Resolve composes the final notes now: it reads cargo
     // metadata for the Cargo pairs and runs the installer
@@ -2136,7 +2319,7 @@ fn oxdock_build_generic_installer_derives_bases_from_any_host() -> Result<()> {
     Ok(())
 }
 
-/// A GitHub-only release (`release_publish_crates_io = false`)
+/// A GitHub-only release (`cargo.publish_crates_io = false`)
 /// never publishes, so generation receives the blank Cargo installs flag
 /// even when the package itself is publishable: the instructions
 /// must not advertise an install version that will not exist.
@@ -2151,9 +2334,9 @@ fn oxdock_build_skips_cargo_block_when_crates_io_publish_is_off() -> Result<()> 
             repository = "https://github.com/acme/demo"
 
             [workspace.metadata.release]
-            release_bins = ["demo"]
-            release_publish_crates_io = false
-            release_installer_variant = "generic"
+            github.bins = ["demo"]
+            cargo.publish_crates_io = false
+            github.installer_variant = "generic"
         "#})?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -2263,10 +2446,10 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 repository = "https://example.com/acme/demo"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_installer_variant = "plain"
+                github.bins = ["demo"]
+                github.installer_variant = "plain"
             "#},
-            "invalid release_installer_variant 'plain' (want generic or oxdock, or remove the key to ship no installer scripts)",
+            "invalid github.installer_variant 'plain' (want generic or oxdock, or remove the key to ship no installer scripts)",
         ),
         (
             indoc::indoc! {r#"
@@ -2276,9 +2459,9 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 repository = "https://example.com/acme/demo"
 
                 [workspace.metadata.release]
-                release_installer_variant = "generic"
+                github.installer_variant = "generic"
             "#},
-            "release_installer_variant requires non-empty release_bins",
+            "github.installer_variant requires non-empty github.bins",
         ),
         (
             indoc::indoc! {r#"
@@ -2288,11 +2471,11 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 repository = "https://example.com/acme/demo"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_artifacts = ["raw"]
-                release_installer_variant = "generic"
+                github.bins = ["demo"]
+                github.artifacts = ["raw"]
+                github.installer_variant = "generic"
             "#},
-            "release_installer_variant requires the tarball format",
+            "github.installer_variant requires the tarball format",
         ),
         (
             indoc::indoc! {r#"
@@ -2301,8 +2484,8 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 version = "9.9.9-t"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_installer_variant = "generic"
+                github.bins = ["demo"]
+                github.installer_variant = "generic"
             "#},
             "cannot derive installer bases from repository ''",
         ),
@@ -2314,8 +2497,8 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 repository = "https://example.com"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_installer_variant = "generic"
+                github.bins = ["demo"]
+                github.installer_variant = "generic"
             "#},
             "cannot derive installer bases from repository 'https://example.com'",
         ),
@@ -2327,9 +2510,9 @@ fn oxdock_resolve_rejects_invalid_installer_config() -> Result<()> {
                 repository = "https://example.com/acme/demo"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_installer_variant = "generic"
-                release_installer_latest_base = "https://example.com/$(evil)/latest"
+                github.bins = ["demo"]
+                github.installer_variant = "generic"
+                github.installer_latest_base = "https://example.com/$(evil)/latest"
             "#},
             "invalid installer latest base",
         ),
@@ -2362,9 +2545,9 @@ fn oxdock_resolve_rejects_installer_name_collisions() -> Result<()> {
                 repository = "https://example.com/acme/demo"
 
                 [workspace.metadata.release]
-                release_bins = ["demo"]
-                release_first_leg_assets = ["{generated}"]
-                release_installer_variant = "generic"
+                github.bins = ["demo"]
+                github.first_leg_assets = ["{generated}"]
+                github.installer_variant = "generic"
             "#},
             generated = generated
         );
@@ -2397,9 +2580,9 @@ fn oxdock_resolve_encodes_declared_extras_into_plan() -> Result<()> {
             repository = "https://example.com/acme/demo"
 
             [workspace.metadata.release]
-            release_bins = ["demo"]
-            release_first_leg_assets = ["NOTICE.txt", "extras/demo.bash"]
-            release_installer_variant = "generic"
+            github.bins = ["demo"]
+            github.first_leg_assets = ["NOTICE.txt", "extras/demo.bash"]
+            github.installer_variant = "generic"
         "#})?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.write_file(&run.root.join("NOTICE.txt")?, b"notice")?;
@@ -2438,9 +2621,9 @@ fn oxdock_resolve_composes_install_section_and_pins_digest() -> Result<()> {
             repository = "https://github.com/acme/demo"
 
             [workspace.metadata.release]
-            release_bins = ["demo"]
-            release_publish_crates_io = true
-            release_installer_variant = "generic"
+            github.bins = ["demo"]
+            cargo.publish_crates_io = true
+            github.installer_variant = "generic"
         "#})?;
     run.manager.respond(
         "cargo metadata",
@@ -2535,7 +2718,7 @@ fn oxdock_resolve_composes_manifest_addendum_above_changelog_body() -> Result<()
         version = "9.9.9-t"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
+        github.bins = ["demo"]
         release_notes_addendum = """
         > [!IMPORTANT]
         > Before upgrading, stop the gateway daemon.
@@ -2581,8 +2764,8 @@ fn oxdock_resolve_composes_install_addendum_and_changelog_in_order() -> Result<(
         repository = "https://github.com/acme/demo"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
-        release_installer_variant = "generic"
+        github.bins = ["demo"]
+        github.installer_variant = "generic"
         release_notes_addendum = """
         > [!IMPORTANT]
         > Before upgrading, stop the gateway daemon.
@@ -2646,8 +2829,8 @@ fn oxdock_resolve_composes_install_usage_addendum_and_changelog_in_order() -> Re
         repository = "https://github.com/acme/demo"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
-        release_installer_variant = "generic"
+        github.bins = ["demo"]
+        github.installer_variant = "generic"
         release_notes_addendum = "Addendum line."
         release_usage_commands = [
           {title = "Demo Tool", command = "demo-help"},
@@ -2724,7 +2907,7 @@ fn oxdock_resolve_fails_closed_on_blank_addendum() -> Result<()> {
         version = "9.9.9-t"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
+        github.bins = ["demo"]
         release_notes_addendum = "   "
     "#};
     let run = oxdock_harness(manifest)?;
@@ -2751,10 +2934,10 @@ fn oxdock_build_stages_both_formats_and_configured_assets() -> Result<()> {
         version = "9.9.9-t"
 
         [workspace.metadata.release]
-        release_bins = ["demo"]
-        release_artifacts = ["tarball", "raw"]
-        release_build_args = ["--no-default-features"]
-        release_first_leg_assets = ["install.sh", "extras/NOTICE"]
+        github.bins = ["demo"]
+        github.artifacts = ["tarball", "raw"]
+        cargo.build_args = ["--no-default-features"]
+        github.first_leg_assets = ["install.sh", "extras/NOTICE"]
     "#};
     let run = oxdock_harness(manifest)?;
     let root = run.root.clone();
@@ -2829,7 +3012,7 @@ fn oxdock_build_stages_both_formats_and_configured_assets() -> Result<()> {
     Ok(())
 }
 
-/// Without release_first_leg_assets in the manifest, no leg stages
+/// Without github.first_leg_assets in the manifest, no leg stages
 /// installer stubs even when the files sit in the checkout: the
 /// asset list is manifest-driven, never hardcoded per repo.
 #[test]
@@ -3068,7 +3251,7 @@ fn oxdock_publish_dry_run_probes_only() -> Result<()> {
             version = "9.9.9-t"
 
             [workspace.metadata.release]
-            release_publish_crates_io = true
+            cargo.publish_crates_io = true
         "#})?;
     run.execute_call(
         "DO_PUBLISH",
@@ -3098,6 +3281,105 @@ fn oxdock_publish_dry_run_probes_only() -> Result<()> {
     Ok(())
 }
 
+/// cargo.skip_verify=true rides the dry-run probe: a pipeline dry
+/// run proves the same packaging the live publish will run, so the
+/// probe carries `--no-verify` beside `--dry-run` instead of failing
+/// on a verify build the caller opted out of.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_publish_skip_verify_rides_dry_run_probe() -> Result<()> {
+    let run = oxdock_harness(indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "9.9.9-t"
+
+            [workspace.metadata.release]
+            cargo.publish_crates_io = true
+            cargo.skip_verify = true
+        "#})?;
+    run.execute_call(
+        "DO_PUBLISH",
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::bool(true),
+        ],
+    )?;
+    let binding = run.manager.calls();
+    let argvs: Vec<&Vec<String>> = binding
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(argv) => Some(argv),
+            Call::Shell(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        argvs,
+        vec![&vec![
+            "cargo".to_string(),
+            "publish".to_string(),
+            "--workspace".to_string(),
+            "--dry-run".to_string(),
+            "--no-verify".to_string(),
+        ]],
+        "skip_verify appends --no-verify to the dry-run probe argv"
+    );
+    Ok(())
+}
+
+/// cargo.skip_verify=true also rides every live convergence round,
+/// beside the managed excludes, so live publishes skip the verify
+/// build exactly like the probe did.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_publish_skip_verify_rides_live_rounds() -> Result<()> {
+    let run = oxdock_harness(indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "9.9.9-t"
+
+            [workspace.metadata.release]
+            cargo.publish_crates_io = true
+            cargo.skip_verify = true
+        "#})?;
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}]}",
+    );
+    run.manager
+        .respond("cargo info \"demo-a@9.9.9-t\"", "CARGO_PUBLISH_MISSING");
+    run.manager.respond("cargo publish --workspace", "");
+    run.execute_call(
+        "DO_PUBLISH",
+        vec![
+            oxdock_core::Value::string("9.9.9-t".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::bool(false),
+        ],
+    )?;
+    let binding = run.manager.calls();
+    let shells: Vec<&str> = binding
+        .iter()
+        .filter_map(|call| match call {
+            Call::Shell(script) => Some(script.as_str()),
+            Call::Argv(_) => None,
+        })
+        .collect();
+    let rounds: Vec<&&str> = shells
+        .iter()
+        .filter(|s| s.contains("cargo publish --workspace"))
+        .collect();
+    assert_eq!(rounds.len(), 1, "one live round lands: {shells:?}");
+    assert!(
+        rounds[0].contains("--no-verify"),
+        "live round carries --no-verify: {}",
+        rounds[0]
+    );
+    Ok(())
+}
+
 /// With the crates.io toggle off (absent or explicit false), the
 /// publish phase stops after the version check: no toolchain
 /// probe, no registry call. Publishing is opt-in so a downstream
@@ -3118,7 +3400,7 @@ fn oxdock_publish_skips_when_crates_io_disabled() -> Result<()> {
             version = "9.9.9-t"
 
             [workspace.metadata.release]
-            release_publish_crates_io = false
+            cargo.publish_crates_io = false
         "#},
     ] {
         let run = oxdock_harness(manifest)?;
@@ -3184,7 +3466,7 @@ fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
             version = "9.9.9-t"
 
             [workspace.metadata.release]
-            release_publish_crates_io = true
+            cargo.publish_crates_io = true
         "#})?;
     run.manager.respond(
         "cargo metadata",
@@ -3217,6 +3499,10 @@ fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
         .filter(|s| s.contains("cargo publish --workspace "))
         .collect();
     assert_eq!(publishes.len(), 2, "failed round retries once: {shells:?}");
+    assert!(
+        !shells.iter().any(|s| s.contains("--no-verify")),
+        "unset skip_verify must never add --no-verify: {shells:?}"
+    );
     assert!(
         !shells.iter().any(|s| s.contains("gh release")),
         "publish never tags or releases: {shells:?}"
@@ -4305,7 +4591,7 @@ fn pick_rejects_symlinks() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(false, vec![("release_bins", list_value(&["solo"]))]);
+    let manifest = manifest_value(false, vec![("github.bins", list_value(&["solo"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -4462,7 +4748,7 @@ fn rel_create_release_notes_orders_sections_and_skips_blanks() -> Result<()> {
 
 /// RESOLVE_RELEASE_USAGE_COMMANDS reads the declared
 /// {title, command} entries in order with titles unvalidated
-/// against release_bins (an arbitrary heading, and a second
+/// against github.bins (an arbitrary heading, and a second
 /// entry for a shipped bin, both pass); absent key and empty
 /// list both resolve to no entries.
 #[test]
@@ -4486,7 +4772,7 @@ fn rust_lib_resolve_usage_commands_reads_entries_in_order() -> Result<()> {
     let manifest = manifest_value(
         true,
         vec![
-            ("release_bins", list_value(&["demo"])),
+            ("github.bins", list_value(&["demo"])),
             (
                 "release_usage_commands",
                 oxdock_core::Value::list(vec![
@@ -4814,7 +5100,7 @@ fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_deduplicates_bins() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("release_bins", list_value(&["demo"]))]);
+    let manifest = manifest_value(true, vec![("github.bins", list_value(&["demo"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -4833,7 +5119,7 @@ fn oxdock_resolve_deduplicates_bins() -> Result<()> {
 /// triple@os. Repeats collapse preserving order.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
+fn rust_lib_github_targets_precedence_and_shapes() -> Result<()> {
     let run = rust_lib_harness()?;
     let defaults = run.call(
         "RELEASE_TARGETS",
@@ -4852,7 +5138,7 @@ fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
     );
     let manifest = manifest_value(
         true,
-        vec![("release_targets", list_value(&["aarch64-apple-darwin"]))],
+        vec![("github.targets", list_value(&["aarch64-apple-darwin"]))],
     );
     let specs = run.call("RELEASE_TARGETS", vec![manifest.clone(), str_value("")])?;
     assert_eq!(
@@ -4884,7 +5170,7 @@ fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
     let specs = run.call(
         "RELEASE_TARGETS",
         vec![
-            manifest_value(true, vec![("release_targets", list_value(&[]))]),
+            manifest_value(true, vec![("github.targets", list_value(&[]))]),
             str_value(""),
         ],
     )?;
@@ -4900,7 +5186,7 @@ fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
 /// fail closed naming the rule instead of guessing a runner.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
-fn rust_lib_release_targets_rejects_bad_specs() -> Result<()> {
+fn rust_lib_github_targets_rejects_bad_specs() -> Result<()> {
     let run = rust_lib_harness()?;
     for bad in [
         "mips-unknown-linux-gnu",

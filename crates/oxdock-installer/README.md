@@ -49,23 +49,23 @@ survives substitution. A bad config never produces a partial
 script set.
 
 Downstream Rust repos maintain no installer copies at all.
-Declare the variant in `[workspace.metadata.release]`:
+Declare the variant in `[workspace.metadata.release.github]`:
 
-`release_installer_variant = "generic"`
+`installer_variant = "generic"`
 
 The shared release pipeline generates the scripts on its
 first build leg and attaches them to the release like any
 other asset. Nothing else is needed in the downstream repo.
-The product defaults to the first `release_bins` entry. The
+The product defaults to the first `github.bins` entry. The
 bases default to the two directories under the
 `[workspace.package] repository` URL. For example, a repository
 at `https://github.com/owner/repo` yields a latest base of
 `https://github.com/owner/repo/releases/latest/download` and a
 tag base of `https://github.com/owner/repo/releases/download`.
 The same derivation applies to any host the repository URL
-names. Declare `release_installer_latest_base` and
-`release_installer_tag_base` for any other host or mirror
-layout, and `release_installer_product` for a product other
+names. Declare `github.installer_latest_base` and
+`github.installer_tag_base` for any other host or mirror
+layout, and `github.installer_product` for a product other
 than the first release bin. The scripts ride the release
 bundle, so users install with one line against the latest
 base: `curl -fsSL <latest-base>/install.sh | bash` on Unix,

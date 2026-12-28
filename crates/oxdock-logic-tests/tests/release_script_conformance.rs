@@ -177,8 +177,8 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
             version = "1.2.3"
             repository = "https://example.com/acme/widget"
             [workspace.metadata.release]
-            release_bins = ["widget"]
-            release_installer_variant = "generic"
+            github.bins = ["widget"]
+            github.installer_variant = "generic"
         "#}
         .as_bytes(),
     )?;
@@ -225,6 +225,96 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
         calls.iter().any(|argv| argv == &expected),
         "hook must invoke the installer crate with the manifest-derived argv, got {calls:?}"
     );
+    // No github table at all: the hook no-ops instead of crashing on
+    // the unguarded table or variant reads.
+    setup.write_file(
+        &root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.2.3"
+            repository = "https://example.com/acme/widget"
+            [workspace.metadata.release]
+            release_branch = "pre-release"
+        "#}
+        .as_bytes(),
+    )?;
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    engine
+        .run_steps_on(fs, &parsed, manager.clone())
+        .context("render hook without installer_variant must no-op")?;
+    assert!(
+        oxdock_logic_tests::recording::argv_calls(&manager.calls()).is_empty(),
+        "hook without installer_variant must not invoke the installer crate"
+    );
+    // installer_product without bins: the override wins and the
+    // absent bins list is never indexed.
+    setup.write_file(
+        &root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.2.3"
+            repository = "https://example.com/acme/widget"
+            [workspace.metadata.release.github]
+            installer_variant = "generic"
+            installer_product = "widget"
+        "#}
+        .as_bytes(),
+    )?;
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    engine
+        .run_steps_on(fs, &parsed, manager.clone())
+        .context("render hook with product override and no bins failed")?;
+    let calls = oxdock_logic_tests::recording::argv_calls(&manager.calls());
+    assert!(
+        calls.iter().any(|argv| argv == &expected),
+        "product override without bins must reach the installer crate: {calls:?}"
+    );
+    Ok(())
+}
+
+/// The grouped release schema is the only spelling left in the
+/// pipeline surface: none of the eleven deleted flat release_*
+/// keys may reappear in the manifest or the pipeline scripts.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads pipeline scripts and workflows from the repository checkout layout"
+)]
+fn grouped_release_schema_bans_flat_keys() -> Result<()> {
+    let banned = [
+        "release_bins",
+        "release_targets",
+        "release_artifacts",
+        "release_build_args",
+        "release_first_leg_assets",
+        "release_installer_variant",
+        "release_installer_latest_base",
+        "release_installer_tag_base",
+        "release_installer_product",
+        "release_publish_crates_io",
+        "release_github_release",
+    ];
+    for path in [
+        "Cargo.toml",
+        ".github/scripts/release/oxdock-release.oxfile",
+        ".github/scripts/release/helpers/rust-helpers.oxfile",
+        ".github/scripts/internal/render-root-installers.oxfile",
+        ".github/workflows/generic-prepare-release.yml",
+    ] {
+        let text = read_repo(path)?;
+        for key in banned {
+            assert!(
+                !text.contains(key),
+                "{path} must not carry the deleted flat key {key}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -960,7 +1050,7 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
             version = "1.0.0-t"
 
             [workspace.metadata.release]
-            release_bins = ["oxdock", "oxdock-render"]
+            github.bins = ["oxdock", "oxdock-render"]
         "#}
         .as_bytes(),
     )?;
@@ -1660,7 +1750,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "finalize must not mark releases prerelease: latest/download would stop serving them"
     );
     assert!(
-        prepare.contains("release_installer_variant"),
+        prepare.contains("github.installer_variant"),
         "prepare must document the installer manifest keys beside the asset destinations"
     );
     // The declared extras ride the plan into the preview: the
@@ -1680,7 +1770,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     }
     let manifest = read_repo("Cargo.toml")?;
     assert!(
-        manifest.contains("release_installer_variant = \"oxdock\""),
+        manifest.contains("installer_variant = \"oxdock\""),
         "OxDock's own manifest must dogfood installer generation with its variant"
     );
     Ok(())

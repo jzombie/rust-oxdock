@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Added
 
 - Optional caller pre-build hook in the generic release pipeline: a leg shipping `.oxdock/hooks/pre-build.oxfile` runs it after engine bootstrap and before the build script. The new `pre_build_artifact` input (on `generic-release.yml` and `generic-prepare-release.yml`) names a caller-produced artifact staged for the hook as `OXDOCK_PRE_BUILD_ARTIFACT_DIR` (workspace-relative, removed after the hook, unset when the input is empty). Setting the input without shipping the hook, a malformed artifact name, a symlinked hook path, a non-regular hook entry, or a git-tracked `.oxdock-pre-build-artifact` path under any casing fails the leg closed.
+- Cargo publish verify skip (#467): `[workspace.metadata.release.cargo] skip_verify = true` appends `--no-verify` to the `cargo publish` dry-run probe and to every live publish convergence round, so a pipeline dry run proves the same packaging the live publish will run. Unset or false preserves the verify-by-default behavior exactly. Custom release scripts calling `RUST::PUBLISH_WORKSPACE` pass the resolved boolean as its new second argument.
+
+### Changed
+
+- [breaking] Release manifest config grouped by concern (#467): `[workspace.metadata.release]` keys moved under `cargo` (`build_args`, `publish_crates_io`, `skip_verify`: the keys passed to the cargo CLI) and `github` (`release`, `bins`, `targets`, `artifacts`, `first_leg_assets`, `installer_variant`, `installer_latest_base`, `installer_tag_base`, `installer_product`: the build matrix and assets the GitHub release ships) subtables, with `release_branch`, `release_notes_addendum`, and `release_usage_commands` staying flat. The schema is closed: unknown keys (outdated flat keys included, simply as unknowns) fail at resolve with one diagnostic listing every unknown key, before any staging or build work. There is no alias path; migrate manifests to the grouped keys. Custom release scripts importing `rust-helpers.oxfile` must call `RUST::ASSERT_RELEASE_SCHEMA($manifest)` in their resolve, build, and publish entrypoints so unmigrated manifests fail closed instead of defaulting to empty notes-only behavior.
 
 ## [0.60.0-alpha] - 2026-12-27
 
