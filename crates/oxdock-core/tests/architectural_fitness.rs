@@ -674,7 +674,10 @@ fn is_crate_doc_include(tokens: &[CTok]) -> bool {
 }
 
 /// A sealed lock path literal: a plain quoted string naming one
-/// flat file under the crate-root `schemas/` directory. The stem
+/// flat file under the crate-root `schemas/` directory. The
+/// `../../` prefix is relative to `src/exec/sealed_schemas.rs`
+/// (two levels below the crate root); moving that file moves
+/// the prefix here and in the `include_str!` together. The stem
 /// is checked against the schema-id allowlist on the raw source
 /// spelling, so escape sequences and backslash separators, which
 /// `rustc` would unescape or resolve as separators before
@@ -706,34 +709,45 @@ fn is_sealed_lock_path(literal: &str) -> bool {
 /// include_str!("../../schemas/<id>.schema.json");`
 /// Every production `include_str` in `sealed_schemas.rs` must match
 /// it individually, so several sealed schemas may embed their locks
-/// side by side and each site is still pinned.
+/// side by side and each site is still pinned. The prefix before
+/// `_SCHEMA_LOCK` must be SCREAMING_SNAKE_CASE (leading `[A-Z]`,
+/// then `[A-Z0-9_]`). A `&'static str` spelling matches the same
+/// shape because the lexer drops lifetimes rather than emitting
+/// them (see `lexer_keeps_lifetimes_out_of_char_scanning`).
 fn is_sealed_lock_include(tokens: &[CTok], idx: usize) -> bool {
-    let Some(start) = idx.checked_sub(6) else {
+    let (Some(start), Some(end)) = (idx.checked_sub(6), idx.checked_add(5)) else {
         return false;
     };
-    let Some(window) = tokens.get(start..=idx + 5) else {
+    let Some(window) = tokens.get(start..=end) else {
         return false;
     };
-    let toks: Vec<&Tok> = window.iter().map(|(_, _, tok)| tok).collect();
     matches!(
-        toks.as_slice(),
+        window,
         [
-            Tok::Ident(kw),
-            Tok::Ident(name),
-            Tok::Sym(':'),
-            Tok::Sym('&'),
-            Tok::Ident(ty),
-            Tok::Sym('='),
-            Tok::Ident(inc),
-            Tok::Sym('!'),
-            Tok::Sym('('),
-            Tok::Str(literal),
-            Tok::Sym(')'),
-            Tok::Sym(';'),
+            (_, _, Tok::Ident(kw)),
+            (_, _, Tok::Ident(name)),
+            (_, _, Tok::Sym(':')),
+            (_, _, Tok::Sym('&')),
+            (_, _, Tok::Ident(ty)),
+            (_, _, Tok::Sym('=')),
+            (_, _, Tok::Ident(inc)),
+            (_, _, Tok::Sym('!')),
+            (_, _, Tok::Sym('(')),
+            (_, _, Tok::Str(literal)),
+            (_, _, Tok::Sym(')')),
+            (_, _, Tok::Sym(';')),
         ] if kw == "const"
             && name
                 .strip_suffix("_SCHEMA_LOCK")
-                .is_some_and(|prefix| !prefix.is_empty())
+                .is_some_and(|prefix| {
+                    prefix
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_uppercase())
+                        && prefix.bytes().all(|b| {
+                            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                        })
+                })
             && ty == "str"
             && inc == "include_str"
             && is_sealed_lock_path(literal)
@@ -1952,6 +1966,11 @@ fn audit_accepts_sealed_lock_include_only_in_sealed_schemas() {
                include_str!(\"../../schemas/oxdock.release.schema.json\");";
     let v = audit_exec_file("sealed_schemas.rs", &classified(src));
     assert!(v.is_empty(), "sealed lock embed passes: {v:?}");
+    // `&'static str` spells the same token shape: lifetimes lex away.
+    let src = "const RELEASE_SCHEMA_LOCK: &'static str = \
+               include_str!(\"../../schemas/oxdock.release.schema.json\");";
+    let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+    assert!(v.is_empty(), "'static lock embed passes: {v:?}");
     let v = audit_exec_file("handlers.rs", &classified(src));
     assert!(
         v.iter().any(|s| s.contains("include_str")),
@@ -1974,8 +1993,9 @@ fn audit_accepts_multiple_sealed_lock_includes() {
 /// Any `include_str` in `sealed_schemas.rs` beyond the exact lock
 /// shape fails Audit 1: a non-`const` binding, a path outside
 /// `../../schemas/*.schema.json`, an escape or backslash traversal
-/// in the path stem, a name without a non-empty `_SCHEMA_LOCK`
-/// prefix, a method chain, or a missing terminator.
+/// in the path stem, a name whose `_SCHEMA_LOCK` prefix is not
+/// SCREAMING_SNAKE_CASE, a qualified or aliased spelling, a
+/// method chain, or a missing terminator.
 #[test]
 fn audit_rejects_include_str_beyond_the_sealed_lock_shape() {
     for src in [
@@ -1993,6 +2013,11 @@ fn audit_rejects_include_str_beyond_the_sealed_lock_shape() {
          include_str!(\"../../schemas/..\\\\x.schema.json\");",
         "const OTHER: &str = include_str!(\"../../schemas/x.schema.json\");",
         "const _SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\");",
+        "const foo_SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\");",
+        "const ___SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\");",
+        "const X_SCHEMA_LOCK: &str = std::include_str!(\"../../schemas/x.schema.json\");",
+        "use std::include_str as my_include;",
+        "macro_rules! lock { () => { include_str!(\"../../schemas/x.schema.json\") } }",
         "const X_SCHEMA_LOCK: &str = \
          include_str!(\"../../schemas/x.schema.json\").trim_ascii();",
         "const X_SCHEMA_LOCK: &str = include_str!(\"../../schemas/x.schema.json\")",
@@ -2012,4 +2037,24 @@ fn audit_rejects_include_str_beyond_the_sealed_lock_shape() {
         v.iter().any(|s| s.contains("include_str")),
         "second off-shape include flagged: {v:?}"
     );
+}
+
+/// The sealed exemption is `include_str`-only: the other
+/// inclusion macros stay banned in `sealed_schemas.rs` too,
+/// so no sibling spelling rides the lock shape in.
+#[test]
+fn audit_rejects_other_inclusion_macros_in_sealed_schemas() {
+    for (src, needle) in [
+        (
+            "const X_SCHEMA_LOCK: &str = include_bytes!(\"../../schemas/x.schema.json\");",
+            "include_bytes",
+        ),
+        ("fn f() { include!(\"x.rs\"); }", "include"),
+    ] {
+        let v = audit_exec_file("sealed_schemas.rs", &classified(src));
+        assert!(
+            v.iter().any(|s| s.contains(needle)),
+            "{needle} flagged in sealed_schemas.rs: {src} -> {v:?}"
+        );
+    }
 }
