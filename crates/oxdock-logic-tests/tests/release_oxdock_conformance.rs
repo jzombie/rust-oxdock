@@ -6252,6 +6252,455 @@ fn finalize_gates_parse() -> Result<()> {
     Ok(())
 }
 
+/// Pre-build hook harness: direct calls into
+/// prepare-release/pre-build-hook.oxfile against a tempdir checkout
+/// fixture. The tracked check is argv-form, so `git ls-files`
+/// answers ride `on_argv` hooks (`respond` covers shell-form
+/// calls only); each test registers the listing it needs.
+fn pre_build_hook_harness() -> Result<LibRun> {
+    pre_build_hook_harness_inner(true)
+}
+
+/// Harness variant for the Remove-step environment: the
+/// workflow CLEANUP step sets only GITHUB_WORKSPACE, so
+/// `with_optional_env = false` removes GITHUB_OUTPUT and
+/// PRE_BUILD_ARTIFACT from the inherited env outright
+/// (deterministic even on a GitHub Actions host, where
+/// GITHUB_OUTPUT exists in the real environment).
+fn pre_build_hook_harness_inner(with_optional_env: bool) -> Result<LibRun> {
+    let text = load_script("internal/prepare-release/pre-build-hook.oxfile")?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| {
+        anyhow::anyhow!(
+            ".github/scripts/internal/prepare-release/pre-build-hook.oxfile failed to parse: {err}"
+        )
+    })?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let entry = root.join(".github/scripts/internal/prepare-release/pre-build-hook.oxfile")?;
+    setup.create_dir_all(&entry.parent().context("parent")?)?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let gh_out = root.join("github-output.txt")?;
+    setup.write_file(&gh_out, b"")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    if with_optional_env {
+        io.insert_inherit_env("GITHUB_OUTPUT", gh_out.as_path().display().to_string());
+        io.insert_inherit_env("PRE_BUILD_ARTIFACT", "");
+    } else {
+        io.remove_inherit_env("GITHUB_OUTPUT");
+        io.remove_inherit_env("PRE_BUILD_ARTIFACT");
+    }
+    Ok(LibRun {
+        _temp: temp,
+        root,
+        entry,
+        parsed,
+        io,
+        manager: RecordingManager::new(),
+    })
+}
+
+/// Answer the argv-form `git ls-files` probe with `listing`
+/// (empty stdout = absent from the index).
+fn pre_build_answer_ls_files(run: &LibRun, listing: &'static [u8]) {
+    run.manager
+        .on_argv(std::sync::Arc::new(move |argv: &[String]| {
+            if argv.iter().any(|arg| arg == "ls-files") {
+                Some(listing.to_vec())
+            } else {
+                None
+            }
+        }));
+}
+
+fn pre_build_write(run: &LibRun, rel: &str, contents: &str) -> Result<()> {
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    let path = run.root.join(rel)?;
+    if let Some(parent) = path.parent() {
+        setup.create_dir_all(&parent)?;
+    }
+    setup.write_file(&path, contents.as_bytes())?;
+    Ok(())
+}
+
+fn pre_build_hook_file(run: &LibRun) -> Result<()> {
+    pre_build_write(run, ".oxdock/hooks/pre-build.oxfile", "# caller hook\n")
+}
+
+fn pre_build_output(run: &LibRun) -> Result<String> {
+    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    reader
+        .read_to_string(&run.root.join("github-output.txt")?)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// A failed DETECT must publish no step outputs: the runner
+/// parses GITHUB_OUTPUT even on failed steps, so any line
+/// written before a FAIL would leak a gate the check meant
+/// to refuse.
+fn pre_build_assert_output_empty(run: &LibRun) -> Result<()> {
+    let out = pre_build_output(run)?;
+    assert!(
+        out.is_empty(),
+        "a failed DETECT must write no step outputs: {out:?}"
+    );
+    Ok(())
+}
+
+fn pre_build_set_artifact(run: &mut LibRun, value: &str) {
+    run.io.insert_inherit_env("PRE_BUILD_ARTIFACT", value);
+}
+
+fn pre_build_call_err(run: &LibRun, func: &str) -> String {
+    let (chain, stderr) = run.call_err(func, Vec::new());
+    format!("{chain}\n{stderr}")
+}
+
+/// The pre-build hook gates must always parse: the build job
+/// calls them on the pinned engine, so a breaking language
+/// change fails the PR that makes it, never release day.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads prepare-release/pre-build-hook.oxfile from the repository checkout layout"
+)]
+fn pre_build_hook_gates_parse() -> Result<()> {
+    let text = load_script("internal/prepare-release/pre-build-hook.oxfile")?;
+    oxdock_core::parse_script(&text).map_err(|err| {
+        anyhow::anyhow!(
+            ".github/scripts/internal/prepare-release/pre-build-hook.oxfile failed to parse: {err}"
+        )
+    })?;
+    Ok(())
+}
+
+/// Hook present, no artifact configured: DETECT reports the
+/// hook only, and the git probe never runs (no staging will
+/// be cleared or removed, so nothing needs proving).
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_writes_present_without_artifact() -> Result<()> {
+    let run = pre_build_hook_harness()?;
+    pre_build_hook_file(&run)?;
+    run.call("DETECT", Vec::new())?;
+    let out = pre_build_output(&run)?;
+    assert!(
+        out.contains("present=true"),
+        "hook present must be reported: {out:?}"
+    );
+    assert!(
+        !out.contains("download=true"),
+        "no artifact configured must not request a download: {out:?}"
+    );
+    assert!(
+        !oxdock_logic_tests::recording::argv_calls(&run.manager.calls())
+            .iter()
+            .any(|argv| argv.iter().any(|arg| arg == "ls-files")),
+        "the tracked check must not run without an artifact"
+    );
+    Ok(())
+}
+
+/// Hook plus artifact: DETECT probes the index case-folded,
+/// clears stale staging, and reports both outputs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_downloads_and_clears_stale() -> Result<()> {
+    let mut run = pre_build_hook_harness()?;
+    pre_build_hook_file(&run)?;
+    pre_build_write(&run, ".oxdock-pre-build-artifact/stale.txt", "stale\n")?;
+    pre_build_set_artifact(&mut run, "demo-artifact");
+    pre_build_answer_ls_files(&run, b"");
+    run.call("DETECT", Vec::new())?;
+    let out = pre_build_output(&run)?;
+    assert!(
+        out.contains("present=true") && out.contains("download=true"),
+        "both outputs must be written: {out:?}"
+    );
+    assert!(
+        !run.root
+            .join(".oxdock-pre-build-artifact")?
+            .as_path()
+            .exists(),
+        "stale staging must be cleared before download"
+    );
+    let argvs = oxdock_logic_tests::recording::argv_calls(&run.manager.calls());
+    assert!(
+        argvs.contains(&vec![
+            "git".to_string(),
+            "ls-files".to_string(),
+            ":(icase).oxdock-pre-build-artifact".to_string(),
+        ]),
+        "the tracked check must query the index case-insensitively: {argvs:?}"
+    );
+    Ok(())
+}
+
+/// Malformed artifact names fail in DETECT, before any
+/// download step sees them. The adjacent legal shape (inner
+/// space, dot) still passes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_rejects_malformed_artifact_names() -> Result<()> {
+    for bad in [
+        "   ",
+        " artifact",
+        "artifact ",
+        "a\tb",
+        "a\nb",
+        "a\rb",
+        "..",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a\"b",
+        "a<b",
+        "a>b",
+        "a|b",
+    ] {
+        let mut run = pre_build_hook_harness()?;
+        pre_build_hook_file(&run)?;
+        pre_build_set_artifact(&mut run, bad);
+        let diag = pre_build_call_err(&run, "DETECT");
+        assert!(
+            diag.contains("pre_build_artifact"),
+            "malformed artifact name {bad:?} must fail in DETECT: {diag}"
+        );
+        pre_build_assert_output_empty(&run)?;
+    }
+    let mut run = pre_build_hook_harness()?;
+    pre_build_hook_file(&run)?;
+    pre_build_set_artifact(&mut run, "my artifact.v2");
+    pre_build_answer_ls_files(&run, b"");
+    run.call("DETECT", Vec::new())?;
+    assert!(
+        pre_build_output(&run)?.contains("download=true"),
+        "an inner space and dot are legal in an artifact name"
+    );
+    Ok(())
+}
+
+/// Every component of the hook path is probed no-follow: a
+/// symlinked `.oxdock`, `.oxdock/hooks`, hook file, or broken
+/// hook link fails in DETECT instead of executing through it.
+#[test]
+#[cfg_attr(miri, ignore = "exercises real symlinks; blocked under Miri isolation")]
+fn pre_build_detect_rejects_symlink_chain() -> Result<()> {
+    use oxdock_fs::SymlinkTargetKind;
+    for case in ["dot-oxdock", "hooks", "hook-file", "broken-hook"] {
+        let mut run = pre_build_hook_harness()?;
+        if !oxdock_sys_test_utils::can_create_symlinks(run.root.as_path()) {
+            eprintln!("skipping: symlink creation unavailable on this host");
+            continue;
+        }
+        let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+        let make_link = |target, kind: SymlinkTargetKind, rel: &str| -> Result<()> {
+            let dst = run.root.join(rel)?;
+            if let Some(parent) = dst.parent() {
+                setup.create_dir_all(&parent)?;
+            }
+            setup.symlink_with_target(target, kind, &dst)?;
+            Ok(())
+        };
+        match case {
+            "dot-oxdock" => {
+                pre_build_write(&run, "elsewhere/hooks/pre-build.oxfile", "# outside\n")?;
+                let target = run.root.join("elsewhere")?;
+                make_link(target.as_path(), SymlinkTargetKind::Dir, ".oxdock")?;
+            }
+            "hooks" => {
+                pre_build_write(&run, "elsewhere/pre-build.oxfile", "# outside\n")?;
+                pre_build_write(&run, ".oxdock/keep.txt", "")?;
+                let target = run.root.join("elsewhere")?;
+                make_link(target.as_path(), SymlinkTargetKind::Dir, ".oxdock/hooks")?;
+            }
+            "hook-file" => {
+                pre_build_write(&run, "real-hook.oxfile", "# real\n")?;
+                pre_build_write(&run, ".oxdock/hooks/keep.txt", "")?;
+                let target = run.root.join("real-hook.oxfile")?;
+                make_link(
+                    target.as_path(),
+                    SymlinkTargetKind::File,
+                    ".oxdock/hooks/pre-build.oxfile",
+                )?;
+            }
+            _ => {
+                pre_build_write(&run, ".oxdock/hooks/keep.txt", "")?;
+                let target = run.root.join("missing.oxfile")?;
+                make_link(
+                    target.as_path(),
+                    SymlinkTargetKind::File,
+                    ".oxdock/hooks/pre-build.oxfile",
+                )?;
+            }
+        }
+        pre_build_set_artifact(&mut run, "art");
+        let diag = pre_build_call_err(&run, "DETECT");
+        assert!(
+            diag.contains("must not be reached through a symlink"),
+            "symlink case {case} must fail in DETECT: {diag}"
+        );
+        pre_build_assert_output_empty(&run)?;
+    }
+    Ok(())
+}
+
+/// A hook path that exists as a directory is not a hook:
+/// DETECT fails closed instead of silently skipping it.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_rejects_non_regular_hook() -> Result<()> {
+    let run = pre_build_hook_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.create_dir_all(&run.root.join(".oxdock/hooks/pre-build.oxfile")?)?;
+    let diag = pre_build_call_err(&run, "DETECT");
+    assert!(
+        diag.contains("exists but is not a regular file"),
+        "a directory at the hook path must fail in DETECT: {diag}"
+    );
+    pre_build_assert_output_empty(&run)?;
+    Ok(())
+}
+
+/// A regular file at `.oxdock` or `.oxdock/hooks` ends the
+/// probe chain as absent: clean exit with no artifact
+/// configured, the missing-hook failure with one. Descendants
+/// under a non-directory are never probed.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_treats_non_directory_parents_as_absent() -> Result<()> {
+    for (parent, artifact) in [
+        (".oxdock", ""),
+        (".oxdock", "art"),
+        (".oxdock/hooks", ""),
+        (".oxdock/hooks", "art"),
+    ] {
+        let mut run = pre_build_hook_harness()?;
+        pre_build_write(&run, parent, "not a directory\n")?;
+        pre_build_set_artifact(&mut run, artifact);
+        if artifact.is_empty() {
+            run.call("DETECT", Vec::new())?;
+        } else {
+            let diag = pre_build_call_err(&run, "DETECT");
+            assert!(
+                diag.contains("does not exist in the caller checkout"),
+                "non-directory parent {parent} with an artifact set must fail as missing: {diag}"
+            );
+        }
+        pre_build_assert_output_empty(&run)?;
+    }
+    Ok(())
+}
+
+/// A git-tracked staging path (here: the probe reports the
+/// `:(icase)` match) fails DETECT and the tracked bytes stay
+/// exactly as checked out.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_rejects_tracked_staging_path() -> Result<()> {
+    let mut run = pre_build_hook_harness()?;
+    pre_build_hook_file(&run)?;
+    pre_build_write(
+        &run,
+        ".oxdock-pre-build-artifact/keep.txt",
+        "caller bytes\n",
+    )?;
+    pre_build_set_artifact(&mut run, "art");
+    pre_build_answer_ls_files(&run, b".oxdock-pre-build-artifact/keep.txt\n");
+    let diag = pre_build_call_err(&run, "DETECT");
+    assert!(
+        diag.contains("tracked by git in the caller checkout"),
+        "a tracked staging path must fail in DETECT: {diag}"
+    );
+    pre_build_assert_output_empty(&run)?;
+    let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    let kept = reader.read_to_string(&run.root.join(".oxdock-pre-build-artifact/keep.txt")?)?;
+    assert_eq!(kept, "caller bytes\n", "tracked bytes must survive DETECT");
+    Ok(())
+}
+
+/// Artifact configured without a hook file fails in DETECT
+/// instead of mid-build.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_detect_rejects_missing_hook_when_artifact_set() -> Result<()> {
+    let mut run = pre_build_hook_harness()?;
+    pre_build_set_artifact(&mut run, "art");
+    let diag = pre_build_call_err(&run, "DETECT");
+    assert!(
+        diag.contains("does not exist in the caller checkout"),
+        "a missing hook with an artifact set must fail in DETECT: {diag}"
+    );
+    pre_build_assert_output_empty(&run)?;
+    Ok(())
+}
+
+/// CLEANUP removes staged trees, a stale staging symlink by
+/// unlinking the link itself, and tolerates an absent path.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_cleanup_removes_staging() -> Result<()> {
+    use oxdock_fs::SymlinkTargetKind;
+    let run = pre_build_hook_harness()?;
+    pre_build_write(&run, ".oxdock-pre-build-artifact/payload.txt", "data\n")?;
+    run.call("CLEANUP", Vec::new())?;
+    assert!(
+        !run.root
+            .join(".oxdock-pre-build-artifact")?
+            .as_path()
+            .exists(),
+        "CLEANUP must remove the staging tree"
+    );
+    run.call("CLEANUP", Vec::new())?;
+    if oxdock_sys_test_utils::can_create_symlinks(run.root.as_path()) {
+        pre_build_write(&run, "elsewhere/keep.txt", "precious\n")?;
+        let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+        let dst = run.root.join(".oxdock-pre-build-artifact")?;
+        let target = run.root.join("elsewhere")?;
+        setup.symlink_with_target(target.as_path(), SymlinkTargetKind::Dir, &dst)?;
+        run.call("CLEANUP", Vec::new())?;
+        assert!(
+            !dst.as_path().exists(),
+            "CLEANUP must unlink a staging symlink itself"
+        );
+        let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+        let kept = reader.read_to_string(&run.root.join("elsewhere/keep.txt")?)?;
+        assert_eq!(
+            kept, "precious\n",
+            "the symlink target must survive CLEANUP"
+        );
+    }
+    Ok(())
+}
+
+/// The Remove-step env sets only GITHUB_WORKSPACE: with
+/// GITHUB_OUTPUT and PRE_BUILD_ARTIFACT removed from the
+/// inherited env, INHERIT_ENV of a host-absent name stays
+/// absent silently and CLEANUP still removes staging.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn pre_build_cleanup_without_optional_env() -> Result<()> {
+    let run = pre_build_hook_harness_inner(false)?;
+    pre_build_write(&run, ".oxdock-pre-build-artifact/payload.txt", "data\n")?;
+    run.call("CLEANUP", Vec::new())?;
+    assert!(
+        !run.root
+            .join(".oxdock-pre-build-artifact")?
+            .as_path()
+            .exists(),
+        "CLEANUP must remove staging without PRE_BUILD_ARTIFACT inherited"
+    );
+    Ok(())
+}
+
 /// Tag identity with no remote tag and no local tag: probes origin,
 /// finds nothing, drops nothing, fetches nothing.
 #[test]

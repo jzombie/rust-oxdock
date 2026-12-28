@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Optional caller pre-build hook in the generic release pipeline: a leg shipping `.oxdock/hooks/pre-build.oxfile` runs it after engine bootstrap and before the build script. The new `pre_build_artifact` input (on `generic-release.yml` and `generic-prepare-release.yml`) names a caller-produced artifact staged for the hook as `OXDOCK_PRE_BUILD_ARTIFACT_DIR` (workspace-relative, removed after the hook, unset when the input is empty). Setting the input without shipping the hook, a malformed artifact name, a symlinked hook path, a non-regular hook entry, or a git-tracked `.oxdock-pre-build-artifact` path under any casing fails the leg closed.
+
 ## [0.60.0-alpha] - 2026-12-27
 
 ### Added

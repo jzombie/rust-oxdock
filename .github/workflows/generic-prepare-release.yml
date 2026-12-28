@@ -28,7 +28,9 @@
 # installer copies, release notes) lives under
 # $RUNNER_TEMP/oxdock-release, never in $GITHUB_WORKSPACE, so
 # clean-tree publishers (np, release-it, goreleaser, hatch) and
-# npm's file packing never see pipeline scratch.
+# npm's file packing never see pipeline scratch. The exception
+# is the pre-build hook artifact at `.oxdock-pre-build-artifact`:
+# downloaded there for the hook, removed before DO_BUILD.
 #
 # Phase contract: prepare owns the secret-free invariants (engine
 # bootstrap, resolve-contract validation, matrix fan-out, artifact
@@ -243,6 +245,11 @@ on:
         required: false
         default: ""
         type: string
+      pre_build_artifact:
+        description: "Artifact staged for the caller's .oxdock/hooks/pre-build.oxfile hook as OXDOCK_PRE_BUILD_ARTIFACT_DIR (workspace-relative, removed after the hook; empty input: no download and the variable is unset)"
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       confirm_version:
@@ -277,6 +284,11 @@ on:
         type: string
       pipeline_ref:
         description: "Pipeline ref override required only where job.workflow_* is unavailable (GitHub Enterprise Server, old runners); must match the uses pin; empty derives the pin on GitHub.com"
+        required: false
+        default: ""
+        type: string
+      pre_build_artifact:
+        description: "Artifact staged for the caller's .oxdock/hooks/pre-build.oxfile hook as OXDOCK_PRE_BUILD_ARTIFACT_DIR (workspace-relative, removed after the hook; empty input: no download and the variable is unset)"
         required: false
         default: ""
         type: string
@@ -773,6 +785,66 @@ jobs:
           PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/internal/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
+
+      # Optional caller pre-build hook:
+      # - ships as `.oxdock/hooks/pre-build.oxfile` in the caller checkout.
+      # - runs after engine setup, before DO_BUILD.
+      # - `pre_build_artifact` stages its artifact at `.oxdock-pre-build-artifact`.
+      # - validation, path-chain probes, the tracked check, and
+      #   staging cleanup live in `prepare-release/pre-build-hook.oxfile`, the
+      #   single owner behind the DETECT/CLEANUP entries below.
+      # - the Run step executes the hook directly (top-level process), so
+      #   its INHERIT_ENV sees the full runner environment, unstripped.
+      # - no hook: build exactly as before.
+      - name: Detect pre-build hook
+        id: pre-build-hook
+        shell: bash
+        env:
+          PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: |
+          set -euo pipefail
+          # MSYS2 path guard, as in Pick the release script below.
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          GITHUB_OUTPUT="${GITHUB_OUTPUT//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE GITHUB_OUTPUT
+          oxdock --call DETECT "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile"
+
+      - name: Download pre-build artifact
+        if: ${{ steps.pre-build-hook.outputs.download == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.pre_build_artifact }}
+          path: .oxdock-pre-build-artifact
+
+      - name: Run pre-build hook
+        if: ${{ steps.pre-build-hook.outputs.present == 'true' }}
+        shell: bash
+        env:
+          STAGE_ARTIFACT: ${{ steps.pre-build-hook.outputs.download }}
+        run: |
+          set -euo pipefail
+          if [ "$STAGE_ARTIFACT" = "true" ]; then
+            export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact
+          else
+            unset OXDOCK_PRE_BUILD_ARTIFACT_DIR
+          fi
+          oxdock .oxdock/hooks/pre-build.oxfile
+
+      - name: Remove pre-build artifact staging
+        if: ${{ always() && steps.pre-build-hook.outputs.download == 'true' }}
+        shell: bash
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: |
+          set -euo pipefail
+          PIPELINE_DIR="${PIPELINE_DIR//\\//}"
+          GITHUB_WORKSPACE="${GITHUB_WORKSPACE//\\//}"
+          export PIPELINE_DIR GITHUB_WORKSPACE
+          oxdock --call CLEANUP "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile"
 
       - name: Pick the release script
         id: script
