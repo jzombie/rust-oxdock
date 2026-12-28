@@ -696,7 +696,7 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
     assert!(
-        rendered.contains("BOOL") || rendered.contains("EXIT requested"),
+        rendered.contains("expected boolean"),
         "unconvertible publish toggle must fail at resolve: {rendered}"
     );
     let run = oxdock_harness(&oxdock_manifest(indoc::indoc! {r#"
@@ -707,9 +707,46 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
     assert!(
-        rendered.contains("BOOL") || rendered.contains("EXIT requested"),
+        rendered.contains("expected boolean"),
         "unconvertible skip_verify must fail at resolve: {rendered}"
     );
+    // String spellings of the toggles convert at the engine BOOL
+    // binding, but the sealed gate demands native TOML booleans
+    // and runs first: "true" and "false" fail DO_RESOLVE too.
+    for (extra, toggle) in [
+        (
+            indoc::indoc! {r#"
+                github.bins = ["demo"]
+                cargo.publish_crates_io = "true"
+            "#},
+            "cargo.publish_crates_io",
+        ),
+        (
+            indoc::indoc! {r#"
+                github.bins = ["demo"]
+                cargo.publish_crates_io = true
+                cargo.skip_verify = "false"
+            "#},
+            "cargo.skip_verify",
+        ),
+        (
+            indoc::indoc! {r#"
+                github.bins = ["demo"]
+                github.release = "true"
+            "#},
+            "github.release",
+        ),
+    ] {
+        let run = oxdock_harness(&oxdock_manifest(extra))?;
+        let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains(&format!(
+                "workspace.metadata.release.{toggle}: expected boolean"
+            )),
+            "string spelling of {toggle} must fail at resolve: {rendered}"
+        );
+    }
     Ok(())
 }
 
@@ -731,7 +768,9 @@ fn oxdock_resolve_rejects_unknown_release_keys_listing_every_unknown() -> Result
             release_publish_crates_io = true
             typo_key = true
             cargo.publish_arg = true
+            cargo.bogus_key = true
             github.bogus_key = true
+            github.release_bins = ["demo"]
         "#})?;
     let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
     let rendered = format!("{chain}{stderr}");
@@ -740,7 +779,9 @@ fn oxdock_resolve_rejects_unknown_release_keys_listing_every_unknown() -> Result
         "workspace.metadata.release.release_publish_crates_io",
         "workspace.metadata.release.typo_key",
         "workspace.metadata.release.cargo.publish_arg",
+        "workspace.metadata.release.cargo.bogus_key",
         "workspace.metadata.release.github.bogus_key",
+        "workspace.metadata.release.github.release_bins",
     ] {
         assert!(
             rendered.contains(unknown),
@@ -839,12 +880,36 @@ fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
     let rendered = format!("{chain}{stderr}");
     for unknown in [
         "workspace.metadata.release.release_bins",
-        "workspace.metadata.release.cargo (not a table)",
-        "workspace.metadata.release.github (not a table)",
+        "workspace.metadata.release.cargo: expected JSON object (table)",
+        "workspace.metadata.release.github: expected JSON object (table)",
     ] {
         assert!(
             rendered.contains(unknown),
             "non-table groups must share the diagnostic ({unknown}): {rendered}"
+        );
+    }
+    let wrong_type = manifest_value(false, vec![("github.bins", str_value("demo"))]);
+    let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![wrong_type]);
+    let rendered = format!("{chain}{stderr}");
+    assert!(
+        rendered.contains("package.metadata.release.github.bins: expected JSON array (list)"),
+        "wrong-typed value must fail naming its path: {rendered}"
+    );
+    // String spellings convert at the engine BOOL binding, but the
+    // sealed gate demands native booleans for every toggle.
+    for (key, spelling) in [
+        ("cargo.publish_crates_io", "true"),
+        ("cargo.skip_verify", "false"),
+        ("github.release", "true"),
+    ] {
+        let toggles = manifest_value(true, vec![(key, str_value(spelling))]);
+        let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![toggles]);
+        let rendered = format!("{chain}{stderr}");
+        assert!(
+            rendered.contains(&format!(
+                "workspace.metadata.release.{key}: expected boolean"
+            )),
+            "string spelling of {key} must fail the schema gate: {rendered}"
         );
     }
     let legal = manifest_value(

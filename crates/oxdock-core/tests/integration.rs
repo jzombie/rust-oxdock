@@ -35,6 +35,8 @@ mod phase_boundary;
 mod reference_examples;
 #[path = "integration/remote.rs"]
 mod remote;
+#[path = "integration/sealed_schemas.rs"]
+mod sealed_schemas;
 #[path = "integration/switch.rs"]
 mod switch;
 #[path = "integration/text_pumps.rs"]

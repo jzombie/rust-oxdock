@@ -415,8 +415,10 @@ const FIELD_NAME: &str = "name";
 const FIELD_PATH: &str = "path";
 const FIELD_POS: &str = "pos";
 const FIELD_REASON: &str = "reason";
+const FIELD_SCHEMA: &str = "schema";
 const FIELD_SRC: &str = "src";
 const FIELD_STEP: &str = "step";
+const FIELD_TYPE: &str = "type";
 const FIELD_UNIT: &str = "unit";
 const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
@@ -868,6 +870,59 @@ pub fn check_const_ambiguous_at(
         KEY_DSL_CHECK_CONST_AMBIGUOUS_AT,
         message,
         Diagnostic::make_fields(&[(FIELD_POS, pos), (FIELD_ALIAS, alias), (FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_SEALED_SCHEMA_LOCK_DRIFT: &str = "dsl.sealed_schema.lock_drift";
+
+/// Compiled spec no longer matches its committed rolling lock.
+pub fn sealed_schema_lock_drift(schema_id: &str, reason: &str) -> Diagnostic {
+    let message = format!(
+        "sealed schema `{schema_id}` lock drift: {reason} (regenerate the rolling lock with cargo run -p oxdock-core --example dump_sealed_schemas)"
+    );
+    Diagnostic::new(
+        KEY_DSL_SEALED_SCHEMA_LOCK_DRIFT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_SCHEMA, schema_id), (FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_SEALED_SCHEMA_SPEC_INVALID: &str = "dsl.sealed_schema.spec_invalid";
+
+/// The sealed spec itself fails to compile into a validator.
+pub fn sealed_schema_spec_invalid(schema_id: &str, reason: &str) -> Diagnostic {
+    let message = format!("sealed schema `{schema_id}` is invalid: {reason}");
+    Diagnostic::new(
+        KEY_DSL_SEALED_SCHEMA_SPEC_INVALID,
+        message,
+        Diagnostic::make_fields(&[(FIELD_SCHEMA, schema_id), (FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_SEALED_SCHEMA_UNCONVERTIBLE: &str = "dsl.sealed_schema.unconvertible";
+
+/// A script value with no JSON form cannot be sealed-validated.
+pub fn sealed_schema_unconvertible(path: &str, type_name: &str) -> Diagnostic {
+    let message =
+        format!("cannot validate {path}: {type_name} values have no sealed-schema JSON form");
+    Diagnostic::new(
+        KEY_DSL_SEALED_SCHEMA_UNCONVERTIBLE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_TYPE, type_name)]),
+    )
+}
+
+pub const KEY_DSL_SEALED_SCHEMA_UNKNOWN_ID: &str = "dsl.sealed_schema.unknown_id";
+
+/// `SEALED_VALIDATE` named a schema the engine does not ship.
+pub fn sealed_schema_unknown_id(schema_id: &str) -> Diagnostic {
+    let message = format!(
+        "unknown sealed schema `{schema_id}`: SEALED_VALIDATE accepts only ids shipped with the engine"
+    );
+    Diagnostic::new(
+        KEY_DSL_SEALED_SCHEMA_UNKNOWN_ID,
+        message,
+        Diagnostic::make_fields(&[(FIELD_SCHEMA, schema_id)]),
     )
 }
 

@@ -318,6 +318,27 @@ fn grouped_release_schema_bans_flat_keys() -> Result<()> {
     Ok(())
 }
 
+/// The schema enforcer is the sealed spec in the engine, not an
+/// oxfile allowlist: rust-helpers delegates to SEALED_VALIDATE
+/// and the hand-rolled unknown-key collector stays deleted.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads pipeline scripts from the repository checkout layout"
+)]
+fn release_schema_enforced_by_sealed_validate() -> Result<()> {
+    let text = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
+    assert!(
+        text.contains("SEALED_VALIDATE(\"oxdock.release\""),
+        "ASSERT_RELEASE_SCHEMA must delegate to the sealed enforcer"
+    );
+    assert!(
+        !text.contains("COLLECT_UNKNOWN_KEYS"),
+        "hand-rolled schema collector must stay deleted"
+    );
+    Ok(())
+}
+
 /// The prepare workflow declares staging_branch, release_oxfile,
 /// and pre_build_artifact under both triggers, and nothing else:
 /// bins, artifacts, targets,

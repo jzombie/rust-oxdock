@@ -247,24 +247,6 @@ FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
   RETURN $empty_github
 }
 
-# Unknown-key collector for the closed release schema: appends
-# `<prefix>.<key>` for every key in $table outside $known and returns the
-# accumulated list. Sorted-key map iteration keeps the diagnostic stable.
-FUNC COLLECT_UNKNOWN_KEYS($table: MAP<ANY>, $prefix: STRING, $known: LIST<STRING>, $unknown: LIST<STRING>): LIST<STRING> {
-  FOR $key: STRING, $value: ANY IN $table {
-    LET $is_known: BOOL = false
-    FOR $want: STRING IN $known {
-      IF $key == $want {
-        $is_known = true
-      }
-    }
-    IF !$is_known {
-      LIST_APPEND $unknown "{{ $prefix }}.{{ $key }}"
-    }
-  }
-  RETURN $unknown
-}
-
 # Active release-table prefix for diagnostics, the single owner behind
 # schema messages: workspace.metadata.release when that table exists,
 # else package.metadata.release. Both tables at once fails closed: the
@@ -302,40 +284,23 @@ FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
   RETURN "workspace.metadata.release"
 }
 
-# Closed release schema: flat keys are release_branch,
-# release_notes_addendum, and release_usage_commands; cargo keys live under
-# cargo (build_args, publish_crates_io, skip_verify: the flags and toggle
-# actually passed to the cargo CLI) and GitHub-release keys under github
-# (release, bins, targets, artifacts, first_leg_assets, installer_variant,
-# installer_latest_base, installer_tag_base, installer_product: the build
-# matrix and assets the GitHub release ships). Any other key fails here
-# naming every unknown key, so outdated flat keys and typos alike fail at
-# resolve with no alias path. A non-table cargo/github group is reported
-# in the same diagnostic instead of aborting the subgroup binds.
+# Closed release schema, enforced by the sealed `oxdock.release`
+# spec shipped with the engine (schema-seal strict validation
+# against the committed rolling lock in oxdock-core). This FUNC
+# owns only where the table lives: RELEASE_TABLE_PREFIX picks
+# the workspace or single-crate table (both at once fails) and
+# OXDOCK_METADATA reads it; SEALED_VALIDATE owns every key,
+# group, and value type below it. Unknown keys, non-table
+# groups, and wrong-typed values all fail here naming every
+# problem, so outdated flat keys and typos alike fail at
+# resolve with no alias path.
 FUNC ASSERT_RELEASE_SCHEMA($manifest: MAP<ANY>): VOID {
   LET $prefix: STRING = RELEASE_TABLE_PREFIX($manifest)
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  LET $unknown: LIST<STRING> = []
-  $unknown = COLLECT_UNKNOWN_KEYS($ox, $prefix, ["release_branch", "release_notes_addendum", "release_usage_commands", "cargo", "github"], $unknown)
-  IF HAS_KEY($ox, "cargo") {
-    IF TYPE_OF($ox.cargo) != "MAP" {
-      LIST_APPEND $unknown "{{ $prefix }}.cargo (not a table)"
-    } ELSE {
-      LET $cargo: MAP<ANY> = $ox.cargo
-      $unknown = COLLECT_UNKNOWN_KEYS($cargo, "{{ $prefix }}.cargo", ["build_args", "publish_crates_io", "skip_verify"], $unknown)
-    }
-  }
-  IF HAS_KEY($ox, "github") {
-    IF TYPE_OF($ox.github) != "MAP" {
-      LIST_APPEND $unknown "{{ $prefix }}.github (not a table)"
-    } ELSE {
-      LET $github: MAP<ANY> = $ox.github
-      $unknown = COLLECT_UNKNOWN_KEYS($github, "{{ $prefix }}.github", ["release", "bins", "targets", "artifacts", "first_leg_assets", "installer_variant", "installer_latest_base", "installer_tag_base", "installer_product"], $unknown)
-    }
-  }
-  IF LEN($unknown) > 0 {
-    LET $joined: STRING = TEXT_JOIN($unknown, ", ")
-    FAIL "unknown keys in {{ $prefix }}: {{ $joined }} (schema is flat release_branch, release_notes_addendum, release_usage_commands plus cargo and github groups: rename or remove the listed keys)"
+  LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", $ox, $prefix)
+  IF LEN($problems) > 0 {
+    LET $joined: STRING = TEXT_JOIN($problems, ", ")
+    FAIL "invalid {{ $prefix }} against sealed schema `oxdock.release`: {{ $joined }}"
   }
 }
 
@@ -362,10 +327,12 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
 # crates.io publish toggle: explicit cargo.publish_crates_io in
 # the manifest metadata, else false. Publishing is opt-in on
 # purpose: a downstream repo that never set the key must never
-# publish by accident. This repo sets it true explicitly. The
-# value rides the engine BOOL binding (the single owner every
-# typed BOOL parameter uses): bools pass through, string
-# spellings convert, anything else fails closed there.
+# publish by accident. This repo sets it true explicitly.
+# ASSERT_RELEASE_SCHEMA requires a native TOML boolean here
+# (string spellings fail the sealed gate). Direct callers of
+# this helper without the schema gate hit the engine BOOL
+# binding instead: bools pass through, string spellings
+# convert, anything else fails closed there.
 FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
   LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
   IF HAS_KEY($cargo, "publish_crates_io") {
@@ -380,7 +347,9 @@ FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
 # contents before upload). True appends `--no-verify` to the dry-run
 # probe and to every live publish round in PUBLISH_WORKSPACE, so a
 # dry run exercises the same packaging path as the live publish.
-# The value rides the same engine BOOL binding as the toggles above.
+# ASSERT_RELEASE_SCHEMA requires a native TOML boolean here
+# (string spellings fail the sealed gate). Direct callers without
+# the gate ride the same engine BOOL binding as the toggles above.
 FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
   LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
   IF HAS_KEY($cargo, "skip_verify") {
@@ -394,7 +363,9 @@ FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
 # manifest metadata, else true. False skips tagging and GitHub
 # Release creation in finalize (registry-only releases). The
 # resolve contract gate defaults the same way for scripts that
-# never declare the plan key. The value rides the same engine
+# never declare the plan key. ASSERT_RELEASE_SCHEMA requires a
+# native TOML boolean here (string spellings fail the sealed
+# gate). Direct callers without the gate ride the same engine
 # BOOL binding as above.
 FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
   LET $github: MAP<ANY> = GITHUB_METADATA($manifest)

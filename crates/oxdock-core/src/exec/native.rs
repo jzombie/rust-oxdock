@@ -1887,6 +1887,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Rand::registration(),
             ToJson::registration(),
             TypeOf::registration(),
+            SealedValidate::registration(),
             Functions::registration(),
             Describe::registration(),
             IsMain::registration(),
@@ -3509,6 +3510,36 @@ fn type_of(
     value: Value,
 ) -> DiagnosticResult<Value> {
     super::args::type_of_from_value(value)
+}
+
+/// Validate a value against a [sealed schema](https://docs.rs/schema-seal/latest/schema_seal/) shipped with the engine.
+///
+/// The spec lives in Rust code beside a committed rolling lock;
+/// every call re-verifies the embedded lock fingerprint before
+/// strict validation, so a spec edit that skips lock regeneration
+/// fails closed here instead of silently widening the accepted
+/// shape. Returns every problem found, rooted at `$prefix`, as
+/// a `LIST<STRING>` (empty when the value conforms) so callers
+/// render one diagnostic naming them all.
+///
+#[oxdock_func(pure, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
+#[example(
+    name = "validate against the sealed release schema",
+    code = r###"
+    IMPORT [STD]
+    LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+    ASSERT_EQ LEN($problems) 0
+    "###
+)]
+fn sealed_validate(
+    /// Sealed schema id, for example `oxdock.release`.
+    schema_id: String,
+    /// Value to validate closed-world against the sealed spec.
+    value: Value,
+    /// Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
+    prefix: String,
+) -> DiagnosticResult<Value> {
+    super::sealed_schemas::validate_from_value(&schema_id, value, &prefix)
 }
 
 /// Duplicate policy for `MERGE_MAPS`, shared with scripts as the

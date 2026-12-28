@@ -7281,6 +7281,41 @@ IF $delay >= 11.0 {
 ECHO "retrying in {{ $delay }}s"
 ```
 
+### STD::SEALED_VALIDATE
+
+Validate a value against a [sealed schema](https://docs.rs/schema-seal/latest/schema_seal/) shipped with the engine.
+
+The spec lives in Rust code beside a committed rolling lock;
+every call re-verifies the embedded lock fingerprint before
+strict validation, so a spec edit that skips lock regeneration
+fails closed here instead of silently widening the accepted
+shape. Returns every problem found, rooted at `$prefix`, as
+a `LIST<STRING>` (empty when the value conforms) so callers
+render one diagnostic naming them all.
+
+
+**Signature:** `STD::SEALED_VALIDATE($schema_id: STRING, $value: ANY, $prefix: STRING): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$schema_id` (`STRING`): Sealed schema id, for example `oxdock.release`.
+- `$value` (`ANY`): Value to validate closed-world against the sealed spec.
+- `$prefix` (`STRING`): Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: validate against the sealed release schema**
+
+```oxdock
+IMPORT [STD]
+LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+ASSERT_EQ LEN($problems) 0
+```
+
 ### STD::SEMAPHORE_AVAILABLE
 
 Read free permits under the lock, with no mutation.
