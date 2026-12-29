@@ -7,7 +7,7 @@ use oxdock_core::{
     Engine, ExecIo, HostModule, OxDockFn, TypeTag, Value, run_steps_with_context_result_with_io,
 };
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_fs::GuardedPath;
+use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_func_macro::oxdock_func;
 
 /// Pure host returning null: proves statically-null template call
@@ -675,6 +675,29 @@ fn path_producers_compose_without_string_demotion() {
             LET $cwd_rebuilt: PATH = PATH_JOIN($cwd_parent, $cwd_rel)
             ASSERT_EQ $cwd_rebuilt $cwd
 
+            LET $abs_again: PATH = PATH_ABS($abs)
+            ASSERT_EQ $abs_again $abs
+
+            LET $here_abs: PATH = PATH_ABS(".")
+            ASSERT_EQ $here_abs $cwd
+
+            WORKDIR some-dir
+            LET $sub_here: PATH = PATH_ABS(".")
+            LET $sub_cwd: PATH = CWD()
+            ASSERT_EQ $sub_here $sub_cwd
+
+            LET $sub_abs: PATH = PATH_ABS("sub/file.txt")
+            LET $expect_sub_abs: PATH = PATH_JOIN($sub_cwd, "sub/file.txt")
+            ASSERT_EQ $sub_abs $expect_sub_abs
+
+            LET $sub_rel: PATH = PATH_REL(PATH_ABS("."), $sub_abs)
+            LET $expect_sub: PATH = "sub/file.txt"
+            ASSERT_EQ $sub_rel $expect_sub
+
+            LET $root_abs: PATH = PATH_ABS("../root.txt")
+            LET $expect_root_abs: PATH = PATH_JOIN(PATH_DIR($sub_cwd), "root.txt")
+            ASSERT_EQ $root_abs $expect_root_abs
+
             WRITE $abs "here"
             ASSERT_EQ PATH_TYPE($abs) "file"
 
@@ -688,6 +711,101 @@ fn path_producers_compose_without_string_demotion() {
         "#},
     )
     .expect("typed PATH composition must run end to end");
+}
+
+#[test]
+fn path_abs_escape_above_root_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $abs: PATH = PATH_ABS("../outside.txt")
+        "#},
+    )
+    .expect_err("escaping the workspace root must fail");
+    assert!(
+        err.to_string().contains("PATH_ABS:"),
+        "escape must fail under the PATH_ABS key, got: {err}"
+    );
+}
+
+#[test]
+fn path_abs_empty_input_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $abs: PATH = PATH_ABS("")
+        "#},
+    )
+    .expect_err("empty PATH_ABS input must fail");
+    assert!(
+        err.to_string().contains("PATH_ABS needs a non-empty path"),
+        "empty input must name the PATH_ABS failure, got: {err}"
+    );
+}
+
+#[test]
+fn path_abs_nested_escape_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            WORKDIR some-dir
+            LET $abs: PATH = PATH_ABS("../../outside.txt")
+        "#},
+    )
+    .expect_err("escaping from a nested working directory must fail");
+    assert!(
+        err.to_string().contains("PATH_ABS:"),
+        "nested escape must fail under the PATH_ABS key, got: {err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "creates host symlinks; unsupported under Miri isolation"
+)]
+fn path_abs_symlink_escape_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    let outside = GuardedPath::tempdir().unwrap();
+    let outside_root = outside.as_guarded_path().clone();
+    let secret = outside_root.join("secret.txt").unwrap();
+    PathResolver::new_guarded(outside_root.clone(), outside_root)
+        .unwrap()
+        .write_file(&secret, b"top secret")
+        .unwrap();
+
+    if !oxdock_sys_test_utils::can_create_symlinks(root.as_path()) {
+        eprintln!("skipping test: cannot create symlinks on host");
+        return;
+    }
+    let link_path = root.as_path().join("leak.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(secret.as_path(), &link_path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(secret.as_path(), &link_path).unwrap();
+
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $abs: PATH = PATH_ABS("leak.txt")
+        "#},
+    )
+    .expect_err("absolutizing through an escaping symlink must fail");
+    assert!(
+        err.to_string().contains("PATH_ABS:"),
+        "symlink escape must fail under the PATH_ABS key, got: {err}"
+    );
 }
 
 #[test]
@@ -731,6 +849,31 @@ fn path_producers_reject_cross_type_equality_and_int_binding() {
     assert!(
         format!("{err}").contains("PATH_DIR needs a non-empty path"),
         "empty parent names the PATH_DIR failure: {err}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $p: PATH = PATH_ABS(".")
+            ASSERT_EQ $p "."
+        "#},
+    )
+    .expect_err("PATH_ABS against STRING literal must mismatch");
+    assert!(
+        format!("{err}").contains("ASSERT_EQ mismatch"),
+        "cross-type equality names the mismatch: {err}"
+    );
+    let err = run_script(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $n: INT = PATH_ABS(".")
+        "#},
+    )
+    .expect_err("binding a PATH_ABS word as INT must fail");
+    assert!(
+        format!("{err}").contains("expected `INT`, got `PATH`"),
+        "int binding names the PATH tag: {err}"
     );
     run_script(
         &root,

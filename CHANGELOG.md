@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - `CARGO_WORKSPACE_MEMBERS()`, `CARGO_WORKSPACE_EXCLUDED()`, and `CARGO_PACKAGE_DIR($name)` STD builtins (#477): resolve Cargo workspace membership from the root manifest. Root-anchored, glob-expanded, excludes applied, implicit root package included. Malformed manifests fail closed.
 - `oxdock_fs::GlobPattern`: syntactic glob matching sharing one configuration with `GuardedPath::glob_paths` (`GLOB` enumeration).
+- `STD::PATH_ABS($path)`: absolute form of a workspace path, resolved against the working directory. Pairs with `PATH_REL`.
 
 ### Removed
 

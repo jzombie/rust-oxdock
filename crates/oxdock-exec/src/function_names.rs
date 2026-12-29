@@ -73,6 +73,8 @@ pub const FUNC_PARSE_TOML: &str = "PARSE_TOML";
 pub const FUNC_PARSE_JSON: &str = "PARSE_JSON";
 /// `PARSE_POSITIONALS`: positionals-only parsing.
 pub const FUNC_PARSE_POSITIONALS: &str = "PARSE_POSITIONALS";
+/// `PATH_ABS`: absolute form of a workspace path.
+pub const FUNC_PATH_ABS: &str = "PATH_ABS";
 /// `PATH_BASE`: file-name extraction.
 pub const FUNC_PATH_BASE: &str = "PATH_BASE";
 /// `PATH_DIR`: parent-directory extraction.

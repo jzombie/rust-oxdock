@@ -1912,6 +1912,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             PathDir::registration(),
             NormalizeDir::registration(),
             PathRel::registration(),
+            PathAbs::registration(),
             TextToUpper::registration(),
             TextToLower::registration(),
             TextReplace::registration(),
@@ -5787,6 +5788,41 @@ fn path_rel(
     let p = super::args::string_or_path_text(&path)?;
     let rel = oxdock_fs::path_rel(&b, &p).map_err(|e| std_diag::std_path_rel_failed(&e))?;
     Ok(super::args::path_value(&rel))
+}
+
+/// Absolute host path of a workspace path.
+///
+/// Relative paths resolve against the working directory. The
+/// result is an absolute host path inside the workspace, like
+/// `/home/you/ws/sub/file`. The target does not need to exist.
+/// Binds `PATH`. Paths escaping the workspace root fail.
+///
+#[oxdock_func(rpn, returns = TypeTag::Path)]
+#[example(
+    name = "absolute",
+    code = r###"
+    # Relative paths absolutize against the working directory.
+    IMPORT [STD]
+    WORKDIR sub
+    LET $abs: PATH = PATH_ABS("some-file")
+    LET $here: PATH = PATH_ABS(".")
+    LET $rel: PATH = PATH_REL($here, $abs)
+    LET $expect: PATH = "some-file"
+    ASSERT_EQ $rel $expect
+
+    # Absolutizing again is a no-op.
+    LET $again: PATH = PATH_ABS($abs)
+    ASSERT_EQ $again $abs
+    "###
+)]
+fn path_abs<P: ProcessManager>(
+    cx: &mut StepCtx<P>,
+    /// Workspace path to absolutize.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    super::args::path_abs(cx, &text)
 }
 
 /// Uppercase text with full Unicode mapping.

@@ -16179,6 +16179,7 @@ fn function_names_match_registry() {
         FUNC_PARSE_JSON,
         FUNC_PARSE_POSITIONALS,
         FUNC_PARSE_TOML,
+        FUNC_PATH_ABS,
         FUNC_PATH_BASE,
         FUNC_PATH_DIR,
         FUNC_PATH_REL,
