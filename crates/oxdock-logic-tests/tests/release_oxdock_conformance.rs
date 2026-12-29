@@ -3,6 +3,22 @@ use oxdock_core::ExecIo;
 use oxdock_fs::{GuardedPath, PathResolver, to_forward_slashes};
 use oxdock_logic_tests::recording::{Call, RecordingManager};
 
+/// Single owners for the script function names and dotted manifest
+/// keys this harness drives by string: change the name once here,
+/// every call site and fixture key follows.
+const FN_RESOLVE_PUBLISH_CRATES_IO: &str = "RESOLVE_PUBLISH_CRATES_IO";
+const FN_RESOLVE_GITHUB_RELEASE: &str = "RESOLVE_GITHUB_RELEASE";
+const FN_RESOLVE_SKIP_VERIFY: &str = "RESOLVE_SKIP_VERIFY";
+const KEY_CARGO_BUILD_ARGS: &str = "cargo.build_args";
+const KEY_CARGO_PUBLISH_CRATES_IO: &str = "cargo.publish_crates_io";
+const KEY_CARGO_SKIP_VERIFY: &str = "cargo.skip_verify";
+const KEY_GITHUB_ARTIFACTS: &str = "github.artifacts";
+const KEY_GITHUB_BINS: &str = "github.bins";
+const KEY_GITHUB_FIRST_LEG_ASSETS: &str = "github.first_leg_assets";
+const KEY_GITHUB_INSTALLER_PRODUCT: &str = "github.installer_product";
+const KEY_GITHUB_RELEASE: &str = "github.release";
+const KEY_GITHUB_TARGETS: &str = "github.targets";
+
 fn repo_root() -> Result<String> {
     let manifest_dir = to_forward_slashes(
         &std::env::var(oxdock_fs::env::cargo::MANIFEST_DIR)
@@ -719,7 +735,7 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
                 github.bins = ["demo"]
                 cargo.publish_crates_io = "true"
             "#},
-            "cargo.publish_crates_io",
+            KEY_CARGO_PUBLISH_CRATES_IO,
         ),
         (
             indoc::indoc! {r#"
@@ -727,14 +743,14 @@ fn oxdock_resolve_validates_full_manifest_surface() -> Result<()> {
                 cargo.publish_crates_io = true
                 cargo.skip_verify = "false"
             "#},
-            "cargo.skip_verify",
+            KEY_CARGO_SKIP_VERIFY,
         ),
         (
             indoc::indoc! {r#"
                 github.bins = ["demo"]
                 github.release = "true"
             "#},
-            "github.release",
+            KEY_GITHUB_RELEASE,
         ),
     ] {
         let run = oxdock_harness(&oxdock_manifest(extra))?;
@@ -888,7 +904,7 @@ fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
             "non-table groups must share the diagnostic ({unknown}): {rendered}"
         );
     }
-    let wrong_type = manifest_value(false, vec![("github.bins", str_value("demo"))]);
+    let wrong_type = manifest_value(false, vec![(KEY_GITHUB_BINS, str_value("demo"))]);
     let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![wrong_type]);
     let rendered = format!("{chain}{stderr}");
     assert!(
@@ -898,9 +914,9 @@ fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
     // String spellings convert at the engine BOOL binding, but the
     // sealed gate demands native booleans for every toggle.
     for (key, spelling) in [
-        ("cargo.publish_crates_io", "true"),
-        ("cargo.skip_verify", "false"),
-        ("github.release", "true"),
+        (KEY_CARGO_PUBLISH_CRATES_IO, "true"),
+        (KEY_CARGO_SKIP_VERIFY, "false"),
+        (KEY_GITHUB_RELEASE, "true"),
     ] {
         let toggles = manifest_value(true, vec![(key, str_value(spelling))]);
         let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![toggles]);
@@ -916,9 +932,9 @@ fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
         false,
         vec![
             ("release_branch", str_value("hotfix")),
-            ("cargo.skip_verify", oxdock_core::Value::bool(true)),
-            ("github.bins", list_value(&["demo"])),
-            ("github.release", oxdock_core::Value::bool(true)),
+            (KEY_CARGO_SKIP_VERIFY, oxdock_core::Value::bool(true)),
+            (KEY_GITHUB_BINS, list_value(&["demo"])),
+            (KEY_GITHUB_RELEASE, oxdock_core::Value::bool(true)),
         ],
     );
     run.call("ASSERT_RELEASE_SCHEMA", vec![legal])?;
@@ -1198,7 +1214,10 @@ fn manifest_value(
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_resolve_bins_reads_manifest_and_dedupes() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("github.bins", list_value(&["demo", "other"]))]);
+    let manifest = manifest_value(
+        true,
+        vec![(KEY_GITHUB_BINS, list_value(&["demo", "other"]))],
+    );
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -1498,7 +1517,7 @@ fn rust_lib_resolve_installer_cargo_gates_on_publish() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("github.artifacts", list_value(&["raw"]))]);
+    let manifest = manifest_value(true, vec![(KEY_GITHUB_ARTIFACTS, list_value(&["raw"]))]);
     let formats = run.call(
         "RESOLVE_FORMATS",
         vec![
@@ -1545,7 +1564,7 @@ fn rust_lib_resolve_formats_defaults_and_validates() -> Result<()> {
             vec![
                 manifest_value(
                     true,
-                    vec![("github.artifacts", oxdock_core::Value::list(vec![]))],
+                    vec![(KEY_GITHUB_ARTIFACTS, oxdock_core::Value::list(vec![]))],
                 ),
                 str_value(""),
                 oxdock_core::Value::bool(true),
@@ -1583,7 +1602,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("cargo.build_args", list_value(&["--no-default-features"]))],
+                vec![(KEY_CARGO_BUILD_ARGS, list_value(&["--no-default-features"]))],
             ),
             list_value(&["--all-features"]),
         ],
@@ -1598,7 +1617,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("cargo.build_args", oxdock_core::Value::list(vec![]))],
+                vec![(KEY_CARGO_BUILD_ARGS, oxdock_core::Value::list(vec![]))],
             ),
             list_value(&["--all-features"]),
         ],
@@ -1624,7 +1643,7 @@ fn rust_lib_resolve_build_args_defaults_and_validates() -> Result<()> {
         let (_, stderr) = run.call_err(
             "RESOLVE_BUILD_ARGS",
             vec![
-                manifest_value(true, vec![("cargo.build_args", list_value(&[bad]))]),
+                manifest_value(true, vec![(KEY_CARGO_BUILD_ARGS, list_value(&[bad]))]),
                 list_value(&[]),
             ],
         );
@@ -1651,7 +1670,7 @@ fn rust_lib_resolve_want_bins_derives_from_manifest() -> Result<()> {
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("github.bins", oxdock_core::Value::list(vec![]))],
+                vec![(KEY_GITHUB_BINS, oxdock_core::Value::list(vec![]))],
             )],
         )?;
         assert_eq!(got, serde_json::json!(false), "empty github.bins");
@@ -1659,7 +1678,7 @@ fn rust_lib_resolve_want_bins_derives_from_manifest() -> Result<()> {
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("github.bins", list_value(&["demo"]))],
+                vec![(KEY_GITHUB_BINS, list_value(&["demo"]))],
             )],
         )?;
         assert_eq!(got, serde_json::json!(true), "declared github.bins");
@@ -1667,7 +1686,7 @@ fn rust_lib_resolve_want_bins_derives_from_manifest() -> Result<()> {
             "RESOLVE_WANT_BINS",
             vec![manifest_value(
                 workspace,
-                vec![("github.bins", str_value("demo"))],
+                vec![(KEY_GITHUB_BINS, str_value("demo"))],
             )],
         );
         let rendered = format!("{chain}{stderr}");
@@ -1697,7 +1716,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
         vec![manifest_value(
             true,
             vec![(
-                "github.first_leg_assets",
+                KEY_GITHUB_FIRST_LEG_ASSETS,
                 list_value(&["install.sh", "extras/NOTICE.txt"]),
             )],
         )],
@@ -1719,7 +1738,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
             "RESOLVE_FIRST_LEG_ASSETS",
             vec![manifest_value(
                 true,
-                vec![("github.first_leg_assets", list_value(&[bad]))],
+                vec![(KEY_GITHUB_FIRST_LEG_ASSETS, list_value(&[bad]))],
             )],
         );
         assert!(
@@ -1738,7 +1757,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
             "RESOLVE_FIRST_LEG_ASSETS",
             vec![manifest_value(
                 true,
-                vec![("github.first_leg_assets", list_value(&[bad]))],
+                vec![(KEY_GITHUB_FIRST_LEG_ASSETS, list_value(&[bad]))],
             )],
         );
         assert!(
@@ -1751,7 +1770,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
         vec![manifest_value(
             true,
             vec![(
-                "github.first_leg_assets",
+                KEY_GITHUB_FIRST_LEG_ASSETS,
                 list_value(&["a/NOTICE", "b/NOTICE"]),
             )],
         )],
@@ -1783,7 +1802,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
 fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     let run = rust_lib_harness()?;
     let publish_off = run.call(
-        "RESOLVE_PUBLISH_CRATES_IO",
+        FN_RESOLVE_PUBLISH_CRATES_IO,
         vec![manifest_value(true, vec![])],
     )?;
     assert_eq!(
@@ -1793,15 +1812,18 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     );
     for (given, want) in [(true, true), (false, false)] {
         let got = run.call(
-            "RESOLVE_PUBLISH_CRATES_IO",
+            FN_RESOLVE_PUBLISH_CRATES_IO,
             vec![manifest_value(
                 true,
-                vec![("cargo.publish_crates_io", oxdock_core::Value::bool(given))],
+                vec![(KEY_CARGO_PUBLISH_CRATES_IO, oxdock_core::Value::bool(given))],
             )],
         )?;
         assert_eq!(got, serde_json::json!(want), "explicit publish={given}");
     }
-    let release_on = run.call("RESOLVE_GITHUB_RELEASE", vec![manifest_value(true, vec![])])?;
+    let release_on = run.call(
+        FN_RESOLVE_GITHUB_RELEASE,
+        vec![manifest_value(true, vec![])],
+    )?;
     assert_eq!(
         release_on,
         serde_json::json!(true),
@@ -1809,10 +1831,10 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     );
     for (given, want) in [(true, true), (false, false)] {
         let got = run.call(
-            "RESOLVE_GITHUB_RELEASE",
+            FN_RESOLVE_GITHUB_RELEASE,
             vec![manifest_value(
                 true,
-                vec![("github.release", oxdock_core::Value::bool(given))],
+                vec![(KEY_GITHUB_RELEASE, oxdock_core::Value::bool(given))],
             )],
         )?;
         assert_eq!(
@@ -1821,7 +1843,7 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
             "explicit github_release={given}"
         );
     }
-    let skip_off = run.call("RESOLVE_SKIP_VERIFY", vec![manifest_value(true, vec![])])?;
+    let skip_off = run.call(FN_RESOLVE_SKIP_VERIFY, vec![manifest_value(true, vec![])])?;
     assert_eq!(
         skip_off,
         serde_json::json!(false),
@@ -1829,10 +1851,10 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     );
     for (given, want) in [(true, true), (false, false)] {
         let got = run.call(
-            "RESOLVE_SKIP_VERIFY",
+            FN_RESOLVE_SKIP_VERIFY,
             vec![manifest_value(
                 true,
-                vec![("cargo.skip_verify", oxdock_core::Value::bool(given))],
+                vec![(KEY_CARGO_SKIP_VERIFY, oxdock_core::Value::bool(given))],
             )],
         )?;
         assert_eq!(got, serde_json::json!(want), "explicit skip_verify={given}");
@@ -1841,13 +1863,18 @@ fn rust_lib_resolve_toggles_default_and_typecheck() -> Result<()> {
     // typed BOOL parameter uses; unconvertible values fail there.
     for (func, key, given, want) in [
         (
-            "RESOLVE_PUBLISH_CRATES_IO",
-            "cargo.publish_crates_io",
+            FN_RESOLVE_PUBLISH_CRATES_IO,
+            KEY_CARGO_PUBLISH_CRATES_IO,
             "true",
             true,
         ),
-        ("RESOLVE_GITHUB_RELEASE", "github.release", "false", false),
-        ("RESOLVE_SKIP_VERIFY", "cargo.skip_verify", "true", true),
+        (
+            FN_RESOLVE_GITHUB_RELEASE,
+            KEY_GITHUB_RELEASE,
+            "false",
+            false,
+        ),
+        (FN_RESOLVE_SKIP_VERIFY, KEY_CARGO_SKIP_VERIFY, "true", true),
     ] {
         let got = run.call(
             func,
@@ -1893,7 +1920,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("github.installer_product", str_value("oxdock-render"))],
+                vec![(KEY_GITHUB_INSTALLER_PRODUCT, str_value("oxdock-render"))],
             ),
             bins(),
             str_value("generic"),
@@ -1909,7 +1936,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("github.installer_product", str_value("custom"))],
+                vec![(KEY_GITHUB_INSTALLER_PRODUCT, str_value("custom"))],
             ),
             list_value(&[]),
             str_value("generic"),
@@ -1925,7 +1952,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
         vec![
             manifest_value(
                 true,
-                vec![("github.installer_product", str_value("oxdock-render"))],
+                vec![(KEY_GITHUB_INSTALLER_PRODUCT, str_value("oxdock-render"))],
             ),
             bins(),
             str_value("oxdock"),
@@ -1952,7 +1979,7 @@ fn rust_lib_resolve_installer_product_defaults_to_first_bin() -> Result<()> {
     let (chain, stderr) = run.call_err(
         "RESOLVE_INSTALLER_PRODUCT",
         vec![
-            manifest_value(true, vec![("github.installer_product", str_value("  "))]),
+            manifest_value(true, vec![(KEY_GITHUB_INSTALLER_PRODUCT, str_value("  "))]),
             bins(),
             str_value("generic"),
         ],
@@ -4656,7 +4683,7 @@ fn pick_rejects_symlinks() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(false, vec![("github.bins", list_value(&["solo"]))]);
+    let manifest = manifest_value(false, vec![(KEY_GITHUB_BINS, list_value(&["solo"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -4837,7 +4864,7 @@ fn rust_lib_resolve_usage_commands_reads_entries_in_order() -> Result<()> {
     let manifest = manifest_value(
         true,
         vec![
-            ("github.bins", list_value(&["demo"])),
+            (KEY_GITHUB_BINS, list_value(&["demo"])),
             (
                 "release_usage_commands",
                 oxdock_core::Value::list(vec![
@@ -5165,7 +5192,7 @@ fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_deduplicates_bins() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("github.bins", list_value(&["demo"]))]);
+    let manifest = manifest_value(true, vec![(KEY_GITHUB_BINS, list_value(&["demo"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
         vec![
@@ -5203,7 +5230,7 @@ fn rust_lib_github_targets_precedence_and_shapes() -> Result<()> {
     );
     let manifest = manifest_value(
         true,
-        vec![("github.targets", list_value(&["aarch64-apple-darwin"]))],
+        vec![(KEY_GITHUB_TARGETS, list_value(&["aarch64-apple-darwin"]))],
     );
     let specs = run.call("RELEASE_TARGETS", vec![manifest.clone(), str_value("")])?;
     assert_eq!(
@@ -5235,7 +5262,7 @@ fn rust_lib_github_targets_precedence_and_shapes() -> Result<()> {
     let specs = run.call(
         "RELEASE_TARGETS",
         vec![
-            manifest_value(true, vec![("github.targets", list_value(&[]))]),
+            manifest_value(true, vec![(KEY_GITHUB_TARGETS, list_value(&[]))]),
             str_value(""),
         ],
     )?;
