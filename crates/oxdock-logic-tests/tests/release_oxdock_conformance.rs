@@ -5598,7 +5598,7 @@ fn release_notes_golden_changelog_plus_install_block() -> Result<()> {
 
     let final_notes = run.create(&changelog_notes, &install_md)?;
     let want = indoc::indoc! {r#"
-        ## Install oxdock and oxdock-render v9.9.9-t
+        ## Install `oxdock` v9.9.9-t (`oxdock-render` also available)
 
         Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
 

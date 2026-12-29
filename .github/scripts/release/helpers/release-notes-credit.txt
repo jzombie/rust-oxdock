@@ -1,1 +1,1 @@
-<sub>Release notes assembled by <a href="https://github.com/jzombie/rust-oxdock">OxDock</a> v0.61.0-alpha.</sub>
+<sub>Release notes assembled by <a href="https://github.com/jzombie/rust-oxdock">OxDock</a> v0.62.0-alpha.</sub>

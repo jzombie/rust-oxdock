@@ -320,25 +320,56 @@ impl InstallerConfig {
             }
             seen_packages.push(package.as_str());
         }
-        let mut seen_bins: Vec<&str> = Vec::new();
+        self.ordered_bins()?;
+        Ok(())
+    }
+
+    /// Shipped binaries in display order: the main product
+    /// first, then the remaining `bins` in declared order.
+    /// The single owner of `bins` validation and ordering:
+    /// every renderer reads its product list through here.
+    /// Empty `bins` ships the product alone. Non-empty `bins`
+    /// must hold slug-shaped entries, no duplicates, and the
+    /// product itself. Anything else fails closed.
+    fn ordered_bins(&self) -> Result<Vec<&str>> {
+        if self.bins.is_empty() {
+            if self.product.is_empty() {
+                bail!("installer product is empty: name the product or list its binaries in bins");
+            }
+            if !is_product_slug(&self.product) {
+                bail!(
+                    "invalid installer product '{}' (want a leading letter or digit, then letters, digits, '_' or '-'; no dots)",
+                    self.product
+                );
+            }
+            return Ok(vec![self.product.as_str()]);
+        }
+        let mut seen: Vec<&str> = Vec::new();
         for bin in &self.bins {
             if !is_product_slug(bin) {
                 bail!(
                     "invalid installed binary '{bin}' in bins (want a leading letter or digit, then letters, digits, '_' or '-')"
                 );
             }
-            if seen_bins.contains(&bin.as_str()) {
+            if seen.contains(&bin.as_str()) {
                 bail!("duplicate installed binary '{bin}' in bins");
             }
-            seen_bins.push(bin.as_str());
+            seen.push(bin.as_str());
         }
-        if !self.bins.is_empty() && !self.bins.iter().any(|bin| bin == &self.product) {
+        if !self.bins.iter().any(|bin| bin == &self.product) {
             bail!(
                 "installer product '{}' is not one of the installed binaries in bins",
                 self.product
             );
         }
-        Ok(())
+        let mut ordered = vec![self.product.as_str()];
+        ordered.extend(
+            self.bins
+                .iter()
+                .map(String::as_str)
+                .filter(|bin| *bin != self.product),
+        );
+        Ok(ordered)
     }
 
     /// The Unix installer script for this config.
@@ -379,58 +410,51 @@ impl InstallerConfig {
     }
 
     /// Render `INSTALL.md` for `triples`.
-    /// Uses pinned commands when `pinned_version` is set, latest otherwise; one labelled block per product in `bins`.
+    /// Uses pinned commands when `pinned_version` is set, latest otherwise; one labelled block per product in `bins`, main product first. At three or more products the non-main blocks collapse into an "Also available" dropdown per platform.
     /// Returns `""` for empty `triples`; errors on unsupported triples.
     pub fn render_install_instructions(&self, triples: &[&str]) -> Result<String> {
         let selection = self.platform_selection(triples)?;
         if selection.labels.is_empty() {
             return Ok(String::new());
         }
-        let installed: Vec<&str> = if self.bins.is_empty() {
-            vec![self.product.as_str()]
-        } else {
-            self.bins.iter().map(String::as_str).collect()
-        };
-        let names = join_english(&installed);
-        let heading = match &self.pinned_version {
-            Some(version) => format!("## Install {names} v{version}\n"),
-            None => format!("## Install {names}\n"),
-        };
+        let installed = self.ordered_bins()?;
+        let heading = install_heading(
+            self.product.as_str(),
+            &installed[1..],
+            self.pinned_version.as_deref(),
+        );
         let mut out = format!(
             "{heading}\nSupported platforms: {}.\n",
             join_english(&selection.labels)
         );
         let pinned = self.pinned_version.is_some();
         if selection.has_unix {
-            let commands: Vec<String> = installed
+            let entries: Vec<(&str, String)> = installed
                 .iter()
                 .map(|product| {
-                    if pinned {
+                    let command = if pinned {
                         cmd_sh_pinned_for(self, product)
                     } else {
                         cmd_sh_latest_for(self, product)
-                    }
+                    };
+                    (*product, command)
                 })
                 .collect();
-            push_platform_commands(
-                &mut out,
-                &join_english(&selection.unix_families),
-                &installed,
-                &commands,
-            );
+            push_platform_commands(&mut out, &join_english(&selection.unix_families), &entries);
         }
         if selection.has_windows {
-            let commands: Vec<String> = installed
+            let entries: Vec<(&str, String)> = installed
                 .iter()
                 .map(|product| {
-                    if pinned {
+                    let command = if pinned {
                         cmd_ps_pinned_for(self, product)
                     } else {
                         cmd_ps_latest_for(self, product)
-                    }
+                    };
+                    (*product, command)
                 })
                 .collect();
-            push_platform_commands(&mut out, "Windows", &installed, &commands);
+            push_platform_commands(&mut out, "Windows", &entries);
         }
         if !self.cargo_installs.is_empty() {
             out.push_str(&format!(
@@ -452,11 +476,11 @@ impl InstallerConfig {
             Variant::Generic => "generic",
             Variant::Oxdock => "oxdock",
         };
-        let installed: Vec<String> = if self.bins.is_empty() {
-            vec![self.product.clone()]
-        } else {
-            self.bins.clone()
-        };
+        let installed: Vec<String> = self
+            .ordered_bins()?
+            .iter()
+            .map(|product| product.to_string())
+            .collect();
         let base = release_base(self);
         let latest_base = self.latest_base.trim_end_matches('/');
         let selected: Vec<&'static str> = SUPPORTED_PLATFORMS
@@ -608,16 +632,63 @@ struct PlatformSelection {
     has_windows: bool,
 }
 
+/// Other products past the main one at which secondary blocks
+/// collapse behind a count: one other still names itself.
+const COLLAPSED_OTHERS_MIN: usize = 2;
+
 /// Append one platform section: a `###` heading, then one
-/// labelled fenced block per product when several ship.
-fn push_platform_commands(out: &mut String, heading: &str, products: &[&str], commands: &[String]) {
+/// labelled fenced block per product when several ship. The
+/// first (main) product stays visible; at
+/// [`COLLAPSED_OTHERS_MIN`] or more others the rest collapse
+/// into an "Also available" dropdown.
+fn push_platform_commands(out: &mut String, heading: &str, entries: &[(&str, String)]) {
+    let Some(((main_product, main_command), others)) = entries.split_first() else {
+        return;
+    };
     out.push_str(&format!("\n### {heading}\n"));
-    for (product, command) in products.iter().zip(commands) {
-        if products.len() > 1 {
-            out.push_str(&format!("\n`{product}`:\n"));
-        }
-        out.push_str(&format!("\n```sh\n{command}\n```\n"));
+    push_command_block(out, main_product, main_command, !others.is_empty());
+    let collapse = others.len() >= COLLAPSED_OTHERS_MIN;
+    if collapse {
+        out.push_str(&format!(
+            "\n<details>\n<summary>Also available ({})</summary>\n",
+            others.len()
+        ));
     }
+    for (product, command) in others {
+        push_command_block(out, product, command, true);
+    }
+    if collapse {
+        out.push_str("\n</details>\n");
+    }
+}
+
+/// One product's labelled fenced command block. Unlabelled
+/// when it is the only product shipping.
+fn push_command_block(out: &mut String, product: &str, command: &str, labelled: bool) {
+    if labelled {
+        out.push_str(&format!("\n`{product}`:\n"));
+    }
+    out.push_str(&format!("\n```sh\n{command}\n```\n"));
+}
+
+/// The `## Install` heading: the main product and its version,
+/// with the other products named in a parenthetical as
+/// independently available, never as accompaniments the main
+/// install needs. One other names itself; at
+/// [`COLLAPSED_OTHERS_MIN`] or more others the count stands in.
+fn install_heading(main: &str, others: &[&str], pinned_version: Option<&str>) -> String {
+    let version = match pinned_version {
+        Some(version) => format!(" v{version}"),
+        None => String::new(),
+    };
+    let parenthetical = if others.is_empty() {
+        String::new()
+    } else if others.len() < COLLAPSED_OTHERS_MIN {
+        format!(" (`{}` also available)", others[0])
+    } else {
+        format!(" ({} other binaries also available)", others.len())
+    };
+    format!("## Install `{main}`{version}{parenthetical}\n")
 }
 
 /// Join items as an English list ("A", "A and B", "A, B, and C").
@@ -1615,7 +1686,7 @@ mod tests {
             ])
             .expect("mixed instructions render");
         let want = indoc::indoc! {r#"
-            ## Install demo
+            ## Install `demo`
 
             Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
 
@@ -1650,6 +1721,31 @@ mod tests {
             join_english(&["A", "B", "C", "D"]),
             "A, B, C, and D",
             "longer lists keep commas and close with and"
+        );
+    }
+
+    #[test]
+    fn install_headings_name_available_others_without_implying_they_are_needed() {
+        assert_eq!(install_heading("demo", &[], None), "## Install `demo`\n");
+        assert_eq!(
+            install_heading("demo", &[], Some("1.2.3")),
+            "## Install `demo` v1.2.3\n"
+        );
+        assert_eq!(
+            install_heading("demo", &["demo-render"], None),
+            "## Install `demo` (`demo-render` also available)\n"
+        );
+        assert_eq!(
+            install_heading("demo", &["demo-render"], Some("1.2.3")),
+            "## Install `demo` v1.2.3 (`demo-render` also available)\n"
+        );
+        assert_eq!(
+            install_heading("demo", &["demo-render", "demo-lint"], None),
+            "## Install `demo` (2 other binaries also available)\n"
+        );
+        assert_eq!(
+            install_heading("demo", &["demo-render", "demo-lint"], Some("1.2.3")),
+            "## Install `demo` v1.2.3 (2 other binaries also available)\n"
         );
     }
 
@@ -1717,7 +1813,7 @@ mod tests {
             .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
             .expect("pinned instructions render");
         assert!(
-            pinned.starts_with("## Install oxdock v9.9.9-test\n"),
+            pinned.starts_with("## Install `oxdock` v9.9.9-test\n"),
             "pinned heading carries the version: {pinned}"
         );
         assert!(
@@ -1851,6 +1947,174 @@ mod tests {
     }
 
     #[test]
+    fn ordered_bins_fails_closed_on_invalid_bin_shapes() {
+        // Empty bins ships the product alone.
+        let mut cfg = generic();
+        cfg.bins = vec![];
+        assert_eq!(cfg.ordered_bins().expect("empty bins"), vec!["demo"]);
+
+        // Empty product with empty bins names no binary at all.
+        cfg.product = String::new();
+        let err = cfg.ordered_bins().expect_err("empty product fails");
+        assert!(
+            format!("{err:#}").contains("installer product is empty"),
+            "{err:#}"
+        );
+
+        // Non-slug product with empty bins fails closed on the
+        // single-binary path too, never reaching rendered
+        // shell text or installers.json.
+        cfg.product = "demo/bad".to_string();
+        let err = cfg
+            .ordered_bins()
+            .expect_err("non-slug product with empty bins fails");
+        assert!(
+            format!("{err:#}").contains("invalid installer product 'demo/bad'"),
+            "{err:#}"
+        );
+
+        // Product absent from non-empty bins: no fabricated
+        // primary block for an unshipped binary.
+        let mut cfg = generic();
+        cfg.bins = vec!["demo-render".to_string(), "demo-lint".to_string()];
+        let err = cfg.ordered_bins().expect_err("product outside bins fails");
+        assert!(
+            format!("{err:#}").contains("is not one of the installed binaries"),
+            "{err:#}"
+        );
+
+        // Duplicate secondary entries fail like duplicate
+        // primaries instead of rendering twice.
+        cfg.bins = vec![
+            "demo".to_string(),
+            "demo-lint".to_string(),
+            "demo-lint".to_string(),
+        ];
+        let err = cfg
+            .ordered_bins()
+            .expect_err("duplicate secondary bin fails");
+        assert!(
+            format!("{err:#}").contains("duplicate installed binary 'demo-lint'"),
+            "{err:#}"
+        );
+
+        // Empty entries fail closed.
+        cfg.bins = vec!["demo".to_string(), String::new()];
+        let err = cfg.ordered_bins().expect_err("empty bin entry fails");
+        assert!(
+            format!("{err:#}").contains("invalid installed binary ''"),
+            "{err:#}"
+        );
+
+        // Ordering: main first, others in declared order.
+        cfg.bins = vec![
+            "demo-lint".to_string(),
+            "demo".to_string(),
+            "demo-render".to_string(),
+        ];
+        assert_eq!(
+            cfg.ordered_bins().expect("ordered"),
+            vec!["demo", "demo-lint", "demo-render"]
+        );
+
+        // installers.json reads the same order.
+        let index = cfg
+            .render_installers_json(&["x86_64-unknown-linux-musl"])
+            .expect("index renders");
+        assert!(
+            index.contains(
+                "  \"products\": [\n    \"demo\",\n    \"demo-lint\",\n    \"demo-render\"\n  ],"
+            ),
+            "{index}"
+        );
+    }
+
+    #[test]
+    fn install_instructions_reject_bins_without_the_product_or_with_duplicates() {
+        let triples = ["x86_64-unknown-linux-musl"];
+        let mut cfg = generic();
+        cfg.bins = vec!["demo-render".to_string()];
+        let err = cfg
+            .render_install_instructions(&triples)
+            .expect_err("bins without the product must fail closed, never fabricate it");
+        assert!(
+            format!("{err:#}").contains("is not one of the installed binaries"),
+            "{err:#}"
+        );
+        cfg.bins = vec!["demo".to_string(), "demo".to_string()];
+        let err = cfg
+            .render_install_instructions(&triples)
+            .expect_err("duplicate bins must fail closed");
+        assert!(
+            format!("{err:#}").contains("duplicate installed binary 'demo'"),
+            "{err:#}"
+        );
+        cfg.bins = vec![];
+        cfg.product = "demo/bad".to_string();
+        let err = cfg
+            .render_install_instructions(&triples)
+            .expect_err("non-slug product with empty bins must fail closed");
+        assert!(
+            format!("{err:#}").contains("invalid installer product 'demo/bad'"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn install_instructions_pinned_three_products_collapse_with_pinned_commands() {
+        let mut cfg = oxdock();
+        cfg.bins = vec![
+            "oxdock-render".to_string(),
+            "oxdock".to_string(),
+            "oxdock-lint".to_string(),
+        ];
+        let instructions = cfg
+            .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            .expect("pinned three-product instructions render");
+        assert!(
+            instructions
+                .starts_with("## Install `oxdock` v9.9.9-test (2 other binaries also available)\n"),
+            "{instructions}"
+        );
+        assert_eq!(
+            instructions
+                .matches("<summary>Also available (2)</summary>")
+                .count(),
+            2,
+            "{instructions}"
+        );
+        // Pinned secondary commands land inside the dropdowns.
+        for needle in [
+            "(export OXDOCK_PRODUCT=oxdock-render; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash)",
+            "(export OXDOCK_PRODUCT=oxdock-lint; curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash)",
+            "powershell -c \"Set-Item Env:OXDOCK_PRODUCT oxdock-render; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.ps1) | iex\"",
+            "powershell -c \"Set-Item Env:OXDOCK_PRODUCT oxdock-lint; (irm https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.ps1) | iex\"",
+        ] {
+            let at = instructions
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing pinned command {needle} in: {instructions}"));
+            let open = instructions[..at]
+                .rfind("<details>")
+                .expect("pinned secondary command sits inside a dropdown");
+            let close = instructions[..at].rfind("</details>");
+            assert!(
+                close.is_none() || close < Some(open),
+                "command {needle} must follow an unclosed <details>: {instructions}"
+            );
+        }
+        // The main pinned block stays visible ahead of the
+        // first dropdown.
+        let main_at = instructions
+            .find("curl -fsSL https://github.com/jzombie/rust-oxdock/releases/download/v9.9.9-test/install.sh | bash")
+            .expect("main pinned command");
+        let first_open = instructions.find("<details>").expect("dropdown opens");
+        assert!(
+            main_at < first_open,
+            "main product stays visible: {instructions}"
+        );
+    }
+
+    #[test]
     fn install_instructions_multi_package_renders_exactly() {
         let mut cfg = oxdock();
         cfg.pinned_version = Some("9.9.9-t".to_string());
@@ -1870,7 +2134,7 @@ mod tests {
             ])
             .expect("multi-package instructions render");
         let want = indoc::indoc! {r#"
-            ## Install oxdock and oxdock-render v9.9.9-t
+            ## Install `oxdock` v9.9.9-t (`oxdock-render` also available)
 
             Supported platforms: Linux (x86_64), Linux (ARM64), macOS (ARM64), macOS (Intel), Windows (x86_64), and Windows (ARM64).
 
@@ -1908,6 +2172,77 @@ mod tests {
             cargo install --locked oxdock@9.9.9-t
             cargo install --locked oxdock-render@9.9.9-t
             ```
+        "#};
+        assert_eq!(instructions, want);
+    }
+
+    #[test]
+    fn install_instructions_three_products_collapse_others_into_a_dropdown() {
+        let mut cfg = generic();
+        // Declared out of order on purpose: the main product
+        // leads regardless, the others keep declared order.
+        cfg.bins = vec![
+            "demo-render".to_string(),
+            "demo".to_string(),
+            "demo-lint".to_string(),
+        ];
+        let instructions = cfg
+            .render_install_instructions(&["x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"])
+            .expect("three-product instructions render");
+        let want = indoc::indoc! {r#"
+            ## Install `demo` (2 other binaries also available)
+
+            Supported platforms: Linux (x86_64) and Windows (x86_64).
+
+            ### Linux
+
+            `demo`:
+
+            ```sh
+            curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash
+            ```
+
+            <details>
+            <summary>Also available (2)</summary>
+
+            `demo-render`:
+
+            ```sh
+            (export OXDOCK_PRODUCT=demo-render; curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash)
+            ```
+
+            `demo-lint`:
+
+            ```sh
+            (export OXDOCK_PRODUCT=demo-lint; curl -fsSL https://example.com/demo/releases/latest/download/install.sh | bash)
+            ```
+
+            </details>
+
+            ### Windows
+
+            `demo`:
+
+            ```sh
+            powershell -c "(irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
+            ```
+
+            <details>
+            <summary>Also available (2)</summary>
+
+            `demo-render`:
+
+            ```sh
+            powershell -c "Set-Item Env:OXDOCK_PRODUCT demo-render; (irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
+            ```
+
+            `demo-lint`:
+
+            ```sh
+            powershell -c "Set-Item Env:OXDOCK_PRODUCT demo-lint; (irm https://example.com/demo/releases/latest/download/install.ps1) | iex"
+            ```
+
+            </details>
         "#};
         assert_eq!(instructions, want);
     }
