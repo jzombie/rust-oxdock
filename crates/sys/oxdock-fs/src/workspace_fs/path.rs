@@ -345,7 +345,7 @@ impl GuardedPath {
 ///
 /// - The matcher lives beside [`GuardedPath::glob_paths`] so
 ///   filesystem expansion and string matching share one owner:
-///   both run on [`GlobPattern::match_options`], the single glob
+///   both run on `GlobPattern::match_options()`, the single glob
 ///   configuration for this crate.
 /// - Matching is case-sensitive and dotfiles match, exactly like
 ///   the `glob` walker defaults.
