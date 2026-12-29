@@ -770,7 +770,7 @@ fn audit_legacy_execution(rel: &str, tokens: &[CTok]) -> Vec<String> {
     //   production `include_str` there must be one exact
     //   `const NAME_SCHEMA_LOCK: &str =
     //   include_str!("../../schemas/<id>.schema.json");` site.
-    //   The `SEALED_VALIDATE` rolling locks are data committed
+    //   The `VALIDATE_OXDOCK_ENGINE_SCHEMA` rolling locks are data committed
     //   beside the crate, verified on every call, never code.
     let banned_both = [
         "execute_steps",

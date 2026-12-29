@@ -878,7 +878,7 @@ pub const KEY_DSL_SEALED_SCHEMA_LOCK_DRIFT: &str = "dsl.sealed_schema.lock_drift
 /// Compiled spec no longer matches its committed rolling lock.
 pub fn sealed_schema_lock_drift(schema_id: &str, reason: &str) -> Diagnostic {
     let message = format!(
-        "sealed schema `{schema_id}` lock drift: {reason} (regenerate the rolling lock with cargo run -p oxdock-core --example dump_sealed_schemas)"
+        "OxDock engine schema `{schema_id}` lock drift: {reason} (regenerate the rolling lock with cargo run -p oxdock-core --example dump_sealed_schemas)"
     );
     Diagnostic::new(
         KEY_DSL_SEALED_SCHEMA_LOCK_DRIFT,
@@ -889,9 +889,9 @@ pub fn sealed_schema_lock_drift(schema_id: &str, reason: &str) -> Diagnostic {
 
 pub const KEY_DSL_SEALED_SCHEMA_SPEC_INVALID: &str = "dsl.sealed_schema.spec_invalid";
 
-/// The sealed spec itself fails to compile into a validator.
+/// The OxDock engine schema spec itself fails to compile into a validator.
 pub fn sealed_schema_spec_invalid(schema_id: &str, reason: &str) -> Diagnostic {
-    let message = format!("sealed schema `{schema_id}` is invalid: {reason}");
+    let message = format!("OxDock engine schema `{schema_id}` is invalid: {reason}");
     Diagnostic::new(
         KEY_DSL_SEALED_SCHEMA_SPEC_INVALID,
         message,
@@ -901,10 +901,11 @@ pub fn sealed_schema_spec_invalid(schema_id: &str, reason: &str) -> Diagnostic {
 
 pub const KEY_DSL_SEALED_SCHEMA_UNCONVERTIBLE: &str = "dsl.sealed_schema.unconvertible";
 
-/// A script value with no JSON form cannot be sealed-validated.
+/// A script value with no JSON form cannot be engine-schema validated.
 pub fn sealed_schema_unconvertible(path: &str, type_name: &str) -> Diagnostic {
-    let message =
-        format!("cannot validate {path}: {type_name} values have no sealed-schema JSON form");
+    let message = format!(
+        "cannot validate {path}: {type_name} values have no JSON form for OxDock engine schema validation"
+    );
     Diagnostic::new(
         KEY_DSL_SEALED_SCHEMA_UNCONVERTIBLE,
         message,
@@ -914,10 +915,10 @@ pub fn sealed_schema_unconvertible(path: &str, type_name: &str) -> Diagnostic {
 
 pub const KEY_DSL_SEALED_SCHEMA_UNKNOWN_ID: &str = "dsl.sealed_schema.unknown_id";
 
-/// `SEALED_VALIDATE` named a schema the engine does not ship.
+/// `VALIDATE_OXDOCK_ENGINE_SCHEMA` named a schema the engine does not ship.
 pub fn sealed_schema_unknown_id(schema_id: &str) -> Diagnostic {
     let message = format!(
-        "unknown sealed schema `{schema_id}`: SEALED_VALIDATE accepts only ids shipped with the engine"
+        "unknown OxDock engine schema `{schema_id}`: VALIDATE_OXDOCK_ENGINE_SCHEMA accepts only ids shipped with the engine"
     );
     Diagnostic::new(
         KEY_DSL_SEALED_SCHEMA_UNKNOWN_ID,

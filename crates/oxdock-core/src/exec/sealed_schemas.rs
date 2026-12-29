@@ -1,11 +1,14 @@
-//! Sealed schemas: the single owner for named config schemas and
-//! their rolling locks.
+//! OxDock engine schemas: the single owner for named config
+//! schemas and their rolling locks. These schemas are engine
+//! componentry for tools and CI pipelines built on the engine
+//! (for example, the release pipeline manifest schema), never
+//! caller-supplied schemas.
 //!
 //! - A spec is a `schema_seal::TableSchema` value in code here.
 //! - Its rolling lock (`schemas/<id>.schema.json`) is committed
 //!   beside this crate and embedded with `include_str!`.
-//! - `SEALED_VALIDATE` re-derives the spec, verifies it against
-//!   the embedded lock, then strict-validates the script value.
+//! - `VALIDATE_OXDOCK_ENGINE_SCHEMA` re-derives the spec, verifies
+//!   it against the embedded lock, then strict-validates the value.
 //!   A spec edit without regenerating the lock fails closed at
 //!   validation time, before any value is accepted.
 //!
@@ -19,7 +22,7 @@ use schema_seal::{ColumnSpec, LogicalType, TableSchema};
 
 use super::diagnostics as sealed_diag;
 
-/// Sealed id of the generic Rust release pipeline manifest schema.
+/// Id of the generic Rust release pipeline manifest OxDock engine schema.
 pub const RELEASE_SCHEMA_ID: &str = "oxdock.release";
 
 const RELEASE_SCHEMA_LOCK: &str = include_str!("../../schemas/oxdock.release.schema.json");
@@ -173,8 +176,8 @@ fn sealed_spec(id: &str) -> Option<(TableSchema, &'static str)> {
     }
 }
 
-/// Value-semantics core of `SEALED_VALIDATE`: verify the sealed
-/// lock, convert the script value to JSON, strict-validate, and
+/// Value-semantics core of `VALIDATE_OXDOCK_ENGINE_SCHEMA`: verify
+/// the lock, convert the script value to JSON, strict-validate, and
 /// return every problem under the caller's `$prefix` as data
 /// (empty list when valid) so script-side gates render the full
 /// diagnostic. Lock drift, unknown ids, and unconvertible values
@@ -1057,7 +1060,7 @@ mod tests {
             .expect_err("unknown schema id fails");
         assert!(
             err.message()
-                .contains("unknown sealed schema `oxdock.missing`"),
+                .contains("unknown OxDock engine schema `oxdock.missing`"),
             "{}",
             err.message()
         );

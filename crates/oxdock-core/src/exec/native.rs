@@ -1887,7 +1887,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Rand::registration(),
             ToJson::registration(),
             TypeOf::registration(),
-            SealedValidate::registration(),
+            ValidateOxdockEngineSchema::registration(),
             Functions::registration(),
             Describe::registration(),
             IsMain::registration(),
@@ -3513,10 +3513,19 @@ fn type_of(
     super::args::type_of_from_value(value)
 }
 
-/// Validate a value against a [sealed schema](https://docs.rs/schema-seal/latest/schema_seal/) shipped with the engine.
+/// Validate a value against an OxDock engine schema: a closed
+/// schema from the registry shipped with the engine, backed by a
+/// [schema-seal](https://docs.rs/schema-seal/latest/schema_seal/)
+/// spec in Rust code plus a committed rolling lock.
 ///
-/// The spec lives in Rust code beside a committed rolling lock;
-/// every call re-verifies the embedded lock fingerprint before
+/// Intended for tool and CI pipeline authors building on OxDock
+/// engine componentry (for example, a custom release pipeline
+/// enforcing the shipped release manifest schema before any build
+/// or publish step runs). It is not a general-purpose validator
+/// for caller-supplied schemas: `$schema_id` must name a schema
+/// compiled into the engine registry.
+///
+/// Every call re-verifies the embedded lock fingerprint before
 /// strict validation, so a spec edit that skips lock regeneration
 /// fails closed here instead of silently widening the accepted
 /// shape. Returns every problem found, rooted at `$prefix`, as
@@ -3525,10 +3534,12 @@ fn type_of(
 ///
 #[oxdock_func(pure, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
 #[example(
-    name = "validate against the sealed release schema",
+    name = "validate against the OxDock engine release schema",
     code = r###"
+    # A CI pipeline validates its release manifest against the
+    # engine schema before any build or publish step runs.
     IMPORT [STD]
-    LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+    LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
     ASSERT_EQ LEN($problems) 0
     "###
 )]
@@ -3537,7 +3548,7 @@ fn type_of(
     code = r###"
     # Every problem returns as one string, rooted at the prefix.
     IMPORT [STD]
-    LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
+    LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
     ASSERT_EQ LEN($problems) 4
     ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
     ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
@@ -3545,10 +3556,10 @@ fn type_of(
     ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
     "###
 )]
-fn sealed_validate(
-    /// Sealed schema id, for example `oxdock.release`.
+fn validate_oxdock_engine_schema(
+    /// OxDock engine schema id, for example `oxdock.release`.
     schema_id: String,
-    /// Value to validate closed-world against the sealed spec.
+    /// Value to validate closed-world against the OxDock engine schema.
     value: Value,
     /// Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
     prefix: String,

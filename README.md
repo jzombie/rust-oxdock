@@ -7327,54 +7327,6 @@ IF $delay >= 11.0 {
 ECHO "retrying in {{ $delay }}s"
 ```
 
-### STD::SEALED_VALIDATE
-
-Validate a value against a [sealed schema](https://docs.rs/schema-seal/latest/schema_seal/) shipped with the engine.
-
-The spec lives in Rust code beside a committed rolling lock;
-every call re-verifies the embedded lock fingerprint before
-strict validation, so a spec edit that skips lock regeneration
-fails closed here instead of silently widening the accepted
-shape. Returns every problem found, rooted at `$prefix`, as
-a `LIST<STRING>` (empty when the value conforms) so callers
-render one diagnostic naming them all.
-
-
-**Signature:** `STD::SEALED_VALIDATE($schema_id: STRING, $value: ANY, $prefix: STRING): LIST<STRING>`
-
-**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
-
-**Parameters:**
-
-- `$schema_id` (`STRING`): Sealed schema id, for example `oxdock.release`.
-- `$value` (`ANY`): Value to validate closed-world against the sealed spec.
-- `$prefix` (`STRING`): Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
-
-**Returns:** `LIST<STRING>`
-
-**Examples:**
-
-**Example: validate against the sealed release schema**
-
-```oxdock
-IMPORT [STD]
-LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
-ASSERT_EQ LEN($problems) 0
-```
-
-**Example: every problem is listed**
-
-```oxdock
-# Every problem returns as one string, rooted at the prefix.
-IMPORT [STD]
-LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
-ASSERT_EQ LEN($problems) 4
-ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
-ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
-ASSERT_EQ $problems.2 "workspace.metadata.release.github: expected JSON object (table)"
-ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
-```
-
 ### STD::SEMAPHORE_AVAILABLE
 
 Read free permits under the lock, with no mutation.
@@ -8681,6 +8633,65 @@ LET $mixed: LIST<ANY> = UNIQUE(["1", 1])
 ASSERT_EQ $mixed.0 "1"
 ASSERT_EQ $mixed.1 1
 ASSERT_EQ LEN($mixed) 2
+```
+
+### STD::VALIDATE_OXDOCK_ENGINE_SCHEMA
+
+Validate a value against an OxDock engine schema: a closed
+schema from the registry shipped with the engine, backed by a
+[schema-seal](https://docs.rs/schema-seal/latest/schema_seal/)
+spec in Rust code plus a committed rolling lock.
+
+Intended for tool and CI pipeline authors building on OxDock
+engine componentry (for example, a custom release pipeline
+enforcing the shipped release manifest schema before any build
+or publish step runs). It is not a general-purpose validator
+for caller-supplied schemas: `$schema_id` must name a schema
+compiled into the engine registry.
+
+Every call re-verifies the embedded lock fingerprint before
+strict validation, so a spec edit that skips lock regeneration
+fails closed here instead of silently widening the accepted
+shape. Returns every problem found, rooted at `$prefix`, as
+a `LIST<STRING>` (empty when the value conforms) so callers
+render one diagnostic naming them all.
+
+
+**Signature:** `STD::VALIDATE_OXDOCK_ENGINE_SCHEMA($schema_id: STRING, $value: ANY, $prefix: STRING): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$schema_id` (`STRING`): OxDock engine schema id, for example `oxdock.release`.
+- `$value` (`ANY`): Value to validate closed-world against the OxDock engine schema.
+- `$prefix` (`STRING`): Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: validate against the OxDock engine release schema**
+
+```oxdock
+# A CI pipeline validates its release manifest against the
+# engine schema before any build or publish step runs.
+IMPORT [STD]
+LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+ASSERT_EQ LEN($problems) 0
+```
+
+**Example: every problem is listed**
+
+```oxdock
+# Every problem returns as one string, rooted at the prefix.
+IMPORT [STD]
+LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
+ASSERT_EQ LEN($problems) 4
+ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
+ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
+ASSERT_EQ $problems.2 "workspace.metadata.release.github: expected JSON object (table)"
+ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
 ```
 
 ### STD::VERSION

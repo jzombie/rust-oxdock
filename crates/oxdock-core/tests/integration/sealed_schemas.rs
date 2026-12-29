@@ -1,4 +1,4 @@
-//! `STD::SEALED_VALIDATE` through the script engine: problems
+//! `STD::VALIDATE_OXDOCK_ENGINE_SCHEMA` through the script engine: problems
 //! return as data in both the AST (direct assignment) and RPN
 //! (inline comparison/arithmetic) call positions.
 
@@ -31,10 +31,10 @@ fn problems(
 }
 
 #[test]
-fn sealed_validate_ast_assignment_reports_each_list_index() {
+fn validate_oxdock_engine_schema_ast_assignment_reports_each_list_index() {
     let bindings = run_bindings(indoc! {r#"
         IMPORT [STD]
-        LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", {github: {bins: [1, 2]}}, "workspace.metadata.release")
+        LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {github: {bins: [1, 2]}}, "workspace.metadata.release")
     "#});
     let found = problems(&bindings, "problems");
     assert_eq!(
@@ -47,13 +47,13 @@ fn sealed_validate_ast_assignment_reports_each_list_index() {
 }
 
 #[test]
-fn sealed_validate_rpn_inline_calls_evaluate() {
+fn validate_oxdock_engine_schema_rpn_inline_calls_evaluate() {
     // Inline comparison and arithmetic positions compile the call
     // to RPN math: both must return the sealed problem list.
     let bindings = run_bindings(indoc! {r#"
         IMPORT [STD]
-        LET $clean: BOOL = LEN(SEALED_VALIDATE("oxdock.release", {release_branch: "main"}, "workspace.metadata.release")) == 0
-        LET $dirty: INT = LEN(SEALED_VALIDATE("oxdock.release", {github: {bins: [1, 2]}}, "workspace.metadata.release")) + 10
+        LET $clean: BOOL = LEN(VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_branch: "main"}, "workspace.metadata.release")) == 0
+        LET $dirty: INT = LEN(VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {github: {bins: [1, 2]}}, "workspace.metadata.release")) + 10
     "#});
     assert_eq!(
         bindings.get("clean").and_then(oxdock_core::Value::as_bool),

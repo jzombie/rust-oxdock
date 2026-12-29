@@ -284,23 +284,23 @@ FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
   RETURN "workspace.metadata.release"
 }
 
-# Closed release schema, enforced by the sealed `oxdock.release`
-# spec shipped with the engine (schema-seal strict validation
-# against the committed rolling lock in oxdock-core). This FUNC
-# owns only where the table lives: RELEASE_TABLE_PREFIX picks
-# the workspace or single-crate table (both at once fails) and
-# OXDOCK_METADATA reads it; SEALED_VALIDATE owns every key,
-# group, and value type below it. Unknown keys, non-table
-# groups, and wrong-typed values all fail here naming every
-# problem, so outdated flat keys and typos alike fail at
+# Closed release schema, enforced by the OxDock engine schema
+# `oxdock.release` shipped with the engine (schema-seal strict
+# validation against the committed rolling lock in oxdock-core).
+# This FUNC owns only where the table lives: RELEASE_TABLE_PREFIX
+# picks the workspace or single-crate table (both at once fails)
+# and OXDOCK_METADATA reads it; VALIDATE_OXDOCK_ENGINE_SCHEMA owns
+# every key, group, and value type below it. Unknown keys,
+# non-table groups, and wrong-typed values all fail here naming
+# every problem, so outdated flat keys and typos alike fail at
 # resolve with no alias path.
 FUNC ASSERT_RELEASE_SCHEMA($manifest: MAP<ANY>): VOID {
   LET $prefix: STRING = RELEASE_TABLE_PREFIX($manifest)
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  LET $problems: LIST<STRING> = SEALED_VALIDATE("oxdock.release", $ox, $prefix)
+  LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", $ox, $prefix)
   IF LEN($problems) > 0 {
     LET $joined: STRING = TEXT_JOIN($problems, ", ")
-    FAIL "invalid {{ $prefix }} against sealed schema `oxdock.release`: {{ $joined }}"
+    FAIL "invalid {{ $prefix }} against OxDock engine schema `oxdock.release`: {{ $joined }}"
   }
 }
 
