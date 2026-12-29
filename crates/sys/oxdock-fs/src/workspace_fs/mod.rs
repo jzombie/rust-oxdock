@@ -222,8 +222,8 @@ pub use path::{
     lock_user_temp_key,
 };
 pub use path::{
-    command_path, embed_path, join_native, normalized_path, path_base, path_dir, path_rel,
-    to_forward_slashes,
+    command_path, embed_path, join_native, normalize_dir_spelling, normalized_path, path_base,
+    path_dir, path_rel, to_forward_slashes,
 };
 pub(crate) mod cache;
 pub(crate) mod io;

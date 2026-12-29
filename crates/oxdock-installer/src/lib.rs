@@ -566,7 +566,7 @@ impl InstallerConfig {
             let label = platform_label(triple).with_context(|| {
                 format!(
                     "release target '{triple}' has no installer mapping (supported: {}): \
-                     align release_targets with the installer or drop release_installer_variant",
+                     align github.targets with the installer or drop github.installer_variant",
                     SUPPORTED_PLATFORMS
                         .iter()
                         .map(|(known, _)| *known)

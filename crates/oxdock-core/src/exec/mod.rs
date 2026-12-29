@@ -20,6 +20,7 @@ mod io;
 pub mod mcp;
 mod native;
 pub mod remote;
+pub mod sealed_schemas;
 mod state;
 mod static_check;
 mod steps;

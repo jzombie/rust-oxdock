@@ -6022,6 +6022,52 @@ ASSERT_EQ $m.a 1
 ASSERT_EQ $m.b 2
 ```
 
+### STD::NORMALIZE_DIR
+
+Normalize a directory spelling for comparison.
+
+Pure lexical surgery with no filesystem access: backslashes
+become slashes first, so Windows spellings compare like POSIX
+ones, then empty and `.` segments drop, collapsing trailing or
+repeated slashes, a leading `./`, and interior `a/./b`. An
+empty, all-slash, or all-dot spelling binds `""`. `..` segments
+stay verbatim. Leading roots drop with the empty segments:
+`/a/b` binds `a/b` and `//server/share/a` binds
+`server/share/a`, while a drive segment stays ordinary text
+(`C:/foo` binds `C:/foo`, bare `C:/` binds `C:`). Binds `STRING`
+because the result is a comparison key, not a path to consume.
+Runs in templates like every pure builtin.
+
+
+**Signature:** `STD::NORMALIZE_DIR($path: STRING|PATH): STRING`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Directory spelling to normalize for comparison.
+
+**Returns:** `STRING`
+
+**Examples:**
+
+**Example: normalize directory spelling**
+
+```oxdock
+# Windows spellings compare like POSIX ones.
+IMPORT [STD]
+LET $win: STRING = NORMALIZE_DIR("some-dir\\sub")
+ASSERT_EQ $win "some-dir/sub"
+
+# Empty and dot segments drop around the kept segments.
+LET $messy: STRING = NORMALIZE_DIR("./some-dir//sub/./")
+ASSERT_EQ $messy "some-dir/sub"
+
+# Empty, all-slash, and all-dot spellings normalize to empty.
+LET $root: STRING = NORMALIZE_DIR("/./")
+ASSERT_EQ $root ""
+```
+
 ### STD::PARSE_ARGS
 
 Parse an argv tail against TYPE FLAGS.
@@ -6407,7 +6453,7 @@ ASSERT_EQ $doc.title "demo"
 
 ### STD::PATH_BASE
 
-Final segment of a path (`PATH_BASE`).
+Final segment of a path.
 
 Pure lexical surgery with no filesystem access: backslashes normalize
 to slashes, trailing slashes trim (root stays `/`), then the text
@@ -6443,7 +6489,7 @@ ASSERT_EQ $d "some-dir"
 
 ### STD::PATH_DIR
 
-Parent directory of a path (`PATH_DIR`).
+Parent directory of a path.
 
 Pure lexical surgery with no filesystem access: backslashes normalize
 to slashes, trailing slashes trim (root stays `/`, or `C:/` on
@@ -6488,7 +6534,7 @@ ASSERT_EQ $rejoined $deep
 # Stored text renders verbatim: forward-slash parent, native join separator.
 LET $rejoined_text: STRING = $rejoined
 [family:unix] ASSERT_EQ $rejoined_text "some-dir/sub/some-file"
-[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\some-file"
+[family:windows] ASSERT_EQ $rejoined_text "some-dir/sub\\some-file"
 ```
 
 ### STD::PATH_JOIN
@@ -6520,23 +6566,23 @@ re-canonicalize on expansion.
 
 ```oxdock
 # Directory and file stem join with the native separator.
-# Source `\` is one backslash at runtime; `/` works on Windows
+# Source `\\` is one backslash at runtime; `/` works on Windows
 # too, native just reads better there.
 IMPORT [STD]
 LET $p: PATH = PATH_JOIN("some-dir", "some-file")
 LET $text: STRING = $p
 [family:unix] ASSERT_EQ $text "some-dir/some-file"
-[family:windows] ASSERT_EQ $text "some-dir\some-file"
+[family:windows] ASSERT_EQ $text "some-dir\\some-file"
 
 # Pure joins run inside placeholders and render native text.
 LET $msg: STRING = 'path:{{ PATH_JOIN("some-dir", "some-file") }}'
 [family:unix] ASSERT_EQ $msg "path:some-dir/some-file"
-[family:windows] ASSERT_EQ $msg "path:some-dir\some-file"
+[family:windows] ASSERT_EQ $msg "path:some-dir\\some-file"
 ```
 
 ### STD::PATH_REL
 
-Lexical relativization (`PATH_REL`): remainder of a path below a base.
+Lexical relativization: remainder of a path below a base.
 
 Pure string surgery with no filesystem access: both sides normalize
 backslashes to slashes and trim trailing slashes, then `base`
@@ -7088,7 +7134,7 @@ which makes uppercase and lowercase letters match each other.
 ```oxdock
 # Index zero is the full match; groups follow in order.
 IMPORT [STD]
-LET $caps: LIST<STRING> = TEXT_EXTRACT("abc123", "([a-z]+)(\d+)")
+LET $caps: LIST<STRING> = TEXT_EXTRACT("abc123", "([a-z]+)(\\d+)")
 ASSERT_EQ $caps.0 "abc123"
 ASSERT_EQ $caps.1 "abc"
 ASSERT_EQ $caps.2 "123"
@@ -7335,11 +7381,11 @@ letters match each other.
 ```oxdock
 # Regex matches report true; misses report false.
 IMPORT [STD]
-LET $hit: BOOL = TEXT_MATCH("abc123", "\d+")
+LET $hit: BOOL = TEXT_MATCH("abc123", "\\d+")
 ASSERT_EQ $hit true
 
 # A miss is false, not a failure.
-LET $miss: BOOL = TEXT_MATCH("abc", "^\d+$")
+LET $miss: BOOL = TEXT_MATCH("abc", "^\\d+$")
 ASSERT_EQ $miss false
 ```
 
@@ -7436,7 +7482,7 @@ The literal counterpart is `TEXT_REPLACE`.
 ```oxdock
 # Capture groups expand in the replacement.
 IMPORT [STD]
-LET $swapped: STRING = TEXT_REPLACE_REGEX("2026-10-13", "(\d+)-(\d+)-(\d+)", "$3/$2/$1")
+LET $swapped: STRING = TEXT_REPLACE_REGEX("2026-10-13", "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1")
 ASSERT_EQ $swapped "13/10/2026"
 ```
 
@@ -7450,7 +7496,7 @@ WITH_IO [stdout=$cap] {
     ECHO "2026-10-13"
 }
 LET $trimmed: PIPE = TEXT_TRIM($cap)
-LET $out: PIPE = TEXT_REPLACE_REGEX($trimmed, "(\d+)-(\d+)-(\d+)", "$3/$2/$1")
+LET $out: PIPE = TEXT_REPLACE_REGEX($trimmed, "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1")
 WITH_IO [stdin=$out] READ_LINE $line
 ASSERT_EQ $line "13/10/2026"
 ```
@@ -7460,7 +7506,7 @@ ASSERT_EQ $line "13/10/2026"
 ```oxdock
 # String inputs run inside placeholders too.
 IMPORT [STD]
-LET $msg: STRING = 'swapped:{{ STD::TEXT_REPLACE_REGEX("2026-10-13", "(\d+)-(\d+)-(\d+)", "$3/$2/$1") }}'
+LET $msg: STRING = 'swapped:{{ STD::TEXT_REPLACE_REGEX("2026-10-13", "(\\d+)-(\\d+)-(\\d+)", "$3/$2/$1") }}'
 ASSERT_EQ $msg "swapped:13/10/2026"
 ```
 
@@ -7998,6 +8044,65 @@ LET $mixed: LIST<ANY> = UNIQUE(["1", 1])
 ASSERT_EQ $mixed.0 "1"
 ASSERT_EQ $mixed.1 1
 ASSERT_EQ LEN($mixed) 2
+```
+
+### STD::VALIDATE_OXDOCK_ENGINE_SCHEMA
+
+Validate a value against an OxDock engine schema: a closed
+schema from the registry shipped with the engine, backed by a
+[schema-seal](https://docs.rs/schema-seal/latest/schema_seal/)
+spec in Rust code plus a committed rolling lock.
+
+Intended for tool and CI pipeline authors building on OxDock
+engine componentry (for example, a custom release pipeline
+enforcing the shipped release manifest schema before any build
+or publish step runs). It is not a general-purpose validator
+for caller-supplied schemas: `$schema_id` must name a schema
+compiled into the engine registry.
+
+Every call re-verifies the embedded lock fingerprint before
+strict validation, so a spec edit that skips lock regeneration
+fails closed here instead of silently widening the accepted
+shape. Returns every problem found, rooted at `$prefix`, as
+a `LIST<STRING>` (empty when the value conforms) so callers
+render one diagnostic naming them all.
+
+
+**Signature:** `STD::VALIDATE_OXDOCK_ENGINE_SCHEMA($schema_id: STRING, $value: ANY, $prefix: STRING): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$schema_id` (`STRING`): OxDock engine schema id, for example `oxdock.release`.
+- `$value` (`ANY`): Value to validate closed-world against the OxDock engine schema.
+- `$prefix` (`STRING`): Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: validate against the OxDock engine release schema**
+
+```oxdock
+# A CI pipeline validates its release manifest against the
+# engine schema before any build or publish step runs.
+IMPORT [STD]
+LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+ASSERT_EQ LEN($problems) 0
+```
+
+**Example: every problem is listed**
+
+```oxdock
+# Every problem returns as one string, rooted at the prefix.
+IMPORT [STD]
+LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
+ASSERT_EQ LEN($problems) 4
+ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
+ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
+ASSERT_EQ $problems.2 "workspace.metadata.release.github: expected JSON object (table)"
+ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
 ```
 
 ### STD::VERSION

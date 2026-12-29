@@ -25,6 +25,8 @@ mod incremental;
 mod key_path;
 #[path = "integration/let_capture.rs"]
 mod let_capture;
+#[path = "integration/normalize_dir.rs"]
+mod normalize_dir;
 #[path = "integration/null_narrowing.rs"]
 mod null_narrowing;
 #[path = "integration/parse_args.rs"]
@@ -35,6 +37,8 @@ mod phase_boundary;
 mod reference_examples;
 #[path = "integration/remote.rs"]
 mod remote;
+#[path = "integration/sealed_schemas.rs"]
+mod sealed_schemas;
 #[path = "integration/switch.rs"]
 mod switch;
 #[path = "integration/text_pumps.rs"]

@@ -1,0 +1,161 @@
+{
+  "id": "oxdock.release",
+  "version": "1",
+  "description": "Closed release config for the generic Rust release pipeline.",
+  "order_significant": false,
+  "columns": [
+    {
+      "name": "release_branch",
+      "logical_type": "utf8",
+      "nullable": true,
+      "description": "Staging branch real publishes dispatch from. Default \"pre-release\"."
+    },
+    {
+      "name": "release_notes_addendum",
+      "logical_type": "utf8",
+      "nullable": true,
+      "description": "Markdown composed into release notes above the changelog."
+    },
+    {
+      "name": "release_usage_commands",
+      "logical_type": {
+        "list": {
+          "element": {
+            "table": {
+              "fields": [
+                {
+                  "name": "title",
+                  "logical_type": "utf8",
+                  "nullable": false,
+                  "description": "Usage section title."
+                },
+                {
+                  "name": "command",
+                  "logical_type": "utf8",
+                  "nullable": false,
+                  "description": "Shell command whose stdout forms the section body."
+                }
+              ]
+            }
+          }
+        }
+      },
+      "nullable": true,
+      "description": "Shell commands whose stdout forms the Usage section."
+    },
+    {
+      "name": "cargo",
+      "logical_type": {
+        "table": {
+          "fields": [
+            {
+              "name": "build_args",
+              "logical_type": {
+                "list": {
+                  "element": "utf8"
+                }
+              },
+              "nullable": true,
+              "description": "Extra flags passed to cargo build. Default [\"--all-features\"]."
+            },
+            {
+              "name": "publish_crates_io",
+              "logical_type": "boolean",
+              "nullable": true,
+              "description": "Run cargo publish in finalize. Default false."
+            },
+            {
+              "name": "skip_verify",
+              "logical_type": "boolean",
+              "nullable": true,
+              "description": "Add --no-verify to the publish probe and live rounds. Default false."
+            }
+          ]
+        }
+      },
+      "nullable": true,
+      "description": "Cargo CLI keys passed to cargo build and publish."
+    },
+    {
+      "name": "github",
+      "logical_type": {
+        "table": {
+          "fields": [
+            {
+              "name": "release",
+              "logical_type": "boolean",
+              "nullable": true,
+              "description": "Tag and cut the GitHub release in finalize. Default true."
+            },
+            {
+              "name": "bins",
+              "logical_type": {
+                "list": {
+                  "element": "utf8"
+                }
+              },
+              "nullable": true,
+              "description": "Products to build into release assets. Required when shipping."
+            },
+            {
+              "name": "targets",
+              "logical_type": {
+                "list": {
+                  "element": "utf8"
+                }
+              },
+              "nullable": true,
+              "description": "Build-matrix triples or triple@os specs."
+            },
+            {
+              "name": "artifacts",
+              "logical_type": {
+                "list": {
+                  "element": "utf8"
+                }
+              },
+              "nullable": true,
+              "description": "Per-leg formats, \"tarball\" and/or \"raw\". Default [\"tarball\"]."
+            },
+            {
+              "name": "first_leg_assets",
+              "logical_type": {
+                "list": {
+                  "element": "utf8"
+                }
+              },
+              "nullable": true,
+              "description": "Files staged beside the first leg artifacts."
+            },
+            {
+              "name": "installer_variant",
+              "logical_type": "utf8",
+              "nullable": true,
+              "description": "\"generic\" or \"oxdock\" installer scripts to generate."
+            },
+            {
+              "name": "installer_latest_base",
+              "logical_type": "utf8",
+              "nullable": true,
+              "description": "Latest download directory URL. Default <repository>/releases/latest/download."
+            },
+            {
+              "name": "installer_tag_base",
+              "logical_type": "utf8",
+              "nullable": true,
+              "description": "Per-tag download directory URL. Default <repository>/releases/download."
+            },
+            {
+              "name": "installer_product",
+              "logical_type": "utf8",
+              "nullable": true,
+              "description": "Installer product name. Default first bins entry."
+            }
+          ]
+        }
+      },
+      "nullable": true,
+      "description": "GitHub release keys: the build matrix and assets the release ships."
+    }
+  ]
+}

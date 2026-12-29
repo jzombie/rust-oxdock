@@ -7,25 +7,44 @@ WORKSPACE LOCAL
 WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
 
 LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
-LET $rel: MAP<ANY> = $manifest.workspace.metadata.release
-LET $variant: STRING = $rel.release_installer_variant
+LET $github: MAP<ANY> = PARSE_JSON("{}")
+LET $variant: STRING = ""
+IF HAS_KEY($manifest, "workspace") {
+  LET $ws: MAP<ANY> = $manifest.workspace
+  IF HAS_KEY($ws, "metadata") {
+    LET $md: MAP<ANY> = $ws.metadata
+    IF HAS_KEY($md, "release") {
+      LET $rel: MAP<ANY> = $md.release
+      IF HAS_KEY($rel, "github") {
+        LET $gh: MAP<ANY> = $rel.github
+        $github = $gh
+        IF HAS_KEY($gh, "installer_variant") {
+          LET $v: STRING = $gh.installer_variant
+          $variant = $v
+        }
+      }
+    }
+  }
+}
 IF $variant != "" {
   LET $raw_repo: STRING = $manifest.workspace.package.repository
   LET $repo: STRING = TEXT_TRIM_SUFFIX($raw_repo, "/")
   LET $latest: STRING = "{{ $repo }}/releases/latest/download"
-  IF HAS_KEY($rel, "release_installer_latest_base") {
-    LET $latest_override: STRING = $rel.release_installer_latest_base
+  IF HAS_KEY($github, "installer_latest_base") {
+    LET $latest_override: STRING = $github.installer_latest_base
     $latest = $latest_override
   }
   LET $tag: STRING = "{{ $repo }}/releases/download"
-  IF HAS_KEY($rel, "release_installer_tag_base") {
-    LET $tag_override: STRING = $rel.release_installer_tag_base
+  IF HAS_KEY($github, "installer_tag_base") {
+    LET $tag_override: STRING = $github.installer_tag_base
     $tag = $tag_override
   }
-  LET $product: STRING = $rel.release_bins.0
-  IF HAS_KEY($rel, "release_installer_product") {
-    LET $product_override: STRING = $rel.release_installer_product
+  LET $product: STRING = ""
+  IF HAS_KEY($github, "installer_product") {
+    LET $product_override: STRING = $github.installer_product
     $product = $product_override
+  } ELSE {
+    $product = $github.bins.0
   }
   # Unpinned on purpose: the committed copies are the floating
   # latest generation, so they bake the latest base. Release

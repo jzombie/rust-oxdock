@@ -82,10 +82,10 @@
 #   attached automatically when legs exist.
 # - install.sh, install.ps1 (and install.oxfile for the oxdock
 #   variant): ordinary swept files like any other. When the
-#   caller manifest sets release_installer_variant (generic or
-#   oxdock in [workspace.metadata.release], with optional
-#   release_installer_product and release_installer_latest_base
-#   / release_installer_tag_base overrides), the first build leg
+#   caller manifest sets github.installer_variant (generic or
+#   oxdock in [workspace.metadata.release.github], with optional
+#   github.installer_product and github.installer_latest_base
+#   / github.installer_tag_base overrides), the first build leg
 #   generates them from the pinned pipeline checkout's
 #   oxdock-installer crate. The bases default to
 #   <repository URL>/releases/latest/download and

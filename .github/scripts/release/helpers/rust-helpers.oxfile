@@ -219,6 +219,91 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
   RETURN $empty
 }
 
+# Cargo subtable of the release metadata: `[workspace.metadata.release.cargo]`
+# (or `[package.metadata.release.cargo]` for single-crate repos) when present,
+# else empty. Every cargo-scoped RESOLVE_* FUNC below reads through here, so
+# the nested lookup lives in exactly one function.
+FUNC CARGO_METADATA($manifest: MAP<ANY>): MAP<ANY> {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "cargo") {
+    LET $cargo: MAP<ANY> = $ox.cargo
+    RETURN $cargo
+  }
+  LET $empty_cargo: MAP<ANY> = PARSE_JSON("{}")
+  RETURN $empty_cargo
+}
+
+# GitHub subtable of the release metadata: `[workspace.metadata.release.github]`
+# (or `[package.metadata.release.github]` for single-crate repos) when present,
+# else empty. Every GitHub-release-scoped RESOLVE_* FUNC below reads through
+# here, so the nested lookup lives in exactly one function.
+FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  IF HAS_KEY($ox, "github") {
+    LET $github: MAP<ANY> = $ox.github
+    RETURN $github
+  }
+  LET $empty_github: MAP<ANY> = PARSE_JSON("{}")
+  RETURN $empty_github
+}
+
+# Active release-table prefix for diagnostics, the single owner behind
+# schema messages: workspace.metadata.release when that table exists,
+# else package.metadata.release. Both tables at once fails closed: the
+# metadata lookup would otherwise shadow one table silently.
+FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
+  LET $has_workspace: BOOL = false
+  LET $has_package: BOOL = false
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "metadata") {
+      LET $md: MAP<ANY> = $ws.metadata
+      IF HAS_KEY($md, "release") {
+        $has_workspace = true
+      }
+    }
+  }
+  IF HAS_KEY($manifest, "package") {
+    LET $pkg: MAP<ANY> = $manifest.package
+    IF HAS_KEY($pkg, "metadata") {
+      LET $pmd: MAP<ANY> = $pkg.metadata
+      IF HAS_KEY($pmd, "release") {
+        $has_package = true
+      }
+    }
+  }
+  IF $has_workspace {
+    IF $has_package {
+      FAIL "manifest defines both workspace.metadata.release and package.metadata.release: keep exactly one release table"
+    }
+    RETURN "workspace.metadata.release"
+  }
+  IF $has_package {
+    RETURN "package.metadata.release"
+  }
+  RETURN "workspace.metadata.release"
+}
+
+# Closed release schema, enforced by the OxDock engine schema
+# `oxdock.release` shipped with the engine (schema-seal strict
+# validation against the committed rolling lock in oxdock-core).
+# This FUNC owns only where the table lives: RELEASE_TABLE_PREFIX
+# picks the workspace or single-crate table (both at once fails)
+# and OXDOCK_METADATA reads it; VALIDATE_OXDOCK_ENGINE_SCHEMA owns
+# every key, group, and value type below it. Unknown keys,
+# non-table groups, and wrong-typed values all fail here naming
+# every problem, so outdated flat keys and typos alike fail at
+# resolve with no alias path.
+FUNC ASSERT_RELEASE_SCHEMA($manifest: MAP<ANY>): VOID {
+  LET $prefix: STRING = RELEASE_TABLE_PREFIX($manifest)
+  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", $ox, $prefix)
+  IF LEN($problems) > 0 {
+    LET $joined: STRING = TEXT_JOIN($problems, ", ")
+    FAIL "invalid {{ $prefix }} against OxDock engine schema `oxdock.release`: {{ $joined }}"
+  }
+}
+
 # Rust-side staging branch: extracts `release_branch` from the
 # already-loaded manifest (failing closed on a present-but-blank
 # value), then delegates precedence and validation to the
@@ -239,32 +324,53 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
   RETURN REL::RESOLVE_STAGING_BRANCH($from, $override)
 }
 
-# crates.io publish toggle: explicit release_publish_crates_io in
+# crates.io publish toggle: explicit cargo.publish_crates_io in
 # the manifest metadata, else false. Publishing is opt-in on
 # purpose: a downstream repo that never set the key must never
-# publish by accident. This repo sets it true explicitly. The
-# value rides the engine BOOL binding (the single owner every
-# typed BOOL parameter uses): bools pass through, string
-# spellings convert, anything else fails closed there.
+# publish by accident. This repo sets it true explicitly.
+# ASSERT_RELEASE_SCHEMA requires a native TOML boolean here
+# (string spellings fail the sealed gate). Direct callers of
+# this helper without the schema gate hit the engine BOOL
+# binding instead: bools pass through, string spellings
+# convert, anything else fails closed there.
 FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "release_publish_crates_io") {
-    LET $want: BOOL = $ox.release_publish_crates_io
+  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+  IF HAS_KEY($cargo, "publish_crates_io") {
+    LET $want: BOOL = $cargo.publish_crates_io
     RETURN $want
   }
   RETURN false
 }
 
-# GitHub release toggle: explicit release_github_release in the
+# Publish verify toggle: explicit cargo.skip_verify in the manifest
+# metadata, else false (cargo verifies by building the packaged
+# contents before upload). True appends `--no-verify` to the dry-run
+# probe and to every live publish round in PUBLISH_WORKSPACE, so a
+# dry run exercises the same packaging path as the live publish.
+# ASSERT_RELEASE_SCHEMA requires a native TOML boolean here
+# (string spellings fail the sealed gate). Direct callers without
+# the gate ride the same engine BOOL binding as the toggles above.
+FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
+  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+  IF HAS_KEY($cargo, "skip_verify") {
+    LET $want: BOOL = $cargo.skip_verify
+    RETURN $want
+  }
+  RETURN false
+}
+
+# GitHub release toggle: explicit github.release in the
 # manifest metadata, else true. False skips tagging and GitHub
 # Release creation in finalize (registry-only releases). The
 # resolve contract gate defaults the same way for scripts that
-# never declare the plan key. The value rides the same engine
+# never declare the plan key. ASSERT_RELEASE_SCHEMA requires a
+# native TOML boolean here (string spellings fail the sealed
+# gate). Direct callers without the gate ride the same engine
 # BOOL binding as above.
 FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "release_github_release") {
-    LET $want: BOOL = $ox.release_github_release
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF HAS_KEY($github, "release") {
+    LET $want: BOOL = $github.release
     RETURN $want
   }
   RETURN true
@@ -289,7 +395,7 @@ FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
 # Captured usage entries: the release_usage_commands list of
 # {title, command} tables in the manifest metadata, else
 # none. Titles are arbitrary display headings and are
-# deliberately not validated against release_bins. Each
+# deliberately not validated against github.bins. Each
 # entry must carry exactly title and command: unknown keys
 # fail here, and the typed construction rejects non-string
 # scalars instead of coercing them. Title and command rules
@@ -357,24 +463,24 @@ FUNC ASSERT_INSTALLER_BASE($value: STRING, $what: STRING): VOID {
   }
 }
 
-# Installer variant: explicit release_installer_variant in the
+# Installer variant: explicit github.installer_variant in the
 # manifest metadata, else off (""). generic ships the plain
 # downstream fetcher pair; oxdock ships OxDock's engine-coupled
 # trio. Anything else fails naming the manifest key, so a typo
 # can never silently disable generation; the typed bind below
 # then proves the admitted spelling against the active set.
 FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): INSTALLER_VARIANT {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF !HAS_KEY($ox, "release_installer_variant") {
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF !HAS_KEY($github, "installer_variant") {
     RETURN ""
   }
-  LET $raw_variant: STRING = $ox.release_installer_variant
+  LET $raw_variant: STRING = $github.installer_variant
   LET $variant: STRING = TEXT_TRIM($raw_variant)
   IF $variant == "" {
-    FAIL "release_installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
+    FAIL "github.installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
   }
   IF $variant != "generic" && $variant != "oxdock" {
-    FAIL "invalid release_installer_variant '{{ $variant }}' (want generic or oxdock, or remove the key to ship no installer scripts)"
+    FAIL "invalid github.installer_variant '{{ $variant }}' (want generic or oxdock, or remove the key to ship no installer scripts)"
   }
   LET $typed: ACTIVE_INSTALLER_VARIANT = $variant
   RETURN $typed
@@ -428,7 +534,7 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
     LET $caps: LIST<STRING> = TEXT_EXTRACT($raw, "^git@([^:]+):(.+)$")
     # TEXT_EXTRACT captures are [whole match, host, path]: 3 entries.
     IF LEN($caps) != 3 {
-      FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+      FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set github.installer_latest_base and github.installer_tag_base explicitly)"
     }
     LET $ssh_path: STRING = $caps.2
     WHILE TEXT_STARTS_WITH($ssh_path, "/") {
@@ -437,7 +543,7 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
     $url = "https://{{ $caps.1 }}/{{ $ssh_path }}"
   }
   IF $url == "" {
-    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set github.installer_latest_base and github.installer_tag_base explicitly)"
   }
   $url = TEXT_TRIM_SUFFIX($url, "/")
   $url = TEXT_TRIM_SUFFIX($url, ".git")
@@ -446,24 +552,24 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
   LET $shape: LIST<STRING> = TEXT_EXTRACT($url, "^https?://[^/]+/(.+)$")
   # TEXT_EXTRACT captures are [whole match, repo path]: 2 entries.
   IF LEN($shape) != 2 {
-    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set release_installer_latest_base and release_installer_tag_base explicitly)"
+    FAIL "cannot derive installer bases from repository '{{ $raw }}' (want an https URL with a repo path or git@host:path ssh form, or set github.installer_latest_base and github.installer_tag_base explicitly)"
   }
   RETURN $url
 }
 
-# Latest base: explicit release_installer_latest_base wins
+# Latest base: explicit github.installer_latest_base wins
 # (blank fails closed), else <repository URL>/releases/
 # latest/download. The derivation is only a default for the
 # common forge layout: any host or mirror layout declares its
 # own base through the override key.
 FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: MAP<ANY>): STRING {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "release_installer_latest_base") {
-    LET $raw_latest: STRING = $ox.release_installer_latest_base
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF HAS_KEY($github, "installer_latest_base") {
+    LET $raw_latest: STRING = $github.installer_latest_base
     LET $trimmed_latest: STRING = TEXT_TRIM($raw_latest)
     LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_latest, "/")
     IF $override == "" {
-      FAIL "release_installer_latest_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
+      FAIL "github.installer_latest_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
     }
     ASSERT_INSTALLER_BASE($override, "installer latest base")
     RETURN $override
@@ -472,17 +578,17 @@ FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: MAP<ANY>): STRING {
   RETURN "{{ $repo_url }}/releases/latest/download"
 }
 
-# Tag base: explicit release_installer_tag_base wins (blank
+# Tag base: explicit github.installer_tag_base wins (blank
 # fails closed), else <repository URL>/releases/download.
 # Per-tag asset directories live under it as <tag_base>/<tag>/.
 FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "release_installer_tag_base") {
-    LET $raw_tag: STRING = $ox.release_installer_tag_base
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF HAS_KEY($github, "installer_tag_base") {
+    LET $raw_tag: STRING = $github.installer_tag_base
     LET $trimmed_tag: STRING = TEXT_TRIM($raw_tag)
     LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_tag, "/")
     IF $override == "" {
-      FAIL "release_installer_tag_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
+      FAIL "github.installer_tag_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
     }
     ASSERT_INSTALLER_BASE($override, "installer tag base")
     RETURN $override
@@ -495,23 +601,23 @@ FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
 # first resolved release bin. Product-in-bins membership is
 # validated by oxdock-installer; the oxdock lock fails here.
 FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $variant: STRING): STRING {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
   LET $product: STRING = ""
-  IF HAS_KEY($ox, "release_installer_product") {
-    LET $raw_product: STRING = $ox.release_installer_product
+  IF HAS_KEY($github, "installer_product") {
+    LET $raw_product: STRING = $github.installer_product
     $product = TEXT_TRIM($raw_product)
     IF $product == "" {
-      FAIL "release_installer_product is set but blank: name a product or remove the key to use the first release bin"
+      FAIL "github.installer_product is set but blank: name a product or remove the key to use the first release bin"
     }
   } ELSE {
     IF LEN($bins) == 0 {
-      FAIL "release_installer_product unset and no release bins resolved: set release_bins or name the installer product explicitly"
+      FAIL "github.installer_product unset and no release bins resolved: set github.bins or name the installer product explicitly"
     }
     $product = $bins.0
   }
   ASSERT_PRODUCT_SLUG($product, "installer product")
   IF $variant == "oxdock" && $product != "oxdock" {
-    FAIL "release_installer_variant oxdock only ships product oxdock (got '{{ $product }}'): use release_installer_variant generic for other products"
+    FAIL "github.installer_variant oxdock only ships product oxdock (got '{{ $product }}'): use github.installer_variant generic for other products"
   }
   RETURN $product
 }
@@ -558,7 +664,7 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
 # Release target resolution, the single owner behind every Rust
 # Rust-block phase. $override is the targets input (blank means unset);
 # $manifest is the already-loaded root Cargo.toml. Precedence:
-# override, else workspace.metadata.release.release_targets, else the
+# override, else workspace.metadata.release.github.targets, else the
 # default five. Each entry is a triple or triple@os: the five
 # well-known triples infer their runner, anything else must name
 # its runner inline (so a Rust release is never capped at five
@@ -575,9 +681,9 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     $picked = TEXT_FIELDS($trimmed)
     $explicit = true
   } ELSE {
-    LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-    IF HAS_KEY($ox, "release_targets") {
-      LET $rt: LIST<STRING> = $ox.release_targets
+    LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+    IF HAS_KEY($github, "targets") {
+      LET $rt: LIST<STRING> = $github.targets
       $picked = $rt
       $explicit = true
     }
@@ -778,23 +884,23 @@ FUNC INSTALLER_CARGO_PAIRS($installs: LIST<CARGO_INSTALL>): STRING {
   RETURN TEXT_JOIN($parts, ",")
 }
 
-# Whether bins ship at all: false when release_bins is absent from
+# Whether bins ship at all: false when github.bins is absent from
 # the metadata (library-only and notes-only repos), else whether
 # the declared list is non-empty. A present non-list fails closed
 # at the typed binding. Callers pass this as $want to RESOLVE_BINS,
 # RESOLVE_FORMATS, ASSERT_RAW_COMPATIBLE, and BUILD_LEGS so the
 # manifest, not the script, decides.
 FUNC RESOLVE_WANT_BINS($manifest: MAP<ANY>): BOOL {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF !HAS_KEY($ox, "release_bins") {
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF !HAS_KEY($github, "bins") {
     RETURN false
   }
-  LET $raw: LIST<STRING> = $ox.release_bins
+  LET $raw: LIST<STRING> = $github.bins
   RETURN LEN($raw) > 0
 }
 
 # Product list: explicit override wins, else the workspace metadata
-# release_bins list. Blank override counts as unset, never as an
+# github.bins list. Blank override counts as unset, never as an
 # explicit empty list. Deduplicated preserving order, validated
 # through ASSERT_PRODUCT_SLUG. Empty with binaries on fails here,
 # so a bad resolution can never leave a pushed tag with no release
@@ -802,9 +908,9 @@ FUNC RESOLVE_WANT_BINS($manifest: MAP<ANY>): BOOL {
 FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STRING> {
   LET $space: STRING = TEXT_TRIM($override)
   IF $space == "" {
-    LET $ox_bins: MAP<ANY> = OXDOCK_METADATA($manifest)
-    IF HAS_KEY($ox_bins, "release_bins") {
-      LET $rb: LIST<STRING> = $ox_bins.release_bins
+    LET $github_bins: MAP<ANY> = GITHUB_METADATA($manifest)
+    IF HAS_KEY($github_bins, "bins") {
+      LET $rb: LIST<STRING> = $github_bins.bins
       $space = TEXT_JOIN($rb, " ")
     }
   }
@@ -822,7 +928,7 @@ FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STR
   }
   IF LEN($parts) == 0 {
     IF $want {
-      FAIL "no release products: set bins: or add workspace.metadata.release release_bins to the root Cargo.toml"
+      FAIL "no release products: set bins: or add github.bins to workspace.metadata.release in the root Cargo.toml"
     }
   }
   FOR $p: STRING IN $parts {
@@ -836,7 +942,7 @@ FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STR
 TYPE ARTIFACT_FORMAT = "tarball" | "raw"
 
 # Artifact formats: explicit override wins, else the manifest
-# release_artifacts list, else tarball. Blank override counts as
+# github.artifacts list, else tarball. Blank override counts as
 # unset; an explicitly empty manifest list fails closed when
 # binaries are on instead of silently defaulting. Unknown formats
 # fail naming tarball and/or raw.
@@ -848,9 +954,9 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
     $raw = $formats_in
     $explicit = true
   } ELSE {
-    LET $ox_art: MAP<ANY> = OXDOCK_METADATA($manifest)
-    IF HAS_KEY($ox_art, "release_artifacts") {
-      LET $ra: LIST<STRING> = $ox_art.release_artifacts
+    LET $github_art: MAP<ANY> = GITHUB_METADATA($manifest)
+    IF HAS_KEY($github_art, "artifacts") {
+      LET $ra: LIST<STRING> = $github_art.artifacts
       $raw = TEXT_JOIN($ra, " ")
       $explicit = true
     }
@@ -858,7 +964,7 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
   IF $raw == "" {
     IF $explicit {
       IF $want {
-        FAIL "no artifact formats: release_artifacts is explicitly empty (want tarball and/or raw)"
+        FAIL "no artifact formats: github.artifacts is explicitly empty (want tarball and/or raw)"
       }
       LET $none: LIST<ARTIFACT_FORMAT> = []
       RETURN $none
@@ -879,23 +985,23 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
   }
   IF LEN($seen) == 0 {
     IF $want {
-      FAIL "no artifact formats resolved: set artifacts: or add workspace.metadata.release release_artifacts to the root Cargo.toml"
+      FAIL "no artifact formats resolved: set artifacts: or add github.artifacts to workspace.metadata.release in the root Cargo.toml"
     }
     RETURN ["tarball"]
   }
   RETURN $seen
 }
 
-# Build flags: the manifest release_build_args list when the key
+# Build flags: the manifest cargo.build_args list when the key
 # is present (an explicit empty list means no extra flags), else
 # the caller-supplied default. Deduplicated preserving order and
 # validated through ASSERT_BUILD_ARG, so a bad manifest fails at
 # resolve instead of mid-build on the first leg.
 FUNC RESOLVE_BUILD_ARGS($manifest: MAP<ANY>, $default_args: LIST<STRING>): LIST<STRING> {
   LET $picked: LIST<STRING> = $default_args
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "release_build_args") {
-    LET $rba: LIST<STRING> = $ox.release_build_args
+  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+  IF HAS_KEY($cargo, "build_args") {
+    LET $rba: LIST<STRING> = $cargo.build_args
     $picked = $rba
   }
   LET $out: LIST<STRING> = []
@@ -929,16 +1035,16 @@ FUNC ASSERT_ASSET_PATH($path: STRING): VOID {
 
 # Extra files staged beside the swept artifacts on the first leg
 # only (installer stubs and friends): the manifest
-# release_first_leg_assets list, else none. Two paths sharing one
+# github.first_leg_assets list, else none. Two paths sharing one
 # basename fail here: staging flattens to bare filenames, so a
 # collision would silently overwrite.
 FUNC RESOLVE_FIRST_LEG_ASSETS($manifest: MAP<ANY>): LIST<STRING> {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF !HAS_KEY($ox, "release_first_leg_assets") {
+  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+  IF !HAS_KEY($github, "first_leg_assets") {
     LET $none: LIST<STRING> = []
     RETURN $none
   }
-  LET $raw_list: LIST<STRING> = $ox.release_first_leg_assets
+  LET $raw_list: LIST<STRING> = $github.first_leg_assets
   LET $out: LIST<STRING> = []
   LET $bases: LIST<STRING> = []
   FOR $entry: STRING IN $raw_list {
@@ -1250,7 +1356,7 @@ FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): 
     LET $base: STRING = PATH_BASE($asset)
     FOR $gen_name: STRING IN $generated_names {
       IF $base == $gen_name {
-        FAIL "first-leg asset '{{ $asset }}' collides with generated installer '{{ $gen_name }}': remove it from release_first_leg_assets (generation owns that name)"
+        FAIL "first-leg asset '{{ $asset }}' collides with generated installer '{{ $gen_name }}': remove it from github.first_leg_assets (generation owns that name)"
       }
     }
   }
@@ -1378,17 +1484,31 @@ FUNC GENERATE_INSTALL_INSTRUCTIONS($config: INSTALLER_CONFIG, $specs: LIST<STRIN
 # `cargo publish --workspace` convergence on live publishes. The
 # tag gate and release creation stay pipeline-owned, so publish
 # stops at convergence. Repos that never touch crates.io simply
-# never call this in DO_PUBLISH.
-FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
+# never call this in DO_PUBLISH. $skip_verify (manifest
+# cargo.skip_verify, resolved by the caller) appends `--no-verify`
+# to the probe and to every live round alike, so a pipeline dry run
+# exercises the same packaging path as the live publish instead of
+# failing on a verify build the caller opted out of.
+FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   LET $missing_sentinel: STRING = "CARGO_PUBLISH_MISSING"
   LET $failed_sentinel: STRING = "CARGO_PUBLISH_ROUND_FAILED"
+  LET $verify_suffix: STRING = ""
+  IF $skip_verify {
+    $verify_suffix = " --no-verify"
+  }
   ENSURE_TOOLCHAIN()
   [env:GITHUB_ACTIONS] {
     ECHO "::group::Publish workspace (dry-run)"
   }
-  RUN ["cargo", "publish", "--workspace", "--dry-run"]
+  # Literal argv in both branches: the DSL has no argv spread, and a
+  # variable argv would lower the probe through the shell form.
+  IF $skip_verify {
+    RUN ["cargo", "publish", "--workspace", "--dry-run", "--no-verify"]
+  } ELSE {
+    RUN ["cargo", "publish", "--workspace", "--dry-run"]
+  }
   [env:GITHUB_ACTIONS] {
     ECHO "::endgroup::"
   }
@@ -1424,7 +1544,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
       IF $missing == 0 {
         $landed = true
       } ELSE {
-        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf {{ $failed_sentinel }}'
+        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }}{{ $verify_suffix }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf {{ $failed_sentinel }}'
         IF $round_out == $failed_sentinel {
           ECHO "publish round failed; last output:"
           LET $diag: STRING = RUN cat "{{ $probedir }}/publish-round.log"
@@ -1444,5 +1564,5 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   }
 }
 
-EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
+EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_SKIP_VERIFY, FUNC ASSERT_RELEASE_SCHEMA, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
 EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE ACTIVE_INSTALLER_VARIANT, TYPE INSTALLER_VARIANT, TYPE ARTIFACT_FORMAT, TYPE CARGO_INSTALL]
