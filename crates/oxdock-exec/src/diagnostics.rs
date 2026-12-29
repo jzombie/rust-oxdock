@@ -21,12 +21,13 @@
 //! owner.
 
 use super::function_names::{
-    FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_BOOL, FUNC_CONTAINS, FUNC_FLOAT,
-    FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT, FUNC_IS_EXEC,
-    FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS, FUNC_PARSE_ARGS,
-    FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
-    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_DIR, FUNC_PATH_REL,
-    FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
+    FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_BOOL, FUNC_CARGO_PACKAGE_DIR, FUNC_CONTAINS,
+    FUNC_FLOAT, FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT,
+    FUNC_IS_EXEC, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
+    FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
+    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_ABS, FUNC_PATH_BASE, FUNC_PATH_DIR,
+    FUNC_PATH_REL, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS,
+    FUNC_TO_JSON,
 };
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
@@ -4174,6 +4175,19 @@ pub fn std_path_dir_failed(reason: &Diagnostic) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_PATH_ABS_FAILED: &str = "dsl.std.path_abs_failed";
+
+/// `PATH_ABS` failure. Takes the underlying failure.
+pub fn std_path_abs_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{FUNC_PATH_ABS}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PATH_ABS_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
 pub const KEY_DSL_STD_PATH_REL_FAILED: &str = "dsl.std.path_rel_failed";
 
 /// `PATH_REL` failure. Takes the underlying failure.
@@ -4946,6 +4960,115 @@ pub fn std_windows_pe_imports_parse_failed(path: &str, reason: &str) -> Diagnost
         KEY_DSL_STD_WINDOWS_PE_IMPORTS_PARSE_FAILED,
         message,
         Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_WORKSPACE_NO_WORKSPACE: &str = "dsl.std.cargo_workspace_no_workspace";
+
+/// Cargo manifest without a `[workspace]` table. Takes the manifest
+/// spelling.
+pub fn std_cargo_workspace_no_workspace(path: &str) -> Diagnostic {
+    let message = format!("Cargo manifest '{path}' has no [workspace] table");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_WORKSPACE_NO_WORKSPACE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_WORKSPACE_MANIFEST_FAILED: &str =
+    "dsl.std.cargo_workspace_manifest_failed";
+
+/// Cargo manifest that fails to resolve, read, decode, or parse.
+/// Takes the manifest spelling and the underlying failure text.
+pub fn std_cargo_workspace_manifest_failed(path: &str, reason: &str) -> Diagnostic {
+    let message = format!("failed to load Cargo manifest '{path}': {reason}");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_WORKSPACE_MANIFEST_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_WORKSPACE_INVALID_SHAPE: &str = "dsl.std.cargo_workspace_invalid_shape";
+
+/// Cargo manifest value of the wrong shape. Takes the manifest field
+/// path, the expected shape, and the actual type name.
+pub fn std_cargo_workspace_invalid_shape(field: &str, expected: &str, actual: &str) -> Diagnostic {
+    let message = format!("Cargo manifest '{field}' must be {expected}, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_WORKSPACE_INVALID_SHAPE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FIELD, field),
+            (FIELD_EXPECTED, expected),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_WORKSPACE_INVALID_ENTRY: &str = "dsl.std.cargo_workspace_invalid_entry";
+
+/// Cargo workspace list entry that cannot name a directory inside the
+/// workspace. Takes the manifest field path, the entry spelling, and
+/// the short rule it broke.
+pub fn std_cargo_workspace_invalid_entry(field: &str, entry: &str, reason: &str) -> Diagnostic {
+    let message = format!("Cargo manifest '{field}' entry '{entry}' is invalid: {reason}");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_WORKSPACE_INVALID_ENTRY,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FIELD, field),
+            (FIELD_VALUE, entry),
+            (FIELD_REASON, reason),
+        ]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_WORKSPACE_GLOB_FAILED: &str = "dsl.std.cargo_workspace_glob_failed";
+
+/// Cargo workspace glob entry that fails to expand. Takes the entry
+/// spelling and the underlying failure text.
+pub fn std_cargo_workspace_glob_failed(entry: &str, reason: &str) -> Diagnostic {
+    let message = format!("failed to expand Cargo workspace pattern '{entry}': {reason}");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_WORKSPACE_GLOB_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATTERN, entry), (FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_PACKAGE_NOT_FOUND: &str = "dsl.std.cargo_package_not_found";
+
+/// `CARGO_PACKAGE_DIR` with no effective member carrying the name.
+/// Takes the name and the effective member directories.
+pub fn std_cargo_package_not_found(name: &str, members: &[String]) -> Diagnostic {
+    let joined = if members.is_empty() {
+        "none".to_string()
+    } else {
+        members.join(", ")
+    };
+    let message = format!(
+        "{FUNC_CARGO_PACKAGE_DIR} found no workspace member package named '{name}' (members: {joined})"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_PACKAGE_NOT_FOUND,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_KNOWN, &joined)]),
+    )
+}
+
+pub const KEY_DSL_STD_CARGO_PACKAGE_AMBIGUOUS: &str = "dsl.std.cargo_package_ambiguous";
+
+/// `CARGO_PACKAGE_DIR` with more than one effective member carrying
+/// the name. Takes the name and the colliding member directories.
+pub fn std_cargo_package_ambiguous(name: &str, dirs: &[String]) -> Diagnostic {
+    let joined = dirs.join(", ");
+    let message = format!("{FUNC_CARGO_PACKAGE_DIR} package name '{name}' is ambiguous: {joined}");
+    Diagnostic::new(
+        KEY_DSL_STD_CARGO_PACKAGE_AMBIGUOUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_KNOWN, &joined)]),
     )
 }
 
@@ -6096,6 +6219,7 @@ mod tests {
             KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
             KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
             KEY_DSL_STD_BOOL_CANNOT_COERCE,
+            KEY_DSL_STD_PATH_ABS_FAILED,
             KEY_DSL_STD_PATH_BASE_FAILED,
             KEY_DSL_STD_PATH_DIR_FAILED,
             KEY_DSL_STD_PATH_REL_FAILED,
@@ -6154,6 +6278,13 @@ mod tests {
             KEY_DSL_STD_LOAD_JSON_NOT_UTF8,
             KEY_DSL_STD_JSON_PARSE_FAILED,
             KEY_DSL_STD_PARSE_JSON_NEEDS_STRING,
+            KEY_DSL_STD_CARGO_WORKSPACE_NO_WORKSPACE,
+            KEY_DSL_STD_CARGO_WORKSPACE_MANIFEST_FAILED,
+            KEY_DSL_STD_CARGO_WORKSPACE_INVALID_SHAPE,
+            KEY_DSL_STD_CARGO_WORKSPACE_INVALID_ENTRY,
+            KEY_DSL_STD_CARGO_WORKSPACE_GLOB_FAILED,
+            KEY_DSL_STD_CARGO_PACKAGE_NOT_FOUND,
+            KEY_DSL_STD_CARGO_PACKAGE_AMBIGUOUS,
             KEY_DSL_STD_GLOB_NEEDS_ARG,
             KEY_DSL_STD_GLOB_NEEDS_STRING,
             KEY_DSL_STD_GLOB_RESOLVE_FAILED,
@@ -6214,8 +6345,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            369,
-            "all three hundred sixty nine owned keys are listed"
+            377,
+            "all three hundred seventy seven owned keys are listed"
         );
     }
 
@@ -8700,6 +8831,12 @@ mod tests {
         assert_eq!(field(&diag, "got"), "g");
         assert!(diag.source().is_none());
 
+        let diag = std_path_abs_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PATH_ABS_FAILED);
+        assert_eq!(diag.message(), format!("PATH_ABS: {reason_text}"));
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
         let diag = std_path_base_failed(&inner);
         assert_eq!(diag.key(), KEY_DSL_STD_PATH_BASE_FAILED);
         assert_eq!(diag.message(), format!("PATH_BASE: {reason_text}"));
@@ -9217,6 +9354,93 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_STD_GLOB_LIST_FAILED);
         assert_eq!(diag.message(), io_text);
         assert_eq!(field(&diag, "reason"), io_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_cargo_workspace_no_workspace("Cargo.toml");
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_WORKSPACE_NO_WORKSPACE);
+        assert_eq!(
+            diag.message(),
+            "Cargo manifest 'Cargo.toml' has no [workspace] table"
+        );
+        assert_eq!(field(&diag, "path"), "Cargo.toml");
+        assert!(diag.source().is_none());
+
+        let diag = std_cargo_workspace_manifest_failed("Cargo.toml", "denied");
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_WORKSPACE_MANIFEST_FAILED);
+        assert_eq!(
+            diag.message(),
+            "failed to load Cargo manifest 'Cargo.toml': denied"
+        );
+        assert_eq!(field(&diag, "path"), "Cargo.toml");
+        assert_eq!(field(&diag, "reason"), "denied");
+        assert!(diag.source().is_none());
+
+        let diag =
+            std_cargo_workspace_invalid_shape("workspace.members", "a list of strings", "STRING");
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_WORKSPACE_INVALID_SHAPE);
+        assert_eq!(
+            diag.message(),
+            "Cargo manifest 'workspace.members' must be a list of strings, got STRING"
+        );
+        assert_eq!(field(&diag, "field"), "workspace.members");
+        assert_eq!(field(&diag, "expected"), "a list of strings");
+        assert_eq!(field(&diag, "actual"), "STRING");
+        assert!(diag.source().is_none());
+
+        let diag = std_cargo_workspace_invalid_entry(
+            "workspace.members",
+            "../outside",
+            "entry must not contain a '..' component",
+        );
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_WORKSPACE_INVALID_ENTRY);
+        assert_eq!(
+            diag.message(),
+            "Cargo manifest 'workspace.members' entry '../outside' is invalid: entry must not contain a '..' component"
+        );
+        assert_eq!(field(&diag, "field"), "workspace.members");
+        assert_eq!(field(&diag, "value"), "../outside");
+        assert_eq!(
+            field(&diag, "reason"),
+            "entry must not contain a '..' component"
+        );
+        assert!(diag.source().is_none());
+
+        let diag = std_cargo_workspace_glob_failed("crates/[", "invalid pattern");
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_WORKSPACE_GLOB_FAILED);
+        assert_eq!(
+            diag.message(),
+            "failed to expand Cargo workspace pattern 'crates/[': invalid pattern"
+        );
+        assert_eq!(field(&diag, "pattern"), "crates/[");
+        assert_eq!(field(&diag, "reason"), "invalid pattern");
+        assert!(diag.source().is_none());
+
+        let diag =
+            std_cargo_package_not_found("ghost", &["crates/alpha".to_string(), ".".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_PACKAGE_NOT_FOUND);
+        assert_eq!(
+            diag.message(),
+            "CARGO_PACKAGE_DIR found no workspace member package named 'ghost' (members: crates/alpha, .)"
+        );
+        assert_eq!(field(&diag, "name"), "ghost");
+        assert_eq!(field(&diag, "known"), "crates/alpha, .");
+        assert!(diag.source().is_none());
+
+        let diag = std_cargo_package_not_found("ghost", &[]);
+        assert_eq!(
+            diag.message(),
+            "CARGO_PACKAGE_DIR found no workspace member package named 'ghost' (members: none)"
+        );
+
+        let diag =
+            std_cargo_package_ambiguous("dup", &["crates/a".to_string(), "crates/b".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_STD_CARGO_PACKAGE_AMBIGUOUS);
+        assert_eq!(
+            diag.message(),
+            "CARGO_PACKAGE_DIR package name 'dup' is ambiguous: crates/a, crates/b"
+        );
+        assert_eq!(field(&diag, "name"), "dup");
+        assert_eq!(field(&diag, "known"), "crates/a, crates/b");
         assert!(diag.source().is_none());
 
         let diag = std_has_key_needs_map("ACT");

@@ -226,16 +226,6 @@ pub fn manifest_parse_failed(reason: &toml_edit::TomlError) -> Diagnostic {
     )
 }
 
-/// Root manifest missing its workspace member list. Parameterless:
-/// the wording is fixed.
-pub fn cargo_members_missing() -> Diagnostic {
-    Diagnostic::new(
-        "render.cargo.members_missing",
-        "workspace.members not found or not an array".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
 /// Root manifest missing its workspace package table.
 /// Parameterless: the wording is fixed.
 pub fn cargo_package_missing() -> Diagnostic {
@@ -578,7 +568,6 @@ mod tests {
             comment_banner_title_too_long("x").key(),
             comment_banner_body_carriage_return("a\rb").key(),
             manifest_parse_failed(&toml_err()).key(),
-            cargo_members_missing().key(),
             cargo_package_missing().key(),
             cargo_authors_missing().key(),
             cargo_authors_empty().key(),
@@ -693,10 +682,6 @@ mod tests {
                 .message()
                 .starts_with("parse Cargo.toml: "),
             "keeps the retired context prefix with the parser text inline"
-        );
-        assert_eq!(
-            cargo_members_missing().message(),
-            "workspace.members not found or not an array"
         );
         assert_eq!(
             cargo_package_missing().message(),

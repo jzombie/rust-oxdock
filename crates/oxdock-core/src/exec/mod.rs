@@ -1,5 +1,6 @@
 mod args;
 mod captured;
+mod cargo_workspace;
 // `capture`, `exit`, `fs_ops`, plus `function_names` live in
 // `oxdock-exec`. The re-exports keep every `super::` path resolving
 // while the code has one owner. The `CHUNK_SIZE` buffer policy also

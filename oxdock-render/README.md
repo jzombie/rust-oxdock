@@ -134,8 +134,9 @@ Behavior arrives through plugin modules linked into the binary:
 - `RENDER_ENGINE`: filename and template-expansion helpers.
 - `OXDOCK`: command and function reference data used by the
   generated references.
-- `RUST`: Cargo workspace facts (members, versions, and package
-  metadata) used for version stamps and citations.
+- `RUST`: Cargo workspace facts (versions and package metadata)
+  used for version stamps and citations. Membership itself comes
+  from STD (`CARGO_WORKSPACE_MEMBERS`).
 
 Each pipeline participant also ships one lifecycle script
 (`src/lifecycle/*.oxfile`) implementing the same stages; the

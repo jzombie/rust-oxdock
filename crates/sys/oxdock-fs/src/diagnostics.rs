@@ -563,6 +563,15 @@ pub fn script_no_parent(text: &str) -> Diagnostic {
     )
 }
 
+/// Empty `PATH_ABS` input. Parameterless: the wording is fixed.
+pub fn path_abs_empty() -> Diagnostic {
+    Diagnostic::new(
+        "fs.path.abs_empty",
+        "PATH_ABS needs a non-empty path".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 /// Empty `PATH_BASE` input. Parameterless: the wording is fixed.
 /// Shared by the empty and slashes-only modes: one key, one mode.
 pub fn path_base_empty() -> Diagnostic {
@@ -1204,6 +1213,7 @@ mod tests {
             synthetic_metadata_unsupported().key(),
             script_not_found("step.ox").key(),
             script_no_parent("step.ox").key(),
+            path_abs_empty().key(),
             path_base_empty().key(),
             path_dir_empty().key(),
             path_rel_empty().key(),
@@ -1267,6 +1277,7 @@ mod tests {
             remove_link_no_file_name("a").key(),
             remove_link_no_file_name(".").key()
         );
+        assert_eq!(path_abs_empty().key(), path_abs_empty().key());
         assert_eq!(path_base_empty().key(), path_base_empty().key());
         assert_eq!(path_dir_empty().key(), path_dir_empty().key());
         assert_eq!(
@@ -1453,6 +1464,10 @@ mod tests {
         assert_eq!(
             script_no_parent("step.ox").message(),
             "script has no parent: step.ox"
+        );
+        assert_eq!(
+            path_abs_empty().message(),
+            "PATH_ABS needs a non-empty path"
         );
         assert_eq!(
             path_base_empty().message(),

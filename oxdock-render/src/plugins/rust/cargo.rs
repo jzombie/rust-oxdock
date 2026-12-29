@@ -4,27 +4,6 @@ use oxdock_fs::{GuardedPath, PathResolver};
 use super::io::read_text;
 use crate::diagnostics as render_diag;
 
-/// Workspace member list from the root manifest.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub fn workspace_members(
-    root: &GuardedPath,
-    resolver: &PathResolver,
-) -> DiagnosticResult<Vec<String>> {
-    let text = read_text(resolver, root, "Cargo.toml")?;
-    let doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|err| render_diag::manifest_parse_failed(&err))?;
-    let members = doc
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(|m| m.as_array())
-        .ok_or_else(render_diag::cargo_members_missing)?;
-    Ok(members
-        .iter()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect())
-}
-
 /// Workspace citation metadata from the root manifest.
 ///
 /// Returns the first workspace author as a display name (without the

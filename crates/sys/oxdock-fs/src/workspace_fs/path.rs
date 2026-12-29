@@ -319,7 +319,7 @@ impl GuardedPath {
         let search = format!("{}/{}", escaped_root, rel_pattern);
 
         let mut results = Vec::new();
-        for entry in glob::glob(&search)
+        for entry in glob::glob_with(&search, GlobPattern::match_options())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
         {
             let path = entry?;
@@ -338,6 +338,66 @@ impl GuardedPath {
             results.push(self.root.join(rel));
         }
         Ok(results)
+    }
+}
+
+/// One compiled glob pattern for syntactic path matching.
+///
+/// - The matcher lives beside [`GuardedPath::glob_paths`] so
+///   filesystem expansion and string matching share one owner:
+///   both run on `GlobPattern::match_options()`, the single glob
+///   configuration for this crate.
+/// - Matching is case-sensitive and dotfiles match, exactly like
+///   the `glob` walker defaults.
+/// - `*` never crosses `/`: the walker traverses segment by
+///   segment, and string matching must enforce the same boundary.
+#[derive(Clone, Debug)]
+pub struct GlobPattern {
+    pattern: glob::Pattern,
+}
+
+/// Glob pattern compilation failure. Carries the rendered
+/// underlying error text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GlobPatternError {
+    message: String,
+}
+
+impl std::fmt::Display for GlobPatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GlobPatternError {}
+
+impl GlobPattern {
+    /// Compile `pattern`. An invalid pattern fails instead of
+    /// matching nothing.
+    pub fn new(pattern: &str) -> Result<Self, GlobPatternError> {
+        glob::Pattern::new(pattern)
+            .map(|pattern| Self { pattern })
+            .map_err(|err| GlobPatternError {
+                message: err.to_string(),
+            })
+    }
+
+    /// The one matcher configuration behind this type and the
+    /// [`GuardedPath::glob_paths`] walker: case-sensitive, dotfiles
+    /// matchable, `*` confined to one path segment.
+    pub(crate) fn match_options() -> glob::MatchOptions {
+        glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        }
+    }
+
+    /// True iff the normalized relative `path` matches segment by
+    /// segment. The workspace root itself is not a matchable path:
+    /// callers decide zero-segment matches separately.
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.pattern.matches_with(path, Self::match_options())
     }
 }
 
@@ -2538,6 +2598,21 @@ mod tests {
             .collect();
         hits.sort();
         assert_eq!(hits, vec!["a..b.txt".to_string(), "a.txt".to_string()]);
+    }
+
+    /// Pure string matching: safe everywhere, including Miri.
+    #[test]
+    fn glob_pattern_matches_segment_by_segment() {
+        let star = GlobPattern::new("crates/*").expect("pattern");
+        assert!(star.matches_path("crates/alpha"));
+        assert!(!star.matches_path("crates/foo/inner"));
+        assert!(!star.matches_path("crates"));
+        let recursive = GlobPattern::new("crates/**").expect("pattern");
+        assert!(recursive.matches_path("crates/foo/inner"));
+        let dotfiles = GlobPattern::new(".*").expect("pattern");
+        assert!(dotfiles.matches_path(".hidden"));
+        assert!(!dotfiles.matches_path("crates/alpha"));
+        assert!(GlobPattern::new("crates/[").is_err());
     }
 
     /// Pure string transform: safe everywhere, including Miri.
