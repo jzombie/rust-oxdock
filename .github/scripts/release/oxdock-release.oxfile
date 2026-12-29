@@ -2,12 +2,13 @@
 # the pipeline contract. Wires the generic Rust blocks in
 # `helpers/rust-helpers.oxfile` with OxDock's exact choices from
 # the root `Cargo.toml` (`[workspace.metadata.release]`):
-# `release_bins`, `release_targets`, `release_artifacts`,
-# `release_build_args`, `release_first_leg_assets`,
-# `release_installer_variant` (with `release_installer_product`
-# and `release_installer_latest_base` / `release_installer_tag_base`
+# `github.bins`, `github.targets`, `github.artifacts`,
+# `cargo.build_args`, `github.first_leg_assets`,
+# `github.installer_variant` (with `github.installer_product`
+# and `github.installer_latest_base` / `github.installer_tag_base`
 # overrides), `release_notes_addendum`, `release_usage_commands`,
-# `release_publish_crates_io`, `release_github_release`, and
+# `cargo.publish_crates_io`, `cargo.skip_verify`,
+# `github.release`, and
 # `cargo publish --workspace` convergence. Any other Rust repo
 # copies this shape with its own bins, targets, and flags (or
 # imports the same blocks directly).
@@ -28,10 +29,11 @@ WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 # Resolve: declare WHAT ships. The whole manifest surface
 # validates here, before any matrix leg spins up: build args,
 # first-leg assets (names and on-disk regular files), and both
-# publish toggles. Library-only repos (no release_bins) resolve
+# publish toggles. Library-only repos (no github.bins) resolve
 # zero legs; first-leg assets then have no leg to ride.
 FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  RUST::ASSERT_RELEASE_SCHEMA($manifest)
   LET $want_bins: BOOL = RUST::RESOLVE_WANT_BINS($manifest)
   LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", $want_bins)
   LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
@@ -39,17 +41,18 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $build_args: LIST<STRING> = RUST::RESOLVE_BUILD_ARGS($manifest, ["--all-features"])
   LET $assets: LIST<STRING> = RUST::RESOLVE_FIRST_LEG_ASSETS($manifest)
   LET $publish_crates_io: BOOL = RUST::RESOLVE_PUBLISH_CRATES_IO($manifest)
+  RUST::RESOLVE_SKIP_VERIFY($manifest)
   LET $github_release: BOOL = RUST::RESOLVE_GITHUB_RELEASE($manifest)
   LET $addendum: STRING = RUST::RESOLVE_RELEASE_NOTES_ADDENDUM($manifest)
   LET $usage_entries: LIST<RELEASE_USAGE_COMMAND> = RUST::RESOLVE_RELEASE_USAGE_COMMANDS($manifest)
   IF !$github_release {
     IF !$publish_crates_io {
-      FAIL "release_github_release and release_publish_crates_io cannot both be false: nothing would publish or release"
+      FAIL "github.release and cargo.publish_crates_io cannot both be false: nothing would publish or release"
     }
   }
   IF LEN($assets) > 0 {
     IF !$want_bins {
-      FAIL "release_first_leg_assets requires non-empty release_bins: no build leg exists to stage assets"
+      FAIL "github.first_leg_assets requires non-empty github.bins: no build leg exists to stage assets"
     }
     RUST::ASSERT_FIRST_LEG_ASSETS($assets)
   }
@@ -65,10 +68,10 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
   LET $cargos: LIST<CARGO_INSTALL> = []
   IF $installer_variant != "" {
     IF !$want_bins {
-      FAIL "release_installer_variant requires non-empty release_bins: no build leg exists to generate installer scripts"
+      FAIL "github.installer_variant requires non-empty github.bins: no build leg exists to generate installer scripts"
     }
     IF !RUST::HAS_TARBALL($formats, $want_bins) {
-      FAIL "release_installer_variant requires the tarball format: installer scripts download <product>-<target>.tar.gz assets"
+      FAIL "github.installer_variant requires the tarball format: installer scripts download <product>-<target>.tar.gz assets"
     }
     $installer_latest = RUST::RESOLVE_INSTALLER_LATEST_BASE($manifest)
     $installer_tag = RUST::RESOLVE_INSTALLER_TAG_BASE($manifest)
@@ -142,15 +145,16 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
 
 # Build: HOW is one leg built. Runs once per leg, on the leg's
 # runner. Formats, build args, and first-leg assets all resolve
-# from the manifest (release_artifacts, release_build_args,
-# release_first_leg_assets). The first matrix leg additionally
+# from the manifest (github.artifacts, cargo.build_args,
+# github.first_leg_assets). The first matrix leg additionally
 # stages the configured assets beside its files and, when
-# release_installer_variant is set, generates the installer
+# github.installer_variant is set, generates the installer
 # scripts there: the sweep flattens every leg into one directory,
 # so they ship and hash exactly like built artifacts with zero
 # pipeline special cases.
 FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  RUST::ASSERT_RELEASE_SCHEMA($manifest)
   LET $want_bins: BOOL = RUST::RESOLVE_WANT_BINS($manifest)
   LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", $want_bins)
   LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
@@ -194,22 +198,25 @@ FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
 # the manifest version: finalize hands back prepare's output, so
 # a miswired input would otherwise publish one version to the
 # registry and tag HEAD with another. The crates.io toggle
-# (release_publish_crates_io, default off) then gates the whole
+# (cargo.publish_crates_io, default off) then gates the whole
 # registry round: disabled skips the toolchain probe entirely.
 # Enabled always runs the toolchain check and the
 # `cargo publish --dry-run` probe, even on dry runs, so a broken
-# registry setup fails fast.
+# registry setup fails fast. cargo.skip_verify rides both the probe
+# and the live rounds, so a dry run here proves the same packaging
+# the live publish will run.
 FUNC DO_PUBLISH($version: STRING, $artifact_dir: PATH, $dry_run: BOOL): VOID {
   IF $version != CARGO::MANIFEST_VERSION() {
     FAIL "publish version {{ $version }} does not match the manifest version: refusing to publish"
   }
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  RUST::ASSERT_RELEASE_SCHEMA($manifest)
   IF !RUST::RESOLVE_PUBLISH_CRATES_IO($manifest) {
-    ECHO "crates.io publish disabled (release_publish_crates_io is false or unset): skipping registry publish"
+    ECHO "crates.io publish disabled (cargo.publish_crates_io is false or unset): skipping registry publish"
     RETURN
   }
   IF $dry_run {
     ECHO "dry run: skipping publish of {{ $version }} (artifacts in {{ $artifact_dir }})"
   }
-  RUST::PUBLISH_WORKSPACE($dry_run)
+  RUST::PUBLISH_WORKSPACE($dry_run, RUST::RESOLVE_SKIP_VERIFY($manifest))
 }

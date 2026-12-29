@@ -177,8 +177,8 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
             version = "1.2.3"
             repository = "https://example.com/acme/widget"
             [workspace.metadata.release]
-            release_bins = ["widget"]
-            release_installer_variant = "generic"
+            github.bins = ["widget"]
+            github.installer_variant = "generic"
         "#}
         .as_bytes(),
     )?;
@@ -225,11 +225,124 @@ fn render_hook_regenerates_root_installers() -> Result<()> {
         calls.iter().any(|argv| argv == &expected),
         "hook must invoke the installer crate with the manifest-derived argv, got {calls:?}"
     );
+    // No github table at all: the hook no-ops instead of crashing on
+    // the unguarded table or variant reads.
+    setup.write_file(
+        &root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.2.3"
+            repository = "https://example.com/acme/widget"
+            [workspace.metadata.release]
+            release_branch = "pre-release"
+        "#}
+        .as_bytes(),
+    )?;
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    engine
+        .run_steps_on(fs, &parsed, manager.clone())
+        .context("render hook without installer_variant must no-op")?;
+    assert!(
+        oxdock_logic_tests::recording::argv_calls(&manager.calls()).is_empty(),
+        "hook without installer_variant must not invoke the installer crate"
+    );
+    // installer_product without bins: the override wins and the
+    // absent bins list is never indexed.
+    setup.write_file(
+        &root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+            [workspace.package]
+            version = "1.2.3"
+            repository = "https://example.com/acme/widget"
+            [workspace.metadata.release.github]
+            installer_variant = "generic"
+            installer_product = "widget"
+        "#}
+        .as_bytes(),
+    )?;
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    engine
+        .run_steps_on(fs, &parsed, manager.clone())
+        .context("render hook with product override and no bins failed")?;
+    let calls = oxdock_logic_tests::recording::argv_calls(&manager.calls());
+    assert!(
+        calls.iter().any(|argv| argv == &expected),
+        "product override without bins must reach the installer crate: {calls:?}"
+    );
     Ok(())
 }
 
-/// The prepare workflow declares staging_branch and release_oxfile
-/// under both triggers, and nothing else: bins, artifacts, targets,
+/// The grouped release schema is the only spelling left in the
+/// pipeline surface: none of the eleven deleted flat release_*
+/// keys may reappear in the manifest or the pipeline scripts.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads pipeline scripts and workflows from the repository checkout layout"
+)]
+fn grouped_release_schema_bans_flat_keys() -> Result<()> {
+    let banned = [
+        "release_bins",
+        "release_targets",
+        "release_artifacts",
+        "release_build_args",
+        "release_first_leg_assets",
+        "release_installer_variant",
+        "release_installer_latest_base",
+        "release_installer_tag_base",
+        "release_installer_product",
+        "release_publish_crates_io",
+        "release_github_release",
+    ];
+    for path in [
+        "Cargo.toml",
+        ".github/scripts/release/oxdock-release.oxfile",
+        ".github/scripts/release/helpers/rust-helpers.oxfile",
+        ".github/scripts/internal/render-root-installers.oxfile",
+        ".github/workflows/generic-prepare-release.yml",
+    ] {
+        let text = read_repo(path)?;
+        for key in banned {
+            assert!(
+                !text.contains(key),
+                "{path} must not carry the deleted flat key {key}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The schema enforcer is the OxDock engine schema, not an
+/// oxfile allowlist: rust-helpers delegates to
+/// VALIDATE_OXDOCK_ENGINE_SCHEMA and the hand-rolled unknown-key
+/// collector stays deleted.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads pipeline scripts from the repository checkout layout"
+)]
+fn release_schema_enforced_by_engine_schema() -> Result<()> {
+    let text = read_repo(".github/scripts/release/helpers/rust-helpers.oxfile")?;
+    assert!(
+        text.contains("VALIDATE_OXDOCK_ENGINE_SCHEMA(\"oxdock.release\""),
+        "ASSERT_RELEASE_SCHEMA must delegate to the OxDock engine schema validator"
+    );
+    assert!(
+        !text.contains("COLLECT_UNKNOWN_KEYS"),
+        "hand-rolled schema collector must stay deleted"
+    );
+    Ok(())
+}
+
+/// The prepare workflow declares staging_branch, release_oxfile,
+/// and pre_build_artifact under both triggers, and nothing else:
+/// bins, artifacts, targets,
 /// and binaries left with the deleted preset. A caller-side input
 /// missing from either trigger fails here instead of silently
 /// ignoring the downstream's declaration.
@@ -242,7 +355,7 @@ fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
     let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
-        for input in ["release_oxfile", "staging_branch"] {
+        for input in ["release_oxfile", "staging_branch", "pre_build_artifact"] {
             let path = format!("{trigger}.{input}");
             assert!(
                 children.contains_key(&path),
@@ -300,7 +413,6 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "matrix_json != '[]'",
         "run: oxdock ${{",
         "if [ \"${{ needs.resolve",
-        "OXDOCK_",
         "IS_PRESET",
         "ALLOW_PRESET",
         "HAS_TARBALL",
@@ -312,6 +424,19 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
             !text.contains(banned),
             "the pipeline must not match artifacts by substring, bare glob, interpolated shell, or preset plumbing: {banned}"
         );
+    }
+    // The pre-build hook contract stages its artifact dir in
+    // this one env var; no other OXDOCK_ plumbing may grow
+    // here. Scan whole [A-Z0-9_] identifiers so a longer name
+    // sharing the prefix cannot slip through a substring strip.
+    let is_ident_char = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    for token in text.split(|c| !is_ident_char(c)) {
+        if token.starts_with("OXDOCK_") {
+            assert_eq!(
+                token, "OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+                "the pipeline must not grow new OXDOCK_ env plumbing beyond the pre-build artifact dir"
+            );
+        }
     }
     assert!(
         text.contains("needs.resolve.outputs.has_artifacts == 'true'"),
@@ -365,6 +490,174 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         text.contains("if-no-files-found: error"),
         "empty leg uploads must fail the build"
     );
+    Ok(())
+}
+
+/// The optional caller pre-build hook is generic machinery:
+/// DETECT owns validation, path-chain probes, the tracked
+/// check, and stale clearing in `prepare-release/pre-build-hook.oxfile`;
+/// the YAML wires DETECT and CLEANUP to that script and runs
+/// the caller hook directly as a top-level process, so its
+/// INHERIT_ENV sees the full runner environment and no probe
+/// lives in the workflow. The wrapper and its render template
+/// declare and forward the input, and no caller-specific names
+/// may appear in the generic pipeline. Executed
+/// DETECT/CLEANUP boundary cases live with the other script
+/// suites in `release_oxdock_conformance`.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/generic-prepare-release.yml from the repository checkout layout"
+)]
+fn release_pre_build_hook_stages_runs_and_cleans_up() -> Result<()> {
+    let text = read_repo(".github/workflows/generic-prepare-release.yml")?;
+    let script_path =
+        "$PIPELINE_DIR/.github/scripts/internal/prepare-release/pre-build-hook.oxfile";
+    for required in [
+        "- name: Detect pre-build hook",
+        "id: pre-build-hook",
+        "PRE_BUILD_ARTIFACT: ${{ inputs.pre_build_artifact }}",
+        &format!("oxdock --call DETECT \"{script_path}\""),
+        "GITHUB_OUTPUT=\"${GITHUB_OUTPUT//",
+        "export PIPELINE_DIR GITHUB_WORKSPACE GITHUB_OUTPUT",
+        "- name: Download pre-build artifact",
+        "if: ${{ steps.pre-build-hook.outputs.download == 'true' }}",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8",
+        "name: ${{ inputs.pre_build_artifact }}",
+        "path: .oxdock-pre-build-artifact",
+        "- name: Run pre-build hook",
+        "if: ${{ steps.pre-build-hook.outputs.present == 'true' }}",
+        "STAGE_ARTIFACT: ${{ steps.pre-build-hook.outputs.download }}",
+        "export OXDOCK_PRE_BUILD_ARTIFACT_DIR=.oxdock-pre-build-artifact",
+        "unset OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+        "oxdock .oxdock/hooks/pre-build.oxfile",
+        "- name: Remove pre-build artifact staging",
+        "if: ${{ always() && steps.pre-build-hook.outputs.download == 'true' }}",
+        &format!("oxdock --call CLEANUP \"{script_path}\""),
+        "oxdock --call DO_BUILD \"$SCRIPT_PATH\"",
+    ] {
+        assert!(
+            text.contains(required),
+            "pre-build hook wiring must include {required}"
+        );
+    }
+    // One owner: validation, probes, and staging removal live
+    // in the script, so the workflow carries none of the old
+    // inline shell and no step restates the artifact gate.
+    for banned in [
+        "docker-embed",
+        "prebuilt-containers",
+        "non_space=",
+        "[[:cntrl:]]",
+        "git ls-files",
+        "inputs.pre_build_artifact != ''",
+        "Clear stale pre-build artifact staging",
+        "path: ${{ runner.temp }}/oxdock-pre-build-artifact",
+        "mv \"$PRE_BUILD_ARTIFACT_DIR\" .oxdock-pre-build-artifact",
+        "--call RUN",
+    ] {
+        assert!(
+            !text.contains(banned),
+            "generic pipeline must not include {banned}"
+        );
+    }
+    let script = read_repo(".github/scripts/internal/prepare-release/pre-build-hook.oxfile")?;
+    for required in [
+        "FUNC DETECT(): VOID",
+        "FUNC CLEANUP(): VOID",
+        "EXPORT [FUNC DETECT, FUNC CLEANUP]",
+        "PATH_TYPE(PATH_JOIN($ws, \".oxdock\"))",
+        "PATH_TYPE(PATH_JOIN($ws, \".oxdock/hooks\"))",
+        "IF $dot_kind != \"dir\"",
+        "IF $hooks_kind != \"dir\"",
+        "FAIL_IF_MISSING_HOOK($raw)",
+        ":(icase).oxdock-pre-build-artifact",
+        "APPEND_LINE $gh_out \"present=true\"",
+        "APPEND_LINE $gh_out \"download=true\"",
+    ] {
+        assert!(
+            script.contains(required),
+            "prepare-release/pre-build-hook.oxfile must own {required}"
+        );
+    }
+    // The caller hook is never nested through this script: a
+    // nested spawn starts with a cleared environment and would
+    // strip the runner variables its INHERIT_ENV expects. The
+    // workflow Run step executes it directly instead.
+    for banned in [
+        "FUNC RUN",
+        "ENV OXDOCK_PRE_BUILD_ARTIFACT_DIR",
+        "RUN [\"oxdock\", \".oxdock/hooks/pre-build.oxfile\"]",
+    ] {
+        assert!(
+            !script.contains(banned),
+            "prepare-release/pre-build-hook.oxfile must not nest the caller hook: {banned}"
+        );
+    }
+    let detect = text
+        .find("- name: Detect pre-build hook")
+        .expect("detect step");
+    let build_job = text.find("\n  build:\n").expect("build job");
+    assert!(build_job < detect, "build job must precede the detect step");
+    let bootstrap = build_job
+        + text[build_job..detect]
+            .find("bootstrap-engine.sh")
+            .expect("leg bootstrap before detect");
+    let download = text
+        .find("- name: Download pre-build artifact")
+        .expect("download step");
+    let run_hook = text.find("- name: Run pre-build hook").expect("run step");
+    let cleanup = text
+        .find("- name: Remove pre-build artifact staging")
+        .expect("cleanup step");
+    let do_build = text
+        .find("oxdock --call DO_BUILD")
+        .expect("DO_BUILD invocation");
+    assert!(
+        bootstrap < detect
+            && detect < download
+            && download < run_hook
+            && run_hook < cleanup
+            && cleanup < do_build,
+        "hook must run after engine bootstrap and download and finish, cleanup included, before DO_BUILD"
+    );
+    let wrapper = read_repo(".github/workflows/generic-release.yml")?;
+    // Structural declaration check: the input must nest under
+    // the inputs of every trigger the wrapper declares, not
+    // merely appear once somewhere in the file.
+    let (wrapper_children, _) = scan_workflow_header(&wrapper);
+    let triggers = wrapper_children
+        .get("on")
+        .expect("generic-release.yml must declare triggers");
+    assert!(
+        !triggers.is_empty(),
+        "generic-release.yml must declare at least one trigger"
+    );
+    for trigger in triggers {
+        let path = format!("on.{trigger}.inputs.pre_build_artifact");
+        assert!(
+            wrapper_children.contains_key(&path),
+            "generic-release.yml must nest pre_build_artifact under on.{trigger}.inputs"
+        );
+    }
+    assert!(
+        wrapper.contains("pre_build_artifact: ${{ inputs.pre_build_artifact }}"),
+        "generic-release.yml must forward pre_build_artifact to prepare"
+    );
+    // The rendered wrapper is generated from its template, so
+    // the template must declare and forward the same input:
+    // an edit to either file alone would otherwise drift silently.
+    let template =
+        read_repo(".oxdock/template/github-actions/generic-release/generic-release.yml.tmpl")?;
+    for required in [
+        "      pre_build_artifact:",
+        "pre_build_artifact: $\\{{ inputs.pre_build_artifact }}",
+    ] {
+        assert!(
+            template.contains(required),
+            "generic-release.yml.tmpl must declare and forward pre_build_artifact: {required}"
+        );
+    }
     Ok(())
 }
 
@@ -779,7 +1072,7 @@ fn release_branch_push_triggers_track_resolved_staging_branch() -> Result<()> {
             version = "1.0.0-t"
 
             [workspace.metadata.release]
-            release_bins = ["oxdock", "oxdock-render"]
+            github.bins = ["oxdock", "oxdock-render"]
         "#}
         .as_bytes(),
     )?;
@@ -1479,7 +1772,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
         "finalize must not mark releases prerelease: latest/download would stop serving them"
     );
     assert!(
-        prepare.contains("release_installer_variant"),
+        prepare.contains("github.installer_variant"),
         "prepare must document the installer manifest keys beside the asset destinations"
     );
     // The declared extras ride the plan into the preview: the
@@ -1499,7 +1792,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
     }
     let manifest = read_repo("Cargo.toml")?;
     assert!(
-        manifest.contains("release_installer_variant = \"oxdock\""),
+        manifest.contains("installer_variant = \"oxdock\""),
         "OxDock's own manifest must dogfood installer generation with its variant"
     );
     Ok(())

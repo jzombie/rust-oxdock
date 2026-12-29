@@ -75,6 +75,11 @@ on:
         required: false
         default: ""
         type: string
+      pre_build_artifact:
+        description: "Artifact staged for the caller's .oxdock/hooks/pre-build.oxfile hook as OXDOCK_PRE_BUILD_ARTIFACT_DIR (workspace-relative, removed after the hook; empty input: no download and the variable is unset)"
+        required: false
+        default: ""
+        type: string
     secrets:
       CARGO_REGISTRY_TOKEN:
         description: "crates.io publish token, mapped onto the live finalize step only (omit when not publishing to crates.io)"
@@ -136,6 +141,7 @@ jobs:
       release_oxfile: $\{{ inputs.release_oxfile }}
       staging_branch: $\{{ inputs.staging_branch }}
       pipeline_ref: $\{{ inputs.pipeline_ref }}
+      pre_build_artifact: $\{{ inputs.pre_build_artifact }}
 
   # Real publishes only: a dry run never enters the release
   # environment or loads the publish token. No permissions

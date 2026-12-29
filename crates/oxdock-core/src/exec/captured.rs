@@ -534,6 +534,10 @@ mod tests {
         GuardedPath::tempdir().expect("tempdir")
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn captured_run_separates_streams_and_reports_exit_zero() {
         let temp = tempdir();
@@ -562,6 +566,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real child process into capture files; unsupported under Miri"
+    )]
     #[test]
     fn captured_run_reports_nonzero_exit_and_keeps_stderr() {
         let temp = tempdir();
@@ -573,6 +581,10 @@ mod tests {
         assert!(output.stderr_string().expect("stderr").contains("oops"));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn script_args_override_reaches_argv() {
         let temp = tempdir();
@@ -591,6 +603,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn omitted_script_args_stage_empty_argv_not_process_argv() {
         let temp = tempdir();
@@ -607,6 +623,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn spawned_run_try_wait_wait_and_live_streams() {
         let temp = tempdir();
@@ -645,6 +665,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real child process into capture files; unsupported under Miri"
+    )]
     #[test]
     fn spawned_kill_interrupts_blocking_run() {
         let temp = tempdir();
@@ -660,6 +684,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real child process into capture files; unsupported under Miri"
+    )]
     #[test]
     fn spawned_drop_kills_and_joins_worker() {
         let temp = tempdir();
@@ -675,6 +703,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real child process into capture files; unsupported under Miri"
+    )]
     #[test]
     fn spawned_kill_interrupts_async_child_blocked_in_await() {
         // The foreground thread blocks in AWAIT while the ASYNC task
@@ -704,6 +736,10 @@ mod tests {
         assert_eq!(second.exit_code, first.exit_code);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn capture_files_are_deleted_when_last_owner_drops() {
         let temp = tempdir();
@@ -724,6 +760,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn capture_files_deleted_when_output_dropped_before_spawned() {
         // Reverse ownership order: the ExecOutput drops first, then
@@ -745,6 +785,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "opens real capture temp files; blocked under Miri isolation"
+    )]
     #[test]
     fn capture_files_deleted_when_spawned_dropped_without_wait() {
         let temp = tempdir();

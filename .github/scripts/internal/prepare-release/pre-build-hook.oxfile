@@ -1,0 +1,141 @@
+# Prepare-release pre-build hook stages, pipeline-owned:
+# invoked only by the build job in
+# `.github/workflows/generic-prepare-release.yml`, around
+# the caller hook at `.oxdock/hooks/pre-build.oxfile` and
+# the artifact named by its `pre_build_artifact` input.
+# DETECT validates the artifact name, probes the hook path
+# chain, clears stale staging, and writes step outputs last;
+# CLEANUP removes staging. The workflow Run step executes
+# the caller hook directly as a top-level process, never
+# nested through this script: nesting would strip the
+# runner environment its own INHERIT_ENV expects.
+#
+# - PATH_TYPE is no-follow: each path component is probed on
+#   its own, so a symlinked parent cannot smuggle the hook in.
+#   A non-directory parent ends the probe chain: descendants
+#   cannot exist under it, so they are never probed.
+# - The tracked check reads `git ls-files` stdout (empty when
+#   absent) instead of an --error-unmatch exit code: the argv
+#   form needs no shell fallback, which `cmd` cannot spell.
+# - Step outputs are written only after every check passes:
+#   the runner parses GITHUB_OUTPUT even on failed steps, so
+#   an early write would publish gates DETECT meant to refuse.
+INHERIT_ENV [GITHUB_WORKSPACE, GITHUB_OUTPUT, PRE_BUILD_ARTIFACT]
+IMPORT [STD]
+
+WORKSPACE SYSTEM
+
+# Single owner for the artifact-name boundary: the value must
+# reach `actions/download-artifact` exactly as uploaded, so
+# edge whitespace, control characters, `..`, and characters
+# GitHub rejects in artifact names all fail here instead.
+FUNC ASSERT_ARTIFACT_NAME($raw: STRING): VOID {
+  IF $raw != "" {
+    IF TEXT_TRIM($raw) == "" {
+      FAIL "pre_build_artifact must not be whitespace-only"
+    }
+    IF TEXT_TRIM($raw) != $raw {
+      FAIL "pre_build_artifact must not have leading or trailing whitespace"
+    }
+    IF TEXT_MATCH($raw, "[\\x00-\\x1F\\x7F]") {
+      FAIL "pre_build_artifact must not contain control characters"
+    }
+    IF CONTAINS($raw, "..") {
+      FAIL "pre_build_artifact must not contain '..'"
+    }
+    IF TEXT_MATCH($raw, "[/\\\\:*?\"<>|]") {
+      FAIL "pre_build_artifact contains characters that are invalid in artifact names"
+    }
+  }
+}
+
+# Staging removal, the single owner behind DETECT stale
+# clearing and CLEANUP: directories recurse, a stray file or
+# link unlinks, and an absent path is already clean.
+FUNC CLEAR_STAGING($stage: PATH): VOID {
+  LET $kind: STRING = PATH_TYPE($stage)
+  IF $kind == "dir" {
+    REMOVE --recursive $stage
+  } ELSE {
+    IF $kind != "absent" {
+      REMOVE $stage
+    }
+  }
+}
+
+# Single owner for the symlink diagnostic: every component
+# of the hook path runs through here, no-follow.
+FUNC FAIL_IF_SYMLINK($kind: STRING): VOID {
+  IF $kind == "symlink" {
+    FAIL ".oxdock/hooks/pre-build.oxfile must not be reached through a symlink in the caller checkout"
+  }
+}
+
+# Single owner for the missing-hook diagnostic: with an
+# artifact configured the absence fails here; without one
+# the caller returns cleanly having written no outputs.
+FUNC FAIL_IF_MISSING_HOOK($raw: STRING): VOID {
+  IF $raw != "" {
+    FAIL "pre_build_artifact is set but .oxdock/hooks/pre-build.oxfile does not exist in the caller checkout"
+  }
+}
+
+# Detect: validate the name, probe `.oxdock`, `.oxdock/hooks`,
+# and the hook file itself (each no-follow, so a symlinked
+# parent fails here rather than at execution; a non-directory
+# parent ends the chain as absent, descendants unprobed),
+# refuse a git-tracked staging path under any casing, clear
+# stale staging, then report `present` (hook ran) and
+# `download` (artifact configured) for the YAML step gates.
+# The writes are last on purpose: a FAIL anywhere above must
+# leave GITHUB_OUTPUT untouched.
+FUNC DETECT(): VOID {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $ws: STRING = "{{ env:GITHUB_WORKSPACE }}"
+  LET $raw: STRING = "{{ env:PRE_BUILD_ARTIFACT }}"
+  ASSERT_ARTIFACT_NAME($raw)
+  LET $dot_kind: STRING = PATH_TYPE(PATH_JOIN($ws, ".oxdock"))
+  FAIL_IF_SYMLINK($dot_kind)
+  IF $dot_kind != "dir" {
+    FAIL_IF_MISSING_HOOK($raw)
+    RETURN
+  }
+  LET $hooks_kind: STRING = PATH_TYPE(PATH_JOIN($ws, ".oxdock/hooks"))
+  FAIL_IF_SYMLINK($hooks_kind)
+  IF $hooks_kind != "dir" {
+    FAIL_IF_MISSING_HOOK($raw)
+    RETURN
+  }
+  LET $kind: STRING = PATH_TYPE(PATH_JOIN($ws, ".oxdock/hooks/pre-build.oxfile"))
+  FAIL_IF_SYMLINK($kind)
+  IF $kind == "absent" {
+    FAIL_IF_MISSING_HOOK($raw)
+    RETURN
+  }
+  IF $kind != "file" {
+    FAIL ".oxdock/hooks/pre-build.oxfile exists but is not a regular file in the caller checkout"
+  }
+  IF $raw != "" {
+    LET $tracked: STRING = RUN ["git", "ls-files", ":(icase).oxdock-pre-build-artifact"]
+    IF TEXT_TRIM($tracked) != "" {
+      FAIL ".oxdock-pre-build-artifact is tracked by git in the caller checkout: refusing to stage over a caller-owned path"
+    }
+    CLEAR_STAGING(PATH_JOIN($ws, ".oxdock-pre-build-artifact"))
+  }
+  LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
+  APPEND_LINE $gh_out "present=true"
+  IF $raw != "" {
+    APPEND_LINE $gh_out "download=true"
+  }
+}
+
+# Cleanup: remove staging after the hook, on success and on
+# failure alike (the YAML gate carries `always()`).
+FUNC CLEANUP(): VOID {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  CLEAR_STAGING(PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", ".oxdock-pre-build-artifact"))
+}
+
+EXPORT [FUNC DETECT, FUNC CLEANUP]

@@ -43,6 +43,7 @@ oxdock-types.workspace = true
 oxdock-utils.workspace = true
 rand.workspace = true
 regex.workspace = true
+schema-seal.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shell-words.workspace = true

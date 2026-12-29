@@ -1887,6 +1887,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             Rand::registration(),
             ToJson::registration(),
             TypeOf::registration(),
+            ValidateOxdockEngineSchema::registration(),
             Functions::registration(),
             Describe::registration(),
             IsMain::registration(),
@@ -1906,6 +1907,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             PathJoin::registration(),
             PathBase::registration(),
             PathDir::registration(),
+            NormalizeDir::registration(),
             PathRel::registration(),
             TextToUpper::registration(),
             TextToLower::registration(),
@@ -3509,6 +3511,60 @@ fn type_of(
     value: Value,
 ) -> DiagnosticResult<Value> {
     super::args::type_of_from_value(value)
+}
+
+/// Validate a value against an OxDock engine schema: a closed
+/// schema from the registry shipped with the engine, backed by a
+/// [schema-seal](https://docs.rs/schema-seal/latest/schema_seal/)
+/// spec in Rust code plus a committed rolling lock.
+///
+/// Intended for tool and CI pipeline authors building on OxDock
+/// engine componentry (for example, a custom release pipeline
+/// enforcing the shipped release manifest schema before any build
+/// or publish step runs). It is not a general-purpose validator
+/// for caller-supplied schemas: `$schema_id` must name a schema
+/// compiled into the engine registry.
+///
+/// Every call re-verifies the embedded lock fingerprint before
+/// strict validation, so a spec edit that skips lock regeneration
+/// fails closed here instead of silently widening the accepted
+/// shape. Returns every problem found, rooted at `$prefix`, as
+/// a `LIST<STRING>` (empty when the value conforms) so callers
+/// render one diagnostic naming them all.
+///
+#[oxdock_func(pure, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
+#[example(
+    name = "validate against the OxDock engine release schema",
+    code = r###"
+    # A CI pipeline validates its release manifest against the
+    # engine schema before any build or publish step runs.
+    IMPORT [STD]
+    LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_branch: "pre-release", cargo: {skip_verify: true}}, "workspace.metadata.release")
+    ASSERT_EQ LEN($problems) 0
+    "###
+)]
+#[example(
+    name = "every problem is listed",
+    code = r###"
+    # Every problem returns as one string, rooted at the prefix.
+    IMPORT [STD]
+    LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", {release_bins: ["demo"], cargo: {bogus: true, skip_verify: "maybe"}, github: false}, "workspace.metadata.release")
+    ASSERT_EQ LEN($problems) 4
+    ASSERT_EQ $problems.0 "workspace.metadata.release.cargo.skip_verify: expected boolean"
+    ASSERT_EQ $problems.1 "workspace.metadata.release.cargo.bogus: undeclared field (add it to the schema and bump the version)"
+    ASSERT_EQ $problems.2 "workspace.metadata.release.github: expected JSON object (table)"
+    ASSERT_EQ $problems.3 "workspace.metadata.release.release_bins: undeclared field (add it to the schema and bump the version)"
+    "###
+)]
+fn validate_oxdock_engine_schema(
+    /// OxDock engine schema id, for example `oxdock.release`.
+    schema_id: String,
+    /// Value to validate closed-world against the OxDock engine schema.
+    value: Value,
+    /// Diagnostic prefix rooted ahead of failure paths, for example `workspace.metadata.release`.
+    prefix: String,
+) -> DiagnosticResult<Value> {
+    super::sealed_schemas::validate_from_value(&schema_id, value, &prefix)
 }
 
 /// Duplicate policy for `MERGE_MAPS`, shared with scripts as the
@@ -5415,7 +5471,7 @@ fn path_join(
     Ok(super::args::path_value(&oxdock_fs::join_native(&d, &n)))
 }
 
-/// Final segment of a path (`PATH_BASE`).
+/// Final segment of a path.
 ///
 /// Pure lexical surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`), then the text
@@ -5447,7 +5503,7 @@ fn path_base(
     Ok(Value::string(base))
 }
 
-/// Parent directory of a path (`PATH_DIR`).
+/// Parent directory of a path.
 ///
 /// Pure lexical surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`, or `C:/` on
@@ -5493,7 +5549,48 @@ fn path_dir(
     Ok(super::args::path_value(&dir))
 }
 
-/// Lexical relativization (`PATH_REL`): remainder of a path below a base.
+/// Normalize a directory spelling for comparison.
+///
+/// Pure lexical surgery with no filesystem access: backslashes
+/// become slashes first, so Windows spellings compare like POSIX
+/// ones, then empty and `.` segments drop, collapsing trailing or
+/// repeated slashes, a leading `./`, and interior `a/./b`. An
+/// empty, all-slash, or all-dot spelling binds `""`. `..` segments
+/// stay verbatim. Leading roots drop with the empty segments:
+/// `/a/b` binds `a/b` and `//server/share/a` binds
+/// `server/share/a`, while a drive segment stays ordinary text
+/// (`C:/foo` binds `C:/foo`, bare `C:/` binds `C:`). Binds `STRING`
+/// because the result is a comparison key, not a path to consume.
+/// Runs in templates like every pure builtin.
+///
+#[oxdock_func(pure, returns = TypeTag::String)]
+#[example(
+    name = "normalize directory spelling",
+    code = r###"
+    # Windows spellings compare like POSIX ones.
+    IMPORT [STD]
+    LET $win: STRING = NORMALIZE_DIR("some-dir\\sub")
+    ASSERT_EQ $win "some-dir/sub"
+
+    # Empty and dot segments drop around the kept segments.
+    LET $messy: STRING = NORMALIZE_DIR("./some-dir//sub/./")
+    ASSERT_EQ $messy "some-dir/sub"
+
+    # Empty, all-slash, and all-dot spellings normalize to empty.
+    LET $root: STRING = NORMALIZE_DIR("/./")
+    ASSERT_EQ $root ""
+    "###
+)]
+fn normalize_dir(
+    /// Directory spelling to normalize for comparison.
+    #[union(String, Path)]
+    path: Value,
+) -> DiagnosticResult<Value> {
+    let text = super::args::string_or_path_text(&path)?;
+    Ok(Value::string(oxdock_fs::normalize_dir_spelling(&text)))
+}
+
+/// Lexical relativization: remainder of a path below a base.
 ///
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes and trim trailing slashes, then `base`

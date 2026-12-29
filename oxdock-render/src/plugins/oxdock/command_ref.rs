@@ -154,30 +154,52 @@ pub(crate) fn render_context_reference() -> String {
     out
 }
 
-/// Escape placeholders in emitted prose and examples so the reference
-/// passes through the strict downstream EXPAND that renders it and
-/// comes out byte-identical for the conformance runner.
-/// Already-escaped openers are left alone; registry metadata carries no
-/// render-time pins.
+/// Escape placeholders in emitted prose and examples so the
+/// reference passes through the strict downstream EXPAND and comes
+/// out byte-identical for the conformance runner.
+/// - EXPAND collapses only `\\` to `\` and `\{{` to `{{`; a lone
+///   backslash before any other character passes through verbatim
+/// - Registry metadata carries no render-time pins
+/// - A run of n backslashes followed by `{{` emits 2n+1 backslashes
+///   plus `{{`, so `\{{` renders back identically
+/// - A run of n >= 2 backslashes not before `{{` emits 2n backslashes
+/// - A lone backslash not before `{{` emits unchanged
 fn escape_placeholders(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    // Every opener gains one escape level so the downstream EXPAND resolves
-    // exactly one and the rendered bytes match the registry source: a run
-    // of n backslashes before `{{` becomes 2n+1, so `\{{` (an escape the
-    // conformance runner must execute) renders back identically instead of
-    // being consumed early.
-    while let Some(pos) = rest.find("{{") {
-        let (head, tail) = rest.split_at(pos);
-        out.push_str(head);
-        let backslashes = head.len() - head.trim_end_matches('\\').len();
-        for _ in 0..backslashes + 1 {
-            out.push('\\');
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            let start = i;
+            while i < chars.len() && chars[i] == '\\' {
+                i += 1;
+            }
+            let n = i - start;
+            let follows_opener = i + 1 < chars.len() && chars[i] == '{' && chars[i + 1] == '{';
+            let emit = if follows_opener {
+                2 * n + 1
+            } else if n >= 2 {
+                2 * n
+            } else {
+                1
+            };
+            for _ in 0..emit {
+                out.push('\\');
+            }
+            if follows_opener {
+                out.push_str("{{");
+                i += 2;
+            }
+            continue;
         }
-        out.push_str("{{");
-        rest = &tail[2..];
+        if chars[i] == '{' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            out.push_str("\\{{");
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
     }
-    out.push_str(rest);
     out
 }
 
@@ -789,6 +811,25 @@ fn backticked(names: &[&str]) -> String {
 mod tests {
     use super::*;
     use oxdock_core::FuncKind;
+
+    /// Emitted templates survive one downstream EXPAND level
+    /// byte-identically. EXPAND collapses only `\\` and `\{{`, so
+    /// only those runs gain backslashes:
+    /// - A run of 2+ doubles wherever it sits
+    /// - A lone backslash stays put unless it precedes `{{`
+    /// - A bare opener gains its single escape
+    #[test]
+    fn escape_placeholders_doubles_backslashes_and_escapes_openers() {
+        assert_eq!(
+            escape_placeholders(r#"NORMALIZE_DIR("some-dir\\sub")"#),
+            r#"NORMALIZE_DIR("some-dir\\\\sub")"#,
+        );
+        assert_eq!(escape_placeholders(r"\{{ x }}"), r"\\\{{ x }}");
+        assert_eq!(escape_placeholders("{{ x }}"), r"\{{ x }}");
+        assert_eq!(escape_placeholders(r"a\nb"), r"a\nb");
+        assert_eq!(escape_placeholders(r"a\\nb"), r"a\\\\nb");
+        assert_eq!(escape_placeholders(r"a\\\nb"), r"a\\\\\\nb");
+    }
 
     #[test]
     fn optional_param_renders_question_mark() {

@@ -5,6 +5,10 @@
 //! internals. This module deliberately imports only the facade macro
 //! names, exactly as a downstream crate would.
 
+#[cfg_attr(
+    miri,
+    ignore = "opens real capture temp files; blocked under Miri isolation"
+)]
 #[test]
 fn exec_macro_runs_without_parser_import() {
     let root = oxdock::guarded_root_from_cargo!().expect("root");
@@ -29,6 +33,10 @@ fn exec_macro_runs_without_parser_import() {
     assert!(steps.len() == 1, "caller local stays intact");
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "opens real capture temp files; blocked under Miri isolation"
+)]
 #[test]
 fn spawn_macro_runs_without_parser_import() {
     let root = oxdock::guarded_root_from_cargo!().expect("root");
