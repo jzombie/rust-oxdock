@@ -826,7 +826,7 @@ pub fn to_forward_slashes(s: &str) -> String {
     s.replace('\\', "/")
 }
 
-/// Final segment of a lexical path (`PATH_BASE`).
+/// Final segment of a lexical path.
 /// Pure string surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`), then the text
 /// after the last slash binds. Empty input fails closed.
@@ -848,7 +848,7 @@ pub fn path_base(path: &str) -> DiagnosticResult<String> {
     }
 }
 
-/// Parent directory of a lexical path (`PATH_DIR`).
+/// Parent directory of a lexical path.
 /// Pure string surgery with no filesystem access: backslashes normalize
 /// to slashes, any leading root (`/` or a drive prefix like `C:/`) is
 /// kept apart, then the segments before the last one bind joined with
@@ -907,7 +907,7 @@ fn slash_root(slashed: &str) -> (&str, &str) {
     }
 }
 
-/// Directory spelling normalized for comparison (`NORMALIZE_DIR`).
+/// Directory spelling normalized for comparison.
 /// Pure string surgery: backslashes become slashes first, then empty
 /// and `.` segments drop, so trailing or repeated slashes, a leading
 /// `./`, and interior `a/./b` collapse. Empty, all-slash, and all-dot
@@ -920,7 +920,7 @@ pub fn normalize_dir_spelling(path: &str) -> String {
     clean_segments(&to_forward_slashes(path)).join("/")
 }
 
-/// Lexical relativization (`PATH_REL`): remainder of `path` below `base`.
+/// Lexical relativization: remainder of `path` below `base`.
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes, trim trailing slashes (root stays `/`), split
 /// on slashes ignoring empty and `.` segments, then require `base`

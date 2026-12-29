@@ -5471,7 +5471,7 @@ fn path_join(
     Ok(super::args::path_value(&oxdock_fs::join_native(&d, &n)))
 }
 
-/// Final segment of a path (`PATH_BASE`).
+/// Final segment of a path.
 ///
 /// Pure lexical surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`), then the text
@@ -5503,7 +5503,7 @@ fn path_base(
     Ok(Value::string(base))
 }
 
-/// Parent directory of a path (`PATH_DIR`).
+/// Parent directory of a path.
 ///
 /// Pure lexical surgery with no filesystem access: backslashes normalize
 /// to slashes, trailing slashes trim (root stays `/`, or `C:/` on
@@ -5549,7 +5549,7 @@ fn path_dir(
     Ok(super::args::path_value(&dir))
 }
 
-/// Normalize a directory spelling for comparison (`NORMALIZE_DIR`).
+/// Normalize a directory spelling for comparison.
 ///
 /// Pure lexical surgery with no filesystem access: backslashes
 /// become slashes first, so Windows spellings compare like POSIX
@@ -5590,7 +5590,7 @@ fn normalize_dir(
     Ok(Value::string(oxdock_fs::normalize_dir_spelling(&text)))
 }
 
-/// Lexical relativization (`PATH_REL`): remainder of a path below a base.
+/// Lexical relativization: remainder of a path below a base.
 ///
 /// Pure string surgery with no filesystem access: both sides normalize
 /// backslashes to slashes and trim trailing slashes, then `base`

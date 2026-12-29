@@ -6613,7 +6613,7 @@ ASSERT_EQ $m.b 2
 
 ### STD::NORMALIZE_DIR
 
-Normalize a directory spelling for comparison (`NORMALIZE_DIR`).
+Normalize a directory spelling for comparison.
 
 Pure lexical surgery with no filesystem access: backslashes
 become slashes first, so Windows spellings compare like POSIX
@@ -7042,7 +7042,7 @@ ASSERT_EQ $doc.title "demo"
 
 ### STD::PATH_BASE
 
-Final segment of a path (`PATH_BASE`).
+Final segment of a path.
 
 Pure lexical surgery with no filesystem access: backslashes normalize
 to slashes, trailing slashes trim (root stays `/`), then the text
@@ -7078,7 +7078,7 @@ ASSERT_EQ $d "some-dir"
 
 ### STD::PATH_DIR
 
-Parent directory of a path (`PATH_DIR`).
+Parent directory of a path.
 
 Pure lexical surgery with no filesystem access: backslashes normalize
 to slashes, trailing slashes trim (root stays `/`, or `C:/` on
@@ -7171,7 +7171,7 @@ LET $msg: STRING = 'path:{{ PATH_JOIN("some-dir", "some-file") }}'
 
 ### STD::PATH_REL
 
-Lexical relativization (`PATH_REL`): remainder of a path below a base.
+Lexical relativization: remainder of a path below a base.
 
 Pure string surgery with no filesystem access: both sides normalize
 backslashes to slashes and trim trailing slashes, then `base`
