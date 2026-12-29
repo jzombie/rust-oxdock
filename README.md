@@ -5606,6 +5606,179 @@ LET $off: BOOL = BOOL_OR("false", true)
 ASSERT_EQ $off false
 ```
 
+### STD::CARGO_PACKAGE_DIR
+
+Directory of the Cargo workspace member package with this name.
+
+Reads `Cargo.toml` at the current workspace root.
+Uses the same resolution walk as `CARGO_WORKSPACE_MEMBERS`.
+Then reads each effective member manifest.
+
+Only effective members are consulted.
+A non-member package with the same name never wins.
+
+Returns `.` for the root package.
+Fails on a miss or a duplicate name.
+An unparseable member manifest fails closed.
+
+
+**Signature:** `STD::CARGO_PACKAGE_DIR($name: STRING): STRING`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$name` (`STRING`): Package name to locate among the effective members.
+
+**Returns:** `STRING`
+
+**Examples:**
+
+**Example: package dir**
+
+```oxdock
+# Seed a root package workspace: the root package is implicit, members omit it.
+IMPORT [STD]
+LET $root_manifest: STRING = """
+    [package]
+    name = "root-pkg"
+
+    [workspace]
+    members = ["crates/*"]
+    """
+WRITE "Cargo.toml" $root_manifest
+LET $alpha_manifest: STRING = """
+    [package]
+    name = "alpha"
+    """
+WRITE "crates/alpha/Cargo.toml" $alpha_manifest
+
+# Lookup resolves the implicit root package to "." and a glob member by name.
+LET $root: STRING = CARGO_PACKAGE_DIR("root-pkg")
+ASSERT_EQ $root "."
+LET $alpha: STRING = CARGO_PACKAGE_DIR("alpha")
+ASSERT_EQ $alpha "crates/alpha"
+```
+
+### STD::CARGO_WORKSPACE_EXCLUDED
+
+List expanded Cargo workspace excluded directories.
+
+Reads `Cargo.toml` at the current workspace root.
+Uses the same resolution walk as `CARGO_WORKSPACE_MEMBERS`.
+
+Glob entries expand to the directories they match.
+Plain entries stay literal, after normalization.
+
+The result is sorted and deduplicated.
+A manifest without `[workspace]` fails closed.
+
+
+**Signature:** `STD::CARGO_WORKSPACE_EXCLUDED(): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: excluded**
+
+```oxdock
+# Seed a workspace whose excludes mix one glob entry and one literal entry.
+IMPORT [STD]
+LET $root_manifest: STRING = """
+    [workspace]
+    members = ["crates/*"]
+    exclude = ["crates/e*", "crates/manual"]
+    """
+WRITE "Cargo.toml" $root_manifest
+LET $alpha_manifest: STRING = """
+    [package]
+    name = "alpha"
+    """
+WRITE "crates/alpha/Cargo.toml" $alpha_manifest
+LET $exp_one_manifest: STRING = """
+    [package]
+    name = "exp-one"
+    """
+WRITE "crates/exp-one/Cargo.toml" $exp_one_manifest
+LET $manual_manifest: STRING = """
+    [package]
+    name = "manual"
+    """
+WRITE "crates/manual/Cargo.toml" $manual_manifest
+
+# The glob expands to exp-one; the literal prefix stays verbatim.
+LET $excluded: LIST<STRING> = CARGO_WORKSPACE_EXCLUDED()
+ASSERT_EQ LEN($excluded) 2
+ASSERT_EQ $excluded.0 "crates/exp-one"
+ASSERT_EQ $excluded.1 "crates/manual"
+
+# Both excludes bite: only alpha survives as an effective member.
+LET $members: LIST<STRING> = CARGO_WORKSPACE_MEMBERS()
+ASSERT_EQ LEN($members) 1
+ASSERT_EQ $members.0 "crates/alpha"
+```
+
+### STD::CARGO_WORKSPACE_MEMBERS
+
+List effective Cargo workspace member directories.
+
+Reads `Cargo.toml` at the current workspace root.
+The script working directory does not matter.
+
+Glob entries keep only directories holding a `Cargo.toml`.
+Plain entries are normalized.
+Every surviving plain entry must hold a `Cargo.toml`.
+The result is sorted and deduplicated. `.` names the root package.
+
+The root package counts whenever the manifest has both
+`[package]` and `[workspace]`, even if `members` omits `.`.
+A virtual root never contributes `.`.
+
+Excluded directories are omitted. See `CARGO_WORKSPACE_EXCLUDED`.
+`default-members` is ignored.
+A manifest without `[workspace]` fails closed.
+
+
+**Signature:** `STD::CARGO_WORKSPACE_MEMBERS(): LIST<STRING>`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Returns:** `LIST<STRING>`
+
+**Examples:**
+
+**Example: members**
+
+```oxdock
+# Seed a virtual workspace with a glob member list and one excluded crate.
+IMPORT [STD]
+LET $root_manifest: STRING = """
+    [workspace]
+    members = ["crates/*"]
+    exclude = ["crates/skip"]
+    """
+WRITE "Cargo.toml" $root_manifest
+LET $alpha_manifest: STRING = """
+    [package]
+    name = "alpha"
+    """
+WRITE "crates/alpha/Cargo.toml" $alpha_manifest
+LET $skip_manifest: STRING = """
+    [package]
+    name = "skip"
+    """
+WRITE "crates/skip/Cargo.toml" $skip_manifest
+WRITE "crates/notes/readme.txt" "not a crate"
+
+# Glob expansion keeps manifest dirs only, and the exclude drops crates/skip.
+LET $members: LIST<STRING> = CARGO_WORKSPACE_MEMBERS()
+ASSERT_EQ LEN($members) 1
+ASSERT_EQ $members.0 "crates/alpha"
+```
+
 ### STD::COMPILE_INFO
 
 Report the compilation info this binary was built with.
@@ -7038,6 +7211,45 @@ contents, and captured text share one JSON/TOML shape.
 IMPORT [STD]
 LET $doc: MAP<ANY> = PARSE_TOML("title = \"demo\"")
 ASSERT_EQ $doc.title "demo"
+```
+
+### STD::PATH_ABS
+
+Absolute host path of a workspace path.
+
+Relative paths resolve against the working directory. The
+result is an absolute host path inside the workspace, like
+`/home/you/ws/sub/file`. The target does not need to exist.
+Binds `PATH`. Paths escaping the workspace root fail.
+
+
+**Signature:** `STD::PATH_ABS($path: STRING|PATH): PATH`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$path` (`STRING|PATH`): Workspace path to absolutize.
+
+**Returns:** `PATH`
+
+**Examples:**
+
+**Example: absolute**
+
+```oxdock
+# Relative paths absolutize against the working directory.
+IMPORT [STD]
+WORKDIR sub
+LET $abs: PATH = PATH_ABS("some-file")
+LET $here: PATH = PATH_ABS(".")
+LET $rel: PATH = PATH_REL($here, $abs)
+LET $expect: PATH = "some-file"
+ASSERT_EQ $rel $expect
+
+# Absolutizing again is a no-op.
+LET $again: PATH = PATH_ABS($abs)
+ASSERT_EQ $again $abs
 ```
 
 ### STD::PATH_BASE

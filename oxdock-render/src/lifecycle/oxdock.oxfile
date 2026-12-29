@@ -29,7 +29,7 @@ FUNC SETUP($ctx: CTX): CTX {
     $wsmap = MAP_SET($wsmap, "package", $wspkg)
     LET $wsjson: STRING = TO_JSON($wsmap)
     WRITE "{{ $ctx.staging }}/_workspace.json" $wsjson
-    FOR $member: STRING IN RUST::WORKSPACE_MEMBERS() {
+    FOR $member: STRING IN CARGO_WORKSPACE_MEMBERS() {
         ECHO "syncing values for {{ $member }}"
         LET $pkg: MAP<name: STRING, description: STRING> = RUST::CARGO_PACKAGE($member)
         IF $pkg.name != "" {

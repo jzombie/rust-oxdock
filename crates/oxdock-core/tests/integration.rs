@@ -5,6 +5,8 @@
 // to its original file.
 #[path = "integration/arithmetic.rs"]
 mod arithmetic;
+#[path = "integration/cargo_workspace.rs"]
+mod cargo_workspace;
 #[path = "integration/commands.rs"]
 mod commands;
 #[path = "integration/const.rs"]

@@ -27,6 +27,12 @@ pub const FUNC_BASE64_DECODE: &str = "BASE64_DECODE";
 pub const FUNC_BASE64_ENCODE: &str = "BASE64_ENCODE";
 /// `CONTAINS`: substring / element membership.
 pub const FUNC_CONTAINS: &str = "CONTAINS";
+/// `CARGO_WORKSPACE_MEMBERS`: effective workspace member directories.
+pub const FUNC_CARGO_WORKSPACE_MEMBERS: &str = "CARGO_WORKSPACE_MEMBERS";
+/// `CARGO_WORKSPACE_EXCLUDED`: expanded workspace excluded directories.
+pub const FUNC_CARGO_WORKSPACE_EXCLUDED: &str = "CARGO_WORKSPACE_EXCLUDED";
+/// `CARGO_PACKAGE_DIR`: member directory lookup by package name.
+pub const FUNC_CARGO_PACKAGE_DIR: &str = "CARGO_PACKAGE_DIR";
 /// `FORMAT_BYTE_COUNT`: human-readable byte counts.
 pub const FUNC_FORMAT_BYTE_COUNT: &str = "FORMAT_BYTE_COUNT";
 /// `FORMAT_DURATION`: human-readable durations.
@@ -67,6 +73,8 @@ pub const FUNC_PARSE_TOML: &str = "PARSE_TOML";
 pub const FUNC_PARSE_JSON: &str = "PARSE_JSON";
 /// `PARSE_POSITIONALS`: positionals-only parsing.
 pub const FUNC_PARSE_POSITIONALS: &str = "PARSE_POSITIONALS";
+/// `PATH_ABS`: absolute form of a workspace path.
+pub const FUNC_PATH_ABS: &str = "PATH_ABS";
 /// `PATH_BASE`: file-name extraction.
 pub const FUNC_PATH_BASE: &str = "PATH_BASE";
 /// `PATH_DIR`: parent-directory extraction.

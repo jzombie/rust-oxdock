@@ -782,6 +782,27 @@ pub(crate) fn path_exists<P: ProcessManager>(cx: &StepCtx<'_, P>, path: &str) ->
     path_entry_kind(cx, path).is_some()
 }
 
+/// Value-semantics core of `PATH_ABS()`: the absolute host path
+/// for `path`, resolved against the working directory and rendered
+/// through `GuardedPath::display` like `CWD()`. Empty input and
+/// escapes above the workspace root fail under the `PATH_ABS` key.
+pub(crate) fn path_abs<P: ProcessManager>(
+    cx: &StepCtx<'_, P>,
+    path: &str,
+) -> DiagnosticResult<Value> {
+    if path.is_empty() {
+        return Err(args_diag::std_path_abs_failed(
+            &oxdock_fs::diagnostics::path_abs_empty(),
+        ));
+    }
+    let target = cx
+        .state
+        .fs
+        .resolve_read(&cx.state.cwd, path)
+        .map_err(|err| args_diag::std_path_abs_failed(&err))?;
+    Ok(path_value(&target.display()))
+}
+
 /// Value-semantics core of `IS_EXEC()` (#100): true iff the name
 /// resolves to an executable file on the current platform. Bare
 /// command names search `env:PATH` (plus a `.exe` spelling on

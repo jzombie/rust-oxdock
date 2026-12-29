@@ -218,8 +218,8 @@ pub fn reserve_cargo_scratch() -> DiagnosticResult<CargoScratch> {
 
 pub mod path;
 pub use path::{
-    FileLock, GuardedPath, GuardedTempDir, LazyGuardedTempDir, lock_file_exclusive,
-    lock_user_temp_key,
+    FileLock, GlobPattern, GlobPatternError, GuardedPath, GuardedTempDir, LazyGuardedTempDir,
+    lock_file_exclusive, lock_user_temp_key,
 };
 pub use path::{
     command_path, embed_path, join_native, normalize_dir_spelling, normalized_path, path_base,

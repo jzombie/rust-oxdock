@@ -82,9 +82,10 @@ pub mod workspace_fs;
 pub use workspace_fs::git::{GitIdentity, current_head_commit, ensure_git_identity};
 pub use workspace_fs::policy::{GuardPolicy, PolicyPath};
 pub use workspace_fs::{
-    CargoScratch, CopySourceRoot, DirEntry, EntryKind, FileLinkId, FileLock, GuardedPath,
-    GuardedTempDir, LazyGuardedTempDir, PathResolver, SymlinkTargetKind, WorkspaceSelection,
-    lock_file_exclusive, lock_user_temp_key, reserve_cargo_scratch,
+    CargoScratch, CopySourceRoot, DirEntry, EntryKind, FileLinkId, FileLock, GlobPattern,
+    GlobPatternError, GuardedPath, GuardedTempDir, LazyGuardedTempDir, PathResolver,
+    SymlinkTargetKind, WorkspaceSelection, lock_file_exclusive, lock_user_temp_key,
+    reserve_cargo_scratch,
 };
 pub use workspace_fs::{
     SpillFile, command_path, embed_path, join_native, normalize_dir_spelling, normalized_path,
