@@ -11,7 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - `CARGO_WORKSPACE_MEMBERS()`, `CARGO_WORKSPACE_EXCLUDED()`, and `CARGO_PACKAGE_DIR($name)` STD builtins (#477): resolve Cargo workspace membership from the root manifest. Root-anchored, glob-expanded, excludes applied, implicit root package included. Malformed manifests fail closed.
 - `oxdock_fs::GlobPattern`: syntactic glob matching sharing one configuration with `GuardedPath::glob_paths` (`GLOB` enumeration).
-- `STD::PATH_ABS($path)`: absolute form of a workspace path, resolved against the working directory. Pairs with `PATH_REL`.
+- `STD::PATH_ABS($path)`: absolute host path for a workspace path: relative inputs resolve against the working directory, already-absolute workspace paths pass through unchanged.
+
+### Changed
+
+- [ci-installer] Generated install instructions (#486): the heading names the main product and notes other binaries as also available instead of listing every name, and secondary product blocks sit in an "Also available" dropdown when a release ships 3 or more binaries. Product names in the heading carry backticks, including single-binary headings.
 
 ### Removed
 
