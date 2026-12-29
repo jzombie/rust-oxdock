@@ -1,11 +1,12 @@
 //! Internal `RUST` plugin: Cargo workspace content for pipelines.
 //!
-//! Workspace member lists, manifest package metadata, render versions,
-//! and per-member values rendering with the committed `name` override
-//! winning. Reading lives in `cargo.rs` and `version.rs`; the host
-//! wrappers below stay thin. Registered only by `crate::run`;
-//! reusable by any Rust project feeding its manifests into a pipeline,
-//! registered by no non-Cargo project.
+//! Manifest package metadata, render versions, and per-member
+//! values rendering with the committed `name` override winning.
+//! Workspace membership itself is STD's `CARGO_WORKSPACE_MEMBERS`.
+//! Reading lives in `cargo.rs` and `version.rs`; the host wrappers
+//! below stay thin. Registered only by `crate::run`; reusable by any
+//! Rust project feeding its manifests into a pipeline, registered by
+//! no non-Cargo project.
 
 mod cargo;
 mod io;
@@ -30,16 +31,6 @@ fn docs_resolver(
     let root = cx.workspace_root().clone();
     let resolver = PathResolver::new(root.as_path(), root.as_path())?;
     Ok((root, resolver))
-}
-
-/// List workspace member paths from the root Cargo.toml.
-#[oxdock_func(returns = TypeTag::List)]
-fn workspace_members<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
-    let (root, resolver) = docs_resolver(cx)?;
-    let members = cargo::workspace_members(&root, &resolver)?;
-    Ok(Value::list(
-        members.into_iter().map(Value::string).collect(),
-    ))
 }
 
 /// Resolve the render version: script-visible `CRATE_VERSION` wins,
@@ -223,7 +214,6 @@ pub fn module<P: ProcessManager>() -> HostModule<P> {
     HostModule {
         name: "RUST".to_string(),
         funcs: vec![
-            WorkspaceMembers::registration(),
             WorkspaceVersion::registration(),
             WorkspacePackage::registration(),
             CargoPackage::registration(),
