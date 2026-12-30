@@ -453,15 +453,60 @@ pub(crate) fn resolve_bound_arg<P: ProcessManager>(
     arg: &super::type_binder::BoundArg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<String> {
+    resolve_bound_arg_inner(arg, cx, false)
+}
+
+/// [`resolve_bound_arg`] for shell-form `RUN` arguments: identical,
+/// except a `LIST` value in any template or parts slot fails closed
+/// (`eval_run_list_in_shell`) instead of space-joining into the
+/// shell string. Whole-expression lists never reach here: `RUN`
+/// dispatch routes them to direct argv first.
+pub(crate) fn resolve_bound_arg_for_run_shell<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
+    resolve_bound_arg_inner(arg, cx, true)
+}
+
+fn resolve_bound_arg_inner<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+    reject_list: bool,
+) -> DiagnosticResult<String> {
     use super::type_binder::{BoundArg, BoundArgPart};
-    match arg {
-        BoundArg::Template(template) => expand_bound_template(ExpandBoundTemplate {
+    // One template-expansion owner per mode, selected once here so
+    // the parts loop below never restates the branch.
+    let expand = |template: &super::type_binder::BoundTemplate,
+                  cx: &StepCtx<'_, P>|
+     -> DiagnosticResult<String> {
+        let input = ExpandBoundTemplate {
             template,
             env: &cx.state.envs,
             state: cx.state,
-        }),
+        };
+        if reject_list {
+            expand_bound_template_run(input)
+        } else {
+            expand_bound_template(input)
+        }
+    };
+    // Expression slots evaluate under the shell gate: string
+    // literals inside the expression (parenthesized text, inline
+    // blocks, RPN constants) expand through `expand_string`, so the
+    // gate flag rides the state for this call and restores after,
+    // on success and failure alike.
+    let saved_run_arg = cx.state.in_run_shell_arg;
+    if reject_list {
+        cx.state.in_run_shell_arg = true;
+    }
+    // The closure captures the outcome as a value first, so the
+    // restore below runs on every path (the `?`s inside exit the
+    // closure, never this function).
+    let result = (|| match arg {
+        BoundArg::Template(template) => expand(template, cx),
         BoundArg::Expr(expr) => {
             let val = evaluate_expr(expr, cx)?;
+            reject_run_shell_list(&val, reject_list)?;
             Ok(format_value_for_string(&val)?)
         }
         BoundArg::Parts(parts) => {
@@ -469,21 +514,29 @@ pub(crate) fn resolve_bound_arg<P: ProcessManager>(
             for part in parts {
                 match part {
                     BoundArgPart::Text(template) => {
-                        out.push_str(&expand_bound_template(ExpandBoundTemplate {
-                            template,
-                            env: &cx.state.envs,
-                            state: cx.state,
-                        })?);
+                        out.push_str(&expand(template, cx)?);
                     }
                     BoundArgPart::Expr(expr) => {
                         let val = evaluate_expr(expr, cx)?;
+                        reject_run_shell_list(&val, reject_list)?;
                         out.push_str(&format_value_for_string(&val)?);
                     }
                 }
             }
             Ok(out)
         }
+    })();
+    cx.state.in_run_shell_arg = saved_run_arg;
+    result
+}
+
+/// Single owner for the shell-form `RUN` list guard: one `LIST`
+/// value in a shell slot fails closed before it can space-join.
+fn reject_run_shell_list(val: &Value, reject_list: bool) -> DiagnosticResult<()> {
+    if reject_list && val.as_list().is_some() {
+        return Err(args_diag::eval_run_list_in_shell());
     }
+    Ok(())
 }
 
 /// Resolve an optional [`super::type_binder::BoundArg`] with the same `None`-passthrough, byte-identical
@@ -2079,6 +2132,22 @@ pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
 pub(crate) fn expand_bound_template<P: ProcessManager>(
     input: ExpandBoundTemplate<'_, P>,
 ) -> DiagnosticResult<String> {
+    expand_bound_template_impl(input, false)
+}
+
+/// [`expand_bound_template`] for shell-form `RUN` arguments: a
+/// placeholder resolving to a `LIST` fails closed
+/// (`eval_run_list_in_shell`) instead of space-joining.
+pub(crate) fn expand_bound_template_run<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    expand_bound_template_impl(input, true)
+}
+
+fn expand_bound_template_impl<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
+    reject_list: bool,
+) -> DiagnosticResult<String> {
     use super::type_binder::{BoundTemplateExpr, BoundTemplatePart};
     let template = input.template;
     let env = input.env;
@@ -2137,6 +2206,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                 BoundTemplateExpr::DollarQualified { alias, name, keys } => {
                     let base = super::import::resolve_const_ref(state, alias, name)?;
                     let value = descend_value(base, keys)?;
+                    reject_run_shell_list(&value, reject_list)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
                 BoundTemplateExpr::Dollar { base, keys } => {
@@ -2148,6 +2218,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     // reader loads directly with no fallback.
                     let base_value = load_var_binding(state, base)?;
                     let value = descend_value(base_value, keys)?;
+                    reject_run_shell_list(&value, reject_list)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
                 BoundTemplateExpr::Invalid { rest } => {
@@ -2212,6 +2283,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                             return Err(err);
                         }
                     };
+                    reject_run_shell_list(&result, reject_list)?;
                     output.push_str(&format_value_for_string(&result)?);
                 }
             },
@@ -2257,11 +2329,21 @@ pub(crate) fn expand_string<P: ProcessManager>(
     state: &ExecState<P>,
 ) -> DiagnosticResult<String> {
     let bound = super::type_binder::lower_inline_template(input);
-    expand_bound_template(ExpandBoundTemplate {
+    let input = ExpandBoundTemplate {
         template: &bound,
         env,
         state,
-    })
+    };
+    // Single owner for the mode choice: while a shell-form `RUN`
+    // argument is resolving (`in_run_shell_arg`), literal templates
+    // expand through the run gate so a `LIST` placeholder fails
+    // closed instead of space-joining. Every other context keeps
+    // the plain expansion.
+    if state.in_run_shell_arg {
+        expand_bound_template_run(input)
+    } else {
+        expand_bound_template(input)
+    }
 }
 
 /// Expand bare `$var` references in a string using DSL scope.
@@ -2276,25 +2358,56 @@ pub(crate) fn expand_string<P: ProcessManager>(
 /// from `\$var` at this stage (`expand_string` already collapsed `\\`), so it
 /// also yields a literal `$var`; prefer `{{ $var }}`-adjacent forms when a
 /// literal backslash must precede an interpolated value.
+#[cfg(test)]
 pub(crate) fn expand_dsl_vars<P: ProcessManager>(
     input: &str,
     state: &ExecState<P>,
 ) -> DiagnosticResult<String> {
-    let mut output = String::with_capacity(input.len());
+    expand_dsl_vars_impl(input, state, false)
+}
+
+/// [`expand_dsl_vars`] for shell-form `RUN` arguments: a `$var`
+/// holding a `LIST` fails closed (`eval_run_list_in_shell`) instead
+/// of space-joining into the shell string.
+pub(crate) fn expand_dsl_vars_for_run<P: ProcessManager>(
+    input: &str,
+    state: &ExecState<P>,
+) -> DiagnosticResult<String> {
+    expand_dsl_vars_impl(input, state, true)
+}
+
+/// One segment of shell text under the bare-`$var` rule: literal
+/// text (escapes already folded, `{{ ... }}` spans verbatim) or one
+/// unescaped `$ident` reference (sigil stripped).
+enum DslVarSegment {
+    Text(String),
+    Var(String),
+}
+
+/// Single owner for the bare-`$var` boundary rule: `\$` folds to a
+/// literal `$`, `$` inside a `{{ ... }}` span is never a reference,
+/// and a reference is `$` plus a maximal `[A-Za-z0-9_]` run. The
+/// runtime post-pass (`expand_dsl_vars_impl`) and the static
+/// shell-list scan (`bare_dsl_var_idents`) both ride this
+/// segmentation, so what counts as one bare reference can never
+/// drift between the gates.
+fn dsl_var_segments(input: &str) -> Vec<DslVarSegment> {
+    let mut segments = Vec::new();
+    let mut text = String::new();
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek() == Some(&VAR_SIGIL_CHAR) {
-            output.push(VAR_SIGIL_CHAR);
+            text.push(VAR_SIGIL_CHAR);
             chars.next();
             continue;
         }
         if c == '{' && chars.peek() == Some(&'{') {
-            output.push('{');
-            output.push(chars.next().unwrap_or('{'));
+            text.push('{');
+            text.push(chars.next().unwrap_or('{'));
             while let Some(ch) = chars.next() {
-                output.push(ch);
+                text.push(ch);
                 if ch == '}' && chars.peek() == Some(&'}') {
-                    output.push(chars.next().unwrap_or('}'));
+                    text.push(chars.next().unwrap_or('}'));
                     break;
                 }
             }
@@ -2311,17 +2424,56 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
                 }
             }
             if var_name.is_empty() {
-                output.push(VAR_SIGIL_CHAR);
+                text.push(VAR_SIGIL_CHAR);
                 continue;
             }
-            if let Some(val) = state.get_var(&var_name) {
-                output.push_str(&format_value_for_string(&val)?);
-            } else {
-                output.push(VAR_SIGIL_CHAR);
-                output.push_str(&var_name);
+            if !text.is_empty() {
+                segments.push(DslVarSegment::Text(std::mem::take(&mut text)));
             }
-        } else {
-            output.push(c);
+            segments.push(DslVarSegment::Var(var_name));
+            continue;
+        }
+        text.push(c);
+    }
+    if !text.is_empty() {
+        segments.push(DslVarSegment::Text(text));
+    }
+    segments
+}
+
+/// Bare `$ident` references in shell text, sigils stripped, in
+/// occurrence order: the static twin of the runtime post-pass. The
+/// checker rejects references whose binding is statically
+/// `LIST`-typed; undeclared names stay shell text here exactly as
+/// they do at runtime.
+pub(crate) fn bare_dsl_var_idents(input: &str) -> Vec<String> {
+    dsl_var_segments(input)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            DslVarSegment::Var(name) => Some(name),
+            DslVarSegment::Text(_) => None,
+        })
+        .collect()
+}
+
+fn expand_dsl_vars_impl<P: ProcessManager>(
+    input: &str,
+    state: &ExecState<P>,
+    reject_list: bool,
+) -> DiagnosticResult<String> {
+    let mut output = String::with_capacity(input.len());
+    for segment in dsl_var_segments(input) {
+        match segment {
+            DslVarSegment::Text(text) => output.push_str(&text),
+            DslVarSegment::Var(var_name) => {
+                if let Some(val) = state.get_var(&var_name) {
+                    reject_run_shell_list(&val, reject_list)?;
+                    output.push_str(&format_value_for_string(&val)?);
+                } else {
+                    output.push(VAR_SIGIL_CHAR);
+                    output.push_str(&var_name);
+                }
+            }
         }
     }
     Ok(output)

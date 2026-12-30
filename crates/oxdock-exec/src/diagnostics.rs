@@ -1046,47 +1046,49 @@ pub fn eval_run_argv_spawn_failed(argv: &[String], reason: &Diagnostic) -> Diagn
 
 pub const KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG: &str = "dsl.eval.run_exec_pipe_arg";
 
-/// Pipe handle in `RUN` argv position. Parameterless: the type name,
-/// the `LET` capture recipe, and the `STRING` target are fixed, so no
-/// fields vary. No source rides along.
-pub fn eval_run_exec_pipe_arg() -> Diagnostic {
+/// Pipe handle in `RUN` argv position. Takes the flattened argv
+/// `index` the element would have occupied, mirroring
+/// `eval_run_exec_element_needs_string`. No source rides along.
+pub fn eval_run_exec_pipe_arg(index: usize) -> Diagnostic {
     let message = format!(
-        "cannot pass {PIPE_TYPE_NAME} as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
+        "{KEYWORD_RUN} exec form element {index}: cannot pass {PIPE_TYPE_NAME} as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
     );
     Diagnostic::new(
         KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG,
         message,
-        Diagnostic::make_fields(&[]),
+        Diagnostic::make_fields(&[(FIELD_INDEX, &index.to_string())]),
     )
 }
 
 pub const KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG: &str = "dsl.eval.run_exec_semaphore_arg";
 
-/// Semaphore in `RUN` argv position. Parameterless: the wording is
-/// fixed. No source rides along.
-pub fn eval_run_exec_semaphore_arg() -> Diagnostic {
+/// Semaphore in `RUN` argv position. Takes the flattened argv
+/// `index` the element would have occupied, mirroring
+/// `eval_run_exec_element_needs_string`. No source rides along.
+pub fn eval_run_exec_semaphore_arg(index: usize) -> Diagnostic {
     let message = format!(
-        "cannot pass {SEMAPHORE_TYPE_NAME} as a command argument: semaphores coordinate task access between steps, not text."
+        "{KEYWORD_RUN} exec form element {index}: cannot pass {SEMAPHORE_TYPE_NAME} as a command argument: semaphores coordinate task access between steps, not text."
     );
     Diagnostic::new(
         KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
         message,
-        Diagnostic::make_fields(&[]),
+        Diagnostic::make_fields(&[(FIELD_INDEX, &index.to_string())]),
     )
 }
 
 pub const KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG: &str = "dsl.eval.run_exec_permit_arg";
 
-/// Permit in `RUN` argv position. Parameterless: the wording is
-/// fixed. No source rides along.
-pub fn eval_run_exec_permit_arg() -> Diagnostic {
+/// Permit in `RUN` argv position. Takes the flattened argv `index`
+/// the element would have occupied, mirroring
+/// `eval_run_exec_element_needs_string`. No source rides along.
+pub fn eval_run_exec_permit_arg(index: usize) -> Diagnostic {
     let message = format!(
-        "cannot pass {PERMIT_TYPE_NAME} as a command argument: permits grant scoped task access, not text."
+        "{KEYWORD_RUN} exec form element {index}: cannot pass {PERMIT_TYPE_NAME} as a command argument: permits grant scoped task access, not text."
     );
     Diagnostic::new(
         KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
         message,
-        Diagnostic::make_fields(&[]),
+        Diagnostic::make_fields(&[(FIELD_INDEX, &index.to_string())]),
     )
 }
 
@@ -1094,15 +1096,35 @@ pub const KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING: &str =
     "dsl.eval.run_exec_element_needs_string";
 
 /// `RUN` exec-form element that is not stringifiable. Takes the
-/// rendered `got` (`map` or `task handle task#N`); one key covers
-/// both shapes, mirroring `check_flow_outside_loop`. No source rides
+/// rendered `got` (`map` or `task handle task#N`) plus the flattened
+/// argv `index` the element would have occupied; one key covers both
+/// shapes, mirroring `check_flow_outside_loop`. No source rides
 /// along.
-pub fn eval_run_exec_element_needs_string(got: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} exec form element must be a string, got {got}");
+pub fn eval_run_exec_element_needs_string(got: &str, index: usize) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} exec form element {index} must be a string, got {got}");
     Diagnostic::new(
         KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, got), (FIELD_INDEX, &index.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_LIST_IN_SHELL: &str = "dsl.eval.run_list_in_shell";
+
+/// `LIST` value expanded inside a shell-form `RUN` argument (a
+/// template placeholder, a parts expression, or a bare `$var` the
+/// shell post-pass would space-join). Joining loses word boundaries
+/// and exposes shell metacharacters, so the run fails closed with
+/// the direct-argv and explicit-join recipes. Parameterless: the
+/// wording is fixed. No source rides along.
+pub fn eval_run_list_in_shell() -> Diagnostic {
+    let message = format!(
+        "cannot expand {LIST_TYPE_NAME} value in shell-form {KEYWORD_RUN}: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use {KEYWORD_RUN} [\"cmd\", $list, ...] for direct argv, {KEYWORD_LIST_APPEND} to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_LIST_IN_SHELL,
+        message,
+        Diagnostic::make_fields(&[]),
     )
 }
 
@@ -6024,6 +6046,7 @@ mod tests {
             KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
             KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
             KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
+            KEY_DSL_EVAL_RUN_LIST_IN_SHELL,
             KEY_DSL_EVAL_SLEEP_CANCELLED,
             KEY_DSL_EVAL_COPY_FAILED,
             KEY_DSL_EVAL_COPY_GIT_FAILED,
@@ -6345,8 +6368,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            377,
-            "all three hundred seventy seven owned keys are listed"
+            378,
+            "all three hundred seventy eight owned keys are listed"
         );
     }
 
@@ -6879,37 +6902,46 @@ mod tests {
             "RUN exec form requires at least one argument"
         );
 
-        let diag = eval_run_exec_pipe_arg();
+        let diag = eval_run_exec_pipe_arg(3);
         assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG);
         assert_eq!(
             diag.message(),
-            "cannot pass PIPE as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with LET $var: STRING = ... instead."
+            "RUN exec form element 3: cannot pass PIPE as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with LET $var: STRING = ... instead."
         );
-        assert!(diag.fields().is_empty());
+        assert_eq!(field(&diag, "index"), "3");
 
-        let diag = eval_run_exec_semaphore_arg();
+        let diag = eval_run_exec_semaphore_arg(0);
         assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG);
         assert_eq!(
             diag.message(),
-            "cannot pass SEMAPHORE as a command argument: semaphores coordinate task access between steps, not text."
+            "RUN exec form element 0: cannot pass SEMAPHORE as a command argument: semaphores coordinate task access between steps, not text."
         );
-        assert!(diag.fields().is_empty());
+        assert_eq!(field(&diag, "index"), "0");
 
-        let diag = eval_run_exec_permit_arg();
+        let diag = eval_run_exec_permit_arg(1);
         assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG);
         assert_eq!(
             diag.message(),
-            "cannot pass PERMIT as a command argument: permits grant scoped task access, not text."
+            "RUN exec form element 1: cannot pass PERMIT as a command argument: permits grant scoped task access, not text."
+        );
+        assert_eq!(field(&diag, "index"), "1");
+
+        let diag = eval_run_list_in_shell();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+        assert_eq!(
+            diag.message(),
+            "cannot expand LIST value in shell-form RUN: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use RUN [\"cmd\", $list, ...] for direct argv, LIST_APPEND to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
         );
         assert!(diag.fields().is_empty());
 
-        let diag = eval_run_exec_element_needs_string("map");
+        let diag = eval_run_exec_element_needs_string("map", 2);
         assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING);
         assert_eq!(
             diag.message(),
-            "RUN exec form element must be a string, got map"
+            "RUN exec form element 2 must be a string, got map"
         );
         assert_eq!(field(&diag, "got"), "map");
+        assert_eq!(field(&diag, "index"), "2");
 
         let diag = eval_sleep_cancelled();
         assert_eq!(diag.key(), KEY_DSL_EVAL_SLEEP_CANCELLED);

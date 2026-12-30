@@ -155,7 +155,15 @@ ASSERT_CONTAINS stdout "two"
 
 ### RUN shell and exec forms
 
-Shell form (`RUN <command...>`) joins its arguments and runs the string in the system shell. Exec form (`RUN ["exe", "arg", ...]`) spawns the executable directly with no shell. Exec form has no shell expansion, globbing, redirection, or pipes. Quoted `{{ ... }}` templates still interpolate per element, and guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`) apply to both forms.
+Three forms, picked by the argument shape:
+
+- Shell form (`RUN <command...>`): joins its arguments and runs the string in the system shell. A `STRING` argument, literal or variable, keeps this form.
+- Exec form (`RUN ["exe", "arg", ...]`): spawns the executable directly with no shell. Exec form has no shell expansion, globbing, redirection, or pipes. Quoted `{{ ... }}` templates still interpolate per literal element.
+- Variable form (`RUN $list`): any `LIST` value takes the same direct argv path, including `LIST<STRING>`, `LIST<PATH>`, and nested lists flattened like the exec form. Each element is one literal word: spaces and shell metacharacters inside an element are never split or interpreted, and element values pass verbatim as data without re-expanding `{{ ... }}` text.
+
+A `LIST` inside a mixed shell line (`RUN $list --flag`, `RUN cmd $list`, `RUN "{{ $list }}"`) fails closed instead of space-joining. Extend the list with `LIST_APPEND`, pass it as one element of the exec form, or build shell text explicitly with `STD::SHELL_JOIN_ARGS($list)`.
+
+Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`) apply to all forms.
 
 ```oxdock
 RUN ["cargo", "--version"]

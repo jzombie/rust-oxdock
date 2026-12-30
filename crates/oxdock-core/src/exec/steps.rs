@@ -1364,9 +1364,10 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             Ok(Flow::Done)
         }
         BoundStepKind::Run(arg) => {
-            let cmd = super::args::resolve_bound_arg(arg, &mut cx)?;
-            let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
-            handlers::run(&mut cx, &cmd)?;
+            match handlers::resolve_bound_run_form(arg, &mut cx)? {
+                handlers::BoundRunForm::Shell(cmd) => handlers::run(&mut cx, &cmd)?,
+                handlers::BoundRunForm::Argv(argv) => handlers::run_argv(&mut cx, &argv)?,
+            }
             Ok(Flow::Done)
         }
         BoundStepKind::Workdir(arg) => {

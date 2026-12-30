@@ -367,6 +367,7 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         next_task_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         live_tasks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         inside_async: false,
+        in_run_shell_arg: false,
         keeper_expiry: None,
         cancellable: false,
         reap_floor: None,

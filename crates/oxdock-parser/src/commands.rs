@@ -2255,22 +2255,38 @@ declare_commands! {
     Run => [
         name: KEYWORD_RUN,
         variant: Run(Arg),
-        syntax: "RUN <command...> | RUN [\"exe\", \"arg\", ...]",
+        syntax: "RUN <command...> | RUN [\"exe\", \"arg\", ...] | RUN $list",
         summary: "Execute shell command or direct executable.",
         description: indoc! {r#"
-            Shell form (`RUN <command...>`) runs the joined command string in the
-            batch shell (`sh -c` / `cmd /C`). Never the operator's login
-            shell: login shells re-pollute scrubbed children from system
-            profiles and break script portability, so step execution is
-            pinned to POSIX `sh` (interactive `oxdock --shell` still uses
-            `$SHELL`).
+            Three forms, picked by the argument shape:
 
-            Exec form (`RUN ["exe", "arg", ...]`) spawns the executable directly
-            with no shell, so there is no shell expansion, globbing, redirection,
-            or pipes; use it for portable commands.
+            - Shell form (`RUN <command...>`): runs the joined command
+              string in the batch shell (`sh -c` / `cmd /C`). A `STRING`
+              argument, literal or variable, keeps this form.
+            - Exec form (`RUN ["exe", "arg", ...]`): spawns the executable
+              directly, with no shell (no expansion, globbing, redirection,
+              or pipes). Quoted `{{ ... }}` templates interpolate per
+              literal element.
+            - Variable form (`RUN $list`): any `LIST` value takes the
+              direct-argv path, including `LIST<STRING>`, `LIST<PATH>`, and
+              nested lists flattened like the exec form. Each element is
+              one literal word: spaces stay inside the word, shell
+              metacharacters are never interpreted, and `{{ ... }}` text
+              inside an element passes verbatim as data.
 
-            Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`, `LET`) apply to
-            both forms.
+            Never the operator's login shell: login shells re-pollute
+            scrubbed children from system profiles and break script
+            portability, so step execution is pinned to POSIX `sh`
+            (interactive `oxdock --shell` still uses `$SHELL`).
+
+            A `LIST` inside a mixed shell line (`RUN $list --flag`,
+            `RUN cmd $list`, `RUN "{{ $list }}"`) fails closed instead of
+            space-joining. Extend the list with `LIST_APPEND`, pass it as
+            one exec-form element, or build shell text explicitly with
+            `STD::SHELL_JOIN_ARGS($list)`.
+
+            Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`, `LET`)
+            apply to all forms.
         "#},
         args: &[ ArgSpec { name: "command", arg_type: ArgType::Rest(&ArgType::String), description: "Command", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
         flags: &[],
@@ -2295,6 +2311,30 @@ declare_commands! {
 
             LET $t: STRING = PATH_TYPE("x.txt")
             ASSERT_EQ $t "absent"
+        "#} }, Example { name: "run variable form", fence_meta: None, code: indoc! {r#"
+            # Variable form: a LIST value spawns direct argv, exactly
+            # like the exec form. Toolchain spawns bridge the host
+            # home explicitly, as in the exec form example.
+            IMPORT [STD]
+            [family:unix] INHERIT_ENV [HOME]
+            [family:windows] INHERIT_ENV [USERPROFILE]
+            LET $argv: LIST<STRING> = ["cargo", "--version"]
+            RUN $argv
+            ASSERT_CONTAINS stdout "cargo"
+
+            # Elements stay single literal words on Unix: the space
+            # inside "hello world" survives, and the semicolon never
+            # reaches a shell, so no second command runs.
+            [family:unix] {
+              LET $words: LIST<STRING> = [
+                "/bin/echo",
+                "hello world",
+                "a; echo not-run"
+              ]
+              RUN $words
+              ASSERT_CONTAINS stdout "hello world"
+              ASSERT_CONTAINS stdout "a; echo not-run"
+            }
         "#} }, Example { name: "run binding reads", fence_meta: None, code: indoc! {r#"
             # The shell line expands templates and `$var` reads before
             # spawning: the shell sees values, never spellings.

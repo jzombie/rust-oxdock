@@ -11,8 +11,8 @@ use oxdock_types::{
     ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
     KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
     KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
-    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, REST_MARKER,
-    STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_RUN, KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME,
+    REST_MARKER, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 /// Structured field keys used by the constructors below.
 const FIELD_ACTUAL: &str = "actual";
@@ -899,6 +899,23 @@ pub fn check_render_null(var: &str) -> Diagnostic {
             "cannot render NULL as STRING inside a template: `${var}` is statically null. Compare with `== null` and handle the absent case explicitly."
         ),
         Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_CHECK_RUN_LIST_IN_SHELL: &str = "dsl.check.run_list_in_shell";
+
+/// Statically `LIST`-typed value expanded inside a shell-form `RUN`
+/// argument (a template placeholder or a parts expression). Joining
+/// elements with spaces loses word boundaries and exposes shell
+/// metacharacters, so the check fails closed with the direct-argv
+/// and explicit-join recipes, mirroring `eval_run_list_in_shell`.
+pub fn check_run_list_in_shell() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+        format!(
+            "cannot expand {LIST_TYPE_NAME} value in shell-form {KEYWORD_RUN}: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use {KEYWORD_RUN} [\"cmd\", $list, ...] for direct argv, {KEYWORD_LIST_APPEND} to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
+        ),
+        Diagnostic::make_fields(&[]),
     )
 }
 
@@ -2034,6 +2051,7 @@ mod tests {
             KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
             KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH,
             KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG,
+            KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
             KEY_DSL_CHECK_DEPTH_FUNCTION,
             KEY_DSL_CHECK_DEPTH_SCOPE,
             KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
@@ -2104,8 +2122,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            112,
-            "all one hundred twelve owned keys are listed"
+            113,
+            "all one hundred thirteen owned keys are listed"
         );
     }
 
@@ -2641,6 +2659,15 @@ mod tests {
         assert_eq!(
             diag.message(),
             "invalid placeholder call argument: empty variable reference"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = check_run_list_in_shell();
+        assert_eq!(diag.key(), KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+        assert_eq!(
+            diag.message(),
+            "cannot expand LIST value in shell-form RUN: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use RUN [\"cmd\", $list, ...] for direct argv, LIST_APPEND to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
         );
         assert!(diag.fields().is_empty());
         assert!(diag.source().is_none());

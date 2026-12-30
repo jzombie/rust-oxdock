@@ -179,7 +179,7 @@ impl Command {
             Command::Env => "ENV KEY=value",
             Command::Echo => "ECHO <message>",
             Command::EchoStderr => "ECHO_STDERR <message>",
-            Command::Run => "RUN <command...> | RUN [\"exe\", \"arg\", ...]",
+            Command::Run => "RUN <command...> | RUN [\"exe\", \"arg\", ...] | RUN $list",
             Command::Copy => "COPY [--from-workspace SNAPSHOT|LOCAL|CACHE|SYSTEM] <from> <to>",
             Command::CopyGit => "COPY_GIT [--include-dirty] <rev> <src> <dst>",
             Command::WithIo => "WITH_IO [bindings] [command | { block }]",

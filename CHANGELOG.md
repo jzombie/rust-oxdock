@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- [breaking] `RUN $list` with a `LIST` value now spawns direct argv instead of shell-joining (#481): holding the exec-form list in a variable (for example grown via `LIST_APPEND`) no longer changes the executor, so each element reaches the program as one literal word and shell metacharacters inside elements are never interpreted. Scripts that relied on shell pipelines, redirections, or space-containing flag strings inside a list variable must move that text to a `STRING` argument, which keeps the shell form unchanged. A `LIST` inside a mixed shell line (`RUN $list --flag`, `RUN cmd $list`, `RUN "{{ $list }}"`) now fails closed (`dsl.check.run_list_in_shell` statically, `dsl.eval.run_list_in_shell` at runtime for `ANY`-typed bindings) instead of space-joining. An empty list fails before spawn with `dsl.eval.run_exec_requires_arg`, and a non-stringifiable element fails naming its flattened index. `CARGO_BUILD` and the `PUBLISH_WORKSPACE` dry-run probe in `rust-helpers.oxfile` now run through direct argv (the probe's duplicated literal branches replaced by one dynamic list); flag-shape validation stays as flag policy.
+
 ## [0.62.0-alpha] - 2026-12-29
 
 ### Added
