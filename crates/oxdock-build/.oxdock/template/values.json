@@ -1,1 +1,4 @@
-{"name": "oxdock-build", "description": "Build script helpers for OxDock."}
+{
+  "description": "Build script helpers for OxDock.",
+  "name": "oxdock-build"
+}

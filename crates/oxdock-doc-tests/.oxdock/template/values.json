@@ -1,1 +1,4 @@
-{"name": "oxdock-doc-tests", "description": "Executes README Rust examples as doctests."}
+{
+  "description": "Executes README Rust examples as doctests.",
+  "name": "oxdock-doc-tests"
+}

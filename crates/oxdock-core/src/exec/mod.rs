@@ -36,7 +36,8 @@ pub use self::remote::{
 };
 
 pub use self::args::{
-    json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
+    json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_string,
+    value_to_json_typed,
 };
 pub use self::captured::{ExecOutput, SpawnedExec, run_steps_captured, spawn_steps_captured};
 pub use self::closure::{

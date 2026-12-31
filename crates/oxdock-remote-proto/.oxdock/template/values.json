@@ -1,1 +1,4 @@
-{"name": "oxdock-remote-proto", "description": "Contract for OxDock sealed remote execution: stable muxio method names, content-derived protocol digest, and handshake types."}
+{
+  "description": "Contract for OxDock sealed remote execution: stable muxio method names, content-derived protocol digest, and handshake types.",
+  "name": "oxdock-remote-proto"
+}

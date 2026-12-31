@@ -1,1 +1,4 @@
-{"name": "oxdock-installer", "description": "Generates generic install.sh and install.ps1 scripts for any repository's releases from explicit download bases, plus OxDock's engine-coupled installer trio from the same bases."}
+{
+  "description": "Generates generic install.sh and install.ps1 scripts for any repository's releases from explicit download bases, plus OxDock's engine-coupled installer trio from the same bases.",
+  "name": "oxdock-installer"
+}

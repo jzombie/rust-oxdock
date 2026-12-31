@@ -1,1 +1,4 @@
-{"name": "oxdock-pipe", "description": "Anonymous pipe backends for OxDock: spillable script buffers, OS pairs, and owned handle slots."}
+{
+  "description": "Anonymous pipe backends for OxDock: spillable script buffers, OS pairs, and owned handle slots.",
+  "name": "oxdock-pipe"
+}

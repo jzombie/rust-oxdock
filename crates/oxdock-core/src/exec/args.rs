@@ -1425,15 +1425,7 @@ pub(crate) fn base64_decode_from_value(text: Value) -> DiagnosticResult<Value> {
 /// `pretty` selects the two-space indented form; the compact form
 /// stays the default and both keep sorted keys.
 pub(crate) fn to_json_from_value(value: Value, pretty: bool) -> DiagnosticResult<Value> {
-    let json = value_to_json(&value)?;
-    let mut out = if pretty {
-        serde_json::to_string_pretty(&json)
-    } else {
-        serde_json::to_string(&json)
-    }
-    .map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
-    out.push('\n');
-    Ok(Value::string(out))
+    value_to_json_string(&value, pretty).map(Value::string)
 }
 
 /// Read the `pretty` flag from a `TO_JSON` options MAP: missing means
@@ -1507,6 +1499,23 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
         return Ok(serde_json::Value::Bool(b));
     }
     Err(args_diag::std_to_json_unencodable(value.type_name()))
+}
+
+/// Serialize a script value to JSON text with one trailing newline:
+/// the Rust-facing `TO_JSON` encoder alongside [`value_to_json`].
+/// `pretty` selects the two-space indented form; the compact form
+/// stays available and both keep sorted keys. Shapes `value_to_json`
+/// rejects fail here with the same diagnostic.
+pub fn value_to_json_string(value: &Value, pretty: bool) -> DiagnosticResult<String> {
+    let json = value_to_json(value)?;
+    let mut out = if pretty {
+        serde_json::to_string_pretty(&json)
+    } else {
+        serde_json::to_string(&json)
+    }
+    .map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
+    out.push('\n');
+    Ok(out)
 }
 
 /// Descend one value through map keys / list indices: the shared
