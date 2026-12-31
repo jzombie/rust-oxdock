@@ -2424,7 +2424,7 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
     expand_dsl_vars_impl(input, state, false)
 }
 
-/// [`expand_dsl_vars`] for shell-form `RUN` arguments: a `$var`
+/// `expand_dsl_vars` for shell-form `RUN` arguments: a `$var`
 /// holding a `LIST` fails closed (`eval_run_list_in_shell`) instead
 /// of space-joining into the shell string.
 pub(crate) fn expand_dsl_vars_for_run<P: ProcessManager>(
