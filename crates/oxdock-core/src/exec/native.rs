@@ -1882,7 +1882,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             IsDir::registration(),
             Exists::registration(),
             HasKey::registration(),
-            Get::registration(),
+            MapGet::registration(),
             MapSet::registration(),
             MergeMaps::registration(),
             Base64Encode::registration(),
@@ -3464,32 +3464,74 @@ fn has_key(
     super::args::has_key_from_value(Value::map(map), &key)
 }
 
-/// Read one map entry with a default for missing keys.
+/// Read one map entry, or a nested entry by key path, with a
+/// default for absent keys or segments.
 ///
 /// Pure MAP getter so optional flags cost one line instead of a
-/// `HAS_KEY` + index + rebind triple: present keys return their value
-/// verbatim (no coercion), absent keys return `default`.
+/// `HAS_KEY` + index + rebind triple: present keys return their
+/// value verbatim (no coercion), absent keys return `default`.
+/// A STRING key reads one level (a dot inside it stays one key);
+/// a LIST<STRING> key walks one MAP level per segment, an absent
+/// segment at any depth returns `default`, and a
+/// present-but-non-MAP intermediate fails naming the consumed
+/// path prefix instead of silently returning the default. An
+/// empty LIST returns the input map itself. The found value
+/// returns verbatim: typed bindings runtime-check it.
 #[oxdock_func(pure, returns = TypeTag::Any)]
 #[example(
     name = "present and absent",
     code = r###"
+    # Present keys return verbatim; absent keys return the default.
     IMPORT [STD]
     LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
-    LET $hit: INT = GET($m, "a", 0)
+    LET $hit: INT = MAP_GET($m, "a", 0)
     ASSERT_EQ $hit 1
-    LET $miss: INT = GET($m, "b", 0)
+    LET $miss: INT = MAP_GET($m, "b", 0)
     ASSERT_EQ $miss 0
     "###
 )]
-fn get(
+#[example(
+    name = "nested path present and absent at depth",
+    code = r###"
+    # A LIST<STRING> key walks nested maps; an absent segment returns the default.
+    IMPORT [STD]
+    LET $m: MAP<ANY> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
+    LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
+    ASSERT_EQ $variant "oxdock"
+    LET $missing: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "")
+    ASSERT_EQ $missing ""
+    "###
+)]
+#[example(
+    name = "empty list returns the input",
+    code = r###"
+    # An empty LIST key returns the input map itself.
+    IMPORT [STD]
+    LET $m: MAP<ANY> = {a: 1}
+    LET $same: MAP<ANY> = MAP_GET($m, [], {})
+    ASSERT_EQ $same.a 1
+    "###
+)]
+#[example(
+    name = "non-map intermediate fails",
+    fence_meta = "expect_error:\"MAP_GET path 'workspace' is STRING, not MAP\"",
+    code = r###"
+    # A present non-MAP segment fails instead of returning the default.
+    IMPORT [STD]
+    LET $m: MAP<ANY> = {workspace: "nope"}
+    LET $v: STRING = MAP_GET($m, ["workspace", "metadata"], "")
+    "###
+)]
+fn map_get(
     /// Map to read.
     map: BTreeMap<String, Value>,
-    /// Key to look up.
-    key: String,
-    /// Default for absent keys.
+    /// Key to look up: one STRING key, or a LIST<STRING> path.
+    #[union(String, List<String>)]
+    key: Value,
+    /// Default for absent keys or segments.
     default: Value,
 ) -> DiagnosticResult<Value> {
-    Ok(map.get(&key).cloned().unwrap_or(default))
+    super::args::map_get_from_value(&map, &key, default)
 }
 
 /// Insert one key into a map, returning the extended map.
@@ -4100,7 +4142,7 @@ fn argv<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
 /// `BOOL`, and double-quoted `STRING`. A variable or expression in
 /// place of a literal fails the `TYPE` statement, so defaults stay
 /// plain data in the shape. Absent optional flags without a default stay
-/// absent (read them with a typed `GET` default). `positionals` is
+/// absent (read them with a typed `MAP_GET` default). `positionals` is
 /// omitted when empty, so a flags only `MAP<flags: FLAGS>` binds clean.
 pub struct ParseArgs;
 
@@ -4186,13 +4228,13 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                         fence_meta: None,
                         code: indoc::indoc! {r#"
                             IMPORT [STD]
-                            # Absent optionals stay absent; read them with a typed GET default.
+                            # Absent optionals stay absent; read them with a typed MAP_GET default.
                             TYPE FLAGS = MAP<model: STRING, propose?: BOOL>
                             TYPE POSITIONS = LIST<STRING>
                             TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
                             LET $flags: FLAGS = $parsed.flags
-                            LET $propose: BOOL = GET($flags, "propose", false)
+                            LET $propose: BOOL = MAP_GET($flags, "propose", false)
                             ASSERT_EQ $propose false
                         "#},
                     },

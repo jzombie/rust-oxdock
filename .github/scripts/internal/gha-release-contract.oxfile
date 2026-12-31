@@ -24,7 +24,7 @@ WORKSPACE SYSTEM
 # the result is the canonical "true"/"false" text that
 # GITHUB_OUTPUT and workflow `== 'true'` checks consume.
 FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING {
-  LET $want: BOOL = GET($plan, $key, $default)
+  LET $want: BOOL = MAP_GET($plan, $key, $default)
   IF $want {
     RETURN "true"
   }

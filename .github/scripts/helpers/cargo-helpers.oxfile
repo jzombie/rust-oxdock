@@ -62,19 +62,13 @@ FUNC MANIFEST_VERSION(): STRING {
   WORKSPACE SYSTEM
 
   LET $manifest: MAP<ANY> = LOAD_TOML(PATH_JOIN(env:GITHUB_WORKSPACE, "Cargo.toml"))
-  IF HAS_KEY($manifest, "workspace") {
-    LET $ws: MAP<ANY> = $manifest.workspace
-    IF HAS_KEY($ws, "package") {
-      LET $v: STRING = $manifest.workspace.package.version
-      RETURN $v
-    } ELSE {
-      LET $v: STRING = $manifest.package.version
-      RETURN $v
-    }
-  } ELSE {
-    LET $v: STRING = $manifest.package.version
+  LET $wsp: MAP<ANY> = MAP_GET($manifest, ["workspace", "package"], {})
+  IF HAS_KEY($wsp, "version") {
+    LET $v: STRING = $wsp.version
     RETURN $v
   }
+  LET $pv: STRING = $manifest.package.version
+  RETURN $pv
 }
 
 EXPORT [FUNC LOCKFILE_HASH, FUNC RUSTC_HASH, FUNC WORKSPACE_PACKAGES, FUNC MANIFEST_VERSION]

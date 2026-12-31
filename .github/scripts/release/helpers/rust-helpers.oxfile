@@ -195,27 +195,17 @@ FUNC ENSURE_TOOLCHAIN(): STRING {
 # release FUNC below reads through here, so both manifest shapes
 # behave identically with no per-site fallback restating.
 FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
-  IF HAS_KEY($manifest, "workspace") {
-    LET $ws: MAP<ANY> = $manifest.workspace
-    IF HAS_KEY($ws, "metadata") {
-      LET $md: MAP<ANY> = $ws.metadata
-      IF HAS_KEY($md, "release") {
-        LET $ox: MAP<ANY> = $md.release
-        RETURN $ox
-      }
-    }
+  LET $ws_md: MAP<ANY> = MAP_GET($manifest, ["workspace", "metadata"], {})
+  IF HAS_KEY($ws_md, "release") {
+    LET $ox: MAP<ANY> = $ws_md.release
+    RETURN $ox
   }
-  IF HAS_KEY($manifest, "package") {
-    LET $pkg: MAP<ANY> = $manifest.package
-    IF HAS_KEY($pkg, "metadata") {
-      LET $pmd: MAP<ANY> = $pkg.metadata
-      IF HAS_KEY($pmd, "release") {
-        LET $pox: MAP<ANY> = $pmd.release
-        RETURN $pox
-      }
-    }
+  LET $pkg_md: MAP<ANY> = MAP_GET($manifest, ["package", "metadata"], {})
+  IF HAS_KEY($pkg_md, "release") {
+    LET $pox: MAP<ANY> = $pkg_md.release
+    RETURN $pox
   }
-  LET $empty: MAP<ANY> = PARSE_JSON("{}")
+  LET $empty: MAP<ANY> = {}
   RETURN $empty
 }
 
@@ -225,12 +215,8 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # the nested lookup lives in exactly one function.
 FUNC CARGO_METADATA($manifest: MAP<ANY>): MAP<ANY> {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "cargo") {
-    LET $cargo: MAP<ANY> = $ox.cargo
-    RETURN $cargo
-  }
-  LET $empty_cargo: MAP<ANY> = PARSE_JSON("{}")
-  RETURN $empty_cargo
+  LET $cargo: MAP<ANY> = MAP_GET($ox, "cargo", {})
+  RETURN $cargo
 }
 
 # GitHub subtable of the release metadata: `[workspace.metadata.release.github]`
@@ -239,12 +225,8 @@ FUNC CARGO_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # here, so the nested lookup lives in exactly one function.
 FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
   LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  IF HAS_KEY($ox, "github") {
-    LET $github: MAP<ANY> = $ox.github
-    RETURN $github
-  }
-  LET $empty_github: MAP<ANY> = PARSE_JSON("{}")
-  RETURN $empty_github
+  LET $github: MAP<ANY> = MAP_GET($ox, "github", {})
+  RETURN $github
 }
 
 # Active release-table prefix for diagnostics, the single owner behind
@@ -252,26 +234,10 @@ FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # else package.metadata.release. Both tables at once fails closed: the
 # metadata lookup would otherwise shadow one table silently.
 FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
-  LET $has_workspace: BOOL = false
-  LET $has_package: BOOL = false
-  IF HAS_KEY($manifest, "workspace") {
-    LET $ws: MAP<ANY> = $manifest.workspace
-    IF HAS_KEY($ws, "metadata") {
-      LET $md: MAP<ANY> = $ws.metadata
-      IF HAS_KEY($md, "release") {
-        $has_workspace = true
-      }
-    }
-  }
-  IF HAS_KEY($manifest, "package") {
-    LET $pkg: MAP<ANY> = $manifest.package
-    IF HAS_KEY($pkg, "metadata") {
-      LET $pmd: MAP<ANY> = $pkg.metadata
-      IF HAS_KEY($pmd, "release") {
-        $has_package = true
-      }
-    }
-  }
+  LET $ws_md: MAP<ANY> = MAP_GET($manifest, ["workspace", "metadata"], {})
+  LET $has_workspace: BOOL = HAS_KEY($ws_md, "release")
+  LET $pkg_md: MAP<ANY> = MAP_GET($manifest, ["package", "metadata"], {})
+  LET $has_package: BOOL = HAS_KEY($pkg_md, "release")
   IF $has_workspace {
     IF $has_package {
       FAIL "manifest defines both workspace.metadata.release and package.metadata.release: keep exactly one release table"
@@ -335,11 +301,8 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
 # convert, anything else fails closed there.
 FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
   LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
-  IF HAS_KEY($cargo, "publish_crates_io") {
-    LET $want: BOOL = $cargo.publish_crates_io
-    RETURN $want
-  }
-  RETURN false
+  LET $want: BOOL = MAP_GET($cargo, "publish_crates_io", false)
+  RETURN $want
 }
 
 # Publish verify toggle: explicit cargo.skip_verify in the manifest
@@ -352,11 +315,8 @@ FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
 # the gate ride the same engine BOOL binding as the toggles above.
 FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
   LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
-  IF HAS_KEY($cargo, "skip_verify") {
-    LET $want: BOOL = $cargo.skip_verify
-    RETURN $want
-  }
-  RETURN false
+  LET $want: BOOL = MAP_GET($cargo, "skip_verify", false)
+  RETURN $want
 }
 
 # GitHub release toggle: explicit github.release in the
@@ -369,11 +329,8 @@ FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
 # BOOL binding as above.
 FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
   LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
-  IF HAS_KEY($github, "release") {
-    LET $want: BOOL = $github.release
-    RETURN $want
-  }
-  RETURN true
+  LET $want: BOOL = MAP_GET($github, "release", true)
+  RETURN $want
 }
 
 # Release notes addendum: explicit release_notes_addendum
@@ -491,22 +448,15 @@ FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): INSTALLER_VARIANT {
 # The single owner behind installer repo derivation, beside
 # OXDOCK_METADATA for the release table itself.
 FUNC MANIFEST_REPOSITORY($manifest: MAP<ANY>): STRING {
-  IF HAS_KEY($manifest, "workspace") {
-    LET $ws: MAP<ANY> = $manifest.workspace
-    IF HAS_KEY($ws, "package") {
-      LET $wsp: MAP<ANY> = $ws.package
-      IF HAS_KEY($wsp, "repository") {
-        LET $repo_w: STRING = $wsp.repository
-        RETURN $repo_w
-      }
-    }
+  LET $wsp: MAP<ANY> = MAP_GET($manifest, ["workspace", "package"], {})
+  IF HAS_KEY($wsp, "repository") {
+    LET $repo_w: STRING = $wsp.repository
+    RETURN $repo_w
   }
-  IF HAS_KEY($manifest, "package") {
-    LET $pkg: MAP<ANY> = $manifest.package
-    IF HAS_KEY($pkg, "repository") {
-      LET $repo_p: STRING = $pkg.repository
-      RETURN $repo_p
-    }
+  LET $pkg: MAP<ANY> = MAP_GET($manifest, "package", {})
+  IF HAS_KEY($pkg, "repository") {
+    LET $repo_p: STRING = $pkg.repository
+    RETURN $repo_p
   }
   RETURN ""
 }

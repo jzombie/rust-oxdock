@@ -7,8 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- `STD::MAP_GET($map, $key, $default)` accepts a `LIST<STRING>` key (#480): a `STRING` key reads one level (a dot inside it stays one key), while a `LIST<STRING>` key walks one `MAP` level per segment, returning `$default` when a segment is absent at any depth, so a deeply nested optional read costs one line instead of a `HAS_KEY` cascade per level. A present-but-non-`MAP` intermediate fails naming the consumed path prefix instead of silently returning the default, and an empty list returns the input map itself. The found value returns verbatim, so typed bindings still runtime-check it. Maps only: a found list binds first, then ordinary index syntax does the indexing.
+
 ### Changed
 
+- [breaking] `STD::GET` is renamed to `STD::MAP_GET` (#480), so the map accessor family reads `HAS_KEY`, `MAP_GET`, `MAP_SET` with no short-name outlier, and one name covers every lookup depth. There is no alias: `GET(...)` now fails closed as an unknown function. Migrate call sites to `MAP_GET` (a `STRING` key for one level, a `LIST<STRING>` key for a nested path).
 - [breaking] `RUN $list` now runs the program directly, with no shell in between (#481). Each list element is passed as exactly one argument. If your script relied on shell features inside a list (pipes, redirects), it will break: keep that text in a `STRING` variable instead, which still runs through the shell. A list inside a larger command, such as `RUN echo $list`, now fails with an error instead of joining elements with spaces. Use `LIST_APPEND` to grow the list, pass it in an exec-form list, or join it into shell text with `STD::SHELL_JOIN_ARGS($list)`. Empty lists and non-text elements also fail before anything runs. `CARGO_BUILD` and the `PUBLISH_WORKSPACE` dry-run probe now use direct argv too.
 
 ## [0.62.0-alpha] - 2026-12-29

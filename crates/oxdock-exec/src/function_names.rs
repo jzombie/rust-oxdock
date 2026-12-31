@@ -51,6 +51,8 @@ pub const FUNC_IS_EXEC: &str = "IS_EXEC";
 pub const FUNC_IS_TERMINAL: &str = "IS_TERMINAL";
 /// `LEN`: length of strings, lists, and maps.
 pub const FUNC_LEN: &str = "LEN";
+/// `MAP_GET`: map lookup by key or key path.
+pub const FUNC_MAP_GET: &str = "MAP_GET";
 /// `MAP_SET`: single-key map insertion.
 pub const FUNC_MAP_SET: &str = "MAP_SET";
 /// `MERGE_MAPS`: ordered list-of-maps merge.

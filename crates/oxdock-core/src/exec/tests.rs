@@ -17102,6 +17102,355 @@ fn merge_maps_rejects_unknown_policy_at_boundary() {
 }
 
 #[test]
+fn map_get_reads_single_keys_and_nested_paths() {
+    // Present keys and leaves return verbatim at every depth, absent
+    // segments at the first, middle, and last level return the
+    // caller default, an empty path returns the input, and a LIST
+    // leaf binds for ordinary index syntax to finish the lookup.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $single: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+        LET $get_hit: INT = MAP_GET($single, "a", 0)
+        LET $get_miss: INT = MAP_GET($single, "b", 9)
+        LET $list_one: INT = MAP_GET($single, ["a"], 0)
+        LET $m: MAP<ANY> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock", bins: ["oxdock"]}}}}}
+        LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
+        LET $gh: MAP<ANY> = MAP_GET($m, ["workspace", "metadata", "release", "github"], {})
+        LET $gh_variant: STRING = $gh.installer_variant
+        LET $absent_first: STRING = MAP_GET($m, ["nope", "metadata"], "fallback")
+        LET $absent_middle: STRING = MAP_GET($m, ["workspace", "nope", "release"], "fallback")
+        LET $absent_last: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "fallback")
+        LET $same: MAP<ANY> = MAP_GET($m, [], {})
+        LET $same_len: INT = LEN($same)
+        LET $bins: LIST<STRING> = MAP_GET($m, ["workspace", "metadata", "release", "github", "bins"], [])
+        LET $bin0: STRING = $bins.0
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("map accessors evaluate");
+    assert_eq!(bindings.get("get_hit").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(bindings.get("get_miss").and_then(|v| v.as_i64()), Some(9));
+    assert_eq!(bindings.get("list_one").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(
+        bindings.get("variant").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+    assert_eq!(
+        bindings.get("gh_variant").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+    for name in ["absent_first", "absent_middle", "absent_last"] {
+        assert_eq!(
+            bindings.get(name).and_then(|v| v.as_str()),
+            Some("fallback"),
+            "{name} returns the default: {bindings:?}"
+        );
+    }
+    assert_eq!(
+        bindings.get("same_len").and_then(|v| v.as_i64()),
+        Some(1),
+        "empty path returns the input map: {bindings:?}"
+    );
+    assert_eq!(
+        bindings.get("bin0").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+}
+
+#[test]
+fn map_get_non_map_intermediate_fails_naming_consumed_prefix() {
+    // A present-but-non-MAP intermediate fails closed with the keyed
+    // diagnostic naming the consumed prefix, at the first segment
+    // and deeper alike: wrong shapes never silently become the
+    // default.
+    for (script, prefix) in [
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {workspace: "nope"}
+                LET $v: STRING = MAP_GET($m, ["workspace", "metadata", "release"], "")
+            "#},
+            "workspace",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {workspace: {metadata: "nope"}}
+                LET $v: STRING = MAP_GET($m, ["workspace", "metadata", "release"], "")
+            "#},
+            "workspace.metadata",
+        ),
+    ] {
+        let steps = crate::parse_script(script).expect("parses");
+        let err = match run_steps_with_manager(
+            Box::new(MockFs::new()),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        ) {
+            Ok(_) => panic!("non-map intermediate must fail: {script}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_CALL_FAILED);
+        use std::error::Error as _;
+        let inner = err
+            .source()
+            .and_then(|cause| cause.downcast_ref::<oxdock_diagnostics::Diagnostic>())
+            .expect("call failure carries the MAP_GET diagnostic as source");
+        assert_eq!(
+            inner.key(),
+            diagnostics::KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE,
+            "script: {script}"
+        );
+        assert_eq!(
+            inner.message(),
+            format!("MAP_GET path '{prefix}' is STRING, not MAP")
+        );
+        assert!(
+            format!("{err:#}").contains("function `STD::MAP_GET` failed"),
+            "outer wrapper names the function: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_get_wrong_typed_leaf_fails_typed_rebind() {
+    // DIG returns the found value verbatim as ANY, so a leaf of the
+    // wrong shape fails the typed LET rebind instead of coercing
+    // through the default.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "text"}}
+        LET $x: INT = MAP_GET($m, ["a", "b"], 0)
+    "#})
+    .expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("wrong-typed leaf must fail the INT rebind"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
+fn get_fails_closed_as_unknown_function_after_rename() {
+    // The single-level getter answers only to MAP_GET now: a script
+    // still calling GET fails closed at parse time as an unknown
+    // function, with no alias path keeping the old spelling alive.
+    let err = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+        LET $x: INT = GET($m, "a", 0)
+    "#})
+    .expect_err("GET must fail closed as an unknown function");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
+    assert!(
+        format!("{err:#}").contains("unknown function `GET`"),
+        "error names the retired spelling: {err:#}"
+    );
+}
+
+#[test]
+fn map_get_rejects_any_typed_bad_arguments_statically() {
+    // An untyped ANY holding a non-MAP (or a non-LIST path) never
+    // reaches the host body: the static check rejects ANY flowing
+    // into the declared MAP<ANY> / LIST<STRING> parameters first,
+    // in LET position and in template position alike. The adjacent
+    // legal shapes (typed MAP / LIST<STRING> bindings) pass in
+    // map_get_reads_single_keys_and_nested_paths.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $v: STRING = MAP_GET($bad, ["a"], "")
+            "#},
+            "MAP_GET() argument `$map`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $v: STRING = MAP_GET($bad, "a", "")
+            "#},
+            "MAP_GET() argument `$map`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {a: 1}
+                LET $p: ANY = [1]
+                LET $v: STRING = MAP_GET($m, $p, "")
+            "#},
+            "MAP_GET() argument `$key`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $path: LIST<STRING> = ["a"]
+                LET $s: STRING = 'v:{{ STD::MAP_GET($bad, $path, "fallback") }}'
+            "#},
+            "`$map`",
+        ),
+    ] {
+        let steps = crate::parse_script(script).expect("parses");
+        let err = match run_steps_with_manager(
+            Box::new(MockFs::new()),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        ) {
+            Ok(_) => panic!("ANY-typed bad argument must fail statically: {script}"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.key(),
+            diagnostics::KEY_DSL_CHECK_ANY_INTO_CONCRETE,
+            "script: {script}"
+        );
+        assert!(
+            format!("{err:#}").contains(needle),
+            "error names the offending argument {needle}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_get_rejects_non_string_path_elements_at_boundary() {
+    // A statically LIST<ANY> path slips past the static check (ANY
+    // elements are compatible), so the boundary extractor owns the
+    // shape: the INT element fails the STRING|LIST<STRING> union,
+    // wrapped as a call failure. The adjacent legal LIST<STRING>
+    // path digs.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "inner"}}
+        LET $p: LIST<STRING> = ["a", "b"]
+        LET $ok: STRING = MAP_GET($m, $p, "fallback")
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("string path digs");
+    assert_eq!(bindings.get("ok").and_then(|v| v.as_str()), Some("inner"));
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: 1}
+        LET $p: LIST<ANY> = [1]
+        LET $v: STRING = MAP_GET($m, $p, "")
+    "#})
+    .expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("non-string path element must fail at the boundary"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_CALL_FAILED);
+    use std::error::Error as _;
+    let inner = err
+        .source()
+        .and_then(|cause| cause.downcast_ref::<oxdock_diagnostics::Diagnostic>())
+        .expect("call failure carries the boundary diagnostic as source");
+    assert_eq!(inner.key(), "dsl.type.mismatch");
+    assert_eq!(
+        inner.message(),
+        "MAP_GET() argument `$key`: expected STRING|LIST<STRING>, got LIST"
+    );
+}
+
+#[test]
+fn map_get_works_in_template_and_condition_positions() {
+    // Pure builtins run in every expression position the docs
+    // advertise: template placeholders (list-literal path included)
+    // and compiled IF conditions, not only LET initializers. A
+    // segment containing a dot is one key, never two levels.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "inner"}, n: 7}
+        LET $s: STRING = 'get:{{ STD::MAP_GET($m, "n", 0) }}:dig:{{ STD::MAP_GET($m, ["a", "b"], "fallback") }}:miss:{{ STD::MAP_GET($m, ["a", "nope"], "fallback") }}'
+        LET $hit_dig: BOOL = false
+        LET $hit_get: BOOL = false
+        IF MAP_GET($m, ["a", "b"], "") == "inner" {
+          $hit_dig = true
+        }
+        IF MAP_GET($m, "n", 0) == 7 {
+          $hit_get = true
+        }
+        LET $dotm: MAP<ANY> = {"a.b": "flat", a: {b: "nested"}}
+        LET $dot_flat: STRING = MAP_GET($dotm, ["a.b"], "fallback")
+        LET $dot_nested: STRING = MAP_GET($dotm, ["a", "b"], "fallback")
+        LET $files: MAP<ANY> = {"Cargo.toml": "manifest"}
+        LET $fname: STRING = "Cargo.toml"
+        LET $file_hit: STRING = MAP_GET($files, $fname, "fallback")
+        LET $emptym: MAP<ANY> = {"": "blank", a: {b: "nested"}}
+        LET $blank_hit: STRING = MAP_GET($emptym, "", "fallback")
+        LET $same: MAP<ANY> = MAP_GET($emptym, [], {})
+        LET $same_len: INT = LEN($same)
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("template and condition positions evaluate");
+    assert_eq!(
+        bindings.get("s").and_then(|v| v.as_str()),
+        Some("get:7:dig:inner:miss:fallback")
+    );
+    assert_eq!(
+        bindings.get("hit_dig").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        bindings.get("hit_get").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        bindings.get("dot_flat").and_then(|v| v.as_str()),
+        Some("flat")
+    );
+    assert_eq!(
+        bindings.get("dot_nested").and_then(|v| v.as_str()),
+        Some("nested")
+    );
+    // A dynamic STRING key is never parsed: "Cargo.toml" and ""
+    // stay single literal keys, while [] alone means empty path.
+    assert_eq!(
+        bindings.get("file_hit").and_then(|v| v.as_str()),
+        Some("manifest")
+    );
+    assert_eq!(
+        bindings.get("blank_hit").and_then(|v| v.as_str()),
+        Some("blank")
+    );
+    assert_eq!(
+        bindings.get("same_len").and_then(|v| v.as_i64()),
+        Some(2),
+        "empty LIST returns the input map: {bindings:?}"
+    );
+}
+
+#[test]
 fn check_options_enforces_present_values() {
     // Declared option values check through the single shape path:
     // unknown keys fail as before, present wrong-typed values fail
@@ -17166,6 +17515,7 @@ fn function_names_match_registry() {
         FUNC_LEN,
         FUNC_LOAD_JSON,
         FUNC_LOAD_TOML,
+        FUNC_MAP_GET,
         FUNC_MAP_SET,
         FUNC_MERGE_MAPS,
         FUNC_PARSE_ARGS,

@@ -1341,6 +1341,64 @@ pub(crate) fn map_set_from_value(map: Value, key: String, value: Value) -> Diagn
     Ok(Value::map(next))
 }
 
+/// Value-semantics core of `MAP_GET()`: resolve one key, or walk
+/// nested maps by a key path, returning `default` when a key or
+/// segment is absent at any depth. A present-but-non-MAP
+/// intermediate fails naming the consumed path prefix instead of
+/// silently returning the default. An empty path returns the input
+/// map itself.
+///
+/// - `key` as STRING names exactly one level; a segment containing
+///   a dot is one key, never two levels.
+/// - `key` as LIST<STRING> names one level per segment; a
+///   single-element list and the bare string agree.
+///
+/// The root arrives as the extractor's `BTreeMap` directly: the
+/// macro boundary already rejected non-MAP roots and non-key
+/// shapes against the declared `MAP<ANY>` / `STRING|LIST<STRING>`
+/// signature, so no needs-map diagnostic lives here. Intermediates
+/// are untyped `Value`s, so their shape is checked during the walk.
+pub(crate) fn map_get_from_value(
+    map: &BTreeMap<String, Value>,
+    key: &Value,
+    default: Value,
+) -> DiagnosticResult<Value> {
+    if let Some(single) = key.as_str() {
+        return Ok(map.get(single).cloned().unwrap_or(default));
+    }
+    let items = key
+        .as_list()
+        .expect("union extractor enforces STRING|LIST<STRING>");
+    let path: Vec<&str> = items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .expect("union extractor enforces LIST<STRING>")
+        })
+        .collect();
+    if path.is_empty() {
+        return Ok(Value::map(map.clone()));
+    }
+    let mut current = map;
+    for (index, segment) in path.iter().enumerate() {
+        let Some(found) = current.get(*segment) else {
+            return Ok(default);
+        };
+        if index + 1 == path.len() {
+            return Ok(found.clone());
+        }
+        let Some(next) = found.as_map() else {
+            let prefix = path[..=index].join(".");
+            return Err(args_diag::std_map_get_non_map_intermediate(
+                &prefix,
+                found.type_name(),
+            ));
+        };
+        current = next;
+    }
+    Ok(default)
+}
+
 /// Value-semantics core of `MERGE_MAPS()`: merge a LIST of MAPs in
 /// order. `policy` must be one of the values the DSL extractor
 /// enforces (`fail_on_duplicate`, `overwrite`); the core compares
@@ -3336,6 +3394,159 @@ mod tests {
             Some(false)
         );
         assert!(has_key_from_value(Value::int(1), "name").is_err());
+    }
+
+    #[test]
+    fn map_get_walks_present_paths_and_defaults_absent_segments() {
+        fn map(entries: Vec<(&str, Value)>) -> Value {
+            Value::map(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        }
+        fn root_map(entries: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect()
+        }
+        fn path_key(segments: &[&str]) -> Value {
+            Value::list(
+                segments
+                    .iter()
+                    .map(|segment| Value::string(segment.to_string()))
+                    .collect(),
+            )
+        }
+        let manifest = root_map(vec![(
+            "workspace",
+            map(vec![(
+                "metadata",
+                map(vec![(
+                    "release",
+                    map(vec![(
+                        "github",
+                        map(vec![(
+                            "installer_variant",
+                            Value::string("oxdock".to_string()),
+                        )]),
+                    )]),
+                )]),
+            )]),
+        )]);
+        let default = Value::string("fallback".to_string());
+        // Present leaves return verbatim at depth 1 and beyond: a
+        // bare STRING key and a one-element LIST key agree.
+        assert!(
+            map_get_from_value(
+                &manifest,
+                &Value::string("workspace".to_string()),
+                default.clone()
+            )
+            .expect("depth 1 string")
+            .as_map()
+            .expect("map")
+            .contains_key("metadata")
+        );
+        assert!(
+            map_get_from_value(&manifest, &path_key(&["workspace"]), default.clone())
+                .expect("depth 1 list")
+                .as_map()
+                .expect("map")
+                .contains_key("metadata")
+        );
+        assert_eq!(
+            map_get_from_value(
+                &manifest,
+                &path_key(&[
+                    "workspace",
+                    "metadata",
+                    "release",
+                    "github",
+                    "installer_variant",
+                ]),
+                default.clone(),
+            )
+            .expect("deep leaf")
+            .as_str(),
+            Some("oxdock")
+        );
+        // Absent segments at the first, middle, and last level return
+        // the default.
+        for path in [
+            vec!["nope"],
+            vec!["workspace", "nope"],
+            vec!["workspace", "metadata", "release", "github", "nope"],
+        ] {
+            assert_eq!(
+                map_get_from_value(&manifest, &path_key(&path), default.clone())
+                    .expect("absent returns default")
+                    .as_str(),
+                Some("fallback"),
+                "path {path:?} defaults"
+            );
+        }
+        // An absent STRING key returns the default too.
+        assert_eq!(
+            map_get_from_value(
+                &manifest,
+                &Value::string("nope".to_string()),
+                default.clone()
+            )
+            .expect("absent string")
+            .as_str(),
+            Some("fallback")
+        );
+        // An empty path returns the input itself.
+        assert_eq!(
+            map_get_from_value(&manifest, &Value::list(vec![]), default).expect("empty path"),
+            Value::map(manifest.clone())
+        );
+    }
+
+    #[test]
+    fn map_get_rejects_non_map_intermediates_but_returns_non_map_leaves() {
+        use std::collections::BTreeMap;
+        let mut inner = BTreeMap::new();
+        inner.insert("metadata".to_string(), Value::string("nope".to_string()));
+        let mut root = BTreeMap::new();
+        root.insert("workspace".to_string(), Value::map(inner));
+        // A non-MAP leaf at the final segment returns verbatim: only
+        // intermediates must be maps.
+        assert_eq!(
+            map_get_from_value(
+                &root,
+                &Value::list(vec![
+                    Value::string("workspace".to_string()),
+                    Value::string("metadata".to_string()),
+                ]),
+                Value::string("fallback".to_string()),
+            )
+            .expect("leaf returns verbatim")
+            .as_str(),
+            Some("nope")
+        );
+        // A non-MAP intermediate fails naming the consumed prefix.
+        let err = map_get_from_value(
+            &root,
+            &Value::list(vec![
+                Value::string("workspace".to_string()),
+                Value::string("metadata".to_string()),
+                Value::string("release".to_string()),
+            ]),
+            Value::string("fallback".to_string()),
+        )
+        .expect_err("non-map intermediate must fail");
+        assert_eq!(
+            err.key(),
+            args_diag::KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE
+        );
+        assert_eq!(
+            err.message(),
+            "MAP_GET path 'workspace.metadata' is STRING, not MAP"
+        );
     }
 
     #[test]
