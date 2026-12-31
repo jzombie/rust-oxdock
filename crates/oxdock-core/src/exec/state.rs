@@ -184,6 +184,14 @@ pub struct ExecState<P: ProcessManager> {
     /// a blocking foreground process. Unlike `inside_async`, this does not
     /// affect end-of-pipeline named-task reaping.
     pub(super) cancellable: bool,
+    /// Shell-form `RUN` argument resolution in progress: while set,
+    /// string-literal template expansion (`expand_string`) fails
+    /// closed on `LIST` placeholders instead of space-joining into
+    /// shell text. Set only by the `RUN` resolve owners, inherited
+    /// by inline blocks (same state), cleared across script `FUNC`
+    /// boundaries and in `fork` (async children start clean; their
+    /// own `RUN` steps set it again).
+    pub(super) in_run_shell_arg: bool,
     /// Scope floor for the end-of-body reaper: task ids at or above this
     /// joined at scope end, older ones ignored. Set only by `TIMEOUT`
     /// (snapshot of the task-id counter at scope entry), so a worker the
@@ -2519,6 +2527,7 @@ impl<P: ProcessManager> ExecState<P> {
             // the same cap their spawner was admitted under.
             live_tasks: Arc::clone(&self.live_tasks),
             inside_async: true,
+            in_run_shell_arg: false,
             keeper_expiry: None,
             cancellable: self.cancellable,
             reap_floor: self.reap_floor,

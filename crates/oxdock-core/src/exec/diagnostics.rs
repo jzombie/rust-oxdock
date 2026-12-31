@@ -62,15 +62,16 @@ pub use oxdock_binder::diagnostics::{
     KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD, KEY_DSL_CHECK_REDECLARE_CONST, KEY_DSL_CHECK_REDECLARE_LET,
     KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV, KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR,
     KEY_DSL_CHECK_RETURN_CROSSES_ASYNC, KEY_DSL_CHECK_RETURN_OUTSIDE, KEY_DSL_CHECK_RPN_LEFTOVER,
-    KEY_DSL_CHECK_RPN_UNDERFLOW, KEY_DSL_CHECK_STEP_WRAP, KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
-    KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH, KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT,
-    KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE, KEY_DSL_CHECK_UNDECLARED_ENV, KEY_DSL_CHECK_UNDECLARED_SET,
-    KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR, KEY_DSL_CHECK_UNDEFINED_VAR, KEY_DSL_CHECK_UNKNOWN_FIELD,
-    KEY_DSL_CHECK_UNKNOWN_FUNCTION, KEY_DSL_CHECK_UNKNOWN_OPTION, KEY_DSL_CHECK_VAR_NOT_GUARANTEED,
-    KEY_DSL_CHECK_VAR_TAG, KEY_DSL_CHECK_VOID_BLOCK_BIND, KEY_DSL_CHECK_VOID_IN_ARITHMETIC,
-    KEY_DSL_CHECK_VOID_NO_VALUE, KEY_DSL_CHECK_VOID_TO_COMPARE, KEY_DSL_CHECK_VOID_TO_CONDITION,
-    KEY_DSL_CHECK_VOID_TO_NEGATE, KEY_DSL_CHECK_VOID_TO_NOT, KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED,
-    KEY_DSL_FUNC_OPTIONAL_PARAM, KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP, KEY_DSL_FUNC_PARAM_TYPE,
+    KEY_DSL_CHECK_RPN_UNDERFLOW, KEY_DSL_CHECK_RUN_LIST_IN_SHELL, KEY_DSL_CHECK_STEP_WRAP,
+    KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED, KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH,
+    KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT, KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE,
+    KEY_DSL_CHECK_UNDECLARED_ENV, KEY_DSL_CHECK_UNDECLARED_SET, KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR,
+    KEY_DSL_CHECK_UNDEFINED_VAR, KEY_DSL_CHECK_UNKNOWN_FIELD, KEY_DSL_CHECK_UNKNOWN_FUNCTION,
+    KEY_DSL_CHECK_UNKNOWN_OPTION, KEY_DSL_CHECK_VAR_NOT_GUARANTEED, KEY_DSL_CHECK_VAR_TAG,
+    KEY_DSL_CHECK_VOID_BLOCK_BIND, KEY_DSL_CHECK_VOID_IN_ARITHMETIC, KEY_DSL_CHECK_VOID_NO_VALUE,
+    KEY_DSL_CHECK_VOID_TO_COMPARE, KEY_DSL_CHECK_VOID_TO_CONDITION, KEY_DSL_CHECK_VOID_TO_NEGATE,
+    KEY_DSL_CHECK_VOID_TO_NOT, KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED, KEY_DSL_FUNC_OPTIONAL_PARAM,
+    KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP, KEY_DSL_FUNC_PARAM_TYPE,
     KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE, KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH,
     KEY_DSL_IMPORT_NOT_IN_CLOSURE, KEY_DSL_MAP_DUPLICATE_FIELD, KEY_DSL_TYPING_AMBIGUOUS,
     KEY_DSL_TYPING_BARE_HANDLE, KEY_DSL_TYPING_BARE_LIST, KEY_DSL_TYPING_BARE_MAP,
@@ -99,19 +100,20 @@ pub use oxdock_binder::diagnostics::{
     check_pipe_mismatch, check_placeholder_unknown, check_record_unknown_field,
     check_redeclare_const, check_redeclare_let, check_remote_undeclared_env,
     check_remote_unknown_var, check_render_null, check_return_crosses_async, check_return_outside,
-    check_rpn_leftover, check_rpn_underflow, check_step_wrap, check_template_arg_allowed,
-    check_template_arg_depth, check_template_arity_exact, check_template_arity_range,
-    check_undeclared_env, check_undeclared_set, check_undefined_script_var, check_undefined_var,
-    check_unknown_field, check_unknown_function, check_unknown_option, check_var_not_guaranteed,
-    check_var_tag, check_void_block_bind, check_void_in_arithmetic, check_void_no_value,
-    check_void_to_compare, check_void_to_condition, check_void_to_negate, check_void_to_not,
-    func_optional_before_required, func_optional_param, func_optional_without_map, func_param_type,
-    func_param_values_without_type, import_export_type_mismatch, import_not_in_closure,
-    map_duplicate_field, typing_ambiguous, typing_bare_handle, typing_bare_list, typing_bare_map,
-    typing_default_mismatch, typing_empty_union, typing_handle_arity, typing_harvest_collision,
-    typing_list_arity, typing_map_bare, typing_max_depth, typing_max_depth_spelled,
-    typing_mixed_literal_union, typing_no_args, typing_rest_head, typing_rest_no_fields,
-    typing_unknown, typing_unregistered, typing_void_position,
+    check_rpn_leftover, check_rpn_underflow, check_run_list_in_shell, check_step_wrap,
+    check_template_arg_allowed, check_template_arg_depth, check_template_arity_exact,
+    check_template_arity_range, check_undeclared_env, check_undeclared_set,
+    check_undefined_script_var, check_undefined_var, check_unknown_field, check_unknown_function,
+    check_unknown_option, check_var_not_guaranteed, check_var_tag, check_void_block_bind,
+    check_void_in_arithmetic, check_void_no_value, check_void_to_compare, check_void_to_condition,
+    check_void_to_negate, check_void_to_not, func_optional_before_required, func_optional_param,
+    func_optional_without_map, func_param_type, func_param_values_without_type,
+    import_export_type_mismatch, import_not_in_closure, map_duplicate_field, typing_ambiguous,
+    typing_bare_handle, typing_bare_list, typing_bare_map, typing_default_mismatch,
+    typing_empty_union, typing_handle_arity, typing_harvest_collision, typing_list_arity,
+    typing_map_bare, typing_max_depth, typing_max_depth_spelled, typing_mixed_literal_union,
+    typing_no_args, typing_rest_head, typing_rest_no_fields, typing_unknown, typing_unregistered,
+    typing_void_position,
 };
 pub use oxdock_exec::diagnostics::{
     KEY_DSL_COERCE_CHECK_FAILED, KEY_DSL_COERCE_PIPE_TO_STRING, KEY_DSL_COERCE_STRING_TO_PIPE,
@@ -189,12 +191,12 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_RUN_CANCELLED, KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
     KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG, KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG,
     KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG, KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
-    KEY_DSL_EVAL_RUN_EXIT_STATUS, KEY_DSL_EVAL_RUN_NEEDS_PROGRAM, KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
-    KEY_DSL_EVAL_RUN_SPAWN_FAILED, KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
-    KEY_DSL_EVAL_SCOPE_UNDERFLOW, KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED,
-    KEY_DSL_EVAL_SET_EXECUTABLE_FAILED, KEY_DSL_EVAL_SLEEP_CANCELLED,
-    KEY_DSL_EVAL_SNAPSHOT_CONTEXT, KEY_DSL_EVAL_STDIN_LOCK_FAILED, KEY_DSL_EVAL_STDIN_READ_FAILED,
-    KEY_DSL_EVAL_STREAM_WRITE_FAILED, KEY_DSL_EVAL_SYMLINK_FAILED,
+    KEY_DSL_EVAL_RUN_EXIT_STATUS, KEY_DSL_EVAL_RUN_LIST_IN_SHELL, KEY_DSL_EVAL_RUN_NEEDS_PROGRAM,
+    KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS, KEY_DSL_EVAL_RUN_SPAWN_FAILED,
+    KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE, KEY_DSL_EVAL_SCOPE_UNDERFLOW,
+    KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED, KEY_DSL_EVAL_SET_EXECUTABLE_FAILED,
+    KEY_DSL_EVAL_SLEEP_CANCELLED, KEY_DSL_EVAL_SNAPSHOT_CONTEXT, KEY_DSL_EVAL_STDIN_LOCK_FAILED,
+    KEY_DSL_EVAL_STDIN_READ_FAILED, KEY_DSL_EVAL_STREAM_WRITE_FAILED, KEY_DSL_EVAL_SYMLINK_FAILED,
     KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME, KEY_DSL_EVAL_TASK_CAP_EXCEEDED, KEY_DSL_EVAL_TASK_NOT_FOUND,
     KEY_DSL_EVAL_TASK_NOT_HANDLE, KEY_DSL_EVAL_TASK_VAR_UNDEFINED, KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
     KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER, KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
@@ -337,11 +339,11 @@ pub use oxdock_exec::diagnostics::{
     eval_run_argv_cancelled, eval_run_argv_exit_status, eval_run_argv_spawn_failed,
     eval_run_argv_unexpected_capture, eval_run_cancelled, eval_run_exec_element_needs_string,
     eval_run_exec_permit_arg, eval_run_exec_pipe_arg, eval_run_exec_requires_arg,
-    eval_run_exec_semaphore_arg, eval_run_exit_status, eval_run_needs_program,
-    eval_run_pty_exit_status, eval_run_snapshot_context, eval_run_spawn_failed,
-    eval_run_unexpected_capture, eval_scope_underflow, eval_scratch_materialize_failed,
-    eval_set_executable_failed, eval_sleep_cancelled, eval_stdin_lock_failed,
-    eval_stdin_read_failed, eval_stream_write_failed, eval_symlink_failed,
+    eval_run_exec_semaphore_arg, eval_run_exit_status, eval_run_list_in_shell,
+    eval_run_needs_program, eval_run_pty_exit_status, eval_run_snapshot_context,
+    eval_run_spawn_failed, eval_run_unexpected_capture, eval_scope_underflow,
+    eval_scratch_materialize_failed, eval_set_executable_failed, eval_sleep_cancelled,
+    eval_stdin_lock_failed, eval_stdin_read_failed, eval_stream_write_failed, eval_symlink_failed,
     eval_symlink_no_file_name, eval_task_cap_exceeded, eval_task_not_found, eval_task_not_handle,
     eval_task_var_undefined, eval_template_empty_env, eval_template_empty_placeholder,
     eval_template_missing_key, eval_template_placeholder_miss, eval_timeout_deadline,
@@ -1148,6 +1150,7 @@ mod tests {
             check_template_arg_allowed("step 1", "top", "F", "p", &["a"], "b").key(),
             check_template_arg_depth().key(),
             check_render_null("x").key(),
+            check_run_list_in_shell().key(),
             check_empty_placeholder_arg().key(),
             check_invalid_placeholder_arg("x").key(),
             check_invalid_map_entry("e").key(),
@@ -1424,10 +1427,11 @@ mod tests {
             eval_pipe_not_utf8("ASSERT", &String::from_utf8(vec![0xff]).unwrap_err()).key(),
             eval_run_spawn_failed("echo hi", &reason_sample("x")).key(),
             eval_run_argv_spawn_failed(&["echo".to_string()], &reason_sample("x")).key(),
-            eval_run_exec_pipe_arg().key(),
-            eval_run_exec_semaphore_arg().key(),
-            eval_run_exec_permit_arg().key(),
-            eval_run_exec_element_needs_string("map").key(),
+            eval_run_exec_pipe_arg(0).key(),
+            eval_run_exec_semaphore_arg(0).key(),
+            eval_run_exec_permit_arg(0).key(),
+            eval_run_exec_element_needs_string("map", 0).key(),
+            eval_run_list_in_shell().key(),
             eval_sleep_cancelled().key(),
             eval_copy_failed("a", "b", &reason_sample("x")).key(),
             eval_copy_git_failed("r", "a", "b", &reason_sample("x")).key(),
@@ -2292,24 +2296,28 @@ mod tests {
                 .starts_with("RUN [\"echo\"]: ")
         );
         assert_eq!(
-            eval_run_exec_pipe_arg().message(),
-            "cannot pass PIPE as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with LET $var: STRING = ... instead."
+            eval_run_exec_pipe_arg(0).message(),
+            "RUN exec form element 0: cannot pass PIPE as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with LET $var: STRING = ... instead."
         );
         assert_eq!(
-            eval_run_exec_semaphore_arg().message(),
-            "cannot pass SEMAPHORE as a command argument: semaphores coordinate task access between steps, not text."
+            eval_run_exec_semaphore_arg(2).message(),
+            "RUN exec form element 2: cannot pass SEMAPHORE as a command argument: semaphores coordinate task access between steps, not text."
         );
         assert_eq!(
-            eval_run_exec_permit_arg().message(),
-            "cannot pass PERMIT as a command argument: permits grant scoped task access, not text."
+            eval_run_exec_permit_arg(1).message(),
+            "RUN exec form element 1: cannot pass PERMIT as a command argument: permits grant scoped task access, not text."
         );
         assert_eq!(
-            eval_run_exec_element_needs_string("map").message(),
-            "RUN exec form element must be a string, got map"
+            eval_run_list_in_shell().message(),
+            "cannot expand LIST value in shell-form RUN: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use RUN [\"cmd\", $list, ...] for direct argv, LIST_APPEND to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
         );
         assert_eq!(
-            eval_run_exec_element_needs_string("task handle task#7").message(),
-            "RUN exec form element must be a string, got task handle task#7"
+            eval_run_exec_element_needs_string("map", 2).message(),
+            "RUN exec form element 2 must be a string, got map"
+        );
+        assert_eq!(
+            eval_run_exec_element_needs_string("task handle task#7", 0).message(),
+            "RUN exec form element 0 must be a string, got task handle task#7"
         );
         assert_eq!(
             eval_sleep_cancelled().message(),
@@ -3140,6 +3148,10 @@ mod tests {
             check_template_arg_depth()
                 .message()
                 .contains("nests too deep")
+        );
+        assert_eq!(
+            check_run_list_in_shell().message(),
+            "cannot expand LIST value in shell-form RUN: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use RUN [\"cmd\", $list, ...] for direct argv, LIST_APPEND to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
         );
         assert_eq!(
             check_empty_placeholder_arg().message(),

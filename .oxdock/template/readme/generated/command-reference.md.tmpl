@@ -11,7 +11,7 @@ See the [changelog]({{ $global.changelog_url }}) for what changed in each releas
 | [`INHERIT_ENV`](#inherit_env) | `INHERIT_ENV [<key>, ...]` |
 | [`ECHO`](#echo) | `ECHO <message>` |
 | [`ECHO_STDERR`](#echo_stderr) | `ECHO_STDERR <message>` |
-| [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...]` |
+| [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...] \| RUN $list` |
 | [`COPY`](#copy) | `COPY [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] [--from-host \| --to-host] <from> <to>` |
 | [`COPY_GIT`](#copy_git) | `COPY_GIT [--include-dirty] <rev> <src> <dst>` |
 | [`SYMLINK`](#symlink) | `SYMLINK [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] <from> <to>` |

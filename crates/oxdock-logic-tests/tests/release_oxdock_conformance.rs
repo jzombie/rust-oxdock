@@ -2112,14 +2112,36 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
         argv.iter().any(|s| s.contains("rustup target add")),
         "the leg installs its target via argv (no shell quoting drift): {argv:?}"
     );
-    // Variable-flag RUN lowers through the shell form (the DSL has
-    // no argv spread), so the test pins the exact joined command:
-    // every element is a validated single token (triple, package,
-    // caller-passed flags), and any drift fails here.
+    // RUN $argv spawns direct argv (#481): the cargo invocation is
+    // recorded as exact argv words (triple, package, caller-passed
+    // flags), and no shell call carries cargo build.
+    let argv_calls: Vec<Vec<String>> = binding
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args) => Some(args.clone()),
+            Call::Shell(_) => None,
+        })
+        .collect();
+    let expected: Vec<String> = [
+        "cargo",
+        "build",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+        "-p",
+        "demo",
+        "--all-features",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     assert!(
-        shells.iter().any(|s| s
-            == "cargo build --release --target x86_64-unknown-linux-musl -p demo --all-features"),
-        "the leg compiles the exact command: {shells:?}"
+        argv_calls.contains(&expected),
+        "the leg compiles via direct argv: {argv_calls:?}"
+    );
+    assert!(
+        !shells.iter().any(|s| s.contains("cargo build")),
+        "cargo build must not ride the shell: {shells:?}"
     );
     Ok(())
 }
@@ -3087,19 +3109,43 @@ fn oxdock_build_stages_both_formats_and_configured_assets() -> Result<()> {
             );
         }
     }
-    let shells: Vec<String> = run
-        .manager
-        .calls()
+    let calls = run.manager.calls();
+    let shells: Vec<String> = calls
         .iter()
         .filter_map(|call| match call {
             Call::Shell(script) => Some(script.clone()),
             Call::Argv(_) => None,
         })
         .collect();
+    // RUN $argv spawns direct argv (#481): manifest build args reach
+    // cargo as exact argv words, never as a joined shell string.
+    let argv_calls: Vec<Vec<String>> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Argv(args) => Some(args.clone()),
+            Call::Shell(_) => None,
+        })
+        .collect();
+    let expected: Vec<String> = [
+        "cargo",
+        "build",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+        "-p",
+        "demo",
+        "--no-default-features",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     assert!(
-        shells.iter().any(|s| s
-            == "cargo build --release --target x86_64-unknown-linux-musl -p demo --no-default-features"),
-        "manifest build args reach cargo verbatim: {shells:?}"
+        argv_calls.contains(&expected),
+        "manifest build args reach cargo as argv: {argv_calls:?}"
+    );
+    assert!(
+        !shells.iter().any(|s| s.contains("cargo build")),
+        "cargo build must not ride the shell: {shells:?}"
     );
     Ok(())
 }
@@ -6248,15 +6294,20 @@ fn rust_build_guards_reject_bad_slugs_and_flags() -> Result<()> {
 }
 
 /// Staged child env of the recorded `cargo build` invocation
-/// (the variable-flag RUN lowers through the shell form),
-/// index-aligned with the call log.
+/// (`RUN $argv` spawns direct argv, #481), index-aligned with the
+/// call log.
 fn cargo_child_env(run: &LibRun) -> std::collections::HashMap<String, String> {
     run.manager
         .calls()
         .iter()
         .zip(run.manager.call_envs().iter())
         .find_map(|(call, staged)| match call {
-            Call::Shell(script) if script.contains("cargo build") => Some(staged.clone()),
+            Call::Argv(argv)
+                if argv.first().map(String::as_str) == Some("cargo")
+                    && argv.get(1).map(String::as_str) == Some("build") =>
+            {
+                Some(staged.clone())
+            }
             _ => None,
         })
         .expect("cargo build invocation must be recorded")
@@ -6491,11 +6542,13 @@ fn cargo_build_windows_leg_without_executables_fails_closed() -> Result<()> {
         "missing exes must fail closed naming the unchecked stage: {stderr}"
     );
     assert!(
-        run.manager
-            .calls()
-            .iter()
-            .any(|call| matches!(call, Call::Shell(script) if script.contains("cargo build"))),
-        "cargo itself runs (mocked) before the import gate"
+        run.manager.calls().iter().any(|call| matches!(
+            call,
+            Call::Argv(argv)
+                if argv.first().map(String::as_str) == Some("cargo")
+                    && argv.get(1).map(String::as_str) == Some("build")
+        )),
+        "cargo itself runs (mocked, direct argv) before the import gate"
     );
     Ok(())
 }

@@ -1147,9 +1147,10 @@ FUNC SETUP_TARGET($target: STRING): VOID {
 }
 
 # One build-flag token: a plain flag like --all-features. The
-# single owner behind CARGO_BUILD and RESOLVE_BUILD_ARGS: the
-# variable-flag RUN lowers through the shell form, so every
-# element must be one safe token before it joins the command.
+# single owner behind CARGO_BUILD and RESOLVE_BUILD_ARGS: every
+# caller-supplied flag must match the plain-flag shape before it
+# reaches cargo. This is flag policy, not shell safety: RUN $argv
+# spawns direct argv, so elements never meet a shell.
 FUNC ASSERT_BUILD_ARG($arg: STRING): VOID {
   IF !TEXT_MATCH($arg, "^--?[A-Za-z0-9][A-Za-z0-9_,=.:+/-]*$") {
     FAIL "invalid build arg {{ $arg }} (want a plain flag like --all-features)"
@@ -1191,10 +1192,11 @@ FUNC ASSERT_STATIC_CRT($target: STRING): VOID {
 # live here, not in SETUP_TARGET: ENV is call-scoped, so CC_* and
 # RUSTFLAGS must be set where cargo runs. target/ is created here,
 # never assumed: a fresh checkout reaches the build without it.
-# The variable-flag RUN lowers through the shell form (the DSL has
-# no argv spread), so every element is validated as a single token
-# first through ASSERT_BUILD_ARG. Never build elements from
-# untrusted input. Each flag is staged only on the branch that
+# RUN $argv spawns direct argv (#481): elements reach cargo as
+# literal words, so no shell quoting applies. Every element is
+# still validated as a plain flag first through ASSERT_BUILD_ARG
+# (flag policy). Never build elements from untrusted input.
+# Each flag is staged only on the branch that
 # uses it, with the RUN inside the same block (ENV inside IF is
 # block-scoped and reverts at block exit): branches that stage
 # nothing pass no empty RUSTFLAGS or CC_* at all, because an
@@ -1502,13 +1504,13 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
   [env:GITHUB_ACTIONS] {
     ECHO "::group::Publish workspace (dry-run)"
   }
-  # Literal argv in both branches: the DSL has no argv spread, and a
-  # variable argv would lower the probe through the shell form.
+  # One dynamic argv list: RUN $argv spawns direct argv (#481), so
+  # the conditional --no-verify appends as one literal word.
+  LET $argv: LIST<STRING> = ["cargo", "publish", "--workspace", "--dry-run"]
   IF $skip_verify {
-    RUN ["cargo", "publish", "--workspace", "--dry-run", "--no-verify"]
-  } ELSE {
-    RUN ["cargo", "publish", "--workspace", "--dry-run"]
+    LIST_APPEND $argv "--no-verify"
   }
+  RUN $argv
   [env:GITHUB_ACTIONS] {
     ECHO "::endgroup::"
   }
