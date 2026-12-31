@@ -7106,7 +7106,7 @@ fn parse_text_matches_file_loader_and_placeholder() {
     "#})
     .expect("parse ok");
     let (_, files) = run_with_mock_fs(&steps);
-    assert_eq!(file_content(&files, "parity.txt"), b"{\"a\":1}\n");
+    assert_eq!(file_content(&files, "parity.txt"), b"{\"a\":1}");
     assert_eq!(
         file_content(&files, "expanded.txt"),
         b"parsed \"a\": 1 and \"a\": 1"
@@ -7128,11 +7128,11 @@ fn to_json_placeholder_forms_match_let_forms() {
     let (_, files) = run_with_mock_fs(&steps);
     assert_eq!(
         file_content(&files, "compact.txt"),
-        b"{\"a\":[true],\"b\":1}\n"
+        b"{\"a\":[true],\"b\":1}"
     );
     assert_eq!(
         file_content(&files, "pretty.txt"),
-        b"{\n  \"a\": [\n    true\n  ],\n  \"b\": 1\n}\n"
+        b"{\n  \"a\": [\n    true\n  ],\n  \"b\": 1\n}"
     );
 }
 

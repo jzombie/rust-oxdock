@@ -1931,19 +1931,20 @@ fn grep_rejects_wrong_typed_invert_option() {
 
 #[test]
 fn to_json_pretty_option_formats_canonically() {
-    // The trailing options MAP opts into two-space indent: sorted
-    // keys and one trailing newline, while omitted options and
-    // `pretty: false` stay compact. Miri-clean: no filesystem.
+    // The trailing options MAP opts into two-space indent with
+    // sorted keys, while omitted options and `pretty: false` stay
+    // compact. No trailing newline in either form.
+    // Miri-clean: no filesystem.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD]
         LET $compact: STRING = TO_JSON({b: 1, a: [true]})
-        ASSERT_EQ $compact "{\"a\":[true],\"b\":1}\n"
+        ASSERT_EQ $compact "{\"a\":[true],\"b\":1}"
         LET $explicit_compact: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
-        ASSERT_EQ $explicit_compact "{\"a\":[true],\"b\":1}\n"
+        ASSERT_EQ $explicit_compact "{\"a\":[true],\"b\":1}"
         LET $empty_opts: STRING = TO_JSON({b: 1, a: [true]}, {})
-        ASSERT_EQ $empty_opts "{\"a\":[true],\"b\":1}\n"
+        ASSERT_EQ $empty_opts "{\"a\":[true],\"b\":1}"
         LET $pretty: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
         LET $expected_pretty: STRING = """
             {
@@ -1953,17 +1954,17 @@ fn to_json_pretty_option_formats_canonically() {
               "b": 1
             }
             """
-        ASSERT_EQ $pretty "{{ $expected_pretty }}\n"
+        ASSERT_EQ $pretty $expected_pretty
         LET $dyn_opts: MAP<ANY> = PARSE_JSON("{\"pretty\": true}")
         LET $dyn_pretty: STRING = TO_JSON({b: 1, a: [true]}, $dyn_opts)
-        ASSERT_EQ $dyn_pretty "{{ $expected_pretty }}\n"
+        ASSERT_EQ $dyn_pretty $expected_pretty
         LET $dyn_off: MAP<ANY> = PARSE_JSON("{\"pretty\": false}")
         LET $dyn_compact: STRING = TO_JSON({b: 1, a: [true]}, $dyn_off)
-        ASSERT_EQ $dyn_compact "{\"a\":[true],\"b\":1}\n"
+        ASSERT_EQ $dyn_compact "{\"a\":[true],\"b\":1}"
         LET $scalar: STRING = TO_JSON(1, {pretty: true})
-        ASSERT_EQ $scalar "1\n"
+        ASSERT_EQ $scalar "1"
         LET $text: STRING = TO_JSON("x", {pretty: true})
-        ASSERT_EQ $text "\"x\"\n"
+        ASSERT_EQ $text "\"x\""
     "#};
     run_script(&root, script).expect("pretty and compact forms run");
 }

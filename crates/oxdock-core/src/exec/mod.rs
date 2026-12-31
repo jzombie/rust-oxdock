@@ -892,12 +892,11 @@ fn wants_json_arg(tag: &TypeTag) -> bool {
 }
 
 /// Single owner for `--call` result rendering: a returned [`Value`]
-/// as compact single-line JSON, mirroring `TO_JSON` without the
-/// trailing newline. Fails closed on unencodable words (handles),
-/// so the pipeline never captures a half-rendered map.
+/// as compact single-line JSON, matching the compact `TO_JSON`
+/// form. Fails closed on unencodable words (handles), so the
+/// pipeline never captures a half-rendered map.
 pub fn call_result_json(value: &Value) -> DiagnosticResult<String> {
-    let json = self::args::value_to_json(value)?;
-    serde_json::to_string(&json).map_err(|err| self::diagnostics::std_to_json_encode_failed(&err))
+    self::args::value_to_json_string(value, false)
 }
 
 /// Single owner for exported-function invocation: resolve through

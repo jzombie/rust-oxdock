@@ -159,10 +159,10 @@ fn cargo_package<P: ProcessManager>(
 
 /// Render one member values file: manifest name and description with the
 /// committed `name` override winning, encoded through the core pretty
-/// `TO_JSON` form (sorted keys, two-space indent, one trailing newline).
-/// `existing` may be an empty map when no values file exists yet; a
-/// missing `name` there keeps the manifest name instead of failing.
-/// Shared with the run-once intake.
+/// form (sorted keys, two-space indent) plus one trailing newline for
+/// the file. `existing` may be an empty map when no values file exists
+/// yet; a missing `name` there keeps the manifest name instead of
+/// failing. Shared with the run-once intake.
 #[oxdock_func(pure, returns = TypeTag::String)]
 fn package_values_json(
     /// Manifest name and description; closed: extras fail at the boundary.
@@ -192,7 +192,9 @@ fn package_values_json(
     let mut entries = BTreeMap::new();
     entries.insert("name".to_string(), Value::string(final_name));
     entries.insert("description".to_string(), Value::string(description));
-    oxdock_core::value_to_json_string(&Value::map(entries), true).map(Value::string)
+    let mut out = oxdock_core::value_to_json_string(&Value::map(entries), true)?;
+    out.push('\n');
+    Ok(Value::string(out))
 }
 
 /// The internal `RUST` plugin for the render engine. Registered only by
