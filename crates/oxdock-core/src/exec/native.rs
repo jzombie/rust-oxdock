@@ -3624,6 +3624,15 @@ fn base64_decode(
 /// instead of rendering as a silent empty. PATH values encode as
 /// their stored text, including paths nested inside maps and lists.
 ///
+/// A trailing options MAP carries `pretty`:
+/// `TO_JSON($value, {pretty: true})` indents with two spaces for
+/// canonical human-readable artifacts, still sorted and still with
+/// one trailing newline. The MAP omits freely in every context
+/// (AST, compiled math, and `{{ }}` placeholders alike), and a
+/// missing MAP or `pretty: false` keeps the compact single-line
+/// form. Unknown options and non-BOOL `pretty` values fail naming
+/// the option.
+///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
     name = "encode",
@@ -3635,14 +3644,36 @@ fn base64_decode(
     # PATH values encode as their stored text.
     LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
     ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+
+    # The pretty option indents with two spaces, keeps sorted keys, and ends with one newline.
+    LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+    LET $expected_pretty: STRING = """
+        {
+          "a": [
+            true
+          ],
+          "b": 1
+        }
+        """
+    ASSERT_EQ $pretty_json "{{ $expected_pretty }}\n"
+    ASSERT_EQ TEXT_TRIM($pretty_json) $expected_pretty
+
+    # Omitting the options MAP, or setting pretty to false, stays compact.
+    LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+    ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}\n"
     "###
 )]
 fn to_json(
     /// Value to encode as JSON.
     #[union(String, Int, Float, Bool, Null, Path, List, Map)]
     value: Value,
+    /// Encoding settings: `pretty`. Omittable: a missing options MAP fills `{}`.
+    #[options("pretty?: BOOL")]
+    #[optional]
+    options: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {
-    super::args::to_json_from_value(value)
+    let pretty = super::args::to_json_pretty_flag(&options)?;
+    super::args::to_json_from_value(value, pretty)
 }
 
 /// Registered spelling of [`type_of`] below: static narrowing

@@ -7114,6 +7114,29 @@ fn parse_text_matches_file_loader_and_placeholder() {
 }
 
 #[test]
+fn to_json_placeholder_forms_match_let_forms() {
+    // Pure placeholder calls carry the same argument counts as LET
+    // calls: omitted options fill `{}` compact, and an inline
+    // options literal pretty-prints, byte for byte.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = PARSE_JSON("{\"b\": 1, \"a\": [true]}")
+        WRITE compact.txt "{{ STD::TO_JSON($m) }}"
+        WRITE pretty.txt "{{ STD::TO_JSON($m, {pretty: true}) }}"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(
+        file_content(&files, "compact.txt"),
+        b"{\"a\":[true],\"b\":1}\n"
+    );
+    assert_eq!(
+        file_content(&files, "pretty.txt"),
+        b"{\n  \"a\": [\n    true\n  ],\n  \"b\": 1\n}\n"
+    );
+}
+
+#[test]
 fn resolve_tag_for_unit_accepts_unknown_map_spelling() {
     // `MAP<ANY>` is the declared unknown map: it resolves to a value
     // shape, and spaced or nested forms canonicalize onto shared
@@ -7817,7 +7840,7 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
     assert_eq!(
         signature("STD::TO_JSON"),
-        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP"
+        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP, MAP"
     );
 }
 

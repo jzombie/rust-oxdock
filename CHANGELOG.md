@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- `STD::TO_JSON($value, {pretty: true})` (#339): the trailing options MAP opts into two-space indented JSON with sorted keys and one trailing newline, so DSL pipelines write canonical human-readable artifacts directly. Omitted options and `pretty: false` keep the compact one-line form, and unknown options plus non-BOOL `pretty` values fail closed naming the option.
+
 ### Changed
 
 - [breaking] `RUN $list` now runs the program directly, with no shell in between (#481). Each list element is passed as exactly one argument. If your script relied on shell features inside a list (pipes, redirects), it will break: keep that text in a `STRING` variable instead, which still runs through the shell. A list inside a larger command, such as `RUN echo $list`, now fails with an error instead of joining elements with spaces. Use `LIST_APPEND` to grow the list, pass it in an exec-form list, or join it into shell text with `STD::SHELL_JOIN_ARGS($list)`. Empty lists and non-text elements also fail before anything runs. `CARGO_BUILD` and the `PUBLISH_WORKSPACE` dry-run probe now use direct argv too.

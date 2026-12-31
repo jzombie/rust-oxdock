@@ -1422,12 +1422,40 @@ pub(crate) fn base64_decode_from_value(text: Value) -> DiagnosticResult<Value> {
 /// Value-semantics core of `TO_JSON()`: encode a script value as JSON
 /// with one trailing newline. Only template-safe shapes survive;
 /// anything else fails here instead of rendering as a silent empty.
-pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
+/// `pretty` selects the two-space indented form; the compact form
+/// stays the default and both keep sorted keys.
+pub(crate) fn to_json_from_value(value: Value, pretty: bool) -> DiagnosticResult<Value> {
     let json = value_to_json(&value)?;
-    let mut out =
-        serde_json::to_string(&json).map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
+    let mut out = if pretty {
+        serde_json::to_string_pretty(&json)
+    } else {
+        serde_json::to_string(&json)
+    }
+    .map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
     out.push('\n');
     Ok(Value::string(out))
+}
+
+/// Read the `pretty` flag from a `TO_JSON` options MAP: missing means
+/// compact output, `true` selects the indented form. A present
+/// non-BOOL value (including `null`) fails the BOOL shape check with
+/// the same keyed diagnostic `check_options` produces, so a dynamic
+/// map reaching here unvalidated fails closed instead of panicking.
+pub(crate) fn to_json_pretty_flag(options: &BTreeMap<String, Value>) -> DiagnosticResult<bool> {
+    match options.get("pretty") {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(pretty) => Ok(pretty),
+            None => Err(args_diag::check_option_value(
+                &oxdock_parser::check_value_at(
+                    &TypeTag::Bool,
+                    value,
+                    &format!("{}() option 'pretty'", super::function_names::FUNC_TO_JSON),
+                )
+                .expect_err("a non-BOOL word fails the BOOL shape check"),
+            )),
+        },
+    }
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
@@ -3515,14 +3543,14 @@ mod tests {
             "a".to_string(),
             Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
         );
-        let encoded = to_json_from_value(Value::map(entries))
+        let encoded = to_json_from_value(Value::map(entries), false)
             .expect("encode")
             .as_str()
             .expect("string")
             .to_string();
         assert_eq!(encoded, "{\"a\":[\"x\",true],\"b\":2}\n");
         assert_eq!(
-            to_json_from_value(Value::handle(1))
+            to_json_from_value(Value::handle(1), false)
                 .expect("handles project")
                 .as_str()
                 .expect("string"),
@@ -3531,10 +3559,89 @@ mod tests {
     }
 
     #[test]
+    fn to_json_pretty_indents_sorted_keys_with_one_trailing_newline() {
+        use std::collections::BTreeMap;
+        let encode = |v: Value| -> String {
+            to_json_from_value(v, true)
+                .expect("encode")
+                .as_str()
+                .expect("string")
+                .to_string()
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("b".to_string(), Value::int(2));
+        entries.insert(
+            "a".to_string(),
+            Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
+        );
+        assert_eq!(
+            encode(Value::map(entries)),
+            "{\n  \"a\": [\n    \"x\",\n    true\n  ],\n  \"b\": 2\n}\n",
+            "pretty MAP keeps sorted keys under two-space indent"
+        );
+        assert_eq!(
+            encode(Value::map(BTreeMap::new())),
+            "{}\n",
+            "empty MAP stays on one line"
+        );
+        assert_eq!(
+            encode(Value::list(Vec::new())),
+            "[]\n",
+            "empty LIST stays on one line"
+        );
+        assert_eq!(
+            encode(Value::int(1)),
+            "1\n",
+            "pretty scalar matches compact scalar"
+        );
+        assert_eq!(
+            encode(Value::string("x".to_string())),
+            "\"x\"\n",
+            "pretty STRING matches compact STRING"
+        );
+        assert_eq!(
+            encode(Value::handle(1)),
+            "{\n  \"task_id\": 1\n}\n",
+            "handle projection indents like any MAP"
+        );
+        assert!(
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), true).is_err(),
+            "DURATION still refuses in pretty mode"
+        );
+    }
+
+    #[test]
+    fn to_json_pretty_flag_rejects_non_bool_without_panicking() {
+        use std::collections::BTreeMap;
+        let flag = |value: Option<Value>| -> DiagnosticResult<bool> {
+            let mut options = BTreeMap::new();
+            if let Some(value) = value {
+                options.insert("pretty".to_string(), value);
+            }
+            to_json_pretty_flag(&options)
+        };
+        assert!(!flag(None).expect("missing reads compact"));
+        assert!(flag(Some(Value::bool(true))).expect("true reads pretty"));
+        assert!(!flag(Some(Value::bool(false))).expect("false reads compact"));
+        for value in [
+            Value::null(),
+            Value::string("yes".to_string()),
+            Value::int(1),
+        ] {
+            let err = flag(Some(value)).expect_err("non-BOOL pretty must fail closed");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("option 'pretty'") && text.contains("expected BOOL"),
+                "names the option and shape: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn to_json_encodes_paths_as_stored_text() {
         use std::collections::BTreeMap;
         let encode = |v: Value| -> String {
-            to_json_from_value(v)
+            to_json_from_value(v, false)
                 .expect("encode")
                 .as_str()
                 .expect("string")
@@ -3558,8 +3665,23 @@ mod tests {
             "nested PATH in a LIST encodes as stored text"
         );
         assert!(
-            to_json_from_value(Value::duration(std::time::Duration::from_secs(1))).is_err(),
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), false).is_err(),
             "DURATION still refuses: no defined JSON projection"
+        );
+        assert_eq!(
+            to_json_from_value(
+                Value::map({
+                    let mut entries = BTreeMap::new();
+                    entries.insert("out".to_string(), path_value("some-dir/sub"));
+                    entries
+                }),
+                true
+            )
+            .expect("encode pretty")
+            .as_str()
+            .expect("string"),
+            "{\n  \"out\": \"some-dir/sub\"\n}\n",
+            "nested PATH in a pretty MAP encodes as stored text"
         );
     }
 
