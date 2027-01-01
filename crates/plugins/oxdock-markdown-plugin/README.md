@@ -7,8 +7,8 @@ Markdown rendering for OxDock scripts through the Engine facade: MAP to table co
 ## Overview
 
 The MARKDOWN module renders record data as Markdown tables for
-reports and digests: `MAP_TO_MD_TABLE` takes one MAP (or a LIST of
-MAPs sharing keys) and returns aligned pipe-table text with union
+reports and digests: `MAP_TO_MD_TABLE` takes one `MAP` (or a `LIST` of
+`MAP`s sharing keys) and returns aligned pipe-table text with union
 columns, padded cells, and strict errors on shapes with no table in
 them. Import it with `IMPORT [STD, MARKDOWN]` in a runner that
 registers the host module on the [Engine facade](https://github.com/jzombie/rust-oxdock/blob/main/crates/oxdock-core/src/exec/engine.rs).
@@ -36,7 +36,7 @@ Markdown rendering for OxDock scripts.
 
 This crate exposes a `MARKDOWN` host module through the `Engine`
 facade: `MAP_TO_MD_TABLE` renders record data as an aligned Markdown
-table, one row per MAP and one column per key (issue 170). It is callable as a DSL statement
+table, one row per `MAP` and one column per key (issue 170). It is callable as a DSL statement
 after `IMPORT [MARKDOWN]` and inside placeholders as
 `{{ MARKDOWN::MAP_TO_MD_TABLE($var) }}`. Table logic lives in
 `markdown`, the single source the host wrapper calls into.
@@ -48,7 +48,7 @@ Callable as `MODULE::NAME(...)` in expressions (or bare `NAME(...)` with the mod
 
 ### MAP_TO_MD_TABLE
 
-Render record data as an aligned Markdown table: one row per MAP,
+Render record data as an aligned Markdown table: one row per `MAP`,
 one column per key. Fails strict on shapes with no table in them.
 
 
@@ -58,7 +58,7 @@ one column per key. Fails strict on shapes with no table in them.
 
 **Parameters:**
 
-- `$map` (`MAP<ANY>|LIST<MAP<ANY>>`): Record data: a MAP renders one row, a LIST of MAPs renders one row per entry with union columns.
+- `$map` (`MAP<ANY>|LIST<MAP<ANY>>`): Record data: a `MAP` renders one row, a `LIST` of `MAP`s renders one row per entry with union columns.
 
 **Returns:** `STRING`
 
@@ -76,7 +76,7 @@ ASSERT_EQ $table "| name | stars |\n| ---- | ----- |\n| demo | 3     |\n"
 
 Parse markdown headings into a structured list.
 
-Immediate helper for assembly and tests: returns one MAP per
+Immediate helper for assembly and tests: returns one `MAP` per
 heading with `level`, `text`, and `anchor` keys.
 
 **Signature:** `PARSE($md: STRING): LIST<ANY>`

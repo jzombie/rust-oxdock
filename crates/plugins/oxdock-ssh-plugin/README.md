@@ -177,7 +177,7 @@ Open an SSH client session into pipes.
 Open an SSH client session and pump its shell channel through
 explicit pipes until it closes. Must run inside `ASYNC`, beside
 the pump tasks. Under `--offline` the dial bails before any
-socket work. The result MAP carries `exit_status`, or -1 when the
+socket work. The result `MAP` carries `exit_status`, or -1 when the
 server sent none.
 
 **Signature:** `SSH_CONNECT($target: STRING, $username: STRING, $password: STRING, $in_pipe: PIPE, $out_pipe: PIPE): MAP<closed: BOOL, exit_status: INT>`
@@ -286,7 +286,7 @@ Run argv on a remote host over SSH and collect the result.
 
 Run one argv vector on a remote host over SSH and collect the
 result. Stateless by design: every call carries its target,
-credentials, and argv, holds no session, and returns one MAP with
+credentials, and argv, holds no session, and returns one `MAP` with
 `exit`, `stdout`, `stderr`, `truncated`, and `timed_out`. A retry
 after a dropped channel repeats the same bytes, so idempotent
 commands make retries boring.
@@ -315,7 +315,7 @@ the wait and returns whatever arrived with `timed_out`. `exit` is
 - `$password` (`STRING`): Inner credentials for the SSH session.
 - `$argv` (`LIST<STRING>`): Program and arguments to run remotely; joined once, by the
   plugin, with POSIX shell quoting.
-- `$options` (`MAP<timeout?: DURATION|STRING, max_bytes?: INT>`): `timeout` DURATION|STRING (default 60s) and `max_bytes` INT
+- `$options` (`MAP<timeout?: DURATION|STRING, max_bytes?: INT>`): `timeout` `DURATION|STRING` (default 60s) and `max_bytes` `INT`
   (default 8 MiB per stream).
   - `timeout` (`DURATION|STRING`, optional)
   - `max_bytes` (`INT`, optional)
@@ -375,7 +375,7 @@ Mint a random server password (256 bits, hex).
 Each call draws fresh OS-RNG key material and renders 64
 lowercase hex chars, so committed scripts carry no usable
 credential: mint at runtime, hand the value to both sides, drop
-it after. Pure (no step context), so it runs anywhere a STRING
+it after. Pure (no step context), so it runs anywhere a `STRING`
 binds, including option maps and placeholders.
 
 **Signature:** `SSH_GENERATE_PASSWORD(): STRING`
@@ -407,7 +407,7 @@ Run a command under a sized local terminal into pipes.
 
 Run `argv` under a local pseudo-terminal and pump it through
 explicit pipes until the child exits. Must run inside `ASYNC`.
-Returns the INT exit code.
+Returns the `INT` exit code.
 
 `rows`/`cols` seed the initial size when positive, else the
 session's requested size (24x80 default). Outer window-changes
@@ -587,7 +587,7 @@ SSH_CLOSE($m.server)
 Run a command with piped stdio into explicit pipes.
 
 Run `argv` directly (no terminal) and pump it through explicit pipes
-until the child exits. Must run inside `ASYNC`. Returns the INT exit
+until the child exits. Must run inside `ASYNC`. Returns the `INT` exit
 code (-1 when the child died by signal).
 
 Bytes travel untouched: no init sequence, no newline translation, no
@@ -712,10 +712,10 @@ Serve SSH on a virtual service endpoint.
 
 Spin up an SSH server on a runner-mapped service. Unmapped and
 memory services bail: SSH needs a TCP socket.
-`options` takes required `username`/`password` STRINGs plus the
-optional `key_path` STRING (workspace-relative Ed25519 file,
+`options` takes required `username`/`password` `STRING`s plus the
+optional `key_path` `STRING` (workspace-relative Ed25519 file,
 load-or-create; blank keeps the ephemeral key) and the optional
-`idle_timeout` DURATION (quiet-connection kill, default 5m; zero
+`idle_timeout` `DURATION` (quiet-connection kill, default 5m; zero
 disables it for persistent sessions).
 
 **Signature:** `SSH_SERVE($bind: STRING, $options: MAP<username: STRING, password: STRING, key_path?: STRING, idle_timeout?: DURATION|STRING>): MAP<server: SSH_SERVER, addr: STRING, username: STRING, password: STRING, virtual: STRING>`

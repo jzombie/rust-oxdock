@@ -76,7 +76,7 @@ fn cell_text(value: &oxdock_parser::Value) -> DiagnosticResult<String> {
 /// Deliberately not the shared [`oxdock_core::value_to_json`]: this
 /// converter is lossy on purpose, and lossy has no place in a data
 /// boundary. Durations render through their human display form
-/// (`30s`), which no longer parses back to a DURATION word, and paths
+/// (`30s`), which no longer parses back to a `DURATION` word, and paths
 /// render through `to_string_lossy`, which silently replaces
 /// non-UTF-8 bytes instead of failing. Both are exactly right for
 /// display text a human reads, and both would corrupt machine output
@@ -127,8 +127,8 @@ fn to_json(value: &oxdock_parser::Value) -> DiagnosticResult<serde_json::Value> 
 
 /// Render record data as a Markdown table, dataframe style.
 ///
-/// Each object is one row and each key is one column: a bare MAP
-/// renders a single row, while a LIST of MAPs renders one row per
+/// Each object is one row and each key is one column: a bare `MAP`
+/// renders a single row, while a `LIST` of `MAP`s renders one row per
 /// element with the sorted union of keys as columns. Cells missing
 /// from a row render empty. Columns pad to their widest cell so pipes
 /// align when read as plain text.
@@ -174,7 +174,7 @@ fn to_json(value: &oxdock_parser::Value) -> DiagnosticResult<serde_json::Value> 
 /// );
 /// ```
 ///
-/// Scalars, lists holding non MAPs, and empty input with no columns
+/// Scalars, lists holding non `MAP`s, and empty input with no columns
 /// fail strict instead of emitting a misleading table.
 pub fn map_to_table(value: &oxdock_parser::Value) -> DiagnosticResult<String> {
     let records: Vec<&BTreeMap<String, oxdock_parser::Value>>;

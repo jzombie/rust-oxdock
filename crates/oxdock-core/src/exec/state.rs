@@ -3041,7 +3041,7 @@ impl<P: ProcessManager> ExecState<P> {
         Err(state_diag::eval_undeclared(key))
     }
 
-    /// Append `item` to the LIST binding `key` in place. Copy-on-write:
+    /// Append `item` to the `LIST` binding `key` in place. Copy-on-write:
     /// the buffer detaches only when shared, so aliases keep their
     /// contents; the sole owner mutates with no copy. Bails for
     /// undeclared names and non-list bindings. Shaped lists validate

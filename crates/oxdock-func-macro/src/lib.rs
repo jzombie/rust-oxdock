@@ -210,7 +210,7 @@ struct Param {
     allowed: Option<Vec<String>>,
     options: Option<Vec<OptSpec>>,
     reject_frozen: bool,
-    /// `#[optional]` omittable trailing options MAP: omission fills
+    /// `#[optional]` omittable trailing options `MAP`: omission fills
     /// `{}`, and the rendered signature marks `$name?`. Valid only
     /// trailing (expansion-enforced, mirroring run-start validation).
     optional: bool,
@@ -1394,7 +1394,7 @@ fn dedent_code(code: &str) -> String {
 /// specs. A `?` suffix marks optional keys (defaults need it);
 /// anything else fails naming the expected `name[?]: TYPE` shape.
 /// An empty list (`#[options()]`) declares a reserved-but-keyless
-/// MAP: every passed key fails, documenting the reservation in the
+/// `MAP`: every passed key fails, documenting the reservation in the
 /// metadata instead of a hand-built entry.
 fn parse_options_attr(attr: &syn::Attribute) -> syn::Result<Vec<OptSpec>> {
     let items =

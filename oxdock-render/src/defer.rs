@@ -54,7 +54,7 @@ fn check_target_shape(target: &str) -> DiagnosticResult<()> {
 /// Mint one sentinel for a validated target and its remaining
 /// arguments. Values cross the pass boundary through the shared
 /// [`oxdock_core::value_to_json`] conversion, so only plain data
-/// (STRING, INT, FLOAT, BOOL, LIST, MAP) qualifies: handles and
+/// (`STRING`, `INT`, `FLOAT`, `BOOL`, `LIST`, `MAP`) qualifies: handles and
 /// friends fail at the boundary naming their type instead of
 /// rendering a silent empty. The payload is base64url JSON naming the
 /// target plus its arguments: pass 2 decodes it natively without

@@ -524,7 +524,7 @@ fn new_state_with_modules<P: ProcessManager>(
 
 /// Shared run boundary: typo'd param and return tags plus the full
 /// script-side closure check (terminal unification, MissingReturn,
-/// undeclared variables, ungated ANY). Every entry point funnels
+/// undeclared variables, ungated `ANY`). Every entry point funnels
 /// through here so `--dry-run`, execution, and `--mcp` agree. Restores
 /// type aliases on success. Returns every type name exported anywhere
 /// in the closure for callers needing export metadata (the closure

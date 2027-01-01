@@ -58,7 +58,7 @@ Installs to `~/.local/bin`. Set `INSTALL_DIR` to choose another destination.
 ```sh
 powershell -c "(irm https://github.com/jzombie/rust-oxdock/releases/latest/download/install.ps1) | iex"
 ```
-Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
+Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on `PATH`. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
 
 On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;` inside the `-c` payload, before the `(irm ...)` call.
 
@@ -661,7 +661,7 @@ Reroute standard streams.
 Reroutes the standard streams of the next command or, in block form,
 of every enclosed command.
 
-Bindings map streams (`stdin`, `stdout`, `stderr`) to a PIPE-typed
+Bindings map streams (`stdin`, `stdout`, `stderr`) to a `PIPE`-typed
 variable (`stdout=$p`, `stdin=$p`), resolved from the variable
 when the step runs. Both stdout and stderr pipes capture output
 the same way. Declare the handle first with `LET $p: PIPE`.
@@ -1272,8 +1272,8 @@ Bind script-local variables.
 
 **Syntax:** `LET $var: TYPE = <expr> | LET $p: PIPE | LET $var: TYPE = ASYNC { <commands> } | LET $var: TYPE = <command> | LET $var: TYPE = AWAIT $task | LET $var: TYPE = { <commands> }`
 
-Declares a script-local variable with an explicit type (STRING, INT,
-FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
+Declares a script-local variable with an explicit type (`STRING`, `INT`,
+`FLOAT`, `BOOL`, `PIPE`, `LIST`, `MAP`, `HANDLE`, `DURATION`, `PATH`). Duplicate LET
 in the same scope frame is a redeclaration error; mutate with
 `$var = <expr>`.
 
@@ -1315,7 +1315,7 @@ never share a channel.
 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-Remainder `%` (same tier as `*` and `/`) is INT only and
+Remainder `%` (same tier as `*` and `/`) is `INT` only and
 keeps the dividend sign, so `2026 % 4` is `2` and
 `-7 % 3` is `-1`. Division or remainder by zero, overflow,
 and non-finite results are errors.
@@ -1376,7 +1376,7 @@ strictly:
 | | Bash `output=$(...)` | OxDock `LET $out: STRING = ...` |
 | --- | --- | --- |
 | Trailing newlines | Stripped (all of them) | Preserved byte-exact |
-| Variable type | Always an untyped string | Declared: STRING, INT, FLOAT, ... |
+| Variable type | Always an untyped string | Declared: `STRING`, `INT`, `FLOAT`, ... |
 | Math on output | Implicit: `$((var + 1))` | Explicit: `INT($out) + 1` |
 | Failing command | Continues with empty output unless `set -e` | Step fails immediately, binds nothing |
 
@@ -1866,7 +1866,7 @@ Reassigns an existing variable, converting the new value to
 the type declared at LET time through the same narrow
 coercion pairs as declaration. Strings never parse to
 numbers implicitly: `$n = "42"` is a TypeMismatch for an
-INT, write `$n = INT("42")` instead.
+`INT`, write `$n = INT("42")` instead.
 Expressions never convert: `"100" + 1` is a Type Error, use
 `INT()` / `FLOAT()` to cross that boundary explicitly.
 
@@ -2557,7 +2557,7 @@ imported; see IMPORT.
 
 Invoke any function with one syntax: `NAME(...)` as a statement
 (discarding the value) or `LET $var: TYPE = NAME(...)` to capture
-the RETURN value (fallthrough without RETURN is a static error unless RET is VOID).
+the RETURN value (fallthrough without RETURN is a static error unless RET is `VOID`).
 
 `ASYNC FUNC` does not spawn on call. The body runs
 synchronously on the caller thread up to its inner `ASYNC`
@@ -2924,7 +2924,7 @@ LET $no: STRING = PICK(false)
 ASSERT_EQ $no "no"
 ```
 
-**Example: PATH result returned as STRING**
+**Example: `PATH` result returned as `STRING`**
 
 ```oxdock
 IMPORT [STD]
@@ -3623,7 +3623,7 @@ interpolate there.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as STRING |
+| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as `STRING` |
 
 **Examples:**
 
@@ -4530,7 +4530,7 @@ assigns accumulated bytes and returns.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as `STRING` |
 
 **Examples:**
 
@@ -4563,7 +4563,7 @@ a default binds with a stderr note, while no default bails.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as `STRING` |
 | `message` | [`STRING`](#value-type-string) | yes | Prompt message |
 | `default` | [`STRING`](#value-type-string) | no | Default on empty input |
 
@@ -4909,7 +4909,7 @@ instead of the raw bytes (`stderr` is unsupported).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Expected (required unless --hash) |
 
 **Flags:**
@@ -4973,7 +4973,7 @@ must differ from the given hash.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Value the actual must differ from (required unless --hash) |
 
 **Flags:**
@@ -5030,7 +5030,7 @@ holding a `PIPE` observes its backend bytes.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `needle` | `<any>...` | yes | Substring, element, or key |
 
 **Examples:**
@@ -5119,11 +5119,11 @@ SLEEP $bare
 
 ### LIST_APPEND
 
-Append an item to a LIST variable in place.
+Append an item to a `LIST` variable in place.
 
 **Syntax:** `LIST_APPEND $list <item>`
 
-Appends the item to the LIST variable in place.
+Appends the item to the `LIST` variable in place.
 
 When the binding holds the only reference the push runs in
 amortized constant time. Aliased buffers detach first, so
@@ -5134,7 +5134,7 @@ other holders keep their contents.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `list` | [`LIST`](#value-type-list) | yes | Target LIST variable (`$name`) |
+| `list` | [`LIST`](#value-type-list) | yes | Target `LIST` variable (`$name`) |
 | `item` | `<any>` | yes | Item to append (any value) |
 
 **Examples:**
@@ -5164,7 +5164,7 @@ before the first step runs. An `ANY` operand defers to a
 runtime guard that names the found value, and a concrete
 non-numeric beside an `ANY` sibling still fails statically:
 it can never become numeric, whatever the sibling holds.
-Remainder (`%`) is INT only, at the `*` and `/` tier: a
+Remainder (`%`) is `INT` only, at the `*` and `/` tier: a
 `FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
 fails at the runtime guard, and the remainder keeps the
 dividend sign. Division or remainder by zero fails at
@@ -5172,7 +5172,7 @@ runtime. Equality is separate: `==` and `!=` never error on
 type, and cross-type words are unequal. A nonzero `INT` is
 also truthy where a condition is expected (see `BOOL`).
 
-**Example: numeric ANY operands pass at runtime**
+**Example: numeric `ANY` operands pass at runtime**
 
 ```oxdock
 # An ANY holding a number passes the runtime guard.
@@ -5188,7 +5188,7 @@ LET $b: BOOL = $a < 3
 ASSERT_EQ $b true
 ```
 
-**Example: numeric ANY holding text fails at runtime**
+**Example: numeric `ANY` holding text fails at runtime**
 
 ```oxdock expect_error:"arithmetic requires Int or Float, found STRING"
 # An ANY holding text reaches the runtime guard, which names the found value.
@@ -5198,7 +5198,7 @@ LET $n: INT = $a + 1
 
 **Expected error:** `arithmetic requires Int or Float, found STRING`
 
-**Example: concrete text beside ANY fails statically**
+**Example: concrete text beside `ANY` fails statically**
 
 ```oxdock expect_error:"arithmetic requires Int or Float"
 # A concrete STRING beside ANY never defers: it can never become numeric, so the check fails before any step runs.
@@ -5225,7 +5225,7 @@ LET $neg: INT = -1
 ASSERT_EQ $n $neg
 ```
 
-**Example: FLOAT remainder fails statically**
+**Example: `FLOAT` remainder fails statically**
 
 ```oxdock expect_error:"modulo requires Int"
 # FLOAT never takes a remainder, even beside an INT.
@@ -5311,7 +5311,7 @@ IF $p {
 
 **Expected error:** `condition requires a truthy value, got PIPE`
 
-**Example: ANY holding unparseable text fails at runtime**
+**Example: `ANY` holding unparseable text fails at runtime**
 
 ```oxdock expect_error:"condition requires a truthy value, found STRING"
 # ANY defers to the runtime guard, which names the found value.
@@ -5323,7 +5323,7 @@ IF $x {
 
 **Expected error:** `condition requires a truthy value, found STRING`
 
-**Example: short-circuited ANY operands never reach the guard**
+**Example: short-circuited `ANY` operands never reach the guard**
 
 ```oxdock
 # false && skips the right operand, so the guard never sees the unparseable STRING.
@@ -5529,7 +5529,7 @@ ASSERT_EQ $n 0
 
 ### STD::BASE64_DECODE
 
-Decode standard base64 to a STRING.
+Decode standard base64 to a `STRING`.
 
 Fails naming the input on invalid alphabet characters or
 non-UTF-8 payloads instead of rendering a silent empty. Pairs
@@ -5559,7 +5559,7 @@ ASSERT_EQ $decoded "hello"
 
 ### STD::BASE64_ENCODE
 
-Encode a STRING as standard base64.
+Encode a `STRING` as standard base64.
 
 Padded RFC 4648 alphabet, so encoded output pastes into any
 standard decoder. Pairs with `BASE64_DECODE` for the round trip.
@@ -5588,7 +5588,7 @@ ASSERT_EQ $encoded "aGVsbG8="
 
 ### STD::BOOL
 
-Convert a value to BOOL.
+Convert a value to `BOOL`.
 
 Trims ASCII whitespace; accepts `true`/`false`, `1`/`0`,
 `yes`/`no`, `on`/`off` in any case. Passes Bool through. Empty
@@ -5991,8 +5991,8 @@ ASSERT_CONTAINS $text "sub"
 
 Describe one function by qualified name.
 
-Returns a MAP with name, module, kind, params, returns, rpn, and
-summary. `params` is always a LIST (empty for parameterless
+Returns a `MAP` with name, module, kind, params, returns, rpn, and
+summary. `params` is always a `LIST` (empty for parameterless
 functions) of entries carrying name, param_type, allowed, docs,
 options, and optional flags, so the shape holds for every entry. Bare names
 fail closed: `DESCRIBE` requires the qualified form (except
@@ -6112,7 +6112,7 @@ ASSERT_EQ $miss false
 
 ### STD::FLOAT
 
-Convert a value to FLOAT.
+Convert a value to `FLOAT`.
 
 Parses f64 (accepts int strings), bails on non-finite or non-numeric.
 
@@ -6207,7 +6207,7 @@ ASSERT_EQ $back 90_000
 
 List all visible function names.
 
-Sorted LIST of qualified `MODULE::NAME` entries: DSL-defined plus native
+Sorted `LIST` of qualified `MODULE::NAME` entries: DSL-defined plus native
 plus host-registered names.
 
 **Signature:** `STD::FUNCTIONS(): LIST<STRING>`
@@ -6230,7 +6230,7 @@ ASSERT_CONTAINS $names "STD::INT"
 
 Read one map entry with a default for missing keys.
 
-Pure MAP getter so optional flags cost one line instead of a
+Pure `MAP` getter so optional flags cost one line instead of a
 `HAS_KEY` + index + rebind triple: present keys return their value
 verbatim (no coercion), absent keys return `default`.
 
@@ -6263,7 +6263,7 @@ ASSERT_EQ $miss 0
 
 List workspace paths matching a glob pattern.
 
-Sorted, root-relative LIST; empty on no match or `..` escape.
+Sorted, root-relative `LIST`; empty on no match or `..` escape.
 
 
 **Signature:** `STD::GLOB($pattern: STRING|PATH): LIST<STRING>`
@@ -6327,7 +6327,7 @@ ASSERT_EQ $digest "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9
 
 Report whether a map holds a key.
 
-Pure MAP probe so scripts can branch on optional fields without
+Pure `MAP` probe so scripts can branch on optional fields without
 tripping the strict missing-key error.
 
 
@@ -6357,7 +6357,7 @@ ASSERT_EQ $miss false
 
 ### STD::INT
 
-Convert a value to INT.
+Convert a value to `INT`.
 
 Trims ASCII whitespace and parses i64. Passes Int through; Float only
 when integral and finite; Bool as 1/0.
@@ -6799,12 +6799,12 @@ ASSERT_EQ $m.a 1
 
 ### STD::MERGE_MAPS
 
-Merge a LIST of MAPs in order under one duplicate policy.
+Merge a `LIST` of `MAP`s in order under one duplicate policy.
 
 `fail_on_duplicate` fails naming the repeated key, so two files
 claiming one placeholder fail the run instead of shadowing each
 other. `overwrite` lets later files win, for environment overlays.
-Non MAP elements fail naming their position. The policy argument
+Non `MAP` elements fail naming their position. The policy argument
 is typed by the exported `STD::MERGE_POLICY` closed set
 (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
 `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
@@ -6820,7 +6820,7 @@ mutable map.
 
 **Parameters:**
 
-- `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
+- `$maps` (`LIST<MAP<ANY>>`): `LIST` of `MAP`s to merge in order.
 - `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy (`STD::MERGE_POLICY`).
 
 **Returns:** `MAP<ANY>`
@@ -7544,7 +7544,7 @@ ASSERT_EQ $empty false
 
 ### STD::RAND
 
-Draw a random FLOAT uniformly from [0, 1), optionally seeded.
+Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.
 
 Impure by design: unseeded calls return different values, so this
 runs on the AST script path only, never as a `{{ }}` placeholder
@@ -7558,7 +7558,7 @@ fixtures. Scale and shift the draw for wider ranges.
 
 **Parameters:**
 
-- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options `MAP` fills `{}`.
   - `seed` (`INT`, optional)
 
 **Returns:** `FLOAT`
@@ -7662,7 +7662,7 @@ ASSERT_EQ $free 2
 
 ### STD::SEMAPHORE_TRY_ACQUIRE
 
-Attempt one non-blocking acquire, always answering a MAP.
+Attempt one non-blocking acquire, always answering a `MAP`.
 
 `held` is `true` with the permit under the `permit` key, or `false`
 with no `permit` key: branch on `$m.held` directly. The DSL has no
@@ -8029,10 +8029,10 @@ Keep the lines matching a regex pattern.
 
 Splits with universal newline handling, like `TEXT_LINES`, and
 returns every matching line in order: plain `grep`, so a miss
-binds an empty list instead of failing. A trailing options MAP
+binds an empty list instead of failing. A trailing options `MAP`
 carries `invert`: `TEXT_GREP($text, $pattern, {invert: true})`
 keeps every non-matching line instead, the `grep -v` shape. The
-MAP omits freely; a missing MAP keeps matches. Matching is
+`MAP` omits freely; a missing `MAP` keeps matches. Matching is
 case-sensitive unless the pattern carries an inline `(?i)` flag,
 which makes uppercase and lowercase letters match each other. Bad
 patterns fail closed naming the pattern and its position.
@@ -8046,7 +8046,7 @@ patterns fail closed naming the pattern and its position.
 
 - `$text` (`STRING`): Text whose lines to filter.
 - `$pattern` (`STRING`): Regex pattern keeping a line.
-- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options `MAP` fills `{}`.
   - `invert` (`BOOL`, optional)
 
 **Returns:** `LIST<STRING>`
@@ -8727,19 +8727,19 @@ ASSERT_EQ $msg "bare:archive.tar"
 
 Encode a script value as JSON text.
 
-Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
-instead of rendering as a silent empty. PATH values encode as
+Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
+`BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
+instead of rendering as a silent empty. `PATH` values encode as
 their stored text, including paths nested inside maps and lists.
 No trailing newline is added: file writers append `\n` at the
 write site when they want POSIX line termination.
 
-A trailing options MAP carries `pretty`:
+A trailing options `MAP` carries `pretty`:
 `TO_JSON($value, {pretty: true})` indents with two spaces for
-canonical human-readable artifacts, still sorted. The MAP omits
+canonical human-readable artifacts, still sorted. The `MAP` omits
 freely in every context (AST, compiled math, and `{{ }}`
-placeholders alike), and a missing MAP or `pretty: false` keeps
-the compact single-line form. Unknown options and non-BOOL
+placeholders alike), and a missing `MAP` or `pretty: false` keeps
+the compact single-line form. Unknown options and non-`BOOL`
 `pretty` values fail naming the option.
 
 
@@ -8750,7 +8750,7 @@ the compact single-line form. Unknown options and non-BOOL
 **Parameters:**
 
 - `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
-- `$options?` (`MAP<pretty?: BOOL>`): Encoding settings: `pretty`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<pretty?: BOOL>`): Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
   - `pretty` (`BOOL`, optional)
 
 **Returns:** `STRING`
@@ -8789,7 +8789,7 @@ ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
 
 List all known type names.
 
-Sorted LIST of startup plus host-registered type descriptors. Reads the
+Sorted `LIST` of startup plus host-registered type descriptors. Reads the
 run's name directory, so it runs on the AST path like the other
 introspection functions.
 
@@ -8813,7 +8813,7 @@ ASSERT_CONTAINS $names "STRING"
 
 Describe one type by name.
 
-Returns a MAP with name, summary, and docs. Errors on unknown type.
+Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 Reads the run's name directory, so it runs on the AST path.
 
 

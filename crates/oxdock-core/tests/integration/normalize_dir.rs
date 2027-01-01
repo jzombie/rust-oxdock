@@ -1,4 +1,4 @@
-//! `STD::NORMALIZE_DIR` through the script engine: STRING and PATH
+//! `STD::NORMALIZE_DIR` through the script engine: `STRING` and `PATH`
 //! inputs in AST assignment, RPN inline comparison, and template
 //! positions, plus rejection of non-`STRING|PATH` values.
 

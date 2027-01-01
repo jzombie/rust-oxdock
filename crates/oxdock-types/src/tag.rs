@@ -127,11 +127,11 @@ pub enum TypeTag {
 /// spellings like `MAP<ANY>` never mint competing statics.
 pub const ANY_TAG: TypeTag = TypeTag::Any;
 
-/// The MAP word for `TypeTag::ListOf` metadata: one shared instance
+/// The `MAP` word for `TypeTag::ListOf` metadata: one shared instance
 /// so generated registrations never mint competing statics.
 pub const MAP_TAG: TypeTag = TypeTag::Map;
 
-/// The LIST word for `TypeTag` metadata, matching `MAP_TAG`.
+/// The `LIST` word for `TypeTag` metadata, matching `MAP_TAG`.
 pub const LIST_TAG: TypeTag = TypeTag::List;
 
 /// The canonical source spelling of the handle word: declaration

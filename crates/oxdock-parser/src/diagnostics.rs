@@ -1231,7 +1231,7 @@ pub fn assignment_requires_key_value() -> Diagnostic {
 pub const KEY_DSL_VALIDATION_LIST_APPEND_REQUIRES_LIST: &str =
     "dsl.validation.list_append_requires_list";
 
-/// `LIST_APPEND` without a LIST variable.
+/// `LIST_APPEND` without a `LIST` variable.
 pub fn list_append_requires_list() -> Diagnostic {
     Diagnostic::new(
         KEY_DSL_VALIDATION_LIST_APPEND_REQUIRES_LIST,
