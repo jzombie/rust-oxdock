@@ -3841,7 +3841,11 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 fail statically. A long condition may wrap
                 across lines after a binary operator (`&&`, `||`, a
                 comparison, arithmetic) or before a leading one: the
-                continuation line belongs to the same `IF`.
+                continuation line belongs to the same `IF`. A lone
+                `|` is not a binary operator (`||` is the joint
+                spelling), so it cannot continue a condition; a
+                single `|` joins union members in type spellings
+                only.
             "#},
             args: &[],
             flags: &[],
@@ -3919,6 +3923,43 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 ASSERT_EQ $an "and-false"
                 LET $t2: STRING = PATH_TYPE("unexpected-too.txt")
                 ASSERT_EQ $t2 "absent"
+            "#},
+                },
+                Example {
+                    name: "wrapped condition",
+                    fence_meta: None,
+                    code: indoc! {r#"
+                IMPORT [STD]
+                LET $a: INT = 1
+                LET $b: INT = 2
+
+                # A condition may wrap after a trailing binary operator.
+                IF $a == 1 &&
+                $b == 2 {
+                  WRITE wrapped.txt taken
+                }
+
+                # A condition may also wrap before a leading joint operator.
+                IF $a == 2
+                || $b == 2 {
+                  WRITE leading.txt taken
+                }
+
+                LET $w: STRING = READ wrapped.txt
+                ASSERT_EQ $w "taken"
+                LET $l: STRING = READ leading.txt
+                ASSERT_EQ $l "taken"
+            "#},
+                },
+                Example {
+                    name: "lone pipe cannot continue a condition",
+                    fence_meta: Some("expect_error:\"statement must open with a command word\""),
+                    code: indoc! {r#"
+                # A lone `|` is not a binary operator, so it cannot
+                # open a continuation line. The joint spelling is `||`.
+                LET $a: INT = 1
+                IF $a == 1
+                | $a == 1 { ECHO hi }
             "#},
                 },
                 Example {
