@@ -29,7 +29,13 @@ TYPE CARGO_METADATA_TARGET = MAP<
 
 # One `cargo metadata` package entry, as WORKSPACE_PACKAGES
 # returns it: name, version, and targets pinned; publish reads
-# absent, null, or a registry list.
+# absent, null, or a registry list:
+# - `Cargo.toml` `publish` absent or true emits `NULL`; false
+#   emits an empty list. Metadata output is never a `BOOL`, so
+#   no `BOOL` arm belongs in the spelling below.
+# - The reader treats any non-null value as not publishable, so
+#   a `BOOL` arm would misread `true`. Excluding it fails closed
+#   if the metadata shape ever changes.
 TYPE CARGO_METADATA_PACKAGE = MAP<
   name: STRING,
   version: STRING,
