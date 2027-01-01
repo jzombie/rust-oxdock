@@ -4754,13 +4754,37 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     }
 }
 
+/// Single owners for the `DESCRIBE` result-bundle keys: the field
+/// tables below and the minting loop further down read every key
+/// from here, never as inline literals, so the declared shape and
+/// the built maps cannot drift apart. Param-entry and option-entry
+/// keys stay separate constants even where the strings agree
+/// (`name`): the two shapes may diverge independently.
+const DESCRIBE_RESULT_NAME_KEY: &str = "name";
+const DESCRIBE_RESULT_MODULE_KEY: &str = "module";
+const DESCRIBE_RESULT_KIND_KEY: &str = "kind";
+const DESCRIBE_RESULT_PARAMS_KEY: &str = "params";
+const DESCRIBE_RESULT_RETURNS_KEY: &str = "returns";
+const DESCRIBE_RESULT_RPN_KEY: &str = "rpn";
+const DESCRIBE_RESULT_SUMMARY_KEY: &str = "summary";
+const DESCRIBE_PARAM_NAME_KEY: &str = "name";
+const DESCRIBE_PARAM_PARAM_TYPE_KEY: &str = "param_type";
+const DESCRIBE_PARAM_ALLOWED_KEY: &str = "allowed";
+const DESCRIBE_PARAM_DOCS_KEY: &str = "docs";
+const DESCRIBE_PARAM_OPTIONAL_KEY: &str = "optional";
+const DESCRIBE_PARAM_OPTIONS_KEY: &str = "options";
+const DESCRIBE_OPTION_NAME_KEY: &str = "name";
+const DESCRIBE_OPTION_VALUE_TYPE_KEY: &str = "value_type";
+const DESCRIBE_OPTION_REQUIRED_KEY: &str = "required";
+const DESCRIBE_OPTION_DEFAULT_KEY: &str = "default";
+
 /// Field table for one `DESCRIBE` option entry. Shared by the
 /// declared return tag and the generated reference docs, so the
 /// shape scripts bind against is the shape the builtin builds.
 fn describe_param_option_fields() -> Arc<[Field]> {
     Arc::from(vec![
         Field {
-            name: "name".to_string(),
+            name: DESCRIBE_OPTION_NAME_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Option key name.",
             optional: false,
@@ -4768,7 +4792,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "value_type".to_string(),
+            name: DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Option value shape.",
             optional: false,
@@ -4776,7 +4800,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "required".to_string(),
+            name: DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
             ty: TypeTag::Bool,
             docs: "True when the option must be supplied.",
             optional: false,
@@ -4784,7 +4808,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "default".to_string(),
+            name: DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Default spelling, empty when none.",
             optional: false,
@@ -4801,7 +4825,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
 fn describe_param_fields() -> Arc<[Field]> {
     Arc::from(vec![
         Field {
-            name: "name".to_string(),
+            name: DESCRIBE_PARAM_NAME_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Parameter name.",
             optional: false,
@@ -4809,7 +4833,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "param_type".to_string(),
+            name: DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Declared parameter shape.",
             optional: false,
@@ -4817,7 +4841,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "allowed".to_string(),
+            name: DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Admitted literal values, comma-joined.",
             optional: false,
@@ -4825,7 +4849,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "docs".to_string(),
+            name: DESCRIBE_PARAM_DOCS_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Parameter documentation text.",
             optional: false,
@@ -4833,7 +4857,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "optional".to_string(),
+            name: DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
             ty: TypeTag::Bool,
             docs: "True when the parameter may be omitted.",
             optional: false,
@@ -4841,7 +4865,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: "options".to_string(),
+            name: DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
             ty: TypeTag::union(vec![
                 TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
                     describe_param_option_fields(),
@@ -4873,28 +4897,28 @@ fn describe_param_fields() -> Arc<[Field]> {
 
 #[oxdock_func(
     returns = TypeTag::Record(std::sync::Arc::from([Field {
-        name: "name".to_string(),
+        name: DESCRIBE_RESULT_NAME_KEY.to_string(),
         ty: TypeTag::String,
         docs: "Qualified function name.",
         optional: false,
         default: None,
 
         alias: None,}, Field {
-        name: "module".to_string(),
+        name: DESCRIBE_RESULT_MODULE_KEY.to_string(),
         ty: TypeTag::String,
         docs: "Owning module.",
         optional: false,
         default: None,
 
         alias: None,}, Field {
-        name: "kind".to_string(),
+        name: DESCRIBE_RESULT_KIND_KEY.to_string(),
         ty: TypeTag::String,
         docs: "Origin label (`host` or `script`).",
         optional: false,
         default: None,
 
         alias: None,}, Field {
-        name: "params".to_string(),
+        name: DESCRIBE_RESULT_PARAMS_KEY.to_string(),
         ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
             describe_param_fields(),
             false,
@@ -4904,21 +4928,21 @@ fn describe_param_fields() -> Arc<[Field]> {
         default: None,
 
         alias: None,}, Field {
-        name: "returns".to_string(),
+        name: DESCRIBE_RESULT_RETURNS_KEY.to_string(),
         ty: TypeTag::String,
         docs: "Structural return shape (empty when untagged).",
         optional: false,
         default: None,
 
         alias: None,}, Field {
-        name: "rpn".to_string(),
+        name: DESCRIBE_RESULT_RPN_KEY.to_string(),
         ty: TypeTag::Bool,
         docs: "True when callable in RPN position.",
         optional: false,
         default: None,
 
         alias: None,}, Field {
-        name: "summary".to_string(),
+        name: DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
         ty: TypeTag::String,
         docs: "One-line description.",
         optional: false,
@@ -5097,21 +5121,21 @@ fn script_alias_docs(name: &str, target: &str) -> String {
 /// Reads the run's name directory, so it runs on the AST path.
 ///
 #[oxdock_func(returns = TypeTag::Record(std::sync::Arc::from([Field {
-    name: "name".to_string(),
+    name: TYPE_DESCRIBE_NAME_KEY.to_string(),
     ty: TypeTag::String,
     docs: "Queried type name.",
     optional: false,
     default: None,
 
     alias: None,}, Field {
-    name: "summary".to_string(),
+    name: TYPE_DESCRIBE_SUMMARY_KEY.to_string(),
     ty: TypeTag::String,
     docs: "One-line description.",
     optional: false,
     default: None,
 
     alias: None,}, Field {
-    name: "docs".to_string(),
+    name: TYPE_DESCRIBE_DOCS_KEY.to_string(),
     ty: TypeTag::String,
     docs: "Full documentation text.",
     optional: false,
@@ -7277,10 +7301,16 @@ fn task_poll<P: ProcessManager>(
 
 fn meta_to_value(meta: &FuncMeta) -> Value {
     let mut map = BTreeMap::new();
-    map.insert("name".to_string(), Value::string(meta.name.clone()));
-    map.insert("module".to_string(), Value::string(meta.module.clone()));
     map.insert(
-        "kind".to_string(),
+        DESCRIBE_RESULT_NAME_KEY.to_string(),
+        Value::string(meta.name.clone()),
+    );
+    map.insert(
+        DESCRIBE_RESULT_MODULE_KEY.to_string(),
+        Value::string(meta.module.clone()),
+    );
+    map.insert(
+        DESCRIBE_RESULT_KIND_KEY.to_string(),
         Value::string(meta.kind.label().to_string()),
     );
     let params = match &meta.params {
@@ -7289,9 +7319,12 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .iter()
                 .map(|p| {
                     let mut entry = BTreeMap::new();
-                    entry.insert("name".to_string(), Value::string(p.name.clone()));
                     entry.insert(
-                        "param_type".to_string(),
+                        DESCRIBE_PARAM_NAME_KEY.to_string(),
+                        Value::string(p.name.clone()),
+                    );
+                    entry.insert(
+                        DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
                         Value::string(
                             p.param_type
                                 .as_ref()
@@ -7300,36 +7333,42 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                         ),
                     );
                     entry.insert(
-                        "allowed".to_string(),
+                        DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
                         Value::string(
                             p.allowed
                                 .map(|values| values.join(", "))
                                 .unwrap_or_default(),
                         ),
                     );
-                    entry.insert("docs".to_string(), Value::string(String::new()));
-                    entry.insert("optional".to_string(), Value::bool(p.optional));
                     entry.insert(
-                        "options".to_string(),
+                        DESCRIBE_PARAM_DOCS_KEY.to_string(),
+                        Value::string(String::new()),
+                    );
+                    entry.insert(
+                        DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
+                        Value::bool(p.optional),
+                    );
+                    entry.insert(
+                        DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
                         match p.options {
                             Some(keys) => Value::list(
                                 keys.iter()
                                     .map(|key| {
                                         let mut option = BTreeMap::new();
                                         option.insert(
-                                            "name".to_string(),
+                                            DESCRIBE_OPTION_NAME_KEY.to_string(),
                                             Value::string(key.name.to_string()),
                                         );
                                         option.insert(
-                                            "value_type".to_string(),
+                                            DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
                                             Value::string(render_structural(&key.value)),
                                         );
                                         option.insert(
-                                            "required".to_string(),
+                                            DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
                                             Value::bool(key.required),
                                         );
                                         option.insert(
-                                            "default".to_string(),
+                                            DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
                                             Value::string(
                                                 key.default.unwrap_or_default().to_string(),
                                             ),
@@ -7350,9 +7389,9 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
         // entry record for every entry, and the boundary enforces it.
         None => Value::list(Vec::new()),
     };
-    map.insert("params".to_string(), params);
+    map.insert(DESCRIBE_RESULT_PARAMS_KEY.to_string(), params);
     map.insert(
-        "returns".to_string(),
+        DESCRIBE_RESULT_RETURNS_KEY.to_string(),
         Value::string(
             meta.returns
                 .as_ref()
@@ -7360,9 +7399,9 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .unwrap_or_default(),
         ),
     );
-    map.insert("rpn".to_string(), Value::bool(meta.rpn));
+    map.insert(DESCRIBE_RESULT_RPN_KEY.to_string(), Value::bool(meta.rpn));
     map.insert(
-        "summary".to_string(),
+        DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
         Value::string(meta.summary.to_string()),
     );
     Value::map(map)
@@ -8452,7 +8491,9 @@ mod tests {
             .expect("params is a list");
         let first = params[0].as_map().expect("entry is a map");
         assert_eq!(
-            first.get("param_type").and_then(Value::as_str),
+            first
+                .get(DESCRIBE_PARAM_PARAM_TYPE_KEY)
+                .and_then(Value::as_str),
             Some("STRING|PIPE"),
             "param renders the set"
         );
@@ -8532,12 +8573,16 @@ mod tests {
         let first = params[0].as_map().expect("entry is a map");
         let second = params[1].as_map().expect("entry is a map");
         assert_eq!(
-            first.get("optional").and_then(Value::as_bool),
+            first
+                .get(DESCRIBE_PARAM_OPTIONAL_KEY)
+                .and_then(Value::as_bool),
             Some(false),
             "required param must read false"
         );
         assert_eq!(
-            second.get("optional").and_then(Value::as_bool),
+            second
+                .get(DESCRIBE_PARAM_OPTIONAL_KEY)
+                .and_then(Value::as_bool),
             Some(true),
             "omittable param must read true"
         );
