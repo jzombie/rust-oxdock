@@ -566,7 +566,7 @@ fn custom_type_flows_through_declare_and_hosts() {
         WRITE tag.txt "{{ $s }}::{{ $t }}"
         LET $ts: LIST<STRING> = TYPES()
         WRITE types.txt "{{ $ts }}"
-        LET $td: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TAG")
+        LET $td: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TAG")
         WRITE tag-doc.txt "{{ $td.summary }}"
     "#};
     run_with_tag_hosts(&root, script).expect("custom type runs");
@@ -1086,8 +1086,8 @@ fn host_record_schema_resolves_qualified_and_bare() {
             &root,
             indoc! {r#"
                 IMPORT [STD, TEST]
-                LET $a: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("EMP")
-                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::EMP")
+                LET $a: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("EMP")
+                LET $b: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TEST::EMP")
                 WRITE out2.txt "{{ $a.name }}::{{ $b.name }}"
             "#},
         )
@@ -1395,7 +1395,7 @@ fn host_descriptor_types_resolve_qualified() {
                 LET $t: TEST::TAG = MAKE_TAG()
                 LET $bare: TAG = MAKE_TAG()
                 LET $s: STRING = READ_TAG($t)
-                LET $info: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::TAG")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TEST::TAG")
                 WRITE out.txt "{{ $s }}::{{ $info.name }}"
             "#},
         )
@@ -1431,8 +1431,8 @@ fn host_descriptor_types_resolve_qualified() {
             indoc! {r#"
                 IMPORT [STD, TEST, OTHER]
                 LET $t: TEST::TAG = MAKE_TAG()
-                LET $a: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::TAG")
-                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("OTHER::TAG")
+                LET $a: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TEST::TAG")
+                LET $b: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("OTHER::TAG")
                 WRITE out.txt "{{ $a.name }}::{{ $b.name }}"
             "#},
         )
@@ -1448,7 +1448,7 @@ fn host_descriptor_types_resolve_qualified() {
             &root2,
             indoc! {r#"
                 IMPORT [STD, TEST]
-                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("OTHER::TAG")
+                LET $b: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("OTHER::TAG")
             "#},
         )
         .expect_err("unimported TYPE_DESCRIBE must fail");
@@ -2276,7 +2276,7 @@ fn type_describe_alias_to_custom_reports_alias() {
             indoc! {r#"
                 IMPORT [STD, TEST]
                 TYPE MY_TAG = TEST::TAG
-                LET $info: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("MY_TAG")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("MY_TAG")
                 ASSERT_EQ $info.name "MY_TAG"
                 ASSERT_CONTAINS $info.summary "TEST::TAG"
             "#},
@@ -3113,9 +3113,9 @@ fn type_describe_script_qualifier_passes() {
             indoc! {r#"
                 IMPORT [STD]
                 TYPE LOCAL_T = MAP<x: STRING>
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::LOCAL_T")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::LOCAL_T")
                 WRITE out.txt "{{ $info.name }}"
-                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<SCRIPT::LOCAL_T>")
+                LET $compound: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<SCRIPT::LOCAL_T>")
                 WRITE compound.txt "{{ $compound.name }}"
             "#},
         )
@@ -3127,7 +3127,7 @@ fn type_describe_script_qualifier_passes() {
     );
     for bad in ["SCRIPT::STRING", "SCRIPT::NOPE"] {
         let script = format!(
-            "IMPORT [STD]\nTYPE LOCAL_T = MAP<x: STRING>\nLET $info: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+            "IMPORT [STD]\nTYPE LOCAL_T = MAP<x: STRING>\nLET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"{bad}\")\n"
         );
         let err = Engine::new()
             .run_script(&root, &script)
@@ -3143,7 +3143,7 @@ fn type_describe_script_qualifier_passes() {
             indoc! {r#"
                 IMPORT [STD]
                 TYPE LOCAL_T = MAP<x: STRING>
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::NOPE")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::NOPE")
             "#},
         )
         .expect_err("SCRIPT::NOPE must fail closed");
@@ -3174,7 +3174,7 @@ fn type_describe_script_qualifier_rejects_bare_harvest() {
             indoc! {r#"
                 IMPORT [STD]
                 IMPORT [TYPE PUBLIC_T FROM "lib.oxfile"]
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::PUBLIC_T")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::PUBLIC_T")
             "#},
         )
         .expect_err("SCRIPT:: over bare harvest must fail closed");
@@ -3205,9 +3205,9 @@ fn type_describe_myscript_alias_survives_script_strip() {
             indoc! {r#"
                 IMPORT [STD]
                 IMPORT ["lib.oxfile" AS MYSCRIPT]
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("MYSCRIPT::PUBLIC_T")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("MYSCRIPT::PUBLIC_T")
                 WRITE out.txt "{{ $info.name }}"
-                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<MYSCRIPT::PUBLIC_T>")
+                LET $compound: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<MYSCRIPT::PUBLIC_T>")
                 WRITE compound.txt "{{ $compound.name }}"
             "#},
         )
@@ -3243,7 +3243,7 @@ fn type_describe_compound_leaf_gates_on_executed_import() {
             indoc! {r#"
                 IMPORT [STD]
                 IMPORT ["lib.oxfile" AS L]
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
                 WRITE out.txt "{{ $info.name }}"
             "#},
         )
@@ -3259,7 +3259,7 @@ fn type_describe_compound_leaf_gates_on_executed_import() {
                 IMPORT [STD]
                 ENV OXDOCK_SKIP = ""
                 [env:OXDOCK_SKIP] IMPORT ["lib.oxfile" AS L]
-                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+                LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
             "#},
         )
         .expect_err("skipped compound must fail");
@@ -3280,7 +3280,7 @@ fn type_describe_bare_harvest_never_opens_qualifier() {
             indoc! {r#"
                 IMPORT [STD]
                 IMPORT [TYPE T1 FROM "TEST"]
-                LET $ok: MAP<ANY> = TYPE_DESCRIBE("T1")
+                LET $ok: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("T1")
                 WRITE out.txt "{{ $ok.name }}"
             "#},
         )
@@ -3291,7 +3291,7 @@ fn type_describe_bare_harvest_never_opens_qualifier() {
             .run_script(
                 &root,
                 &format!(
-                    "IMPORT [STD]\nIMPORT [TYPE T1 FROM \"TEST\"]\nLET $bad: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+                    "IMPORT [STD]\nIMPORT [TYPE T1 FROM \"TEST\"]\nLET $bad: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"{bad}\")\n"
                 ),
             )
             .expect_err("unimported module qualifier must fail");
@@ -3323,7 +3323,7 @@ fn type_describe_func_only_alias_exposes_no_types() {
             indoc! {r#"
                 IMPORT [STD]
                 IMPORT [FUNC MK FROM "lib.oxfile" AS L]
-                LET $bad: MAP<ANY> = TYPE_DESCRIBE("L::PUBLIC_T")
+                LET $bad: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("L::PUBLIC_T")
             "#},
         )
         .expect_err("func-only alias exposes no types");

@@ -23,11 +23,11 @@
 use super::function_names::{
     FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_BOOL, FUNC_CARGO_PACKAGE_DIR, FUNC_CONTAINS,
     FUNC_FLOAT, FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT,
-    FUNC_IS_EXEC, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
-    FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
-    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_ABS, FUNC_PATH_BASE, FUNC_PATH_DIR,
-    FUNC_PATH_REL, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS,
-    FUNC_TO_JSON,
+    FUNC_IS_EXEC, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_GET, FUNC_MAP_SET,
+    FUNC_MERGE_MAPS, FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS,
+    FUNC_PARSE_JSON, FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_ABS, FUNC_PATH_BASE,
+    FUNC_PATH_DIR, FUNC_PATH_REL, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW,
+    FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
 };
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
@@ -5188,6 +5188,20 @@ pub fn std_map_set_duplicate(key: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE: &str = "dsl.std.map_get_non_map_intermediate";
+
+/// `MAP_GET` stopped at a present-but-non-map intermediate segment.
+/// Takes the consumed path prefix (dot-joined segments up to and
+/// including the offending segment) and the actual type name.
+pub fn std_map_get_non_map_intermediate(prefix: &str, actual: &str) -> Diagnostic {
+    let message = format!("{FUNC_MAP_GET} path '{prefix}' is {actual}, not {MAP_TYPE_NAME}");
+    Diagnostic::new(
+        KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, prefix), (FIELD_ACTUAL, actual)]),
+    )
+}
+
 pub const KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST: &str = "dsl.std.merge_maps_needs_list";
 
 /// `MERGE_MAPS` with a non-list argument. Takes the actual type name.
@@ -5487,10 +5501,10 @@ pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> D
 
 pub const KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED: &str = "dsl.func.describe_unqualified";
 
-/// `DESCRIBE` with an unqualified name.
+/// `FUNC_DESCRIBE` with an unqualified name.
 pub fn func_describe_unqualified(name: &str) -> Diagnostic {
     let message = format!(
-        "unknown function `{name}`: DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
+        "unknown function `{name}`: FUNC_DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
     );
     Diagnostic::new(
         KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
@@ -6315,6 +6329,7 @@ mod tests {
             KEY_DSL_STD_HAS_KEY_NEEDS_MAP,
             KEY_DSL_STD_MAP_SET_NEEDS_MAP,
             KEY_DSL_STD_MAP_SET_DUPLICATE,
+            KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE,
             KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST,
             KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP,
             KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
@@ -6368,8 +6383,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            378,
-            "all three hundred seventy eight owned keys are listed"
+            379,
+            "all three hundred seventy nine owned keys are listed"
         );
     }
 
@@ -9499,6 +9514,16 @@ mod tests {
         assert_eq!(field(&diag, "key"), "k");
         assert!(diag.source().is_none());
 
+        let diag = std_map_get_non_map_intermediate("workspace.metadata", "ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE);
+        assert_eq!(
+            diag.message(),
+            "MAP_GET path 'workspace.metadata' is ACT, not MAP"
+        );
+        assert_eq!(field(&diag, "path"), "workspace.metadata");
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
         let diag = std_merge_maps_needs_list("ACT");
         assert_eq!(diag.key(), KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST);
         assert_eq!(diag.message(), "MERGE_MAPS expects a LIST of MAPs, got ACT");
@@ -9680,7 +9705,7 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED);
         assert_eq!(
             diag.message(),
-            "unknown function `n`: DESCRIBE requires a qualified name (e.g. `STD::n`)"
+            "unknown function `n`: FUNC_DESCRIBE requires a qualified name (e.g. `STD::n`)"
         );
         assert_eq!(field(&diag, "name"), "n");
         assert!(diag.source().is_none());

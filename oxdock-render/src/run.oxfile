@@ -6,10 +6,11 @@ INHERIT_ENV [RENDER_CONFIG, OXDOCK_WORKSPACE_ROOT, RENDER_PRINT_CHILD]
 IMPORT [STD]
 IMPORT ["oxdock-render/src/render.oxfile" AS C]
 IMPORT ["oxdock-render/src/stages.oxfile" AS STAGES]
+IMPORT [TYPE RENDER_CONFIG FROM "oxdock-render/src/types.oxfile"]
 
 LET $cfgpath: STRING = "{{ env:RENDER_CONFIG }}"
 LET $wsroot: STRING = "{{ env:OXDOCK_WORKSPACE_ROOT }}"
-LET $cfg: MAP<ANY> = LOAD_JSON($cfgpath)
+LET $cfg: RENDER_CONFIG = LOAD_JSON($cfgpath)
 LET $types: STRING = C::TYPES_WITH_DEFAULT($cfg)
 LET $plugins: LIST<STRING> = C::LIFECYCLE_FILES_WITH_DEFAULT($cfg)
 LET $stages: LIST<STRING> = STAGES::STAGES()

@@ -124,6 +124,8 @@ FUNC PLAY(): BOOL {
     RETURN false
 }
 
+# Replay loop: play rounds until declined; the tally below survives
+# across rounds.
 LET $rounds: INT = 0
 LET $wins: INT = 0
 LET $again: STRING = "y"

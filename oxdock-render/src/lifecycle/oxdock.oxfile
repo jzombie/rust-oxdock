@@ -11,11 +11,11 @@
 # The values path below is the OxDock workspace convention; a
 # different layout ships its own plugin file instead of this one.
 IMPORT [STD, RUST, OXDOCK]
-IMPORT [TYPE CTX, TYPE GENERATED_ENTRY, TYPE WORKSPACE_PACKAGE FROM "../types.oxfile"]
+IMPORT [TYPE CTX, TYPE GENERATED_ENTRY, TYPE WORKSPACE_PACKAGE, TYPE WORKSPACE_SNAPSHOT, TYPE RENDER_CONFIG FROM "../types.oxfile"]
 
 FUNC SETUP($ctx: CTX): CTX {
-    LET $cfg: MAP<ANY> = LOAD_JSON($ctx.config)
-    LET $gen: LIST<ANY> = $cfg.generated
+    LET $cfg: RENDER_CONFIG = LOAD_JSON($ctx.config)
+    LET $gen: LIST<GENERATED_ENTRY> = $cfg.generated
     FOR $entry: GENERATED_ENTRY IN $gen {
         LET $key: STRING = $entry.key
         LET $text: STRING = OXDOCK::GENERATED($key)
@@ -24,9 +24,7 @@ FUNC SETUP($ctx: CTX): CTX {
     }
     LET $version: STRING = RUST::WORKSPACE_VERSION()
     LET $wspkg: WORKSPACE_PACKAGE = RUST::WORKSPACE_PACKAGE()
-    LET $wsmap: MAP<ANY> = {}
-    $wsmap = MAP_SET($wsmap, "version", $version)
-    $wsmap = MAP_SET($wsmap, "package", $wspkg)
+    LET $wsmap: WORKSPACE_SNAPSHOT = {version: $version, package: $wspkg}
     LET $wsjson: STRING = TO_JSON($wsmap, {pretty: true})
     WRITE "{{ $ctx.staging }}/_workspace.json" "{{ $wsjson }}\n"
     FOR $member: STRING IN CARGO_WORKSPACE_MEMBERS() {

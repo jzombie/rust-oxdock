@@ -19,6 +19,57 @@ IMPORT [STD]
 [not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
 [not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
 
+# One `cargo metadata` target: name and kind list are the fields
+# every reader below consumes; the rest of the entry rides open.
+TYPE CARGO_METADATA_TARGET = MAP<
+  name: STRING,
+  kind: LIST<STRING>,
+  ...
+>
+
+# One `cargo metadata` package entry, as WORKSPACE_PACKAGES
+# returns it: name, version, and targets pinned; publish reads
+# absent, null, or a registry list:
+# - `Cargo.toml` `publish` absent or true emits `NULL`; false
+#   emits an empty list. Metadata output is never a `BOOL`, so
+#   no `BOOL` arm belongs in the spelling below.
+# - The reader treats any non-null value as not publishable, so
+#   a `BOOL` arm would misread `true`. Excluding it fails closed
+#   if the metadata shape ever changes.
+TYPE CARGO_METADATA_PACKAGE = MAP<
+  name: STRING,
+  version: STRING,
+  targets: LIST<CARGO_METADATA_TARGET>,
+  publish?: LIST<STRING>|NULL,
+  ...
+>
+
+# Root Cargo.toml shape these readers walk: workspace.package
+# for the workspace root, package for a single-crate repo, both
+# open so unrelated tables ride along unchecked. The root
+# [package] table may inherit either pinned field from
+# [workspace.package] (`version.workspace = true` parses as a
+# MAP<workspace: BOOL> table, never a STRING), so only the
+# workspace table pins plain STRINGs; readers resolve the
+# workspace value first and bind the [package] fallback through
+# MAP_GET, which runtime-checks it as STRING.
+TYPE CARGO_MANIFEST = MAP<
+  workspace?: MAP<
+    package?: MAP<
+      version?: STRING,
+      repository?: STRING,
+      ...
+    >,
+    ...
+  >,
+  package?: MAP<
+    version?: STRING|MAP<workspace: BOOL, ...>,
+    repository?: STRING|MAP<workspace: BOOL, ...>,
+    ...
+  >,
+  ...
+>
+
 # Lockfile hash for cache keys. Module calls never inherit caller
 # context: the workspace resets to the run-initial root, so reach the
 # checkout explicitly.
@@ -42,16 +93,15 @@ FUNC RUSTC_HASH($report: STRING): STRING {
 # WORKDIR, and cargo metadata must resolve the real checkout. Runs
 # with the module top-level PATH above, so a fresh `rustup`
 # install earlier in the job is visible here.
-FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
+FUNC WORKSPACE_PACKAGES(): LIST<CARGO_METADATA_PACKAGE> {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 
   # Shell form, not argv: the recording test harness matches mock
   # responses by command substring, which only exists for shell runs.
   LET $meta_raw: STRING = RUN "cargo metadata --no-deps --format-version 1"
-  LET $meta: MAP<ANY> = PARSE_JSON($meta_raw)
-  LET $pkgs: LIST<MAP<ANY>> = $meta.packages
-  RETURN $pkgs
+  LET $meta: MAP<packages: LIST<CARGO_METADATA_PACKAGE>, ...> = PARSE_JSON($meta_raw)
+  RETURN $meta.packages
 }
 
 # Workspace package version for gates and tags. Same workspace
@@ -61,20 +111,17 @@ FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
 FUNC MANIFEST_VERSION(): STRING {
   WORKSPACE SYSTEM
 
-  LET $manifest: MAP<ANY> = LOAD_TOML(PATH_JOIN(env:GITHUB_WORKSPACE, "Cargo.toml"))
-  IF HAS_KEY($manifest, "workspace") {
-    LET $ws: MAP<ANY> = $manifest.workspace
-    IF HAS_KEY($ws, "package") {
-      LET $v: STRING = $manifest.workspace.package.version
-      RETURN $v
-    } ELSE {
-      LET $v: STRING = $manifest.package.version
-      RETURN $v
-    }
-  } ELSE {
-    LET $v: STRING = $manifest.package.version
-    RETURN $v
+  LET $manifest: CARGO_MANIFEST = LOAD_TOML(PATH_JOIN(env:GITHUB_WORKSPACE, "Cargo.toml"))
+  LET $wsp: MAP<version?: STRING, ...> = MAP_GET($manifest, ["workspace", "package"], {})
+  IF HAS_KEY($wsp, "version") {
+    RETURN $wsp.version
   }
+  LET $pv: STRING = MAP_GET($manifest, ["package", "version"], "")
+  IF $pv == "" {
+    FAIL "Cargo.toml is missing [workspace.package].version and [package].version"
+  }
+  RETURN $pv
 }
 
 EXPORT [FUNC LOCKFILE_HASH, FUNC RUSTC_HASH, FUNC WORKSPACE_PACKAGES, FUNC MANIFEST_VERSION]
+EXPORT [TYPE CARGO_METADATA_PACKAGE, TYPE CARGO_METADATA_TARGET, TYPE CARGO_MANIFEST]

@@ -1,6 +1,6 @@
 //! Static type tags for function metadata and variable bindings.
 //!
-//! The DSL surface stays text (`LET $x: MAP`, `DESCRIBE`), but everything
+//! The DSL surface stays text (`LET $x: MAP`, `FUNC_DESCRIBE`), but everything
 //! the engine reasons about is a [`TypeTag`]: builtins are enum variants
 //! a typo cannot spell, host handles carry their descriptor, and shaped
 //! maps carry their field table. Strings survive only at display and
@@ -433,7 +433,7 @@ pub fn render_literal_member(member: &str) -> String {
 /// Render one tag structurally: shaped tags name their contents
 /// (`LIST<MAP>`, `MAP<name: TYPE, ...>`), so signatures show the
 /// generics the extractor enforces instead of the coarse word
-/// kind. Single renderer for `DESCRIBE` and oxdock-render alike.
+/// kind. Single renderer for `FUNC_DESCRIBE` and oxdock-render alike.
 pub fn render_structural(tag: &TypeTag) -> String {
     match tag {
         TypeTag::ListOf(inner) => format!("{LIST_TYPE_NAME}<{}>", render_structural(inner)),

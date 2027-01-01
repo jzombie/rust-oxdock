@@ -262,7 +262,8 @@ fn record_identity(
 /// (exact tags, `ANY` target, same-constructor containers whose
 /// interiors plan as identity, shaped-into-bare widening, and the
 /// handle payload rules), the scalar pairs the executor applies,
-/// bare-into-shaped narrowing through `VerifyShape`, and expected
+/// bare-into-shaped narrowing through `VerifyShape` (including
+/// `MAP<ANY>` into records), and expected
 /// unions (an identity arm wins over a converting arm, so a value
 /// keeps its active variant inside `STRING|PATH`). `VOID` plans
 /// only against `VOID`. An actual-side union never reaches here at
@@ -365,6 +366,34 @@ pub(crate) fn plan_coercion_for(
         | (TypeTag::Record(..), TypeTag::Map)
         | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
         (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        // `MAP<ANY>`-typed values narrow into records the same way:
+        // the runtime shape check decides field by field, so a
+        // `LOAD_TOML` result binds straight into its declared
+        // record shape with no `ANY` intermediate. Only the
+        // explicit unknown element (`ANY`, or `MAP<ANY>` for a map
+        // of maps) defers to the runtime walk: a homogeneous
+        // element (`STRING`, `INT`, ...) proves its members at
+        // every site, taken branch or not, so it never plans here
+        // and the exact-shape walk rejects it statically.
+        // `VerifyShape` plans only under the bind/argument policy,
+        // so `RETURN` and container interiors keep their
+        // zero-conversion rejection of unproven shapes.
+        (TypeTag::MapOf(a), TypeTag::Record(..)) if matches!(a.as_ref(), TypeTag::Any) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e))
+            if (matches!(a.as_ref(), TypeTag::Any)
+                || matches!(a.as_ref(), TypeTag::MapOf(inner) if matches!(inner.as_ref(), TypeTag::Any)))
+                && matches!(e.as_ref(), TypeTag::Record(..)) =>
+        {
+            Some(CoercionOp::VerifyShape)
+        }
+        (TypeTag::ListOf(a), TypeTag::ListOf(e))
+            if matches!(a.as_ref(), TypeTag::MapOf(inner) if matches!(inner.as_ref(), TypeTag::Any))
+                && matches!(e.as_ref(), TypeTag::Record(..)) =>
+        {
             Some(CoercionOp::VerifyShape)
         }
         (TypeTag::ListOf(a), TypeTag::ListOf(e)) if plan_identity(a, e) => {
@@ -2025,7 +2054,7 @@ impl<P: ProcessManager> ExecState<P> {
             .is_some_and(|(x, y)| tags_equal(&x, &y))
     }
 
-    /// Bound-closure `DESCRIBE` preamble (Cut 5 binder seam):
+    /// Bound-closure `FUNC_DESCRIBE` preamble (Cut 5 binder seam):
     /// canonicalize, parse, render the resolve target, gate every
     /// spelling leaf against executed import sites, and resolve.
     /// Returns the resolved tag when the unit resolves it (`None`
@@ -2349,7 +2378,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// type names outside the type directory. Runs once per run before
     /// the first step executes: param arity and `LET` coercion already
     /// check values at use time, but a typo'd `returns` label otherwise
-    /// lives forever as a lie in `DESCRIBE` output and generated
+    /// lives forever as a lie in `FUNC_DESCRIBE` output and generated
     /// references. Unknown names bail listing every known type. A
     /// closed `allowed` set without a type is rejected too: the set
     /// only means something alongside the `STRING` check that enforces
@@ -2412,7 +2441,7 @@ impl<P: ProcessManager> ExecState<P> {
 }
 
 /// Whether an alias plus base has an executed site. Moved from
-/// `native.rs` with the `DESCRIBE` spelling gate: the alias plus
+/// `native.rs` with the `FUNC_DESCRIBE` spelling gate: the alias plus
 /// non-empty-`types` shape lives once in `type_harvest`, so this
 /// gate cannot disagree with the merge scans. Bare harvests expose
 /// no qualifier; empty harvests expose no name.
@@ -2444,7 +2473,7 @@ pub(super) fn alias_executed_through_sites(
 
 /// Whether a bare harvested name has an executed site: aliased
 /// harvests expose no bare name. Moved from `native.rs` with the
-/// `DESCRIBE` spelling gate.
+/// `FUNC_DESCRIBE` spelling gate.
 pub(super) fn bare_harvest_executed_through_sites(
     directives: &[SitedDirective],
     executed: &ImportSiteSet,

@@ -3726,7 +3726,7 @@ fn exec_argv_round_trip_preserves_hostile_words() {
             ASSERT_EQ $code 0
         }
         LET $nasty: STRING = "it's $HOME \"quoted\" `ticked`"
-        LET $res: MAP<ANY> = SSH_EXEC("test-ssh-exec-quote", "u", "__TEST_PASSWORD__", ["echo", $nasty], {})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("test-ssh-exec-quote", "u", "__TEST_PASSWORD__", ["echo", $nasty], {})
         ASSERT_EQ $res.timed_out false
         ASSERT_EQ $res.truncated false
         ASSERT_EQ $res.exit 0
@@ -3750,7 +3750,7 @@ fn exec_timeout_returns_partials() {
     let script = indoc! {r#"
         IMPORT [STD, SSH]
         LET $m: SSH_SERVE_INFO = SSH_SERVE("test-ssh-exec-timeout", {username: "u", password: "__TEST_PASSWORD__"})
-        LET $res: MAP<ANY> = SSH_EXEC("test-ssh-exec-timeout", "u", "__TEST_PASSWORD__", ["echo", "hi"], {timeout: "1s"})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("test-ssh-exec-timeout", "u", "__TEST_PASSWORD__", ["echo", "hi"], {timeout: "1s"})
         ASSERT_EQ $res.timed_out true
         LET $unknown: INT = 0 - 1
         ASSERT_EQ $res.exit $unknown

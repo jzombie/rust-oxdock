@@ -1,7 +1,12 @@
+# Arithmetic bench target: sum 0..<1,000,000 and echo the total.
+# bench.oxdock checks the printed sum, so a wrong loop fails there.
+
 LET $n: INT = 0
 LET $i: INT = 0
+
 WHILE $i < 1000000 {
   $n = $n + $i
   $i = $i + 1
 }
+
 ECHO $n

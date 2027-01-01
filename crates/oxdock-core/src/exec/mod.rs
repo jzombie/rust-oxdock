@@ -312,7 +312,7 @@ pub fn run_steps_with_fs_with_io(
 
 /// Base name of a qualified `MODULE::NAME` reference for human-facing
 /// errors. Single source lives in `oxdock-parser`; listings (`FUNCTIONS()`,
-/// `DESCRIBE`) keep the qualified form while step errors name the callable
+/// `FUNC_DESCRIBE`) keep the qualified form while step errors name the callable
 /// as written.
 pub(crate) use oxdock_parser::base_name;
 

@@ -167,7 +167,7 @@ pub fn split_qualified(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Base of `MODULE::BASE`, or the name itself when bare. Used for
-/// human-facing step errors; listings (`FUNCTIONS()`, `DESCRIBE`) keep the
+/// human-facing step errors; listings (`FUNCTIONS()`, `FUNC_DESCRIBE`) keep the
 /// qualified form.
 pub fn base_name(qualified: &str) -> &str {
     split_qualified(qualified)

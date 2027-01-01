@@ -6,26 +6,35 @@ INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION, HOME, USERPROFILE, PATH, CARG
 WORKSPACE LOCAL
 WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
 
-LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
-LET $github: MAP<ANY> = PARSE_JSON("{}")
-LET $variant: STRING = ""
-IF HAS_KEY($manifest, "workspace") {
-  LET $ws: MAP<ANY> = $manifest.workspace
-  IF HAS_KEY($ws, "metadata") {
-    LET $md: MAP<ANY> = $ws.metadata
-    IF HAS_KEY($md, "release") {
-      LET $rel: MAP<ANY> = $md.release
-      IF HAS_KEY($rel, "github") {
-        LET $gh: MAP<ANY> = $rel.github
-        $github = $gh
-        IF HAS_KEY($gh, "installer_variant") {
-          LET $v: STRING = $gh.installer_variant
-          $variant = $v
-        }
-      }
-    }
-  }
-}
+TYPE INSTALLER_GITHUB = MAP<
+  installer_variant?: STRING,
+  installer_latest_base?: STRING,
+  installer_tag_base?: STRING,
+  installer_product?: STRING,
+  bins?: LIST<STRING>,
+  ...
+>
+TYPE INSTALLER_MANIFEST = MAP<
+  workspace?: MAP<
+    package?: MAP<
+      repository?: STRING,
+      ...
+    >,
+    metadata?: MAP<
+      release?: MAP<
+        github?: INSTALLER_GITHUB,
+        ...
+      >,
+      ...
+    >,
+    ...
+  >,
+  ...
+>
+
+LET $manifest: INSTALLER_MANIFEST = LOAD_TOML("Cargo.toml")
+LET $github: INSTALLER_GITHUB = MAP_GET($manifest, ["workspace", "metadata", "release", "github"], {})
+LET $variant: STRING = MAP_GET($github, "installer_variant", "")
 IF $variant != "" {
   LET $raw_repo: STRING = $manifest.workspace.package.repository
   LET $repo: STRING = TEXT_TRIM_SUFFIX($raw_repo, "/")
