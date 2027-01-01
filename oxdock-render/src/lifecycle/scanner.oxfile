@@ -107,8 +107,8 @@ FUNC SCAN($ctx: CTX): CTX {
         }
         $manifest = MAP_SET($manifest, $group, $group_map)
     }
-    LET $json: STRING = TO_JSON($manifest)
-    WRITE "{{ $ctx.staging }}/{{ $ctx.target }}.source.json" $json
+    LET $json: STRING = TO_JSON($manifest, {pretty: true})
+    WRITE "{{ $ctx.staging }}/{{ $ctx.target }}.source.json" "{{ $json }}\n"
     RETURN $ctx
 }
 

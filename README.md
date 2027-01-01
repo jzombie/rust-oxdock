@@ -8830,21 +8830,33 @@ ASSERT_EQ $msg "bare:archive.tar"
 
 ### STD::TO_JSON
 
-Encode a script value as JSON with one trailing newline.
+Encode a script value as JSON text.
 
 Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
 `BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
 instead of rendering as a silent empty. `PATH` values encode as
 their stored text, including paths nested inside maps and lists.
+No trailing newline is added: file writers append `\n` at the
+write site when they want POSIX line termination.
+
+A trailing options `MAP` carries `pretty`:
+`TO_JSON($value, {pretty: true})` indents with two spaces for
+canonical human-readable artifacts, still sorted. The `MAP` omits
+freely in every context (AST, compiled math, and `{{ }}`
+placeholders alike), and a missing `MAP` or `pretty: false` keeps
+the compact single-line form. Unknown options and non-`BOOL`
+`pretty` values fail naming the option.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP, $options?: MAP<pretty?: BOOL>): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
+- `$options?` (`MAP<pretty?: BOOL>`): Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+  - `pretty` (`BOOL`, optional)
 
 **Returns:** `STRING`
 
@@ -8855,11 +8867,27 @@ their stored text, including paths nested inside maps and lists.
 ```oxdock
 IMPORT [STD]
 LET $json: STRING = TO_JSON({a: 1})
-ASSERT_EQ $json "{\"a\":1}\n"
+ASSERT_EQ $json "{\"a\":1}"
 
 # PATH values encode as their stored text.
 LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+ASSERT_EQ $path_json "\"some-dir/sub\""
+
+# The pretty option indents with two spaces and keeps sorted keys.
+LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+LET $expected_pretty: STRING = """
+    {
+      "a": [
+        true
+      ],
+      "b": 1
+    }
+    """
+ASSERT_EQ $pretty_json $expected_pretty
+
+# Omitting the options MAP, or setting pretty to false, stays compact.
+LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
 ```
 
 ### STD::TYPES

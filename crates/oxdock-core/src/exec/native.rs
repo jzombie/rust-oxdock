@@ -3674,12 +3674,22 @@ fn base64_decode(
     super::args::base64_decode_from_value(Value::string(text))
 }
 
-/// Encode a script value as JSON with one trailing newline.
+/// Encode a script value as JSON text.
 ///
 /// Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
 /// `BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
 /// instead of rendering as a silent empty. `PATH` values encode as
 /// their stored text, including paths nested inside maps and lists.
+/// No trailing newline is added: file writers append `\n` at the
+/// write site when they want POSIX line termination.
+///
+/// A trailing options `MAP` carries `pretty`:
+/// `TO_JSON($value, {pretty: true})` indents with two spaces for
+/// canonical human-readable artifacts, still sorted. The `MAP` omits
+/// freely in every context (AST, compiled math, and `{{ }}`
+/// placeholders alike), and a missing `MAP` or `pretty: false` keeps
+/// the compact single-line form. Unknown options and non-`BOOL`
+/// `pretty` values fail naming the option.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -3687,19 +3697,40 @@ fn base64_decode(
     code = r###"
     IMPORT [STD]
     LET $json: STRING = TO_JSON({a: 1})
-    ASSERT_EQ $json "{\"a\":1}\n"
+    ASSERT_EQ $json "{\"a\":1}"
 
     # PATH values encode as their stored text.
     LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-    ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+    ASSERT_EQ $path_json "\"some-dir/sub\""
+
+    # The pretty option indents with two spaces and keeps sorted keys.
+    LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+    LET $expected_pretty: STRING = """
+        {
+          "a": [
+            true
+          ],
+          "b": 1
+        }
+        """
+    ASSERT_EQ $pretty_json $expected_pretty
+
+    # Omitting the options MAP, or setting pretty to false, stays compact.
+    LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+    ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
     "###
 )]
 fn to_json(
     /// Value to encode as JSON.
     #[union(String, Int, Float, Bool, Null, Path, List, Map)]
     value: Value,
+    /// Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+    #[options("pretty?: BOOL")]
+    #[optional]
+    options: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {
-    super::args::to_json_from_value(value)
+    let pretty = super::args::to_json_pretty_flag(&options)?;
+    super::args::to_json_from_value(value, pretty)
 }
 
 /// Registered spelling of [`type_of`] below: static narrowing
