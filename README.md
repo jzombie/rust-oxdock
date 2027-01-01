@@ -175,8 +175,8 @@ ASSERT_EQ $c "2"
 Shapes enforce at the binding: a bad element fails naming its position.
 
 ```oxdock
-# A list of unknown maps and an inline record bind shaped values.
-LET $ms: LIST<MAP<ANY>> = [{a: 1}]
+# A list of shaped records and an inline record bind shaped values.
+LET $ms: LIST<MAP<a: INT>> = [{a: 1}]
 LET $p: MAP<name: STRING, age: INT> = {name: "x", age: 3}
 ASSERT_EQ $p.name "x"
 
@@ -1633,7 +1633,17 @@ ASSERT_EQ $ok "yes"
 IMPORT [STD]
 LET $p: PIPE
 WITH_IO [stdout=$p] ECHO hello
-LET $info: MAP<ANY> = INSPECT($p)
+LET $info: MAP<
+  type: STRING,
+  variable: STRING,
+  name: STRING,
+  value: STRING,
+  is_os_pipe: BOOL,
+  pipe_kind: STRING,
+  buffer_bytes: INT,
+  readers: INT,
+  writers: INT
+> = INSPECT($p)
 IF $info.is_os_pipe {
     WRITE unexpected.txt "should be a script pipe"
 }
@@ -1838,8 +1848,8 @@ LIST_APPEND $alias "b"
 ```oxdock expect_error:"cannot mutate CONST"
 # MAP_SET on a CONST fails instead of deriving.
 IMPORT [STD]
-CONST $M: MAP<ANY> = {a: 1}
-LET $z: MAP<ANY> = MAP_SET($M, "x", 1)
+CONST $M: MAP<a: INT> = {a: 1}
+LET $z: MAP<a: INT, x: INT> = MAP_SET($M, "x", 1)
 ```
 
 **Expected error:** `cannot mutate CONST`
@@ -1849,8 +1859,8 @@ LET $z: MAP<ANY> = MAP_SET($M, "x", 1)
 ```oxdock expect_error:"cannot mutate CONST"
 # MERGE_MAPS over a CONST fails instead of merging.
 IMPORT [STD]
-CONST $M: MAP<ANY> = {a: 1}
-LET $n: MAP<ANY> = MERGE_MAPS([$M], "overwrite")
+CONST $M: MAP<a: INT> = {a: 1}
+LET $n: MAP<a: INT> = MERGE_MAPS([$M], "overwrite")
 ```
 
 **Expected error:** `cannot mutate CONST`
@@ -1903,7 +1913,7 @@ ASSERT_EQ $count 2
 # Reassignment rebinds: a map built from `$s` still
 # reads the original string after `$s` moves on.
 LET $s: STRING = "test"
-LET $m: MAP<ANY> = {a: $s}
+LET $m: MAP<a: STRING> = {a: $s}
 $s = "changed"
 ASSERT_EQ $m.a "test"
 
@@ -1941,7 +1951,7 @@ ASSERT_EQ $f 2.75
 ```oxdock expect_error:"cannot assign to $M.a"
 # Rebind the whole variable to update one entry.
 IMPORT [STD]
-LET $M: MAP<ANY> = {a: 1}
+LET $M: MAP<a: INT> = {a: 1}
 $M = MAP_SET($M, "a", 2)
 ASSERT_EQ $M.a 2
 
@@ -6003,7 +6013,7 @@ Field table for the `DESCRIBE` result bundle: one source for the
 shape the host mints, so introspection, enforcement, and
 documentation cannot drift apart.
 
-**Signature:** `STD::DESCRIBE($name: STRING): MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING>`
+**Signature:** `STD::DESCRIBE($name: STRING): MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>, returns: STRING, rpn: BOOL, summary: STRING>`
 
 **Contexts:** [`AST`](#context-ast) only
 
@@ -6011,12 +6021,12 @@ documentation cannot drift apart.
 
 - `$name` (`STRING`): Qualified function name (`MODULE::NAME`).
 
-**Returns:** `MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING>`
+**Returns:** `MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>, returns: STRING, rpn: BOOL, summary: STRING>`
 
   - `name` (`STRING`): Qualified function name.
   - `module` (`STRING`): Owning module.
   - `kind` (`STRING`): Origin label (`host` or `script`).
-  - `params` (`LIST<MAP<ANY>>`): Parameter entries (empty for parameterless functions).
+  - `params` (`LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>`): Parameter entries (empty for parameterless functions).
   - `returns` (`STRING`): Structural return shape (empty when untagged).
   - `rpn` (`BOOL`): True when callable in RPN position.
   - `summary` (`STRING`): One-line description.
@@ -6027,7 +6037,27 @@ documentation cannot drift apart.
 
 ```oxdock
 IMPORT [STD]
-LET $info: MAP<ANY> = DESCRIBE("STD::INT")
+LET $info: MAP<
+  name: STRING,
+  module: STRING,
+  kind: STRING,
+  params: LIST<MAP<
+    name: STRING,
+    param_type: STRING,
+    allowed: STRING,
+    docs: STRING,
+    optional: BOOL,
+    options: LIST<MAP<
+      name: STRING,
+      value_type: STRING,
+      required: BOOL,
+      default: STRING
+    >>|STRING
+  >>,
+  returns: STRING,
+  rpn: BOOL,
+  summary: STRING
+> = DESCRIBE("STD::INT")
 ASSERT_EQ $info.name "STD::INT"
 ASSERT_EQ $info.returns "INT"
 ```
@@ -6315,7 +6345,7 @@ tripping the strict missing-key error.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
 LET $hit: BOOL = HAS_KEY($m, "a")
 ASSERT_EQ $hit true
 LET $miss: BOOL = HAS_KEY($m, "b")
@@ -6698,7 +6728,7 @@ assignment.
 ```oxdock
 IMPORT [STD]
 WRITE "data.json" "{\"a\": 1}"
-LET $doc: MAP<ANY> = LOAD_JSON("data.json")
+LET $doc: MAP<a: INT, ...> = LOAD_JSON("data.json")
 ASSERT_EQ $doc.a 1
 ```
 
@@ -6726,7 +6756,7 @@ Reads a workspace file and parses TOML into a DSL value.
 ```oxdock
 IMPORT [STD]
 WRITE "cfg.toml" "title = \"demo\""
-LET $cfg: MAP<ANY> = LOAD_TOML("cfg.toml")
+LET $cfg: MAP<title: STRING, ...> = LOAD_TOML("cfg.toml")
 ASSERT_EQ $cfg.title "demo"
 ```
 
@@ -6765,7 +6795,7 @@ returns verbatim: typed bindings runtime-check it.
 ```oxdock
 # Present keys return verbatim; absent keys return the default.
 IMPORT [STD]
-LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
 LET $hit: INT = MAP_GET($m, "a", 0)
 ASSERT_EQ $hit 1
 LET $miss: INT = MAP_GET($m, "b", 0)
@@ -6777,7 +6807,22 @@ ASSERT_EQ $miss 0
 ```oxdock
 # A LIST<STRING> key walks nested maps; an absent segment returns the default.
 IMPORT [STD]
-LET $m: MAP<ANY> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
+LET $m: MAP<
+  workspace: MAP<
+    metadata: MAP<
+      release: MAP<
+        github: MAP<
+          installer_variant: STRING,
+          ...
+        >,
+        ...
+      >,
+      ...
+    >,
+    ...
+  >,
+  ...
+> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
 LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
 ASSERT_EQ $variant "oxdock"
 LET $missing: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "")
@@ -6789,8 +6834,8 @@ ASSERT_EQ $missing ""
 ```oxdock
 # An empty LIST key returns the input map itself.
 IMPORT [STD]
-LET $m: MAP<ANY> = {a: 1}
-LET $same: MAP<ANY> = MAP_GET($m, [], {})
+LET $m: MAP<a: INT> = {a: 1}
+LET $same: MAP<a: INT> = MAP_GET($m, [], {})
 ASSERT_EQ $same.a 1
 ```
 
@@ -6799,7 +6844,7 @@ ASSERT_EQ $same.a 1
 ```oxdock expect_error:"MAP_GET path 'workspace' is STRING, not MAP"
 # A present non-MAP segment fails instead of returning the default.
 IMPORT [STD]
-LET $m: MAP<ANY> = {workspace: "nope"}
+LET $m: MAP<workspace: STRING> = {workspace: "nope"}
 LET $v: STRING = MAP_GET($m, ["workspace", "metadata"], "")
 ```
 
@@ -6835,7 +6880,7 @@ through a `LET` copy of unfrozen data if derivation is intended.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = MAP_SET({seed: 0}, "a", 1)
+LET $m: MAP<seed: INT, a: INT> = MAP_SET({seed: 0}, "a", 1)
 ASSERT_EQ $m.a 1
 ```
 
@@ -6873,7 +6918,7 @@ mutable map.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
+LET $m: MAP<a: INT, b: INT> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
 ASSERT_EQ $m.a 1
 ASSERT_EQ $m.b 2
 ```
@@ -7303,7 +7348,7 @@ contents, and captured text share one JSON/TOML shape.
 
 ```oxdock
 IMPORT [STD]
-LET $doc: MAP<ANY> = PARSE_TOML("title = \"demo\"")
+LET $doc: MAP<title: STRING, ...> = PARSE_TOML("title = \"demo\"")
 ASSERT_EQ $doc.title "demo"
 ```
 
@@ -7869,7 +7914,16 @@ clean finishes add `result`, failed ones add `error` instead.
 # A sleeping task is still running on the first poll.
 IMPORT [STD]
 LET $t: HANDLE<STRING> = ASYNC { SLEEP 30s; RETURN "done" }
-LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+LET $m: MAP<
+  state: STRING,
+  ok: BOOL,
+  stdout_tail: STRING,
+  stderr_tail: STRING,
+  truncated_bytes: INT,
+  exit_code?: INT,
+  result?: ANY,
+  error?: STRING
+> = TASK_POLL($t)
 ASSERT_EQ $m.state "running"
 ASSERT_EQ $m.ok true
 # Clean up the sleeper so the run ends promptly.
@@ -7884,7 +7938,16 @@ IMPORT [STD]
 LET $t: HANDLE<STRING> = ASYNC { ECHO "hi"; SLEEP 1s; RETURN "done" }
 # Do other work while the task runs; poll once it should be done.
 SLEEP 2s
-LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+LET $m: MAP<
+  state: STRING,
+  ok: BOOL,
+  stdout_tail: STRING,
+  stderr_tail: STRING,
+  truncated_bytes: INT,
+  exit_code?: INT,
+  result?: ANY,
+  error?: STRING
+> = TASK_POLL($t)
 ASSERT_EQ $m.state "finished"
 ASSERT_EQ $m.result "done"
 LET $o: STRING = AWAIT $t
@@ -8851,7 +8914,11 @@ Reads the run's name directory, so it runs on the AST path.
 
 ```oxdock
 IMPORT [STD]
-LET $info: MAP<ANY> = TYPE_DESCRIBE("STRING")
+LET $info: MAP<
+  name: STRING,
+  summary: STRING,
+  docs: STRING
+> = TYPE_DESCRIBE("STRING")
 ASSERT_EQ $info.name "STRING"
 ```
 

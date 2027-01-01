@@ -87,7 +87,17 @@ LET $c: HANDLE<MAP<closed: BOOL>> = ASYNC { RETURN NET_CONNECT("doc-net-demo", $
 
 # Greet through the server pipe and wait for delivery.
 WITH_IO [stdout=$in] ECHO "server-greeting"
-LET $info: MAP<ANY> = INSPECT($cout)
+LET $info: MAP<
+  type: STRING,
+  variable: STRING,
+  name: STRING,
+  value: STRING,
+  is_os_pipe: BOOL,
+  pipe_kind: STRING,
+  buffer_bytes: INT,
+  readers: INT,
+  writers: INT
+> = INSPECT($cout)
 LET $empty: BOOL = $info.buffer_bytes == 0
 WHILE $empty {
     SLEEP 100ms
@@ -98,7 +108,7 @@ ASSERT_CONTAINS $cout "server-greeting"
 
 # Shut down; the awaited result carries the closed key.
 CANCEL $c
-LET $done: MAP<ANY> = AWAIT $acc
+LET $done: MAP<closed: BOOL> = AWAIT $acc
 ASSERT_EQ $done.closed true
 NET_CLOSE($l.listener)
 ```
@@ -214,9 +224,9 @@ LET $c: HANDLE<MAP<closed: BOOL>> = ASYNC { RETURN NET_CONNECT("doc-net-connect"
 # one side would strand the peer with no EOF.
 WITH_IO [stdout=$cin] ECHO "client-hello"
 WITH_IO [stdout=$in] ECHO "server-greeting"
-LET $done: MAP<ANY> = AWAIT $c
+LET $done: MAP<closed: BOOL> = AWAIT $c
 ASSERT_EQ $done.closed true
-LET $adone: MAP<ANY> = AWAIT $acc
+LET $adone: MAP<closed: BOOL> = AWAIT $acc
 ASSERT_EQ $adone.closed true
 NET_CLOSE($l.listener)
 ```

@@ -262,7 +262,8 @@ fn record_identity(
 /// (exact tags, `ANY` target, same-constructor containers whose
 /// interiors plan as identity, shaped-into-bare widening, and the
 /// handle payload rules), the scalar pairs the executor applies,
-/// bare-into-shaped narrowing through `VerifyShape`, and expected
+/// bare-into-shaped narrowing through `VerifyShape` (including
+/// `MAP<ANY>` into records), and expected
 /// unions (an identity arm wins over a converting arm, so a value
 /// keeps its active variant inside `STRING|PATH`). `VOID` plans
 /// only against `VOID`. An actual-side union never reaches here at
@@ -365,6 +366,34 @@ pub(crate) fn plan_coercion_for(
         | (TypeTag::Record(..), TypeTag::Map)
         | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
         (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        // `MAP<ANY>`-typed values narrow into records the same way:
+        // the runtime shape check decides field by field, so a
+        // `LOAD_TOML` result binds straight into its declared
+        // record shape with no `ANY` intermediate. Only the
+        // explicit unknown element (`ANY`, or `MAP<ANY>` for a map
+        // of maps) defers to the runtime walk: a homogeneous
+        // element (`STRING`, `INT`, ...) proves its members at
+        // every site, taken branch or not, so it never plans here
+        // and the exact-shape walk rejects it statically.
+        // `VerifyShape` plans only under the bind/argument policy,
+        // so `RETURN` and container interiors keep their
+        // zero-conversion rejection of unproven shapes.
+        (TypeTag::MapOf(a), TypeTag::Record(..)) if matches!(a.as_ref(), TypeTag::Any) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e))
+            if (matches!(a.as_ref(), TypeTag::Any)
+                || matches!(a.as_ref(), TypeTag::MapOf(inner) if matches!(inner.as_ref(), TypeTag::Any)))
+                && matches!(e.as_ref(), TypeTag::Record(..)) =>
+        {
+            Some(CoercionOp::VerifyShape)
+        }
+        (TypeTag::ListOf(a), TypeTag::ListOf(e))
+            if matches!(a.as_ref(), TypeTag::MapOf(inner) if matches!(inner.as_ref(), TypeTag::Any))
+                && matches!(e.as_ref(), TypeTag::Record(..)) =>
+        {
             Some(CoercionOp::VerifyShape)
         }
         (TypeTag::ListOf(a), TypeTag::ListOf(e)) if plan_identity(a, e) => {

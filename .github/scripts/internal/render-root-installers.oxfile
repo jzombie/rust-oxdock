@@ -6,8 +6,34 @@ INHERIT_ENV [OXDOCK_WORKSPACE_ROOT, CRATE_VERSION, HOME, USERPROFILE, PATH, CARG
 WORKSPACE LOCAL
 WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
 
-LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
-LET $github: MAP<ANY> = MAP_GET($manifest, ["workspace", "metadata", "release", "github"], {})
+TYPE INSTALLER_GITHUB = MAP<
+  installer_variant?: STRING,
+  installer_latest_base?: STRING,
+  installer_tag_base?: STRING,
+  installer_product?: STRING,
+  bins?: LIST<STRING>,
+  ...
+>
+TYPE INSTALLER_MANIFEST = MAP<
+  workspace?: MAP<
+    package?: MAP<
+      repository?: STRING,
+      ...
+    >,
+    metadata?: MAP<
+      release?: MAP<
+        github?: INSTALLER_GITHUB,
+        ...
+      >,
+      ...
+    >,
+    ...
+  >,
+  ...
+>
+
+LET $manifest: INSTALLER_MANIFEST = LOAD_TOML("Cargo.toml")
+LET $github: INSTALLER_GITHUB = MAP_GET($manifest, ["workspace", "metadata", "release", "github"], {})
 LET $variant: STRING = MAP_GET($github, "installer_variant", "")
 IF $variant != "" {
   LET $raw_repo: STRING = $manifest.workspace.package.repository

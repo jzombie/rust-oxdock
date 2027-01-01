@@ -2207,7 +2207,7 @@ fn generic_release_wraps_prepare_and_finalize() -> Result<()> {
     // with $gha_-prefixed outputs: no inline STRING-default
     // toggle blocks restating the conversion per key.
     assert!(
-        contract.contains("FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING")
+        contract.contains("FUNC GHA_BOOL($plan: GATE_PLAN, $key: STRING, $default: BOOL): STRING")
             && contract.contains(
                 "LET $gha_publish_crates_io: STRING = GHA_BOOL($plan, \"publish_crates_io\", false)"
             )

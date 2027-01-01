@@ -7379,6 +7379,134 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
 }
 
 #[test]
+fn map_of_any_binds_into_record_with_runtime_shape_check() {
+    // Accepted side: a `MAP<ANY>`-typed value (the `LOAD_TOML`
+    // shape) binds straight into its declared record at `LET`
+    // and call arguments, with the runtime shape check deciding
+    // field by field; list elements narrow the same way.
+    for script in [
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            LET $m: MAP<ANY> = LOAD_TOML("cfg.toml")
+            LET $r: MAP<version: STRING, ...> = $m
+            ASSERT_EQ $r.version "1.2.3"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC READ_VERSION($m: MAP<version?: STRING, ...>): STRING {
+                IF HAS_KEY($m, "version") {
+                    RETURN $m.version
+                }
+                RETURN "none"
+            }
+            LET $m: MAP<ANY> = {version: "4.5.6"}
+            LET $v: STRING = READ_VERSION($m)
+            ASSERT_EQ $v "4.5.6"
+        "#},
+        indoc! {r#"
+            LET $list: LIST<MAP<ANY>> = [{name: "demo", version: "1.2.3"}]
+            LET $pkgs: LIST<MAP<name: STRING, version: STRING, ...>> = $list
+            ASSERT_EQ $pkgs.0.name "demo"
+        "#},
+        indoc! {r#"
+            LET $m: MAP<MAP<ANY>> = {a: {name: "x"}}
+            LET $r: MAP<MAP<name: STRING, ...>> = $m
+            ASSERT_EQ $r.a.name "x"
+        "#},
+    ] {
+        run_script_outcome(script)
+            .unwrap_or_else(|err| panic!("narrowing script must pass: {err:#}"));
+    }
+    // Rejected side: a mistyped pinned field fails the bind naming
+    // its path, and `RETURN` keeps the zero-conversion rejection
+    // (no runtime recheck on the return plan).
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<ANY> = {version: 7}
+                LET $r: MAP<version?: STRING, ...> = $m
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<ANY>> = [{name: 7}]
+                LET $pkgs: LIST<MAP<name: STRING, ...>> = $list
+            "#},
+            "$[0].name: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                FUNC F($m: MAP<ANY>): MAP<version: STRING, ...> {
+                    RETURN $m
+                }
+            "#},
+            "MAP<version: STRING, ...>",
+        ),
+    ] {
+        let err = run_script_outcome(script).expect_err("bad narrowing must fail closed");
+        assert!(
+            format!("{err:#}").contains(needle),
+            "error must name {needle:?}: {err:#}"
+        );
+    }
+    // Homogeneous maps prove their element statically: only the
+    // explicit `MAP<ANY>` element defers to the runtime shape
+    // walk, so a `MAP<STRING>` into a record (directly, through a
+    // list element, as a map-of-records element, or inside an
+    // untaken branch) fails the check naming both shapes instead
+    // of passing until execution.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                LET $r: MAP<version: INT, ...> = $m
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                IF false {
+                    LET $r: MAP<version: INT, ...> = $m
+                }
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<STRING>> = [{version: "bad"}]
+                LET $pkgs: LIST<MAP<version: INT, ...>> = $list
+            "#},
+            "[0].version: TypeMismatch: expected `INT`, got `STRING`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<INT> = {a: 1}
+                LET $r: MAP<MAP<name: STRING, ...>> = $m
+            "#},
+            "expected `MAP<name: STRING, ...>`, got `INT`",
+        ),
+    ] {
+        let err =
+            run_script_outcome(script).expect_err("homogeneous narrowing must fail statically");
+        assert_eq!(
+            err.key(),
+            diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH,
+            "static rejection must carry the exact-mismatch key: {err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(needle)
+                && !text.contains(": expected INT, got STRING")
+                && !text.contains(": expected STRING, got INT"),
+            "error must name both shapes statically, never the runtime walk: {err:#}"
+        );
+    }
+}
+
+#[test]
 fn open_record_rejects_unpinned_key_read() {
     // An extra key may ride along in the underlying map, but reading
     // it through the open shape fails statically with the keyed

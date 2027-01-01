@@ -16,6 +16,13 @@
 INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST]
 IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL]
 
+# One matrix leg as the sweep reads it: the leg name (the
+# remaining leg keys ride along open, untouched).
+TYPE SWEEP_LEG = MAP<
+  name: STRING,
+  ...
+>
+
 WORKSPACE SYSTEM
 
 LET $by_leg_env: STRING = TEXT_TRIM("{{ env:BY_LEG_DIR }}")
@@ -33,12 +40,12 @@ IF $sweep_list == "" {
   FAIL "SWEEP_LIST is empty: the pipeline must set the swept-assets list path"
 }
 LET $raw_matrix: STRING = "{{ env:RESOLVE_MATRIX_JSON }}"
-LET $legs: LIST<MAP<ANY>> = PARSE_JSON($raw_matrix)
+LET $legs: LIST<SWEEP_LEG> = PARSE_JSON($raw_matrix)
 IF LEN($legs) == 0 {
   FAIL "sweep needs a non-empty matrix: empty releases attach nothing"
 }
 LET $expected: LIST<STRING> = []
-FOR $leg: MAP<ANY> IN $legs {
+FOR $leg: SWEEP_LEG IN $legs {
   LET $lname: STRING = $leg.name
   LIST_APPEND $expected "leg-{{ $lname }}"
 }
@@ -95,7 +102,7 @@ FOR $entry: STRING IN $all {
   }
 }
 LET $seen: LIST<STRING> = []
-FOR $leg: MAP<ANY> IN $legs {
+FOR $leg: SWEEP_LEG IN $legs {
   LET $lname: STRING = $leg.name
   LET $ldir: PATH = "{{ $by_leg }}/leg-{{ $lname }}"
   LET $ldir_base: STRING = PATH_BASE($ldir)

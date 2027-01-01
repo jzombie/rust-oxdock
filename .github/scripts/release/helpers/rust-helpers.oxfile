@@ -26,6 +26,7 @@
 INHERIT_ENV [GITHUB_WORKSPACE, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH, CARGO_REGISTRY_TOKEN, PIPELINE_DIR]
 IMPORT [STD, "../../helpers/cargo-helpers.oxfile" AS CARGO, "release-helpers.oxfile" AS REL]
 IMPORT [TYPE RELEASE_USAGE_COMMAND FROM "release-helpers.oxfile"]
+IMPORT [TYPE CARGO_METADATA_PACKAGE, TYPE CARGO_METADATA_TARGET FROM "../../helpers/cargo-helpers.oxfile"]
 
 # The cargo bin dir rides top-level PATH: a fresh `rustup` install
 # lands in `~/.cargo/bin`, and every FUNC below spawns from this
@@ -100,6 +101,100 @@ TYPE CARGO_INSTALL = MAP<package: STRING, version: STRING>
 # them as comma-joined pkg@version pairs for the crate, blank
 # when no shipped package is publishable.
 TYPE INSTALLER_CONFIG = MAP<variant: ACTIVE_INSTALLER_VARIANT, product: STRING, latest_base: STRING, tag_base: STRING, version: STRING, cargo_installs?: LIST<CARGO_INSTALL>, bins?: LIST<STRING>>
+
+# Manifest metadata shapes: the typed contract behind every
+# RESOLVE_* FUNC below.
+#
+# Naming, by document:
+# - CARGO_MANIFEST_*: Cargo.toml tables.
+# - RELEASE_*: workspace.metadata.release tables.
+# - CARGO_METADATA_*: `cargo metadata` output entries.
+#   - Defined in cargo-helpers.
+#
+# CARGO_MANIFEST layering:
+# - Here: the full root shape.
+# - In cargo-helpers: the version/repository subset it walks.
+# - Same name in both files.
+# - Cargo-helpers sits below this file and cannot import it.
+# - [workspace.package] pins version/repository as STRING.
+# - [package] admits STRING|MAP<workspace: BOOL, ...> for both:
+#   a non-virtual root inherits them via `version.workspace =
+#   true`, which TOML parses as a table.
+# - Readers resolve [workspace.package] first, then bind the
+#   [package] fallback as STRING through MAP_GET.
+#
+# RELEASE_CARGO toggles:
+# - Typed BOOL|STRING.
+# - Engine BOOL binding converts string spellings on direct calls.
+# - ASSERT_RELEASE_SCHEMA owns native-boolean strictness.
+#
+# RELEASE_USAGE_ENTRY:
+# - Raw captured entry.
+# - Both fields optional, extras ride along.
+# - RESOLVE_RELEASE_USAGE_COMMANDS keeps owning the missing-key
+#   and unknown-key diagnostics instead of failing at the bind.
+TYPE RELEASE_CARGO = MAP<
+  publish_crates_io?: BOOL|STRING,
+  skip_verify?: BOOL|STRING,
+  build_args?: LIST<STRING>,
+  ...
+>
+TYPE RELEASE_GITHUB = MAP<
+  bins?: LIST<STRING>,
+  targets?: LIST<STRING>,
+  artifacts?: LIST<STRING>,
+  first_leg_assets?: LIST<STRING>,
+  installer_variant?: STRING,
+  installer_product?: STRING,
+  installer_latest_base?: STRING,
+  installer_tag_base?: STRING,
+  release?: BOOL|STRING,
+  ...
+>
+TYPE RELEASE_USAGE_ENTRY = MAP<
+  title?: STRING,
+  command?: STRING,
+  ...
+>
+TYPE RELEASE_TABLE = MAP<
+  release_branch?: STRING,
+  release_notes_addendum?: STRING,
+  release_usage_commands?: LIST<RELEASE_USAGE_ENTRY>,
+  cargo?: RELEASE_CARGO,
+  github?: RELEASE_GITHUB,
+  ...
+>
+TYPE CARGO_MANIFEST_METADATA = MAP<
+  release?: RELEASE_TABLE,
+  ...
+>
+TYPE CARGO_MANIFEST_WORKSPACE_PACKAGE = MAP<
+  version?: STRING,
+  repository?: STRING,
+  metadata?: CARGO_MANIFEST_METADATA,
+  ...
+>
+TYPE CARGO_MANIFEST_PACKAGE = MAP<
+  version?: STRING|MAP<workspace: BOOL, ...>,
+  repository?: STRING|MAP<workspace: BOOL, ...>,
+  metadata?: CARGO_MANIFEST_METADATA,
+  ...
+>
+TYPE CARGO_MANIFEST_WORKSPACE = MAP<
+  package?: CARGO_MANIFEST_WORKSPACE_PACKAGE,
+  metadata?: CARGO_MANIFEST_METADATA,
+  ...
+>
+TYPE CARGO_MANIFEST = MAP<
+  workspace?: CARGO_MANIFEST_WORKSPACE,
+  package?: CARGO_MANIFEST_PACKAGE,
+  ...
+>
+
+# ASSERT_RELEASE_SCHEMA takes the same precise CARGO_MANIFEST: unknown
+# keys ride the open records through to the schema validator,
+# while mistyped pinned fields fail at the bind naming their
+# path. No ANY-typed input shape exists in this file.
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: legs split specs here, so the shape stays
@@ -194,18 +289,16 @@ FUNC ENSURE_TOOLCHAIN(): STRING {
 # on-disk contract downstream repos declare; every Rust
 # release FUNC below reads through here, so both manifest shapes
 # behave identically with no per-site fallback restating.
-FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
-  LET $ws_md: MAP<ANY> = MAP_GET($manifest, ["workspace", "metadata"], {})
+FUNC OXDOCK_METADATA($manifest: CARGO_MANIFEST): RELEASE_TABLE {
+  LET $ws_md: CARGO_MANIFEST_METADATA = MAP_GET($manifest, ["workspace", "metadata"], {})
   IF HAS_KEY($ws_md, "release") {
-    LET $ox: MAP<ANY> = $ws_md.release
-    RETURN $ox
+    RETURN $ws_md.release
   }
-  LET $pkg_md: MAP<ANY> = MAP_GET($manifest, ["package", "metadata"], {})
+  LET $pkg_md: CARGO_MANIFEST_METADATA = MAP_GET($manifest, ["package", "metadata"], {})
   IF HAS_KEY($pkg_md, "release") {
-    LET $pox: MAP<ANY> = $pkg_md.release
-    RETURN $pox
+    RETURN $pkg_md.release
   }
-  LET $empty: MAP<ANY> = {}
+  LET $empty: RELEASE_TABLE = {}
   RETURN $empty
 }
 
@@ -213,9 +306,9 @@ FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # (or `[package.metadata.release.cargo]` for single-crate repos) when present,
 # else empty. Every cargo-scoped RESOLVE_* FUNC below reads through here, so
 # the nested lookup lives in exactly one function.
-FUNC CARGO_METADATA($manifest: MAP<ANY>): MAP<ANY> {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  LET $cargo: MAP<ANY> = MAP_GET($ox, "cargo", {})
+FUNC CARGO_METADATA($manifest: CARGO_MANIFEST): RELEASE_CARGO {
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
+  LET $cargo: RELEASE_CARGO = MAP_GET($ox, "cargo", {})
   RETURN $cargo
 }
 
@@ -223,9 +316,9 @@ FUNC CARGO_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # (or `[package.metadata.release.github]` for single-crate repos) when present,
 # else empty. Every GitHub-release-scoped RESOLVE_* FUNC below reads through
 # here, so the nested lookup lives in exactly one function.
-FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
-  LET $github: MAP<ANY> = MAP_GET($ox, "github", {})
+FUNC GITHUB_METADATA($manifest: CARGO_MANIFEST): RELEASE_GITHUB {
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
+  LET $github: RELEASE_GITHUB = MAP_GET($ox, "github", {})
   RETURN $github
 }
 
@@ -233,10 +326,10 @@ FUNC GITHUB_METADATA($manifest: MAP<ANY>): MAP<ANY> {
 # schema messages: workspace.metadata.release when that table exists,
 # else package.metadata.release. Both tables at once fails closed: the
 # metadata lookup would otherwise shadow one table silently.
-FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
-  LET $ws_md: MAP<ANY> = MAP_GET($manifest, ["workspace", "metadata"], {})
+FUNC RELEASE_TABLE_PREFIX($manifest: CARGO_MANIFEST): STRING {
+  LET $ws_md: CARGO_MANIFEST_METADATA = MAP_GET($manifest, ["workspace", "metadata"], {})
   LET $has_workspace: BOOL = HAS_KEY($ws_md, "release")
-  LET $pkg_md: MAP<ANY> = MAP_GET($manifest, ["package", "metadata"], {})
+  LET $pkg_md: CARGO_MANIFEST_METADATA = MAP_GET($manifest, ["package", "metadata"], {})
   LET $has_package: BOOL = HAS_KEY($pkg_md, "release")
   IF $has_workspace {
     IF $has_package {
@@ -256,13 +349,13 @@ FUNC RELEASE_TABLE_PREFIX($manifest: MAP<ANY>): STRING {
 # This FUNC owns only where the table lives: RELEASE_TABLE_PREFIX
 # picks the workspace or single-crate table (both at once fails)
 # and OXDOCK_METADATA reads it; VALIDATE_OXDOCK_ENGINE_SCHEMA owns
-# every key, group, and value type below it. Unknown keys,
-# non-table groups, and wrong-typed values all fail here naming
-# every problem, so outdated flat keys and typos alike fail at
-# resolve with no alias path.
-FUNC ASSERT_RELEASE_SCHEMA($manifest: MAP<ANY>): VOID {
+# every key below it. Unknown keys fail here naming every
+# problem, so outdated flat keys and typos alike fail at resolve
+# with no alias path; mistyped pinned fields fail earlier at the
+# CARGO_MANIFEST bind naming their path.
+FUNC ASSERT_RELEASE_SCHEMA($manifest: CARGO_MANIFEST): VOID {
   LET $prefix: STRING = RELEASE_TABLE_PREFIX($manifest)
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
   LET $problems: LIST<STRING> = VALIDATE_OXDOCK_ENGINE_SCHEMA("oxdock.release", $ox, $prefix)
   IF LEN($problems) > 0 {
     LET $joined: STRING = TEXT_JOIN($problems, ", ")
@@ -276,12 +369,11 @@ FUNC ASSERT_RELEASE_SCHEMA($manifest: MAP<ANY>): VOID {
 # Cargo-free policy in release-helpers. OxDock's own DO_RESOLVE and
 # any downstream Rust repo call this; the contract gate calls
 # REL::RESOLVE_STAGING_BRANCH directly with pure strings.
-FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
+FUNC STAGING_BRANCH($manifest: CARGO_MANIFEST, $override: STRING): STRING {
   LET $from: STRING = ""
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
   IF HAS_KEY($ox, "release_branch") {
-    LET $raw: STRING = $ox.release_branch
-    LET $t: STRING = TEXT_TRIM($raw)
+    LET $t: STRING = TEXT_TRIM($ox.release_branch)
     IF $t == "" {
       FAIL "workspace.metadata.release.release_branch is set but blank: name a branch or remove the key for the default"
     }
@@ -299,8 +391,8 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
 # this helper without the schema gate hit the engine BOOL
 # binding instead: bools pass through, string spellings
 # convert, anything else fails closed there.
-FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
-  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: CARGO_MANIFEST): BOOL {
+  LET $cargo: RELEASE_CARGO = CARGO_METADATA($manifest)
   LET $want: BOOL = MAP_GET($cargo, "publish_crates_io", false)
   RETURN $want
 }
@@ -313,8 +405,8 @@ FUNC RESOLVE_PUBLISH_CRATES_IO($manifest: MAP<ANY>): BOOL {
 # ASSERT_RELEASE_SCHEMA requires a native TOML boolean here
 # (string spellings fail the sealed gate). Direct callers without
 # the gate ride the same engine BOOL binding as the toggles above.
-FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
-  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+FUNC RESOLVE_SKIP_VERIFY($manifest: CARGO_MANIFEST): BOOL {
+  LET $cargo: RELEASE_CARGO = CARGO_METADATA($manifest)
   LET $want: BOOL = MAP_GET($cargo, "skip_verify", false)
   RETURN $want
 }
@@ -327,8 +419,8 @@ FUNC RESOLVE_SKIP_VERIFY($manifest: MAP<ANY>): BOOL {
 # native TOML boolean here (string spellings fail the sealed
 # gate). Direct callers without the gate ride the same engine
 # BOOL binding as above.
-FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_GITHUB_RELEASE($manifest: CARGO_MANIFEST): BOOL {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   LET $want: BOOL = MAP_GET($github, "release", true)
   RETURN $want
 }
@@ -337,16 +429,15 @@ FUNC RESOLVE_GITHUB_RELEASE($manifest: MAP<ANY>): BOOL {
 # in the manifest metadata, else "". Present-but-blank fails
 # closed; composing it into the notes is the generic
 # owner's (REL::CREATE_RELEASE_NOTES).
-FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: CARGO_MANIFEST): STRING {
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
   IF !HAS_KEY($ox, "release_notes_addendum") {
     RETURN ""
   }
-  LET $addendum: STRING = $ox.release_notes_addendum
-  IF TEXT_TRIM($addendum) == "" {
+  IF TEXT_TRIM($ox.release_notes_addendum) == "" {
     FAIL "release_notes_addendum is set but blank: write the addendum markdown or remove the key to ship the changelog body alone"
   }
-  RETURN $addendum
+  RETURN $ox.release_notes_addendum
 }
 
 # Captured usage entries: the release_usage_commands list of
@@ -358,15 +449,15 @@ FUNC RESOLVE_RELEASE_NOTES_ADDENDUM($manifest: MAP<ANY>): STRING {
 # scalars instead of coercing them. Title and command rules
 # (blank, newline, duplicate) live in the generic owner
 # (REL::VALIDATE_RELEASE_USAGE_ENTRIES), shared with capture.
-FUNC RESOLVE_RELEASE_USAGE_COMMANDS($manifest: MAP<ANY>): LIST<RELEASE_USAGE_COMMAND> {
-  LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+FUNC RESOLVE_RELEASE_USAGE_COMMANDS($manifest: CARGO_MANIFEST): LIST<RELEASE_USAGE_COMMAND> {
+  LET $ox: RELEASE_TABLE = OXDOCK_METADATA($manifest)
   LET $out: LIST<RELEASE_USAGE_COMMAND> = []
   IF !HAS_KEY($ox, "release_usage_commands") {
     RETURN $out
   }
-  LET $raw: LIST<MAP<ANY>> = $ox.release_usage_commands
+  LET $raw: LIST<RELEASE_USAGE_ENTRY> = $ox.release_usage_commands
   LET $index: INT = 0
-  FOR $entry: MAP<ANY> IN $raw {
+  FOR $entry: RELEASE_USAGE_ENTRY IN $raw {
     $index = $index + 1
     IF !HAS_KEY($entry, "title") {
       FAIL "release_usage_commands entry {{ $index }} is missing title: name every captured usage section"
@@ -426,13 +517,12 @@ FUNC ASSERT_INSTALLER_BASE($value: STRING, $what: STRING): VOID {
 # trio. Anything else fails naming the manifest key, so a typo
 # can never silently disable generation; the typed bind below
 # then proves the admitted spelling against the active set.
-FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): INSTALLER_VARIANT {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_INSTALLER_VARIANT($manifest: CARGO_MANIFEST): INSTALLER_VARIANT {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   IF !HAS_KEY($github, "installer_variant") {
     RETURN ""
   }
-  LET $raw_variant: STRING = $github.installer_variant
-  LET $variant: STRING = TEXT_TRIM($raw_variant)
+  LET $variant: STRING = TEXT_TRIM($github.installer_variant)
   IF $variant == "" {
     FAIL "github.installer_variant is set but blank: name generic or oxdock, or remove the key to ship no installer scripts"
   }
@@ -447,15 +537,14 @@ FUNC RESOLVE_INSTALLER_VARIANT($manifest: MAP<ANY>): INSTALLER_VARIANT {
 # else [package] repository for single-crate repos, else "".
 # The single owner behind installer repo derivation, beside
 # OXDOCK_METADATA for the release table itself.
-FUNC MANIFEST_REPOSITORY($manifest: MAP<ANY>): STRING {
-  LET $wsp: MAP<ANY> = MAP_GET($manifest, ["workspace", "package"], {})
+FUNC MANIFEST_REPOSITORY($manifest: CARGO_MANIFEST): STRING {
+  LET $wsp: MAP<repository?: STRING, ...> = MAP_GET($manifest, ["workspace", "package"], {})
   IF HAS_KEY($wsp, "repository") {
-    LET $repo_w: STRING = $wsp.repository
-    RETURN $repo_w
+    RETURN $wsp.repository
   }
-  LET $pkg: MAP<ANY> = MAP_GET($manifest, "package", {})
+  LET $pkg: MAP<repository?: STRING|MAP<workspace: BOOL, ...>, ...> = MAP_GET($manifest, "package", {})
   IF HAS_KEY($pkg, "repository") {
-    LET $repo_p: STRING = $pkg.repository
+    LET $repo_p: STRING = MAP_GET($pkg, "repository", "")
     RETURN $repo_p
   }
   RETURN ""
@@ -470,7 +559,7 @@ FUNC MANIFEST_REPOSITORY($manifest: MAP<ANY>): STRING {
 # suffix strip off. Anything else fails here naming the
 # explicit base overrides, so a mirror layout the derivation
 # cannot guess still resolves by declaration.
-FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
+FUNC INSTALLER_REPO_URL($manifest: CARGO_MANIFEST): STRING {
   LET $repo_raw: STRING = MANIFEST_REPOSITORY($manifest)
   LET $raw: STRING = TEXT_TRIM($repo_raw)
   LET $url: STRING = ""
@@ -512,11 +601,10 @@ FUNC INSTALLER_REPO_URL($manifest: MAP<ANY>): STRING {
 # latest/download. The derivation is only a default for the
 # common forge layout: any host or mirror layout declares its
 # own base through the override key.
-FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: MAP<ANY>): STRING {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: CARGO_MANIFEST): STRING {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   IF HAS_KEY($github, "installer_latest_base") {
-    LET $raw_latest: STRING = $github.installer_latest_base
-    LET $trimmed_latest: STRING = TEXT_TRIM($raw_latest)
+    LET $trimmed_latest: STRING = TEXT_TRIM($github.installer_latest_base)
     LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_latest, "/")
     IF $override == "" {
       FAIL "github.installer_latest_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
@@ -531,11 +619,10 @@ FUNC RESOLVE_INSTALLER_LATEST_BASE($manifest: MAP<ANY>): STRING {
 # Tag base: explicit github.installer_tag_base wins (blank
 # fails closed), else <repository URL>/releases/download.
 # Per-tag asset directories live under it as <tag_base>/<tag>/.
-FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: CARGO_MANIFEST): STRING {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   IF HAS_KEY($github, "installer_tag_base") {
-    LET $raw_tag: STRING = $github.installer_tag_base
-    LET $trimmed_tag: STRING = TEXT_TRIM($raw_tag)
+    LET $trimmed_tag: STRING = TEXT_TRIM($github.installer_tag_base)
     LET $override: STRING = TEXT_TRIM_SUFFIX($trimmed_tag, "/")
     IF $override == "" {
       FAIL "github.installer_tag_base is set but blank: name a directory URL or remove the key to derive it from [workspace.package] repository"
@@ -550,12 +637,11 @@ FUNC RESOLVE_INSTALLER_TAG_BASE($manifest: MAP<ANY>): STRING {
 # Installer product: explicit wins (blank fails closed), else
 # first resolved release bin. Product-in-bins membership is
 # validated by oxdock-installer; the oxdock lock fails here.
-FUNC RESOLVE_INSTALLER_PRODUCT($manifest: MAP<ANY>, $bins: LIST<STRING>, $variant: STRING): STRING {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_INSTALLER_PRODUCT($manifest: CARGO_MANIFEST, $bins: LIST<STRING>, $variant: STRING): STRING {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   LET $product: STRING = ""
   IF HAS_KEY($github, "installer_product") {
-    LET $raw_product: STRING = $github.installer_product
-    $product = TEXT_TRIM($raw_product)
+    $product = TEXT_TRIM($github.installer_product)
     IF $product == "" {
       FAIL "github.installer_product is set but blank: name a product or remove the key to use the first release bin"
     }
@@ -623,7 +709,7 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
 # while nothing configured returns the default five as specs.
 # Returns canonical triple@os specs, the only shape the Rust blocks'
 # matrix legs and asset names parse.
-FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
+FUNC RELEASE_TARGETS($manifest: CARGO_MANIFEST, $override: STRING): LIST<STRING> {
   LET $trimmed: STRING = TEXT_TRIM($override)
   LET $picked: LIST<STRING> = []
   LET $explicit: BOOL = false
@@ -631,10 +717,9 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
     $picked = TEXT_FIELDS($trimmed)
     $explicit = true
   } ELSE {
-    LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+    LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
     IF HAS_KEY($github, "targets") {
-      LET $rt: LIST<STRING> = $github.targets
-      $picked = $rt
+      $picked = $github.targets
       $explicit = true
     }
   }
@@ -714,15 +799,13 @@ EXPORT RELEASE_TARGETS
 # Examples:
 # PACKAGE_BINS($packages, "demo") is ["demo"] for a single-binary
 # package, ["demo", "demo-child"] for a multi-binary one.
-FUNC PACKAGE_BINS($packages: LIST<MAP<ANY>>, $pkg: STRING): LIST<STRING> {
+FUNC PACKAGE_BINS($packages: LIST<CARGO_METADATA_PACKAGE>, $pkg: STRING): LIST<STRING> {
   LET $names: LIST<STRING> = []
-  FOR $p: MAP<ANY> IN $packages {
-    LET $pname: STRING = $p.name
-    IF $pname == $pkg {
-      LET $tgts: LIST<MAP<ANY>> = $p.targets
-      FOR $t: MAP<ANY> IN $tgts {
-        LET $kinds: LIST<STRING> = $t.kind
-        FOR $k: STRING IN $kinds {
+  FOR $p: CARGO_METADATA_PACKAGE IN $packages {
+    IF $p.name == $pkg {
+      LET $tgts: LIST<CARGO_METADATA_TARGET> = $p.targets
+      FOR $t: CARGO_METADATA_TARGET IN $tgts {
+        FOR $k: STRING IN $t.kind {
           IF $k == "bin" {
             LIST_APPEND $names $t.name
           }
@@ -751,11 +834,11 @@ FUNC PACKAGE_BINS($packages: LIST<MAP<ANY>>, $pkg: STRING): LIST<STRING> {
 # RESOLVE_INSTALLER_CARGO($packages, "demo") is
 # {package: "demo", version: "1.2.3"} when package demo is
 # publishable, and {package: "", version: ""} when it is not.
-FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<MAP<ANY>>, $product: STRING): CARGO_INSTALL {
+FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<CARGO_METADATA_PACKAGE>, $product: STRING): CARGO_INSTALL {
   LET $found: STRING = ""
   LET $version: STRING = ""
   LET $publishable: BOOL = false
-  FOR $p: MAP<ANY> IN $packages {
+  FOR $p: CARGO_METADATA_PACKAGE IN $packages {
     LET $pname: STRING = $p.name
     LET $bins: LIST<STRING> = PACKAGE_BINS($packages, $pname)
     LET $match: BOOL = false
@@ -779,8 +862,7 @@ FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<MAP<ANY>>, $product: STRING): CARGO
       $version = $v
       LET $pub_ok: BOOL = true
       IF HAS_KEY($p, "publish") {
-        LET $pub: ANY = $p.publish
-        IF $pub == null {
+        IF $p.publish == null {
           $pub_ok = true
         } ELSE {
           $pub_ok = false
@@ -803,7 +885,7 @@ FUNC RESOLVE_INSTALLER_CARGO($packages: LIST<MAP<ANY>>, $product: STRING): CARGO
 # shipping several binary packages names each one, so readers
 # get a Cargo install line per shipped binary instead of
 # only the first.
-FUNC RESOLVE_INSTALLER_CARGOS($packages: LIST<MAP<ANY>>, $bins: LIST<STRING>): LIST<CARGO_INSTALL> {
+FUNC RESOLVE_INSTALLER_CARGOS($packages: LIST<CARGO_METADATA_PACKAGE>, $bins: LIST<STRING>): LIST<CARGO_INSTALL> {
   LET $out: LIST<CARGO_INSTALL> = []
   FOR $bin: STRING IN $bins {
     LET $one: CARGO_INSTALL = RESOLVE_INSTALLER_CARGO($packages, $bin)
@@ -840,13 +922,12 @@ FUNC INSTALLER_CARGO_PAIRS($installs: LIST<CARGO_INSTALL>): STRING {
 # at the typed binding. Callers pass this as $want to RESOLVE_BINS,
 # RESOLVE_FORMATS, ASSERT_RAW_COMPATIBLE, and BUILD_LEGS so the
 # manifest, not the script, decides.
-FUNC RESOLVE_WANT_BINS($manifest: MAP<ANY>): BOOL {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_WANT_BINS($manifest: CARGO_MANIFEST): BOOL {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   IF !HAS_KEY($github, "bins") {
     RETURN false
   }
-  LET $raw: LIST<STRING> = $github.bins
-  RETURN LEN($raw) > 0
+  RETURN LEN($github.bins) > 0
 }
 
 # Product list: explicit override wins, else the workspace metadata
@@ -855,13 +936,12 @@ FUNC RESOLVE_WANT_BINS($manifest: MAP<ANY>): BOOL {
 # through ASSERT_PRODUCT_SLUG. Empty with binaries on fails here,
 # so a bad resolution can never leave a pushed tag with no release
 # behind it.
-FUNC RESOLVE_BINS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<STRING> {
+FUNC RESOLVE_BINS($manifest: CARGO_MANIFEST, $override: STRING, $want: BOOL): LIST<STRING> {
   LET $space: STRING = TEXT_TRIM($override)
   IF $space == "" {
-    LET $github_bins: MAP<ANY> = GITHUB_METADATA($manifest)
+    LET $github_bins: RELEASE_GITHUB = GITHUB_METADATA($manifest)
     IF HAS_KEY($github_bins, "bins") {
-      LET $rb: LIST<STRING> = $github_bins.bins
-      $space = TEXT_JOIN($rb, " ")
+      $space = TEXT_JOIN($github_bins.bins, " ")
     }
   }
   LET $parts: LIST<STRING> = []
@@ -896,7 +976,7 @@ TYPE ARTIFACT_FORMAT = "tarball" | "raw"
 # unset; an explicitly empty manifest list fails closed when
 # binaries are on instead of silently defaulting. Unknown formats
 # fail naming tarball and/or raw.
-FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<ARTIFACT_FORMAT> {
+FUNC RESOLVE_FORMATS($manifest: CARGO_MANIFEST, $override: STRING, $want: BOOL): LIST<ARTIFACT_FORMAT> {
   LET $formats_in: STRING = TEXT_TRIM($override)
   LET $explicit: BOOL = false
   LET $raw: STRING = ""
@@ -904,10 +984,9 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
     $raw = $formats_in
     $explicit = true
   } ELSE {
-    LET $github_art: MAP<ANY> = GITHUB_METADATA($manifest)
+    LET $github_art: RELEASE_GITHUB = GITHUB_METADATA($manifest)
     IF HAS_KEY($github_art, "artifacts") {
-      LET $ra: LIST<STRING> = $github_art.artifacts
-      $raw = TEXT_JOIN($ra, " ")
+      $raw = TEXT_JOIN($github_art.artifacts, " ")
       $explicit = true
     }
   }
@@ -947,12 +1026,11 @@ FUNC RESOLVE_FORMATS($manifest: MAP<ANY>, $override: STRING, $want: BOOL): LIST<
 # the caller-supplied default. Deduplicated preserving order and
 # validated through ASSERT_BUILD_ARG, so a bad manifest fails at
 # resolve instead of mid-build on the first leg.
-FUNC RESOLVE_BUILD_ARGS($manifest: MAP<ANY>, $default_args: LIST<STRING>): LIST<STRING> {
+FUNC RESOLVE_BUILD_ARGS($manifest: CARGO_MANIFEST, $default_args: LIST<STRING>): LIST<STRING> {
   LET $picked: LIST<STRING> = $default_args
-  LET $cargo: MAP<ANY> = CARGO_METADATA($manifest)
+  LET $cargo: RELEASE_CARGO = CARGO_METADATA($manifest)
   IF HAS_KEY($cargo, "build_args") {
-    LET $rba: LIST<STRING> = $cargo.build_args
-    $picked = $rba
+    $picked = $cargo.build_args
   }
   LET $out: LIST<STRING> = []
   FOR $a: STRING IN $picked {
@@ -988,8 +1066,8 @@ FUNC ASSERT_ASSET_PATH($path: STRING): VOID {
 # github.first_leg_assets list, else none. Two paths sharing one
 # basename fail here: staging flattens to bare filenames, so a
 # collision would silently overwrite.
-FUNC RESOLVE_FIRST_LEG_ASSETS($manifest: MAP<ANY>): LIST<STRING> {
-  LET $github: MAP<ANY> = GITHUB_METADATA($manifest)
+FUNC RESOLVE_FIRST_LEG_ASSETS($manifest: CARGO_MANIFEST): LIST<STRING> {
+  LET $github: RELEASE_GITHUB = GITHUB_METADATA($manifest)
   IF !HAS_KEY($github, "first_leg_assets") {
     LET $none: LIST<STRING> = []
     RETURN $none
@@ -1042,7 +1120,7 @@ FUNC ASSERT_RAW_COMPATIBLE($bins: LIST<STRING>, $formats: LIST<STRING>, $want: B
   IF $want {
     IF $want_raw {
       ENSURE_TOOLCHAIN()
-      LET $allpkgs: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+      LET $allpkgs: LIST<CARGO_METADATA_PACKAGE> = CARGO::WORKSPACE_PACKAGES()
       FOR $p: STRING IN $bins {
         LET $nbin: INT = LEN(PACKAGE_BINS($allpkgs, $p))
         IF $nbin != 1 {
@@ -1473,7 +1551,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
       $probedir_env = "/tmp"
     }
     LET $probedir: PATH = $probedir_env
-    LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
+    LET $packages: LIST<CARGO_METADATA_PACKAGE> = CARGO::WORKSPACE_PACKAGES()
     LET $round: INT = 0
     LET $landed: BOOL = false
     WHILE !$landed {
@@ -1483,7 +1561,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
       }
       LET $excludes: STRING = ""
       LET $missing: INT = 0
-      FOR $pkg: MAP<ANY> IN $packages {
+      FOR $pkg: CARGO_METADATA_PACKAGE IN $packages {
         LET $pname: STRING = $pkg.name
         LET $pver: STRING = $pkg.version
         LET $probe: STRING = RUN 'cd "{{ $probedir }}" && cargo info "{{ $pname }}@{{ $pver }}" >/dev/null 2>&1 || printf {{ $missing_sentinel }}'
@@ -1517,4 +1595,4 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
 }
 
 EXPORT [FUNC SPEC_TRIPLE, FUNC SPEC_OS, FUNC FIRST_LEG_NAME, FUNC ENSURE_TOOLCHAIN, FUNC PACKAGE_BINS, FUNC RESOLVE_WANT_BINS, FUNC RESOLVE_BINS, FUNC RESOLVE_FORMATS, FUNC RESOLVE_BUILD_ARGS, FUNC RESOLVE_FIRST_LEG_ASSETS, FUNC ASSERT_FIRST_LEG_ASSETS, FUNC STAGE_FIRST_LEG_ASSETS, FUNC ASSERT_RAW_COMPATIBLE, FUNC BUILD_LEGS, FUNC HAS_TARBALL, FUNC SETUP_TARGET, FUNC CARGO_BUILD, FUNC PACK_ARTIFACTS, FUNC PUBLISH_WORKSPACE, FUNC STAGING_BRANCH, FUNC RESOLVE_PUBLISH_CRATES_IO, FUNC RESOLVE_SKIP_VERIFY, FUNC ASSERT_RELEASE_SCHEMA, FUNC RESOLVE_GITHUB_RELEASE, FUNC RESOLVE_RELEASE_NOTES_ADDENDUM, FUNC RESOLVE_RELEASE_USAGE_COMMANDS, FUNC CAPTURE_RELEASE_USAGE_SECTION, FUNC RESOLVE_INSTALLER_VARIANT, FUNC RESOLVE_INSTALLER_LATEST_BASE, FUNC RESOLVE_INSTALLER_TAG_BASE, FUNC RESOLVE_INSTALLER_PRODUCT, FUNC ASSERT_INSTALLER_ASSETS_DISJOINT, FUNC STAGE_INSTALLER_SCRIPTS, FUNC RESOLVE_INSTALLER_CARGO, FUNC RESOLVE_INSTALLER_CARGOS, FUNC INSTALLER_CARGO_PAIRS, FUNC GENERATE_INSTALL_INSTRUCTIONS]
-EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE ACTIVE_INSTALLER_VARIANT, TYPE INSTALLER_VARIANT, TYPE ARTIFACT_FORMAT, TYPE CARGO_INSTALL]
+EXPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN, TYPE INSTALLER_CONFIG, TYPE ACTIVE_INSTALLER_VARIANT, TYPE INSTALLER_VARIANT, TYPE ARTIFACT_FORMAT, TYPE CARGO_INSTALL, TYPE CARGO_MANIFEST, TYPE RELEASE_TABLE, TYPE RELEASE_CARGO, TYPE RELEASE_GITHUB]

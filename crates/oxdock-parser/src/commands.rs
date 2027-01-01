@@ -4668,7 +4668,17 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 IMPORT [STD]
                 LET $p: PIPE
                 WITH_IO [stdout=$p] ECHO hello
-                LET $info: MAP<ANY> = INSPECT($p)
+                LET $info: MAP<
+                  type: STRING,
+                  variable: STRING,
+                  name: STRING,
+                  value: STRING,
+                  is_os_pipe: BOOL,
+                  pipe_kind: STRING,
+                  buffer_bytes: INT,
+                  readers: INT,
+                  writers: INT
+                > = INSPECT($p)
                 IF $info.is_os_pipe {
                     WRITE unexpected.txt "should be a script pipe"
                 }
@@ -4876,8 +4886,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                     code: indoc! {r#"
                 # MAP_SET on a CONST fails instead of deriving.
                 IMPORT [STD]
-                CONST $M: MAP<ANY> = {a: 1}
-                LET $z: MAP<ANY> = MAP_SET($M, "x", 1)
+                CONST $M: MAP<a: INT> = {a: 1}
+                LET $z: MAP<a: INT, x: INT> = MAP_SET($M, "x", 1)
             "#},
                 },
                 Example {
@@ -4886,8 +4896,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                     code: indoc! {r#"
                 # MERGE_MAPS over a CONST fails instead of merging.
                 IMPORT [STD]
-                CONST $M: MAP<ANY> = {a: 1}
-                LET $n: MAP<ANY> = MERGE_MAPS([$M], "overwrite")
+                CONST $M: MAP<a: INT> = {a: 1}
+                LET $n: MAP<a: INT> = MERGE_MAPS([$M], "overwrite")
             "#},
                 },
             ],
@@ -4943,7 +4953,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 # Reassignment rebinds: a map built from `$s` still
                 # reads the original string after `$s` moves on.
                 LET $s: STRING = "test"
-                LET $m: MAP<ANY> = {a: $s}
+                LET $m: MAP<a: STRING> = {a: $s}
                 $s = "changed"
                 ASSERT_EQ $m.a "test"
 
@@ -4983,7 +4993,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                     code: indoc! {r#"
                 # Rebind the whole variable to update one entry.
                 IMPORT [STD]
-                LET $M: MAP<ANY> = {a: 1}
+                LET $M: MAP<a: INT> = {a: 1}
                 $M = MAP_SET($M, "a", 2)
                 ASSERT_EQ $M.a 2
 

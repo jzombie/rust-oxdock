@@ -552,6 +552,81 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
     Ok(())
 }
 
+/// A non-virtual workspace root inherits version and repository
+/// from [workspace.package] (`version.workspace = true` parses as
+/// a table, never a STRING): resolve binds both manifest shapes
+/// and reads the workspace version without shelling out.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_reads_workspace_inheritance() -> Result<()> {
+    let manifest = indoc::indoc! {r#"
+        [workspace]
+        [workspace.package]
+        version = "9.9.9-t"
+        repository = "https://example.com/demo/demo"
+
+        [package]
+        name = "demo"
+        version.workspace = true
+        repository.workspace = true
+
+        [workspace.metadata.release]
+        github.bins = ["demo"]
+    "#};
+    let run = oxdock_harness(manifest)?;
+    let plan = run.execute()?;
+    let expected_legs: serde_json::Value = serde_json::from_str(&default_matrix(&["demo"]))?;
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "version": "9.9.9-t",
+            "staging_branch": "pre-release",
+            "github_release": true,
+            "legs": expected_legs,
+            "publish_crates_io": false,
+            "first_leg_assets": [],
+            "installer_variant": "",
+            "installer_product": "",
+            "installer_latest_base": "",
+            "installer_tag_base": "",
+        }),
+    );
+    assert!(
+        run.manager.calls().is_empty(),
+        "resolve shells out for nothing"
+    );
+    Ok(())
+}
+
+/// The inheritance union stays pinned: a non-string,
+/// non-inheritance [package] version (`version = 123`) still
+/// fails at the CARGO_MANIFEST bind naming its path.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+#[cfg(feature = "markdown")]
+fn oxdock_resolve_rejects_non_string_package_version() -> Result<()> {
+    let manifest = indoc::indoc! {r#"
+        [workspace]
+        [workspace.package]
+        version = "9.9.9-t"
+
+        [package]
+        name = "demo"
+        version = 123
+
+        [workspace.metadata.release]
+        github.bins = ["demo"]
+    "#};
+    let run = oxdock_harness(manifest)?;
+    let (chain, stderr) = run.execute_call_err("DO_RESOLVE", Vec::new());
+    assert!(
+        chain.contains("$.package.version") || stderr.contains("$.package.version"),
+        "mistyped package version must fail at the bind naming its path: {chain} {stderr}"
+    );
+    Ok(())
+}
+
 /// OxDock's resolve reads the whole manifest surface: raw-only
 /// formats pass the single-binary raw check at resolve, and
 /// github.release=false rides the plan to the contract
@@ -894,21 +969,18 @@ fn rust_lib_assert_release_schema_covers_shapes() -> Result<()> {
     );
     let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![non_tables]);
     let rendered = format!("{chain}{stderr}");
-    for unknown in [
-        "workspace.metadata.release.release_bins",
-        "workspace.metadata.release.cargo: expected JSON object (table)",
-        "workspace.metadata.release.github: expected JSON object (table)",
-    ] {
-        assert!(
-            rendered.contains(unknown),
-            "non-table groups must share the diagnostic ({unknown}): {rendered}"
-        );
-    }
+    // Non-table groups fail the precise MANIFEST bind naming their
+    // path, before the schema validator runs: mistyped pinned
+    // fields are bind errors, unknown keys stay validator errors.
+    assert!(
+        rendered.contains("$.workspace.metadata.release.cargo: expected MAP, got BOOL"),
+        "non-table cargo must fail naming its path: {rendered}"
+    );
     let wrong_type = manifest_value(false, vec![(KEY_GITHUB_BINS, str_value("demo"))]);
     let (chain, stderr) = run.call_err("ASSERT_RELEASE_SCHEMA", vec![wrong_type]);
     let rendered = format!("{chain}{stderr}");
     assert!(
-        rendered.contains("package.metadata.release.github.bins: expected JSON array (list)"),
+        rendered.contains("$.package.metadata.release.github.bins: expected LIST, got STRING"),
         "wrong-typed value must fail naming its path: {rendered}"
     );
     // String spellings convert at the engine BOOL binding, but the
@@ -3484,7 +3556,7 @@ fn oxdock_publish_skip_verify_rides_live_rounds() -> Result<()> {
         "#})?;
     run.manager.respond(
         "cargo metadata",
-        "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}]}",
+        "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\", \"targets\": []}]}",
     );
     run.manager
         .respond("cargo info \"demo-a@9.9.9-t\"", "CARGO_PUBLISH_MISSING");
@@ -3608,7 +3680,7 @@ fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
         "#})?;
     run.manager.respond(
         "cargo metadata",
-        "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}, {\"name\": \"demo-b\", \"version\": \"9.9.9-t\"}]}",
+        "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\", \"targets\": []}, {\"name\": \"demo-b\", \"version\": \"9.9.9-t\", \"targets\": []}]}",
     );
     run.manager.respond("cargo info \"demo-a@9.9.9-t\"", "");
     run.manager
@@ -5229,6 +5301,143 @@ fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
     )?;
     let version = run.call("MANIFEST_VERSION", Vec::new())?;
     assert_eq!(version, serde_json::json!("1.2.3-solo"));
+    Ok(())
+}
+
+/// Non-virtual roots inherit [package] version from
+/// [workspace.package]: MANIFEST_VERSION returns the workspace
+/// value and never binds the inheritance table as STRING.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_manifest_version_reads_workspace_inheritance() -> Result<()> {
+    let run = cargo_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(
+        &run.root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+
+            [workspace.package]
+            version = "9.9.9-ws"
+
+            [package]
+            name = "demo"
+            version.workspace = true
+        "#}
+        .as_bytes(),
+    )?;
+    let version = run.call("MANIFEST_VERSION", Vec::new())?;
+    assert_eq!(version, serde_json::json!("9.9.9-ws"));
+    Ok(())
+}
+
+/// Inheritance with no [workspace.package] version is a broken
+/// manifest: the [package] fallback binds as STRING through
+/// MAP_GET and fails closed instead of returning the table.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_manifest_version_inheritance_without_workspace_version_fails() -> Result<()> {
+    let run = cargo_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(
+        &run.root.join("Cargo.toml")?,
+        indoc::indoc! {r#"
+            [workspace]
+
+            [package]
+            name = "demo"
+            version.workspace = true
+        "#}
+        .as_bytes(),
+    )?;
+    let (chain, stderr) = run.call_err("MANIFEST_VERSION", Vec::new());
+    assert!(
+        chain.contains("expected STRING, got MAP") || stderr.contains("expected STRING, got MAP"),
+        "broken inheritance must fail closed naming the STRING bind: {chain} {stderr}"
+    );
+    Ok(())
+}
+
+/// Manifest value with a [package] repository spelling (`pkg`)
+/// and an optional [workspace.package] repository (`ws`), for
+/// the MANIFEST_REPOSITORY direct-call tests below.
+fn manifest_with_repository(ws: Option<&str>, pkg: oxdock_core::Value) -> oxdock_core::Value {
+    use std::collections::BTreeMap;
+    let mut package = BTreeMap::new();
+    package.insert("repository".to_string(), pkg);
+    let mut table = BTreeMap::new();
+    table.insert("package".to_string(), oxdock_core::Value::map(package));
+    if let Some(repo) = ws {
+        let mut ws_package = BTreeMap::new();
+        ws_package.insert("repository".to_string(), str_value(repo));
+        let mut workspace = BTreeMap::new();
+        workspace.insert("package".to_string(), oxdock_core::Value::map(ws_package));
+        table.insert("workspace".to_string(), oxdock_core::Value::map(workspace));
+    }
+    oxdock_core::Value::map(table)
+}
+
+/// Inheritance table spelling: `repository.workspace = true`.
+fn inheritance_repository_value() -> oxdock_core::Value {
+    use std::collections::BTreeMap;
+    let mut table = BTreeMap::new();
+    table.insert("workspace".to_string(), oxdock_core::Value::bool(true));
+    oxdock_core::Value::map(table)
+}
+
+/// Repository derivation resolves [workspace.package] first: a
+/// root package inheriting repository derives the latest base
+/// from the workspace string and never binds the inheritance
+/// table; a plain single-crate [package] repository falls back
+/// verbatim. Driven through RESOLVE_INSTALLER_LATEST_BASE, the
+/// exported derivation entry over MANIFEST_REPOSITORY.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_manifest_repository_inheritance_and_fallback() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let inherited = run.call(
+        "RESOLVE_INSTALLER_LATEST_BASE",
+        vec![manifest_with_repository(
+            Some("https://example.com/demo/demo"),
+            inheritance_repository_value(),
+        )],
+    )?;
+    assert_eq!(
+        inherited,
+        serde_json::json!("https://example.com/demo/demo/releases/latest/download")
+    );
+    let solo = run.call(
+        "RESOLVE_INSTALLER_LATEST_BASE",
+        vec![manifest_with_repository(
+            None,
+            str_value("https://example.com/solo/solo"),
+        )],
+    )?;
+    assert_eq!(
+        solo,
+        serde_json::json!("https://example.com/solo/solo/releases/latest/download")
+    );
+    Ok(())
+}
+
+/// Inheritance with no [workspace.package] repository is a broken
+/// manifest: the [package] fallback binds as STRING through
+/// MAP_GET and fails closed instead of returning the table.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_manifest_repository_inheritance_without_workspace_fails() -> Result<()> {
+    let run = rust_lib_harness()?;
+    let (chain, stderr) = run.call_err(
+        "RESOLVE_INSTALLER_LATEST_BASE",
+        vec![manifest_with_repository(
+            None,
+            inheritance_repository_value(),
+        )],
+    );
+    assert!(
+        chain.contains("expected STRING, got MAP") || stderr.contains("expected STRING, got MAP"),
+        "broken inheritance must fail closed naming the STRING bind: {chain} {stderr}"
+    );
     Ok(())
 }
 

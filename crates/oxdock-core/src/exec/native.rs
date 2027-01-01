@@ -2903,7 +2903,7 @@ fn glob<P: ProcessManager>(
     code = r###"
     IMPORT [STD]
     WRITE "cfg.toml" "title = \"demo\""
-    LET $cfg: MAP<ANY> = LOAD_TOML("cfg.toml")
+    LET $cfg: MAP<title: STRING, ...> = LOAD_TOML("cfg.toml")
     ASSERT_EQ $cfg.title "demo"
     "###
 )]
@@ -2930,7 +2930,7 @@ fn load_toml<P: ProcessManager>(
     code = r###"
     IMPORT [STD]
     WRITE "data.json" "{\"a\": 1}"
-    LET $doc: MAP<ANY> = LOAD_JSON("data.json")
+    LET $doc: MAP<a: INT, ...> = LOAD_JSON("data.json")
     ASSERT_EQ $doc.a 1
     "###
 )]
@@ -3211,7 +3211,7 @@ fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     name = "parse",
     code = r###"
     IMPORT [STD]
-    LET $doc: MAP<ANY> = PARSE_TOML("title = \"demo\"")
+    LET $doc: MAP<title: STRING, ...> = PARSE_TOML("title = \"demo\"")
     ASSERT_EQ $doc.title "demo"
     "###
 )]
@@ -3448,7 +3448,7 @@ fn exists<P: ProcessManager>(
     name = "probe",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+    LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
     LET $hit: BOOL = HAS_KEY($m, "a")
     ASSERT_EQ $hit true
     LET $miss: BOOL = HAS_KEY($m, "b")
@@ -3483,7 +3483,7 @@ fn has_key(
     code = r###"
     # Present keys return verbatim; absent keys return the default.
     IMPORT [STD]
-    LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+    LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
     LET $hit: INT = MAP_GET($m, "a", 0)
     ASSERT_EQ $hit 1
     LET $miss: INT = MAP_GET($m, "b", 0)
@@ -3495,7 +3495,22 @@ fn has_key(
     code = r###"
     # A LIST<STRING> key walks nested maps; an absent segment returns the default.
     IMPORT [STD]
-    LET $m: MAP<ANY> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
+    LET $m: MAP<
+      workspace: MAP<
+        metadata: MAP<
+          release: MAP<
+            github: MAP<
+              installer_variant: STRING,
+              ...
+            >,
+            ...
+          >,
+          ...
+        >,
+        ...
+      >,
+      ...
+    > = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
     LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
     ASSERT_EQ $variant "oxdock"
     LET $missing: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "")
@@ -3507,8 +3522,8 @@ fn has_key(
     code = r###"
     # An empty LIST key returns the input map itself.
     IMPORT [STD]
-    LET $m: MAP<ANY> = {a: 1}
-    LET $same: MAP<ANY> = MAP_GET($m, [], {})
+    LET $m: MAP<a: INT> = {a: 1}
+    LET $same: MAP<a: INT> = MAP_GET($m, [], {})
     ASSERT_EQ $same.a 1
     "###
 )]
@@ -3518,7 +3533,7 @@ fn has_key(
     code = r###"
     # A present non-MAP segment fails instead of returning the default.
     IMPORT [STD]
-    LET $m: MAP<ANY> = {workspace: "nope"}
+    LET $m: MAP<workspace: STRING> = {workspace: "nope"}
     LET $v: STRING = MAP_GET($m, ["workspace", "metadata"], "")
     "###
 )]
@@ -3548,7 +3563,7 @@ fn map_get(
     name = "insert",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = MAP_SET({seed: 0}, "a", 1)
+    LET $m: MAP<seed: INT, a: INT> = MAP_SET({seed: 0}, "a", 1)
     ASSERT_EQ $m.a 1
     "###
 )]
@@ -3796,7 +3811,7 @@ enum MergePolicy {
     name = "merge",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
+    LET $m: MAP<a: INT, b: INT> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
     ASSERT_EQ $m.a 1
     ASSERT_EQ $m.b 2
     "###
@@ -4708,6 +4723,109 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     }
 }
 
+/// Field table for one `DESCRIBE` option entry. Shared by the
+/// declared return tag and the generated reference docs, so the
+/// shape scripts bind against is the shape the builtin builds.
+fn describe_param_option_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: "name".to_string(),
+            ty: TypeTag::String,
+            docs: "Option key name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "value_type".to_string(),
+            ty: TypeTag::String,
+            docs: "Option value shape.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "required".to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the option must be supplied.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "default".to_string(),
+            ty: TypeTag::String,
+            docs: "Default spelling, empty when none.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Field table for one `DESCRIBE` param entry. Beside
+/// [`describe_param_option_fields`]: one source for the param
+/// shape the host mints, so introspection, enforcement, and
+/// documentation cannot drift apart.
+fn describe_param_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: "name".to_string(),
+            ty: TypeTag::String,
+            docs: "Parameter name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "param_type".to_string(),
+            ty: TypeTag::String,
+            docs: "Declared parameter shape.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "allowed".to_string(),
+            ty: TypeTag::String,
+            docs: "Admitted literal values, comma-joined.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "docs".to_string(),
+            ty: TypeTag::String,
+            docs: "Parameter documentation text.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "optional".to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the parameter may be omitted.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "options".to_string(),
+            ty: TypeTag::union(vec![
+                TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
+                    describe_param_option_fields(),
+                    false,
+                ))),
+                TypeTag::String,
+            ]),
+            docs: "Option entries, or empty text when none apply.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
 /// Describe one function by qualified name.
 ///
 /// Returns a `MAP` with name, module, kind, params, returns, rpn, and
@@ -4746,9 +4864,10 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
 
         alias: None,}, Field {
         name: "params".to_string(),
-        ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::MapOf(std::sync::Arc::new(
-            TypeTag::Any,
-        )))),
+        ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
+            describe_param_fields(),
+            false,
+        ))),
         docs: "Parameter entries (empty for parameterless functions).",
         optional: false,
         default: None,
@@ -4781,7 +4900,27 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<ANY> = DESCRIBE("STD::INT")
+    LET $info: MAP<
+      name: STRING,
+      module: STRING,
+      kind: STRING,
+      params: LIST<MAP<
+        name: STRING,
+        param_type: STRING,
+        allowed: STRING,
+        docs: STRING,
+        optional: BOOL,
+        options: LIST<MAP<
+          name: STRING,
+          value_type: STRING,
+          required: BOOL,
+          default: STRING
+        >>|STRING
+      >>,
+      returns: STRING,
+      rpn: BOOL,
+      summary: STRING
+    > = DESCRIBE("STD::INT")
     ASSERT_EQ $info.name "STD::INT"
     ASSERT_EQ $info.returns "INT"
     "###
@@ -4952,7 +5091,11 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<ANY> = TYPE_DESCRIBE("STRING")
+    LET $info: MAP<
+      name: STRING,
+      summary: STRING,
+      docs: STRING
+    > = TYPE_DESCRIBE("STRING")
     ASSERT_EQ $info.name "STRING"
     "###
 )]
@@ -7028,7 +7171,16 @@ fn task_poll_result_fields() -> Arc<[Field]> {
     # A sleeping task is still running on the first poll.
     IMPORT [STD]
     LET $t: HANDLE<STRING> = ASYNC { SLEEP 30s; RETURN "done" }
-    LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+    LET $m: MAP<
+      state: STRING,
+      ok: BOOL,
+      stdout_tail: STRING,
+      stderr_tail: STRING,
+      truncated_bytes: INT,
+      exit_code?: INT,
+      result?: ANY,
+      error?: STRING
+    > = TASK_POLL($t)
     ASSERT_EQ $m.state "running"
     ASSERT_EQ $m.ok true
     # Clean up the sleeper so the run ends promptly.
@@ -7043,7 +7195,16 @@ fn task_poll_result_fields() -> Arc<[Field]> {
     LET $t: HANDLE<STRING> = ASYNC { ECHO "hi"; SLEEP 1s; RETURN "done" }
     # Do other work while the task runs; poll once it should be done.
     SLEEP 2s
-    LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+    LET $m: MAP<
+      state: STRING,
+      ok: BOOL,
+      stdout_tail: STRING,
+      stderr_tail: STRING,
+      truncated_bytes: INT,
+      exit_code?: INT,
+      result?: ANY,
+      error?: STRING
+    > = TASK_POLL($t)
     ASSERT_EQ $m.state "finished"
     ASSERT_EQ $m.result "done"
     LET $o: STRING = AWAIT $t
@@ -7154,8 +7315,8 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .collect(),
         ),
         // Parameterless functions mint an empty LIST, never an empty
-        // STRING: the `DESCRIBE` return tag promises `LIST<MAP<ANY>>`
-        // for every entry, and the boundary enforces it.
+        // STRING: the `DESCRIBE` return tag promises the param
+        // entry record for every entry, and the boundary enforces it.
         None => Value::list(Vec::new()),
     };
     map.insert("params".to_string(), params);
