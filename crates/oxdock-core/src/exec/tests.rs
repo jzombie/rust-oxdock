@@ -7348,7 +7348,7 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
         indoc! {r#"
             IMPORT [STD]
             TYPE P = MAP<name: STRING, ...>
-            LET $d: MAP<ANY> = TYPE_DESCRIBE("P")
+            LET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("P")
             ASSERT_EQ $d.summary "Script type alias for MAP<name: STRING, ...>."
         "#},
     ] {
@@ -8147,11 +8147,11 @@ fn func_describe_spells_union_sets() {
     // `STRING|PATH`, strict consumers name `INT`.
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
-        LET $int: MAP<ANY> = FUNC_DESCRIBE("STD::INT")
+        LET $int: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
         ASSERT_EQ $int.params.0.param_type "INT|FLOAT|STRING|BOOL"
-        LET $glob: MAP<ANY> = FUNC_DESCRIBE("STD::GLOB")
+        LET $glob: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::GLOB")
         ASSERT_EQ $glob.params.0.param_type "STRING|PATH"
-        LET $fmt: MAP<ANY> = FUNC_DESCRIBE("STD::FORMAT_BYTE_COUNT")
+        LET $fmt: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::FORMAT_BYTE_COUNT")
         ASSERT_EQ $fmt.params.0.param_type "INT"
         WRITE out.txt "done"
     "#})
@@ -8190,7 +8190,7 @@ fn describe_fails_closed_as_unknown_function_after_rename() {
     // alive. The adjacent legal spelling still resolves.
     let err = crate::parse_script(indoc! {r#"
         IMPORT [STD]
-        LET $info: MAP<ANY> = DESCRIBE("STD::INT")
+        LET $info: FUNC_DESCRIBE_INFO = DESCRIBE("STD::INT")
     "#})
     .expect_err("DESCRIBE must fail closed as an unknown function");
     assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
@@ -21993,7 +21993,7 @@ fn retained_nested_func_introspection_lists_live_and_describes_bound() {
             }
             LET $names: LIST<STRING> = FUNCTIONS()
             ASSERT_CONTAINS $names "SCRIPT::INNER"
-            LET $info: MAP<ANY> = FUNC_DESCRIBE("SCRIPT::INNER")
+            LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::INNER")
             ASSERT_EQ $info.name "SCRIPT::INNER"
             ASSERT_CONTAINS $info.returns "STRING"
             LET $v: STRING = INNER(41)
@@ -35913,7 +35913,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
                 ASSERT_CONTAINS $names "SCRIPT::F"
                 LET $bare: BOOL = CONTAINS($names, "F")
                 ASSERT_EQ $bare false
-                LET $info: MAP<ANY> = FUNC_DESCRIBE("SCRIPT::F")
+                LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::F")
                 ASSERT_EQ $info.name "SCRIPT::F"
                 RETURN "ok"
             }
@@ -35930,17 +35930,17 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_CONTAINS $types "STRING"
             LET $miss: BOOL = CONTAINS($types, "WIDGET")
             ASSERT_EQ $miss false
-            LET $taken: MAP<ANY> = TYPE_DESCRIBE("TAKEN")
+            LET $taken: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TAKEN")
             ASSERT_EQ $taken.name "TAKEN"
-            LET $scripted: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::TAKEN")
+            LET $scripted: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::TAKEN")
             ASSERT_EQ $scripted.name "TAKEN"
             ASSERT_CONTAINS $scripted.summary "MAP<name: STRING>"
-            LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<TAKEN>")
+            LET $compound: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<TAKEN>")
             ASSERT_CONTAINS $compound.summary "LIST"
             LET $w: TAKEN = {name: "w"}
             LET $wl: LIST<TAKEN> = [{name: "v"}]
             IMPORT ["lib.oxfile" AS LIB]
-            LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
+            LET $qw: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIB::WIDGET")
             ASSERT_EQ $qw.name "LIB::WIDGET"
             ASSERT_CONTAINS $qw.summary "MAP<name: STRING>"
             LET $names: LIST<STRING> = FUNCTIONS()
@@ -35949,7 +35949,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_EQ $bare false
             LET $has_inspect: BOOL = CONTAINS($names, "INSPECT")
             ASSERT_EQ $has_inspect true
-            LET $insp: MAP<ANY> = FUNC_DESCRIBE("INSPECT")
+            LET $insp: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("INSPECT")
             ASSERT_EQ $insp.name "INSPECT"
             ASSERT_CONTAINS $insp.summary "variable"
         "#},
@@ -35980,8 +35980,8 @@ fn introspection_exact_parity_for_lists_and_describes() {
     .expect("introspection parity run ok");
     // Unknown names fail closed on both describe paths.
     for probe in [
-        "IMPORT [STD]\nLET $x: MAP<ANY> = FUNC_DESCRIBE(\"NOPE\")\n",
-        "IMPORT [STD]\nLET $x: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"NOPE\")\n",
     ] {
         let steps = crate::parse_script_with_modules(probe, super::native::std_module_table())
             .expect("probe parses");

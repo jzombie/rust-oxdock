@@ -6,8 +6,8 @@ LET $names: LIST<STRING> = FUNCTIONS()
 ECHO "{{ $names }}"
 ASSERT_CONTAINS stdout "GLOB"
 ASSERT_CONTAINS stdout "HELLO"
-LET $d: MAP<ANY> = DESCRIBE("STD::GLOB")
+LET $d: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::GLOB")
 WRITE kind.txt "{{ $d.kind }}"
-LET $h: MAP<ANY> = DESCRIBE("SCRIPT::HELLO")
+LET $h: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::HELLO")
 WRITE hello-kind.txt "{{ $h.kind }}"
 WRITE hello-returns.txt "{{ $h.returns }}"

@@ -7238,7 +7238,7 @@ fn type_describe_reports_alias_targets() {
     let script = indoc! {r#"
         IMPORT [STD]
         TYPE PERSON = MAP<name: STRING, age: INT>
-        LET $d: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("PERSON")
+        LET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("PERSON")
         ASSERT_EQ $d.name "PERSON"
         ASSERT_CONTAINS $d.summary "MAP<name: STRING, age: INT>"
         ASSERT_CONTAINS $d.docs "TYPE PERSON = MAP<name: STRING, age: INT>"
@@ -7246,7 +7246,7 @@ fn type_describe_reports_alias_targets() {
     run_script(&root, script).expect("alias describes its target");
     let err = run_script(
         &root,
-        "IMPORT [STD]\nLET $d: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"NOPE\")\n",
     )
     .expect_err("unknown type must still fail");
     assert!(err.to_string().contains("unknown type `NOPE`"), "{err}");
@@ -7256,13 +7256,13 @@ fn type_describe_reports_alias_targets() {
 fn describe_enforces_its_documented_shape() {
     // The `FUNC_DESCRIBE` return tag promises a record, so the boundary
     // enforces it: even a parameterless function mints a LIST for
-    // `params`, never an empty STRING. Binding the full documented
-    // shape proves the tag and the minted value agree.
+    // `params`, never an empty STRING. Binding the result as
+    // `FUNC_DESCRIBE_INFO` proves the tag and the minted value agree.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD]
-        LET $d: MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING> = FUNC_DESCRIBE("STD::TYPES")
+        LET $d: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::TYPES")
         ASSERT_EQ $d.name "STD::TYPES"
         ASSERT_EQ $d.module "STD"
         ASSERT_EQ $d.kind "host"
