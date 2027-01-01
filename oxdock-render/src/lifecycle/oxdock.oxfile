@@ -25,8 +25,8 @@ FUNC SETUP($ctx: CTX): CTX {
     LET $version: STRING = RUST::WORKSPACE_VERSION()
     LET $wspkg: WORKSPACE_PACKAGE = RUST::WORKSPACE_PACKAGE()
     LET $wsmap: WORKSPACE_SNAPSHOT = {version: $version, package: $wspkg}
-    LET $wsjson: STRING = TO_JSON($wsmap)
-    WRITE "{{ $ctx.staging }}/_workspace.json" $wsjson
+    LET $wsjson: STRING = TO_JSON($wsmap, {pretty: true})
+    WRITE "{{ $ctx.staging }}/_workspace.json" "{{ $wsjson }}\n"
     FOR $member: STRING IN CARGO_WORKSPACE_MEMBERS() {
         ECHO "syncing values for {{ $member }}"
         LET $pkg: MAP<name: STRING, description: STRING> = RUST::CARGO_PACKAGE($member)
