@@ -954,8 +954,9 @@ fn ssh_run<P: ProcessManager>(
 }
 
 /// Field table for the `SSH_EXEC` result map. Shared by the
-/// declared return tag and the generated reference docs, so the
-/// shape scripts bind against is the shape the builtin builds.
+/// declared return tag, the `SSH_EXEC_INFO` schema, and the
+/// generated reference docs, so the shape scripts bind against
+/// is the shape the builtin builds.
 fn exec_result_fields() -> Arc<[Field]> {
     Arc::from(vec![
         Field {
@@ -1050,25 +1051,13 @@ fn exec_result_fields() -> Arc<[Field]> {
 
     # One call, one MAP: argv in, collected streams out.
     [family:unix] {
-        LET $res: MAP<
-          exit: INT,
-          stdout: STRING,
-          stderr: STRING,
-          truncated: BOOL,
-          timed_out: BOOL
-        > = SSH_EXEC("doc-ssh-exec", "u", "p", ["echo", "exec-hi"], {})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("doc-ssh-exec", "u", "p", ["echo", "exec-hi"], {})
         ASSERT_EQ $res.timed_out false
         ASSERT_EQ $res.exit 0
         ASSERT_CONTAINS $res.stdout "exec-hi"
     }
     [family:windows] {
-        LET $res: MAP<
-          exit: INT,
-          stdout: STRING,
-          stderr: STRING,
-          truncated: BOOL,
-          timed_out: BOOL
-        > = SSH_EXEC("doc-ssh-exec", "u", "p", ["cmd", "/c", "echo exec-hi"], {})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("doc-ssh-exec", "u", "p", ["cmd", "/c", "echo exec-hi"], {})
         ASSERT_EQ $res.timed_out false
         ASSERT_EQ $res.exit 0
         ASSERT_CONTAINS $res.stdout "exec-hi"
@@ -1336,6 +1325,10 @@ pub fn module_with_endpoints<P: ProcessManager>(registry: Arc<EndpointRegistry>)
             RecordSchema {
                 name: "SSH_DEQUEUE_INFO",
                 fields: dequeue_result_fields(),
+            },
+            RecordSchema {
+                name: "SSH_EXEC_INFO",
+                fields: exec_result_fields(),
             },
         ],
         literal_types: vec![],

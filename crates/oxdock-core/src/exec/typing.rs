@@ -2054,7 +2054,7 @@ impl<P: ProcessManager> ExecState<P> {
             .is_some_and(|(x, y)| tags_equal(&x, &y))
     }
 
-    /// Bound-closure `DESCRIBE` preamble (Cut 5 binder seam):
+    /// Bound-closure `FUNC_DESCRIBE` preamble (Cut 5 binder seam):
     /// canonicalize, parse, render the resolve target, gate every
     /// spelling leaf against executed import sites, and resolve.
     /// Returns the resolved tag when the unit resolves it (`None`
@@ -2378,7 +2378,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// type names outside the type directory. Runs once per run before
     /// the first step executes: param arity and `LET` coercion already
     /// check values at use time, but a typo'd `returns` label otherwise
-    /// lives forever as a lie in `DESCRIBE` output and generated
+    /// lives forever as a lie in `FUNC_DESCRIBE` output and generated
     /// references. Unknown names bail listing every known type. A
     /// closed `allowed` set without a type is rejected too: the set
     /// only means something alongside the `STRING` check that enforces
@@ -2441,7 +2441,7 @@ impl<P: ProcessManager> ExecState<P> {
 }
 
 /// Whether an alias plus base has an executed site. Moved from
-/// `native.rs` with the `DESCRIBE` spelling gate: the alias plus
+/// `native.rs` with the `FUNC_DESCRIBE` spelling gate: the alias plus
 /// non-empty-`types` shape lives once in `type_harvest`, so this
 /// gate cannot disagree with the merge scans. Bare harvests expose
 /// no qualifier; empty harvests expose no name.
@@ -2473,7 +2473,7 @@ pub(super) fn alias_executed_through_sites(
 
 /// Whether a bare harvested name has an executed site: aliased
 /// harvests expose no bare name. Moved from `native.rs` with the
-/// `DESCRIBE` spelling gate.
+/// `FUNC_DESCRIBE` spelling gate.
 pub(super) fn bare_harvest_executed_through_sites(
     directives: &[SitedDirective],
     executed: &ImportSiteSet,

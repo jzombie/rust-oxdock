@@ -7254,7 +7254,7 @@ fn type_describe_reports_alias_targets() {
 
 #[test]
 fn describe_enforces_its_documented_shape() {
-    // The `DESCRIBE` return tag promises a record, so the boundary
+    // The `FUNC_DESCRIBE` return tag promises a record, so the boundary
     // enforces it: even a parameterless function mints a LIST for
     // `params`, never an empty STRING. Binding the full documented
     // shape proves the tag and the minted value agree.
@@ -7262,7 +7262,7 @@ fn describe_enforces_its_documented_shape() {
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD]
-        LET $d: MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING> = DESCRIBE("STD::TYPES")
+        LET $d: MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING> = FUNC_DESCRIBE("STD::TYPES")
         ASSERT_EQ $d.name "STD::TYPES"
         ASSERT_EQ $d.module "STD"
         ASSERT_EQ $d.kind "host"

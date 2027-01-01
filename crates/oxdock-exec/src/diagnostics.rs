@@ -5501,10 +5501,10 @@ pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> D
 
 pub const KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED: &str = "dsl.func.describe_unqualified";
 
-/// `DESCRIBE` with an unqualified name.
+/// `FUNC_DESCRIBE` with an unqualified name.
 pub fn func_describe_unqualified(name: &str) -> Diagnostic {
     let message = format!(
-        "unknown function `{name}`: DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
+        "unknown function `{name}`: FUNC_DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
     );
     Diagnostic::new(
         KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
@@ -9705,7 +9705,7 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED);
         assert_eq!(
             diag.message(),
-            "unknown function `n`: DESCRIBE requires a qualified name (e.g. `STD::n`)"
+            "unknown function `n`: FUNC_DESCRIBE requires a qualified name (e.g. `STD::n`)"
         );
         assert_eq!(field(&diag, "name"), "n");
         assert!(diag.source().is_none());

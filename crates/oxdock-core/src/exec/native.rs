@@ -48,7 +48,7 @@ fn is_schema_identifier(name: &str) -> bool {
 /// Origin of a callable in the unified function registry. `Script` is an
 /// interpreted `FUNC` body; `HostCtx` and `HostPure` are compiled Rust
 /// functions (the `#[oxdock_func]` host export macro). Builtins and
-/// runtime-registered hosts share the host kinds; only `DESCRIBE` output
+/// runtime-registered hosts share the host kinds; only `FUNC_DESCRIBE` output
 /// shows the label, and both host kinds keep rendering as `host`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuncKind {
@@ -975,7 +975,7 @@ pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<V
 /// keys, and what it controls. Declared once per options parameter
 /// (macro `#[options(...)]` plus the `# Options` doc section, or
 /// inline for hand-built entries) and rendered into signatures,
-/// `DESCRIBE` output, and generated references alike.
+/// `FUNC_DESCRIBE` output, and generated references alike.
 #[derive(Debug, Clone)]
 pub struct ParamOption {
     pub name: &'static str,
@@ -985,7 +985,7 @@ pub struct ParamOption {
 }
 
 /// Introspectable metadata for one function. Single source for
-/// `DESCRIBE(name)` output and the static function reference. `rpn` names
+/// `FUNC_DESCRIBE(name)` output and the static function reference. `rpn` names
 /// whether the function also runs on the compiled math path (`true` for
 /// pure functions and opted-in stateful ones); everything runs on the AST
 /// path.
@@ -994,7 +994,7 @@ pub struct FuncMeta {
     pub name: String,
     /// Owning module (`STD` for builtins, `SCRIPT` for DSL definitions,
     /// the host module name otherwise). `name` is always the qualified
-    /// `MODULE::BASE` form, so listings and `DESCRIBE` never lose origin.
+    /// `MODULE::BASE` form, so listings and `FUNC_DESCRIBE` never lose origin.
     pub module: String,
     pub kind: FuncKind,
     pub params: Option<Vec<FuncParam>>,
@@ -1892,7 +1892,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             TypeOf::registration(),
             ValidateOxdockEngineSchema::registration(),
             Functions::registration(),
-            Describe::registration(),
+            FuncDescribe::registration(),
             IsMain::registration(),
             IsTerminal::registration(),
             Eof::registration(),
@@ -2654,7 +2654,7 @@ pub fn std_module_table() -> oxdock_parser::ModuleTable {
 // unpacking derive from the signature plus doc comments, so adding a native
 // means writing one small typed function plus one line each in
 // `builtin_registrations` (consumed by `with_builtins`) and the
-// `FUNCTIONS`/`DESCRIBE`/`TYPES` surface, which all read the same symbols.
+// `FUNCTIONS`/`FUNC_DESCRIBE`/`TYPES` surface, which all read the same symbols.
 
 /// Convert a value to `INT`.
 ///
@@ -3909,14 +3909,40 @@ const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
 /// by `std_record_schemas` below.
 pub(super) const COMPILE_INFO_TYPE_NAME: &str = "COMPILE_INFO";
 
+/// Name of the exported `STD` record type carrying `FUNC_DESCRIBE`
+/// results: scripts bind it by name
+/// (`LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")`) instead of
+/// restating the bundle shape inline. Seeded into every run's type
+/// directory by `std_record_schemas` below, beside the field table
+/// it projects.
+pub(super) const FUNC_DESCRIBE_INFO_TYPE_NAME: &str = "FUNC_DESCRIBE_INFO";
+
+/// Name of the exported `STD` record type carrying `TYPE_DESCRIBE`
+/// results: scripts bind it by name
+/// (`LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")`)
+/// instead of restating the shape inline. Seeded into every run's
+/// type directory by `std_record_schemas` below, beside the field
+/// table it projects.
+pub(super) const TYPE_DESCRIBE_INFO_TYPE_NAME: &str = "TYPE_DESCRIBE_INFO";
+
 /// `STD` record schemas seeded into every run's type directory
 /// (`TypeSnapshot::new`). Single owner beside the field tables
 /// they project: a schema travels with its producer builtin.
 pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
-    vec![RecordSchema {
-        name: COMPILE_INFO_TYPE_NAME,
-        fields: compile_info_fields(),
-    }]
+    vec![
+        RecordSchema {
+            name: COMPILE_INFO_TYPE_NAME,
+            fields: compile_info_fields(),
+        },
+        RecordSchema {
+            name: FUNC_DESCRIBE_INFO_TYPE_NAME,
+            fields: func_describe_result_fields(),
+        },
+        RecordSchema {
+            name: TYPE_DESCRIBE_INFO_TYPE_NAME,
+            fields: type_describe_result_fields(),
+        },
+    ]
 }
 
 /// `STD` literal-union types seeded into every run's type directory
@@ -4754,37 +4780,37 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     }
 }
 
-/// Single owners for the `DESCRIBE` result-bundle keys: the field
+/// Single owners for the `FUNC_DESCRIBE` result-bundle keys: the field
 /// tables below and the minting loop further down read every key
 /// from here, never as inline literals, so the declared shape and
 /// the built maps cannot drift apart. Param-entry and option-entry
 /// keys stay separate constants even where the strings agree
 /// (`name`): the two shapes may diverge independently.
-const DESCRIBE_RESULT_NAME_KEY: &str = "name";
-const DESCRIBE_RESULT_MODULE_KEY: &str = "module";
-const DESCRIBE_RESULT_KIND_KEY: &str = "kind";
-const DESCRIBE_RESULT_PARAMS_KEY: &str = "params";
-const DESCRIBE_RESULT_RETURNS_KEY: &str = "returns";
-const DESCRIBE_RESULT_RPN_KEY: &str = "rpn";
-const DESCRIBE_RESULT_SUMMARY_KEY: &str = "summary";
-const DESCRIBE_PARAM_NAME_KEY: &str = "name";
-const DESCRIBE_PARAM_PARAM_TYPE_KEY: &str = "param_type";
-const DESCRIBE_PARAM_ALLOWED_KEY: &str = "allowed";
-const DESCRIBE_PARAM_DOCS_KEY: &str = "docs";
-const DESCRIBE_PARAM_OPTIONAL_KEY: &str = "optional";
-const DESCRIBE_PARAM_OPTIONS_KEY: &str = "options";
-const DESCRIBE_OPTION_NAME_KEY: &str = "name";
-const DESCRIBE_OPTION_VALUE_TYPE_KEY: &str = "value_type";
-const DESCRIBE_OPTION_REQUIRED_KEY: &str = "required";
-const DESCRIBE_OPTION_DEFAULT_KEY: &str = "default";
+const FUNC_DESCRIBE_RESULT_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_RESULT_MODULE_KEY: &str = "module";
+const FUNC_DESCRIBE_RESULT_KIND_KEY: &str = "kind";
+const FUNC_DESCRIBE_RESULT_PARAMS_KEY: &str = "params";
+const FUNC_DESCRIBE_RESULT_RETURNS_KEY: &str = "returns";
+const FUNC_DESCRIBE_RESULT_RPN_KEY: &str = "rpn";
+const FUNC_DESCRIBE_RESULT_SUMMARY_KEY: &str = "summary";
+const FUNC_DESCRIBE_PARAM_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY: &str = "param_type";
+const FUNC_DESCRIBE_PARAM_ALLOWED_KEY: &str = "allowed";
+const FUNC_DESCRIBE_PARAM_DOCS_KEY: &str = "docs";
+const FUNC_DESCRIBE_PARAM_OPTIONAL_KEY: &str = "optional";
+const FUNC_DESCRIBE_PARAM_OPTIONS_KEY: &str = "options";
+const FUNC_DESCRIBE_OPTION_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY: &str = "value_type";
+const FUNC_DESCRIBE_OPTION_REQUIRED_KEY: &str = "required";
+const FUNC_DESCRIBE_OPTION_DEFAULT_KEY: &str = "default";
 
-/// Field table for one `DESCRIBE` option entry. Shared by the
+/// Field table for one `FUNC_DESCRIBE` option entry. Shared by the
 /// declared return tag and the generated reference docs, so the
 /// shape scripts bind against is the shape the builtin builds.
-fn describe_param_option_fields() -> Arc<[Field]> {
+fn func_describe_param_option_fields() -> Arc<[Field]> {
     Arc::from(vec![
         Field {
-            name: DESCRIBE_OPTION_NAME_KEY.to_string(),
+            name: FUNC_DESCRIBE_OPTION_NAME_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Option key name.",
             optional: false,
@@ -4792,7 +4818,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
+            name: FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Option value shape.",
             optional: false,
@@ -4800,7 +4826,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
+            name: FUNC_DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
             ty: TypeTag::Bool,
             docs: "True when the option must be supplied.",
             optional: false,
@@ -4808,7 +4834,7 @@ fn describe_param_option_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
+            name: FUNC_DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Default spelling, empty when none.",
             optional: false,
@@ -4818,14 +4844,14 @@ fn describe_param_option_fields() -> Arc<[Field]> {
     ])
 }
 
-/// Field table for one `DESCRIBE` param entry. Beside
-/// [`describe_param_option_fields`]: one source for the param
+/// Field table for one `FUNC_DESCRIBE` param entry. Beside
+/// [`func_describe_param_option_fields`]: one source for the param
 /// shape the host mints, so introspection, enforcement, and
 /// documentation cannot drift apart.
-fn describe_param_fields() -> Arc<[Field]> {
+fn func_describe_param_fields() -> Arc<[Field]> {
     Arc::from(vec![
         Field {
-            name: DESCRIBE_PARAM_NAME_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_NAME_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Parameter name.",
             optional: false,
@@ -4833,7 +4859,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Declared parameter shape.",
             optional: false,
@@ -4841,7 +4867,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Admitted literal values, comma-joined.",
             optional: false,
@@ -4849,7 +4875,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_PARAM_DOCS_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_DOCS_KEY.to_string(),
             ty: TypeTag::String,
             docs: "Parameter documentation text.",
             optional: false,
@@ -4857,7 +4883,7 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
             ty: TypeTag::Bool,
             docs: "True when the parameter may be omitted.",
             optional: false,
@@ -4865,15 +4891,84 @@ fn describe_param_fields() -> Arc<[Field]> {
             alias: None,
         },
         Field {
-            name: DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
+            name: FUNC_DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
             ty: TypeTag::union(vec![
                 TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
-                    describe_param_option_fields(),
+                    func_describe_param_option_fields(),
                     false,
                 ))),
                 TypeTag::String,
             ]),
             docs: "Option entries, or empty text when none apply.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Field table for the `FUNC_DESCRIBE` result bundle. Shared by the
+/// declared return tag, the `FUNC_DESCRIBE_INFO` schema, and the
+/// generated reference docs: one source for the shape the host
+/// mints, so introspection, enforcement, and documentation cannot
+/// drift apart.
+fn func_describe_result_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: FUNC_DESCRIBE_RESULT_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Qualified function name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_MODULE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Owning module.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_KIND_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Origin label (`host` or `script`).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_PARAMS_KEY.to_string(),
+            ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
+                func_describe_param_fields(),
+                false,
+            ))),
+            docs: "Parameter entries (empty for parameterless functions).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_RETURNS_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Structural return shape (empty when untagged).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_RPN_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when callable in RPN position.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "One-line description.",
             optional: false,
             default: None,
             alias: None,
@@ -4887,100 +4982,23 @@ fn describe_param_fields() -> Arc<[Field]> {
 /// summary. `params` is always a `LIST` (empty for parameterless
 /// functions) of entries carrying name, param_type, allowed, docs,
 /// options, and optional flags, so the shape holds for every entry. Bare names
-/// fail closed: `DESCRIBE` requires the qualified form (except
+/// fail closed: `FUNC_DESCRIBE` requires the qualified form (except
 /// `INSPECT`, which is syntax rather than a registry entry). Errors
 /// on unknown function.
-///
-/// Field table for the `DESCRIBE` result bundle: one source for the
-/// shape the host mints, so introspection, enforcement, and
-/// documentation cannot drift apart.
-
 #[oxdock_func(
-    returns = TypeTag::Record(std::sync::Arc::from([Field {
-        name: DESCRIBE_RESULT_NAME_KEY.to_string(),
-        ty: TypeTag::String,
-        docs: "Qualified function name.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_MODULE_KEY.to_string(),
-        ty: TypeTag::String,
-        docs: "Owning module.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_KIND_KEY.to_string(),
-        ty: TypeTag::String,
-        docs: "Origin label (`host` or `script`).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_PARAMS_KEY.to_string(),
-        ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
-            describe_param_fields(),
-            false,
-        ))),
-        docs: "Parameter entries (empty for parameterless functions).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_RETURNS_KEY.to_string(),
-        ty: TypeTag::String,
-        docs: "Structural return shape (empty when untagged).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_RPN_KEY.to_string(),
-        ty: TypeTag::Bool,
-        docs: "True when callable in RPN position.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
-        ty: TypeTag::String,
-        docs: "One-line description.",
-        optional: false,
-        default: None,
-
-        alias: None,}]), false)
+    returns = TypeTag::Record(func_describe_result_fields(), false),
     summary = "Describe one function by qualified name."
 )]
 #[example(
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<
-      name: STRING,
-      module: STRING,
-      kind: STRING,
-      params: LIST<MAP<
-        name: STRING,
-        param_type: STRING,
-        allowed: STRING,
-        docs: STRING,
-        optional: BOOL,
-        options: LIST<MAP<
-          name: STRING,
-          value_type: STRING,
-          required: BOOL,
-          default: STRING
-        >>|STRING
-      >>,
-      returns: STRING,
-      rpn: BOOL,
-      summary: STRING
-    > = DESCRIBE("STD::INT")
+    LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
     ASSERT_EQ $info.name "STD::INT"
     ASSERT_EQ $info.returns "INT"
     "###
 )]
-fn describe<P: ProcessManager>(
+fn func_describe<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Qualified function name (`MODULE::NAME`).
     name: String,
@@ -5115,42 +5133,51 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
+/// Field table for the `TYPE_DESCRIBE` result record. Shared by
+/// the declared return tag, the `TYPE_DESCRIBE_INFO` schema, and
+/// the generated reference docs: one source for the shape the host
+/// mints, so introspection, enforcement, and documentation cannot
+/// drift apart.
+fn type_describe_result_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: TYPE_DESCRIBE_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Queried type name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: TYPE_DESCRIBE_SUMMARY_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "One-line description.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: TYPE_DESCRIBE_DOCS_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Full documentation text.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
 /// Describe one type by name.
 ///
 /// Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 /// Reads the run's name directory, so it runs on the AST path.
 ///
-#[oxdock_func(returns = TypeTag::Record(std::sync::Arc::from([Field {
-    name: TYPE_DESCRIBE_NAME_KEY.to_string(),
-    ty: TypeTag::String,
-    docs: "Queried type name.",
-    optional: false,
-    default: None,
-
-    alias: None,}, Field {
-    name: TYPE_DESCRIBE_SUMMARY_KEY.to_string(),
-    ty: TypeTag::String,
-    docs: "One-line description.",
-    optional: false,
-    default: None,
-
-    alias: None,}, Field {
-    name: TYPE_DESCRIBE_DOCS_KEY.to_string(),
-    ty: TypeTag::String,
-    docs: "Full documentation text.",
-    optional: false,
-    default: None,
-
-    alias: None,}]), false))]
+#[oxdock_func(returns = TypeTag::Record(type_describe_result_fields(), false))]
 #[example(
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<
-      name: STRING,
-      summary: STRING,
-      docs: STRING
-    > = TYPE_DESCRIBE("STRING")
+    LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")
     ASSERT_EQ $info.name "STRING"
     "###
 )]
@@ -7302,15 +7329,15 @@ fn task_poll<P: ProcessManager>(
 fn meta_to_value(meta: &FuncMeta) -> Value {
     let mut map = BTreeMap::new();
     map.insert(
-        DESCRIBE_RESULT_NAME_KEY.to_string(),
+        FUNC_DESCRIBE_RESULT_NAME_KEY.to_string(),
         Value::string(meta.name.clone()),
     );
     map.insert(
-        DESCRIBE_RESULT_MODULE_KEY.to_string(),
+        FUNC_DESCRIBE_RESULT_MODULE_KEY.to_string(),
         Value::string(meta.module.clone()),
     );
     map.insert(
-        DESCRIBE_RESULT_KIND_KEY.to_string(),
+        FUNC_DESCRIBE_RESULT_KIND_KEY.to_string(),
         Value::string(meta.kind.label().to_string()),
     );
     let params = match &meta.params {
@@ -7320,11 +7347,11 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .map(|p| {
                     let mut entry = BTreeMap::new();
                     entry.insert(
-                        DESCRIBE_PARAM_NAME_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_NAME_KEY.to_string(),
                         Value::string(p.name.clone()),
                     );
                     entry.insert(
-                        DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
                         Value::string(
                             p.param_type
                                 .as_ref()
@@ -7333,7 +7360,7 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                         ),
                     );
                     entry.insert(
-                        DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
                         Value::string(
                             p.allowed
                                 .map(|values| values.join(", "))
@@ -7341,34 +7368,34 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                         ),
                     );
                     entry.insert(
-                        DESCRIBE_PARAM_DOCS_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_DOCS_KEY.to_string(),
                         Value::string(String::new()),
                     );
                     entry.insert(
-                        DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
                         Value::bool(p.optional),
                     );
                     entry.insert(
-                        DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
+                        FUNC_DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
                         match p.options {
                             Some(keys) => Value::list(
                                 keys.iter()
                                     .map(|key| {
                                         let mut option = BTreeMap::new();
                                         option.insert(
-                                            DESCRIBE_OPTION_NAME_KEY.to_string(),
+                                            FUNC_DESCRIBE_OPTION_NAME_KEY.to_string(),
                                             Value::string(key.name.to_string()),
                                         );
                                         option.insert(
-                                            DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
+                                            FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
                                             Value::string(render_structural(&key.value)),
                                         );
                                         option.insert(
-                                            DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
+                                            FUNC_DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
                                             Value::bool(key.required),
                                         );
                                         option.insert(
-                                            DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
+                                            FUNC_DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
                                             Value::string(
                                                 key.default.unwrap_or_default().to_string(),
                                             ),
@@ -7385,13 +7412,13 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .collect(),
         ),
         // Parameterless functions mint an empty LIST, never an empty
-        // STRING: the `DESCRIBE` return tag promises the param
+        // STRING: the `FUNC_DESCRIBE` return tag promises the param
         // entry record for every entry, and the boundary enforces it.
         None => Value::list(Vec::new()),
     };
-    map.insert(DESCRIBE_RESULT_PARAMS_KEY.to_string(), params);
+    map.insert(FUNC_DESCRIBE_RESULT_PARAMS_KEY.to_string(), params);
     map.insert(
-        DESCRIBE_RESULT_RETURNS_KEY.to_string(),
+        FUNC_DESCRIBE_RESULT_RETURNS_KEY.to_string(),
         Value::string(
             meta.returns
                 .as_ref()
@@ -7399,9 +7426,12 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .unwrap_or_default(),
         ),
     );
-    map.insert(DESCRIBE_RESULT_RPN_KEY.to_string(), Value::bool(meta.rpn));
     map.insert(
-        DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
+        FUNC_DESCRIBE_RESULT_RPN_KEY.to_string(),
+        Value::bool(meta.rpn),
+    );
+    map.insert(
+        FUNC_DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
         Value::string(meta.summary.to_string()),
     );
     Value::map(map)
@@ -7661,7 +7691,7 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
 /// taking a variable, never a registry entry, so introspection
 /// cannot read it from the registry like every other function.
 /// Single owner for the virtual entry: `FUNCTIONS()` and
-/// `DESCRIBE()` project from here instead of restating the
+/// `FUNC_DESCRIBE()` project from here instead of restating the
 /// literal, so the two surfaces cannot drift. A free function
 /// (not an `ExecState` method): the entry depends on no run state,
 /// so one definition serves every `P: ProcessManager`.
@@ -8459,7 +8489,7 @@ mod tests {
     #[test]
     fn describe_entry_renders_union_spellings() {
         // Union params and returns render through the same structural
-        // renderer every other tag uses: `DESCRIBE` (and the generated
+        // renderer every other tag uses: `FUNC_DESCRIBE` (and the generated
         // reference built on it) names the admission set, never a
         // bare word or an empty string. Built by macro, so the
         // spelling cannot drift from the members.
@@ -8492,7 +8522,7 @@ mod tests {
         let first = params[0].as_map().expect("entry is a map");
         assert_eq!(
             first
-                .get(DESCRIBE_PARAM_PARAM_TYPE_KEY)
+                .get(FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY)
                 .and_then(Value::as_str),
             Some("STRING|PIPE"),
             "param renders the set"
@@ -8508,7 +8538,7 @@ mod tests {
     fn describe_entry_renders_handle_payload() {
         // Shaped handles render structurally (HANDLE<STRING>, not
         // bare HANDLE): script ASYNC FUNC declarations surface their
-        // payload through DESCRIBE exactly as declared.
+        // payload through FUNC_DESCRIBE exactly as declared.
         let meta = FuncMeta {
             name: "SCRIPT::FETCH".to_string(),
             module: "SCRIPT".to_string(),
@@ -8574,14 +8604,14 @@ mod tests {
         let second = params[1].as_map().expect("entry is a map");
         assert_eq!(
             first
-                .get(DESCRIBE_PARAM_OPTIONAL_KEY)
+                .get(FUNC_DESCRIBE_PARAM_OPTIONAL_KEY)
                 .and_then(Value::as_bool),
             Some(false),
             "required param must read false"
         );
         assert_eq!(
             second
-                .get(DESCRIBE_PARAM_OPTIONAL_KEY)
+                .get(FUNC_DESCRIBE_PARAM_OPTIONAL_KEY)
                 .and_then(Value::as_bool),
             Some(true),
             "omittable param must read true"
