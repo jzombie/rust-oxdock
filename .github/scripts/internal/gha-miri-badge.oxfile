@@ -85,7 +85,7 @@ IF $failing {
 WRITE miri-output.env "runnable_ratio={{ $ratio_label }}\n"
 LET $badge: MAP<ANY> = {schemaVersion: 1, label: "miri coverage", message: $message, color: $color}
 LET $badge_json: STRING = TO_JSON($badge)
-WRITE badges/miri-coverage.json $badge_json
+WRITE badges/miri-coverage.json "{{ $badge_json }}\n"
 
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 IF $gh_out != "" {

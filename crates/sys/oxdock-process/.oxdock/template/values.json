@@ -1,1 +1,4 @@
-{"name": "oxdock-process", "description": "Process orchestration for OxDock environments."}
+{
+  "description": "Process orchestration for OxDock environments.",
+  "name": "oxdock-process"
+}

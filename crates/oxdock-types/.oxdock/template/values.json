@@ -1,1 +1,4 @@
-{"name": "oxdock-types", "description": "Leaf DSL value and type vocabulary for OxDock: values, tags, guards, and naming constants with zero parser or runtime deps."}
+{
+  "description": "Leaf DSL value and type vocabulary for OxDock: values, tags, guards, and naming constants with zero parser or runtime deps.",
+  "name": "oxdock-types"
+}
