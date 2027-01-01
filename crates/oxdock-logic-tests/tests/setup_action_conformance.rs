@@ -50,7 +50,7 @@ fn install_script_parses_for_action() -> Result<()> {
 }
 
 /// Single installer, no side channel: binary-name, skip flag, nested
-/// dual gate, and PATH publish all live in `install.oxfile`.
+/// dual gate, and `PATH` publish all live in `install.oxfile`.
 #[test]
 #[cfg_attr(
     miri,

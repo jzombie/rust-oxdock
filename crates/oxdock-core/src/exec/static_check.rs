@@ -5586,7 +5586,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Check one function body: terminal unification, MissingReturn,
-    /// VOID classification. Module-owned bodies resolve against the
+    /// `VOID` classification. Module-owned bodies resolve against the
     /// owning file's top-level `LET`s beneath the params, mirroring
     /// the runtime shared store.
     fn check_function_body(
@@ -8574,7 +8574,7 @@ fn numeric_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> Diagnostic
 
 /// Modulo rule: the shared `OperandDomain::Integer` verdict.
 /// `INT % INT` is `INT`, `ANY` defers to the binder's integer
-/// guard, and every concrete non-INT operand (FLOAT included)
+/// guard, and every concrete non-`INT` operand (`FLOAT` included)
 /// is a static Type Error here.
 fn int_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     match pair_verdict(left, right, OperandDomain::Integer) {
@@ -10031,7 +10031,7 @@ mod tests {
 
     /// Tag universe for the subtyping laws: the full constructor
     /// inventory (macro-generated above) plus representative
-    /// compounds (VOID payloads, nested containers, wider unions).
+    /// compounds (`VOID` payloads, nested containers, wider unions).
     fn law_universe() -> Vec<TypeTag> {
         use std::sync::Arc;
         let mut universe = variant_inventory();

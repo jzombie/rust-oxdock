@@ -209,9 +209,9 @@ fn expect_truthy(ctx: TruthinessContext, expr: BoundExpr) -> BoundExpr {
 /// a word in the context domain lower directly. Elision is
 /// domain-aware: an arithmetic node or existing guard elides
 /// only when its guaranteed domain satisfies the context domain
-/// (a FLOAT-capable `+` result never satisfies modulo's INT
+/// (a `FLOAT`-capable `+` result never satisfies modulo's `INT`
 /// requirement), and a literal elides only when the domain
-/// admits it, so a FLOAT literal under modulo still takes the
+/// admits it, so a `FLOAT` literal under modulo still takes the
 /// guard.
 fn expect_numeric(ctx: NumericContext, expr: BoundExpr) -> BoundExpr {
     let required = ctx.domain();

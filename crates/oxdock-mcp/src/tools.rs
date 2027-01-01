@@ -179,7 +179,7 @@ fn input_schema_for(meta: &FuncMeta) -> DiagnosticResult<(JsonValue, Vec<FuncPar
 }
 
 /// Map a JSON arguments object to ordered `Value` words per the param
-/// table. Missing optional trailing MAP params fill `{}`; missing
+/// table. Missing optional trailing `MAP` params fill `{}`; missing
 /// required params and surplus keys both fail.
 pub fn map_json_args(params: &[FuncParam], args: &JsonValue) -> DiagnosticResult<Vec<Value>> {
     let empty = Map::new();

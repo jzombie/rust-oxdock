@@ -1751,9 +1751,9 @@ impl TypeSnapshot {
     /// elements, builtins are variants and cannot be misspelled.
     /// Unknown names bail naming the use site and every known type.
     /// Single choke for declaration validity: known customs plus
-    /// the VOID position rule. VOID is legal only as a bare function
+    /// the `VOID` position rule. `VOID` is legal only as a bare function
     /// return (`top_void` covers exactly that call) or as the direct
-    /// payload of HANDLE (`HANDLE<VOID>`). Every other position is a
+    /// payload of `HANDLE` (`HANDLE<VOID>`). Every other position is a
     /// static error naming the site: variable, parameter, record
     /// field, union member, container element, or anything nested
     /// deeper. One recursion serves all declaration sites, so the
@@ -1865,14 +1865,14 @@ impl TypeSnapshot {
 
     /// Declaration-site gate for everything that is not a function
     /// return: LET bindings, parameters, schemas, aliases at use.
-    /// Single choke so the VOID position rule cannot drift between
+    /// Single choke so the `VOID` position rule cannot drift between
     /// the static checker and runtime definition paths.
     pub fn check_declaration_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
         self.check_tag_known(what, tag, false)
     }
 
-    /// Return-position gate: bare VOID is legal here (and only
-    /// here, besides HANDLE payloads). Same single recursion as
+    /// Return-position gate: bare `VOID` is legal here (and only
+    /// here, besides `HANDLE` payloads). Same single recursion as
     /// every other declaration site.
     pub fn check_return_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
         self.check_tag_known(what, tag, true)

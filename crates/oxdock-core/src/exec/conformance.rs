@@ -468,7 +468,7 @@ fn param_candidates(param: &FuncParam) -> Vec<Value> {
     }
 }
 
-/// Option cases for one options MAP: the empty map plus one
+/// Option cases for one options `MAP`: the empty map plus one
 /// single-key map per declared key. Union values sample their first
 /// member through the shared sampler, so the count stays exactly
 /// `1 + keys` by construction.

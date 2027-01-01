@@ -84,7 +84,7 @@ becomes `MakeTag`) implementing `::oxdock_core::OxDockFn`. Pass the
 marker into a `HostModule` for `Engine::register_module`. Generated code names `::oxdock_core::`
 paths, so using crates need it as a direct dependency.
 
-Types map to DSL parameters as follows: `String` accepts STRING only;
+Types map to DSL parameters as follows: `String` accepts `STRING` only;
 `i64` accepts `Int` only (convert explicitly with `INT()`); `f64`
 accepts finite `Float` and `Int`; `bool` accepts `Bool` and
 `"true"`/`"false"` strings; `Value` accepts anything; an

@@ -11,7 +11,7 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
 
-/// Render record data as an aligned Markdown table: one row per MAP,
+/// Render record data as an aligned Markdown table: one row per `MAP`,
 /// one column per key. Fails strict on shapes with no table in them.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
@@ -24,7 +24,7 @@ use oxdock_process::ProcessManager;
     "###
 )]
 fn map_to_md_table(
-    /// Record data: a MAP renders one row, a LIST of MAPs renders one row per entry with union columns.
+    /// Record data: a `MAP` renders one row, a `LIST` of `MAP`s renders one row per entry with union columns.
     #[union(Map<Any>, List<Map<Any>>)]
     map: Value,
 ) -> DiagnosticResult<Value> {
@@ -72,7 +72,7 @@ fn toc(
 
 /// Parse markdown headings into a structured list.
 ///
-/// Immediate helper for assembly and tests: returns one MAP per
+/// Immediate helper for assembly and tests: returns one `MAP` per
 /// heading with `level`, `text`, and `anchor` keys.
 #[oxdock_func(pure, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::Any)))]
 #[example(

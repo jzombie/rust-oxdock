@@ -76,9 +76,9 @@ pub enum ArithOp {
 
 impl ArithOp {
     /// The operand domain a successful operation's result always
-    /// inhabits: modulo yields INT, the other operators yield
-    /// INT or FLOAT. Binder guard elision queries this so a
-    /// FLOAT-capable result is never treated as INT-guaranteed.
+    /// inhabits: modulo yields `INT`, the other operators yield
+    /// `INT` or `FLOAT`. Binder guard elision queries this so a
+    /// `FLOAT`-capable result is never treated as `INT`-guaranteed.
     pub fn result_domain(&self) -> OperandDomain {
         match self {
             ArithOp::Mod => OperandDomain::Integer,
@@ -172,7 +172,7 @@ impl NumericContext {
     /// The operand domain this context guards: the single owner
     /// mapping a context to its membership rule, so binder elision
     /// and the runtime guard query the same definition. Modulo is
-    /// INT only; every other numeric context admits INT and FLOAT.
+    /// `INT` only; every other numeric context admits `INT` and `FLOAT`.
     pub fn domain(&self) -> OperandDomain {
         match self {
             NumericContext::Mod => OperandDomain::Integer,

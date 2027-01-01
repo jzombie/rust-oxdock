@@ -2017,7 +2017,7 @@ declare_commands! {
             A `$var` inside larger text stays literal — write `{{ $var }}` to
             interpolate there.
         "#},
-        args: &[ ArgSpec { name: "assignment", arg_type: ArgType::String, description: "KEY=value pair; the value resolves as STRING", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        args: &[ ArgSpec { name: "assignment", arg_type: ArgType::String, description: "KEY=value pair; the value resolves as `STRING`", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
         flags: &[],
         default_output: None,
         examples: &[
@@ -2912,7 +2912,7 @@ declare_commands! {
             Trailing newline is stripped (shell-read parity). On premature EOF
             assigns accumulated bytes and returns.
         "#},
-        args: &[ ArgSpec { name: "var", arg_type: ArgType::String, description: "Target variable (`$name`); the line binds as STRING", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        args: &[ ArgSpec { name: "var", arg_type: ArgType::String, description: "Target variable (`$name`); the line binds as `STRING`", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
         flags: &[],
         default_output: None,
         examples: &[ Example { name: "read line", fence_meta: None, code: indoc! {r#"
@@ -2956,7 +2956,7 @@ declare_commands! {
             a default binds with a stderr note, while no default bails.
         "#},
         args: &[
-            ArgSpec { name: "var", arg_type: ArgType::String, description: "Target variable (`$name`); the answer binds as STRING", io: IoDirection::Write, index: 0, required: true, fallback_stream: None },
+            ArgSpec { name: "var", arg_type: ArgType::String, description: "Target variable (`$name`); the answer binds as `STRING`", io: IoDirection::Write, index: 0, required: true, fallback_stream: None },
             ArgSpec { name: "message", arg_type: ArgType::String, description: "Prompt message", io: IoDirection::Read, index: 1, required: true, fallback_stream: None },
             ArgSpec { name: "default", arg_type: ArgType::String, description: "Default on empty input", io: IoDirection::Read, index: 2, required: false, fallback_stream: None },
         ],
@@ -3333,7 +3333,7 @@ declare_commands! {
             instead of the raw bytes (`stderr` is unsupported).
         "#},
         args: &[
-            ArgSpec { name: "actual", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a PIPE", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
+            ArgSpec { name: "actual", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a `PIPE`", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
             ArgSpec { name: "expected", arg_type: ArgType::Rest(&ArgType::Any), description: "Expected (required unless --hash)", io: IoDirection::Read, index: 1, required: false, fallback_stream: None },
         ],
         flags: &[ FlagSpec { name: "hash", long: "--hash", value_type: FlagValueType::String, required: false, description: "SHA-256" } ],
@@ -3383,7 +3383,7 @@ declare_commands! {
             must differ from the given hash.
         "#},
         args: &[
-            ArgSpec { name: "actual", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a PIPE", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
+            ArgSpec { name: "actual", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a `PIPE`", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
             ArgSpec { name: "expected", arg_type: ArgType::Rest(&ArgType::Any), description: "Value the actual must differ from (required unless --hash)", io: IoDirection::Read, index: 1, required: false, fallback_stream: None },
         ],
         flags: &[ FlagSpec { name: "hash", long: "--hash", value_type: FlagValueType::String, required: false, description: "SHA-256" } ],
@@ -3426,7 +3426,7 @@ declare_commands! {
             holding a `PIPE` observes its backend bytes.
         "#},
         args: &[
-            ArgSpec { name: "haystack", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a PIPE", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
+            ArgSpec { name: "haystack", arg_type: ArgType::Any, description: "Value, stdout, stderr, or a $var holding a `PIPE`", io: IoDirection::Read, index: 0, required: true, fallback_stream: None },
             ArgSpec { name: "needle", arg_type: ArgType::Rest(&ArgType::Any), description: "Substring, element, or key", io: IoDirection::Read, index: 1, required: true, fallback_stream: None },
         ],
         flags: &[],
@@ -3561,16 +3561,16 @@ declare_commands! {
         name: KEYWORD_LIST_APPEND,
         variant: ListAppend { list: String, item: Arg },
         syntax: "LIST_APPEND $list <item>",
-        summary: "Append an item to a LIST variable in place.",
+        summary: "Append an item to a `LIST` variable in place.",
         description: indoc! {r#"
-            Appends the item to the LIST variable in place.
+            Appends the item to the `LIST` variable in place.
 
             When the binding holds the only reference the push runs in
             amortized constant time. Aliased buffers detach first, so
             other holders keep their contents.
         "#},
         args: &[
-            ArgSpec { name: "list", arg_type: ArgType::List, description: "Target LIST variable (`$name`)", io: IoDirection::Write, index: 0, required: true, fallback_stream: None },
+            ArgSpec { name: "list", arg_type: ArgType::List, description: "Target `LIST` variable (`$name`)", io: IoDirection::Write, index: 0, required: true, fallback_stream: None },
             ArgSpec { name: "item", arg_type: ArgType::Any, description: "Item to append (any value)", io: IoDirection::Write, index: 1, required: true, fallback_stream: None },
         ],
         flags: &[],
@@ -3659,7 +3659,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 Reroutes the standard streams of the next command or, in block form,
                 of every enclosed command.
 
-                Bindings map streams (`stdin`, `stdout`, `stderr`) to a PIPE-typed
+                Bindings map streams (`stdin`, `stdout`, `stderr`) to a `PIPE`-typed
                 variable (`stdout=$p`, `stdin=$p`), resolved from the variable
                 when the step runs. Both stdout and stderr pipes capture output
                 the same way. Declare the handle first with `LET $p: PIPE`.
@@ -4298,8 +4298,8 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             syntax: "LET $var: TYPE = <expr> | LET $p: PIPE | LET $var: TYPE = ASYNC { <commands> } | LET $var: TYPE = <command> | LET $var: TYPE = AWAIT $task | LET $var: TYPE = { <commands> }",
             summary: "Bind script-local variables.",
             description: indoc! {r#"
-                Declares a script-local variable with an explicit type (STRING, INT,
-                FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
+                Declares a script-local variable with an explicit type (`STRING`, `INT`,
+                `FLOAT`, `BOOL`, `PIPE`, `LIST`, `MAP`, `HANDLE`, `DURATION`, `PATH`). Duplicate LET
                 in the same scope frame is a redeclaration error; mutate with
                 `$var = <expr>`.
 
@@ -4341,7 +4341,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
                 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
                 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-                Remainder `%` (same tier as `*` and `/`) is INT only and
+                Remainder `%` (same tier as `*` and `/`) is `INT` only and
                 keeps the dividend sign, so `2026 % 4` is `2` and
                 `-7 % 3` is `-1`. Division or remainder by zero, overflow,
                 and non-finite results are errors.
@@ -4402,7 +4402,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 | | Bash `output=$(...)` | OxDock `LET $out: STRING = ...` |
                 | --- | --- | --- |
                 | Trailing newlines | Stripped (all of them) | Preserved byte-exact |
-                | Variable type | Always an untyped string | Declared: STRING, INT, FLOAT, ... |
+                | Variable type | Always an untyped string | Declared: `STRING`, `INT`, `FLOAT`, ... |
                 | Math on output | Implicit: `$((var + 1))` | Explicit: `INT($out) + 1` |
                 | Failing command | Continues with empty output unless `set -e` | Step fails immediately, binds nothing |
 
@@ -4903,7 +4903,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 the type declared at LET time through the same narrow
                 coercion pairs as declaration. Strings never parse to
                 numbers implicitly: `$n = "42"` is a TypeMismatch for an
-                INT, write `$n = INT("42")` instead.
+                `INT`, write `$n = INT("42")` instead.
                 Expressions never convert: `"100" + 1` is a Type Error, use
                 `INT()` / `FLOAT()` to cross that boundary explicitly.
 
@@ -5621,7 +5621,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
 
                 Invoke any function with one syntax: `NAME(...)` as a statement
                 (discarding the value) or `LET $var: TYPE = NAME(...)` to capture
-                the RETURN value (fallthrough without RETURN is a static error unless RET is VOID).
+                the RETURN value (fallthrough without RETURN is a static error unless RET is `VOID`).
 
                 `ASYNC FUNC` does not spawn on call. The body runs
                 synchronously on the caller thread up to its inner `ASYNC`
@@ -6003,7 +6003,7 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
             "#},
                 },
                 Example {
-                    name: "PATH result returned as STRING",
+                    name: "`PATH` result returned as `STRING`",
                     fence_meta: None,
                     code: indoc! {r#"
                 IMPORT [STD]

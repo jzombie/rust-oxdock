@@ -518,7 +518,7 @@ fn render_param_type(param: &FuncParam) -> String {
 }
 
 /// Render one parameter's name: a `?` suffix marks an omittable
-/// trailing options MAP (omission fills `{}`), matching the `?`
+/// trailing options `MAP` (omission fills `{}`), matching the `?`
 /// convention optional options keys and record fields already use.
 fn render_param_name(param: &FuncParam) -> String {
     if param.optional {

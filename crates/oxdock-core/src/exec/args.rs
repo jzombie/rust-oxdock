@@ -772,7 +772,7 @@ fn expect_numeric_value(ctx: NumericContext, val: &Value) -> DiagnosticResult<()
     }
 }
 
-/// Evaluate an `INSPECT($var)` node to a MAP snapshot: declared type and
+/// Evaluate an `INSPECT($var)` node to a `MAP` snapshot: declared type and
 /// value plus live details (pipe backend stats, task phase). Like
 /// `LOAD_JSON`/`LOAD_TOML`, this evaluates to a value without running
 /// script steps. The parser guarantees the argument is a `$variable`, so
@@ -1134,7 +1134,7 @@ fn as_f64_value(val: &Value) -> Option<f64> {
 /// (checked, integer division, div-by-zero and overflow bail); any
 /// `Float` operand promotes (`Int as f64`) to `Float`; float
 /// div-by-zero bails; non-finite results bail rather than storing.
-/// Modulo is INT only: a `Float` operand never promotes into a
+/// Modulo is `INT` only: a `Float` operand never promotes into a
 /// float remainder. Operand admissibility is not decided here:
 /// binder-inserted numeric guards guarantee numeric operands
 /// (integer guards for modulo), and the failures above are
@@ -1343,18 +1343,18 @@ pub(crate) fn map_set_from_value(map: Value, key: String, value: Value) -> Diagn
 
 /// Value-semantics core of `MAP_GET()`: resolve one key, or walk
 /// nested maps by a key path, returning `default` when a key or
-/// segment is absent at any depth. A present-but-non-MAP
+/// segment is absent at any depth. A present-but-non-`MAP`
 /// intermediate fails naming the consumed path prefix instead of
 /// silently returning the default. An empty path returns the input
 /// map itself.
 ///
-/// - `key` as STRING names exactly one level; a segment containing
+/// - `key` as `STRING` names exactly one level; a segment containing
 ///   a dot is one key, never two levels.
-/// - `key` as LIST<STRING> names one level per segment; a
+/// - `key` as `LIST<STRING>` names one level per segment; a
 ///   single-element list and the bare string agree.
 ///
 /// The root arrives as the extractor's `BTreeMap` directly: the
-/// macro boundary already rejected non-MAP roots and non-key
+/// macro boundary already rejected non-`MAP` roots and non-key
 /// shapes against the declared `MAP<ANY>` / `STRING|LIST<STRING>`
 /// signature, so no needs-map diagnostic lives here. Intermediates
 /// are untyped `Value`s, so their shape is checked during the walk.
@@ -1399,7 +1399,7 @@ pub(crate) fn map_get_from_value(
     Ok(default)
 }
 
-/// Value-semantics core of `MERGE_MAPS()`: merge a LIST of MAPs in
+/// Value-semantics core of `MERGE_MAPS()`: merge a `LIST` of `MAP`s in
 /// order. `policy` must be one of the values the DSL extractor
 /// enforces (`fail_on_duplicate`, `overwrite`); the core compares
 /// against `fail_on_duplicate` only and treats anything else as
@@ -1433,7 +1433,7 @@ pub(crate) fn type_of_from_value(value: Value) -> DiagnosticResult<Value> {
     Ok(Value::string(value.type_name().to_string()))
 }
 
-/// Value-semantics core of `RAND()`: draw a FLOAT uniformly from
+/// Value-semantics core of `RAND()`: draw a `FLOAT` uniformly from
 /// `[0, 1)`. Without a seed the draw comes from the thread RNG;
 /// with one it is the first draw of a `StdRng` stream, so the same
 /// seed draws the same value on every run. Impure by design either
@@ -1449,7 +1449,7 @@ pub(crate) fn rand_float_from_value(seed: Option<i64>) -> DiagnosticResult<Value
 }
 
 /// Value-semantics core of `BASE64_ENCODE()`: standard-alphabet
-/// base64 with padding. Rejects non-STRING input naming the type
+/// base64 with padding. Rejects non-`STRING` input naming the type
 /// instead of rendering a silent empty.
 pub(crate) fn base64_encode_from_value(text: Value) -> DiagnosticResult<Value> {
     use base64::Engine as _;
@@ -1489,9 +1489,9 @@ pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
-/// only STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, and MAP survive, plus
-/// HANDLE words, which project as `{"task_id": N}` so task handles cross
-/// JSON boundaries the same shape the typed helpers enforce. PATH words
+/// only `STRING`, `INT`, `FLOAT`, `BOOL`, `NULL`, `PATH`, `LIST`, and `MAP` survive, plus
+/// `HANDLE` words, which project as `{"task_id": N}` so task handles cross
+/// JSON boundaries the same shape the typed helpers enforce. `PATH` words
 /// project as their stored text, the same rendering the `PATH` to
 /// `STRING` coercion produces. Anything else fails naming the type
 /// instead of rendering a silent empty. Shared by `TO_JSON` and any host
@@ -2142,7 +2142,7 @@ pub fn value_to_json_typed(
 
 /// Convert a `serde_json::Value` to a DSL `Value`. The strict inverse
 /// of [`value_to_json`] over the shapes it emits: numbers that fit
-/// `i64` bind INT, the rest bind FLOAT, and null binds the NULL
+/// `i64` bind `INT`, the rest bind `FLOAT`, and null binds the `NULL`
 /// word (never a string), so `TO_JSON(PARSE_JSON(s))` round-trips
 /// null exactly. Shared by `PARSE_JSON` and any host decoding
 /// values back across a JSON boundary.
@@ -2681,7 +2681,7 @@ pub(crate) fn text_count_matches_str(s: &str, pattern: &str, func: &str) -> Diag
     Ok(text_grep_str(s, pattern, false, func)?.len() as i64)
 }
 
-/// Read the `invert` flag from a `TEXT_GREP` options MAP: missing
+/// Read the `invert` flag from a `TEXT_GREP` options `MAP`: missing
 /// means keep matching lines, `true` flips to the `grep -v` shape.
 /// `check_options` verified the shape above; the read below narrows
 /// infallibly after.

@@ -1,8 +1,8 @@
 ## Overview
 
 The MARKDOWN module renders record data as Markdown tables for
-reports and digests: `MAP_TO_MD_TABLE` takes one MAP (or a LIST of
-MAPs sharing keys) and returns aligned pipe-table text with union
+reports and digests: `MAP_TO_MD_TABLE` takes one `MAP` (or a `LIST` of
+`MAP`s sharing keys) and returns aligned pipe-table text with union
 columns, padded cells, and strict errors on shapes with no table in
 them. Import it with `IMPORT [STD, MARKDOWN]` in a runner that
 registers the host module on the [Engine facade]({{ $global.engine_facade_url }}).
@@ -30,7 +30,7 @@ Markdown rendering for OxDock scripts.
 
 This crate exposes a `MARKDOWN` host module through the `Engine`
 facade: `MAP_TO_MD_TABLE` renders record data as an aligned Markdown
-table, one row per MAP and one column per key (issue 170). It is callable as a DSL statement
+table, one row per `MAP` and one column per key (issue 170). It is callable as a DSL statement
 after `IMPORT [MARKDOWN]` and inside placeholders as
 `\{{ MARKDOWN::MAP_TO_MD_TABLE($var) }}`. Table logic lives in
 `markdown`, the single source the host wrapper calls into.

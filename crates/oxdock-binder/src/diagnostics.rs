@@ -62,7 +62,7 @@ const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
 pub const KEY_DSL_MAP_DUPLICATE_FIELD: &str = "dsl.map.duplicate_field";
 
-/// Duplicate field name inside one MAP spelling.
+/// Duplicate field name inside one `MAP` spelling.
 pub fn map_duplicate_field(field: &str) -> Diagnostic {
     let message = format!("duplicate field `{field}` in `{MAP_TYPE_NAME}` spelling");
     Diagnostic::new(
@@ -1717,7 +1717,7 @@ pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
 
 pub const KEY_DSL_CHECK_MOD_TYPE: &str = "dsl.check.mod_type";
 
-/// Static non-INT modulo operand. Takes the location prefix.
+/// Static non-`INT` modulo operand. Takes the location prefix.
 pub fn check_mod_type(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}Type Error: modulo requires Int");
     Diagnostic::new(
@@ -1906,7 +1906,7 @@ pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
 pub const KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP: &str = "dsl.func.optional_without_map";
 
 /// Optional parameter whose type admits no neutral omission fill:
-/// neither an empty MAP nor `NULL` verifies against it, so the
+/// neither an empty `MAP` nor `NULL` verifies against it, so the
 /// declaration fails naming the parameter and function.
 pub fn func_optional_without_map(param: &str, func: &str) -> Diagnostic {
     let message = format!(

@@ -14,7 +14,7 @@ Installs to `~/{{ $global.unix_default_suffix }}`. Set `INSTALL_DIR` to choose a
 ```sh
 powershell -c "(irm {{ $global.stub_url_ps1 }}) | iex"
 ```
-Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}`, already on PATH. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
+Installs to `{{ $global.windows_default_prefix }}{{ $global.windows_default_suffix }}`, already on `PATH`. Set `INSTALL_DIR` in the calling environment, or prepend `Set-Item Env:INSTALL_DIR <path>;` inside the `-c` payload, to choose another destination.
 
 On Windows PowerShell 5.1 without TLS 1.2 enabled, put `[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;` inside the `-c` payload, before the `(irm ...)` call.
 

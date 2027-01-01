@@ -52,7 +52,7 @@ pub fn table_non_finite_float(value: f64) -> Diagnostic {
     )
 }
 
-/// Table input that is neither a MAP nor a LIST of MAPs.
+/// Table input that is neither a `MAP` nor a `LIST` of `MAP`s.
 /// Parameterless: the wording is fixed. Shared by the loop and
 /// top-level sites: one key, one mode.
 pub fn table_expects_map_or_list() -> Diagnostic {

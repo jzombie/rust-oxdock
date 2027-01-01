@@ -3800,7 +3800,7 @@ pub(crate) fn resolve_call_entry<P: ProcessManager>(
 }
 
 /// Depth budget and arity gate for one invocation: exact counts, or
-/// the optional-MAP range. Single owner; every routed call gates here
+/// the optional-`MAP` range. Single owner; every routed call gates here
 /// before any argument evaluates.
 pub(crate) fn gate_call<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -5273,7 +5273,7 @@ pub(super) fn prompt<P: ProcessManager>(
     Ok(())
 }
 
-/// Dispatch `LIST_APPEND $list <item>` : append to a LIST binding in
+/// Dispatch `LIST_APPEND $list <item>` : append to a `LIST` binding in
 /// place (copy-on-write: sole owners mutate with no copy, aliases
 /// detach). Touches no stream: like SLEEP it is a step effect, not an
 /// IO filter, so pipeline bindings resolve but carry no bytes.
@@ -5870,7 +5870,7 @@ fn resolve_task_entry<P: ProcessManager>(
 }
 
 /// Resolve a task id to its shared registry entry. Backs single-handle
-/// AWAIT plus the per-member path of LIST AWAIT so double-await and
+/// AWAIT plus the per-member path of `LIST` AWAIT so double-await and
 /// already-reaped reporting never diverge. `TASK_POLL` reuses the same
 /// lookup so deserialized ids resolve without a scope variable.
 pub(crate) fn resolve_task_entry_by_id<P: ProcessManager>(
