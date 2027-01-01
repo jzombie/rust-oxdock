@@ -47,6 +47,8 @@ FUNC ASK($attempt: INT, $tries: INT, $high: INT): INT {
     RETURN 1
 }
 
+# Game loop: replay rounds until declined; the tally below survives
+# across rounds.
 LET $high: INT = 10
 LET $tries: INT = 3
 LET $rounds: INT = 0

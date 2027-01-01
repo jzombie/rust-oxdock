@@ -1,3 +1,7 @@
+# Editor probe: run the first installed candidate on the tty, or
+# fail closed naming the missing editor. PATH comes from the host
+# environment so IS_EXEC resolves the candidates.
+
 IMPORT [STD]
 INHERIT_ENV [PATH]
 WORKSPACE SYSTEM
@@ -9,6 +13,7 @@ LET $progs: LIST<STRING> = []
 
 LET $ran_prog: BOOL = false
 
+# First installed candidate wins: run it on the tty and stop.
 FOR $prog: STRING IN $progs {
     IF IS_EXEC($prog) {
         WITH_IO [tty] RUN $prog
@@ -18,6 +23,7 @@ FOR $prog: STRING IN $progs {
     }
 }
 
+# Fail closed: no candidate resolved, so no editor ran.
 IF !$ran_prog {
     FAIL "No configured editor available."
 }

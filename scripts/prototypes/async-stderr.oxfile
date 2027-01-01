@@ -1,28 +1,38 @@
-WORKSPACE LOCAL
-IMPORT STD
+# Async stderr ordering probe: spawning ASYNC does not block the
+# main line, which echoes to stderr immediately, while the async
+# block counts into a pipe below. WITH_IO redirects only stdout
+# into the pipe; stderr stays inherited.
 
+WORKSPACE LOCAL
+IMPORT [STD]
+
+# The pipe the async producer counts into.
 LET $out: PIPE
 
+# ASYNC block: stderr first, then 0..5 to the pipe, one per second.
+# WITH_IO binds stdout to $out for the block only.
 WITH_IO [stdout=$out] {
-	ASYNC  {
-	    ECHO_STDERR "This should echo next"
+  ASYNC {
+    ECHO_STDERR "This should echo next"
 
-		FOR $x: INT IN [0,1,2,3,4,5] {
-			ECHO $x
-			SLEEP 1
-		}
-	}
+    FOR $x: INT IN [0,1,2,3,4,5] {
+      ECHO $x
+      SLEEP 1
+    }
+  }
 }
 
+# Main line runs next: this stderr proves the async block did not block.
 ECHO_STDERR "This should echo immediately"
 
+# Drain loop: read one piped line per pass until EOF closes the pipe.
 LET $running: BOOL = true
 WHILE $running {
-	WITH_IO [stdin=$out] READ_LINE $line
+  WITH_IO [stdin=$out] READ_LINE $line
 
-	ECHO_STDERR Interpolated $line
+  ECHO_STDERR Interpolated $line
 
-	IF EOF($out) {
-		$running = false
-	}
+  IF EOF($out) {
+    $running = false
+  }
 }

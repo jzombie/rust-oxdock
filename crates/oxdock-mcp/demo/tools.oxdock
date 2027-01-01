@@ -79,4 +79,7 @@ FUNC HELP($topic: STRING): HELP_RESULT {
   RETURN $iout
 }
 
+# Exported tools: the MCP server serves the FUNCs exported by the
+# main file. If this file is imported, the importing main file
+# uses these exports; unexported FUNCs stay internal.
 EXPORT [ADD, GREET, APP_NAME, COUNT, WHEREAMI, HELP]
