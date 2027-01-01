@@ -67,8 +67,8 @@ ASSERT_EQ $c "2"
 Shapes enforce at the binding: a bad element fails naming its position.
 
 ```oxdock
-# A list of unknown maps and an inline record bind shaped values.
-LET $ms: LIST<MAP<ANY>> = [{a: 1}]
+# A list of shaped records and an inline record bind shaped values.
+LET $ms: LIST<MAP<a: INT>> = [{a: 1}]
 LET $p: MAP<name: STRING, age: INT> = {name: "x", age: 3}
 ASSERT_EQ $p.name "x"
 

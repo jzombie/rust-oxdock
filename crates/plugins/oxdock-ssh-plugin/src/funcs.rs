@@ -400,7 +400,7 @@ fn ssh_serve<P: ProcessManager>(
     LET $m: SSH_SERVE_INFO = SSH_SERVE("doc-ssh-accept", {username: "u", password: "p"})
     LET $in: PIPE
     LET $out: PIPE
-    LET $acc: HANDLE<MAP<ANY>> = ASYNC { RETURN SSH_ACCEPT($m.server, $in, $out) }
+    LET $acc: HANDLE<MAP<closed: BOOL, command: STRING>> = ASYNC { RETURN SSH_ACCEPT($m.server, $in, $out) }
     LET $cin: PIPE
     LET $cout: PIPE
     LET $c: HANDLE<MAP<closed: BOOL, exit_status: INT>> = ASYNC { RETURN SSH_CONNECT("doc-ssh-accept", "u", "p", $cin, $cout) }
@@ -409,10 +409,10 @@ fn ssh_serve<P: ProcessManager>(
     # tasks return their result maps with no cancellation.
     WITH_IO [stdout=$cin] ECHO "client-hello"
     WITH_IO [stdout=$in] ECHO "server-greeting"
-    LET $done: MAP<ANY> = AWAIT $acc
+    LET $done: MAP<closed: BOOL, command: STRING> = AWAIT $acc
     ASSERT_EQ $done.closed true
     ASSERT_CONTAINS $done "command"
-    LET $cDone: MAP<ANY> = AWAIT $c
+    LET $cDone: MAP<closed: BOOL, exit_status: INT> = AWAIT $c
     ASSERT_EQ $cDone.closed true
     SSH_CLOSE($m.server)
     "###
@@ -478,11 +478,11 @@ fn ssh_accept<P: ProcessManager>(
     LET $sess: SSH_DEQUEUE_INFO = AWAIT $d
     LET $sin: PIPE
     LET $sout: PIPE
-    LET $p: HANDLE<MAP<ANY>> = ASYNC { RETURN SSH_PUMP_CHANNEL($sess.session, $sin, $sout) }
+    LET $p: HANDLE<MAP<closed: BOOL>> = ASYNC { RETURN SSH_PUMP_CHANNEL($sess.session, $sin, $sout) }
     WITH_IO [stdout=$sin] ECHO "server-greeting"
     LET $cDone: MAP<closed: BOOL, exit_status: INT> = AWAIT $c
     ASSERT_EQ $cDone.closed true
-    LET $pDone: MAP<ANY> = AWAIT $p
+    LET $pDone: MAP<closed: BOOL> = AWAIT $p
     ASSERT_EQ $pDone.closed true
     SSH_CLOSE($m.server)
     "###
@@ -612,7 +612,7 @@ fn ssh_close<P: ProcessManager>(
     LET $m: SSH_SERVE_INFO = SSH_SERVE("doc-ssh-connect", {username: "u", password: "p"})
     LET $in: PIPE
     LET $out: PIPE
-    LET $acc: HANDLE<MAP<ANY>> = ASYNC { RETURN SSH_ACCEPT($m.server, $in, $out) }
+    LET $acc: HANDLE<MAP<closed: BOOL, command: STRING>> = ASYNC { RETURN SSH_ACCEPT($m.server, $in, $out) }
     LET $cin: PIPE
     LET $cout: PIPE
     LET $c: HANDLE<MAP<closed: BOOL, exit_status: INT>> = ASYNC { RETURN SSH_CONNECT("doc-ssh-connect", "u", "p", $cin, $cout) }
@@ -623,7 +623,7 @@ fn ssh_close<P: ProcessManager>(
     WITH_IO [stdout=$in] ECHO "server-greeting"
     LET $cDone: MAP<closed: BOOL, exit_status: INT> = AWAIT $c
     ASSERT_EQ $cDone.closed true
-    LET $adone: MAP<ANY> = AWAIT $acc
+    LET $adone: MAP<closed: BOOL, command: STRING> = AWAIT $acc
     ASSERT_EQ $adone.closed true
     SSH_CLOSE($m.server)
     "###
@@ -953,6 +953,55 @@ fn ssh_run<P: ProcessManager>(
     Ok(Value::int(code))
 }
 
+/// Field table for the `SSH_EXEC` result map. Shared by the
+/// declared return tag, the `SSH_EXEC_INFO` schema, and the
+/// generated reference docs, so the shape scripts bind against
+/// is the shape the builtin builds.
+fn exec_result_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: FIELD_EXIT.to_string(),
+            ty: TypeTag::Int,
+            docs: "Remote exit code, or -1 when none arrived.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "stdout".to_string(),
+            ty: TypeTag::String,
+            docs: "Collected remote stdout.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: "stderr".to_string(),
+            ty: TypeTag::String,
+            docs: "Collected remote stderr.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FIELD_TRUNCATED.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when a stream hit the byte cap.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FIELD_TIMED_OUT.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the timeout killed the run.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
 /// Run one argv vector on a remote host over SSH and collect the
 /// result. Stateless by design: every call carries its target,
 /// credentials, and argv, holds no session, and returns one `MAP` with
@@ -972,7 +1021,7 @@ fn ssh_run<P: ProcessManager>(
 /// learns its exit status and reports `truncated`. A timeout kills
 /// the wait and returns whatever arrived with `timed_out`. `exit` is
 /// -1 when the server never sent a status.
-#[oxdock_func(returns = TypeTag::Map, summary = "Run argv on a remote host over SSH and collect the result.")]
+#[oxdock_func(returns = TypeTag::Record(exec_result_fields(), false), summary = "Run argv on a remote host over SSH and collect the result.")]
 #[example(
     name = "exec collects remote output",
     code = r###"
@@ -989,26 +1038,26 @@ fn ssh_run<P: ProcessManager>(
         LET $argv: LIST<STRING> = SHELL_SPLIT_ARGS($sess.command)
         LET $wire: PIPE
         LET $drain: PIPE
-        LET $pump: HANDLE<MAP<ANY>> = ASYNC { RETURN SSH_PUMP_CHANNEL($sess.session, $wire, $drain) }
+        LET $pump: HANDLE<MAP<closed: BOOL>> = ASYNC { RETURN SSH_PUMP_CHANNEL($sess.session, $wire, $drain) }
         LET $pin: PIPE
         LET $pout: PIPE
         LET $perr: PIPE
         LET $run: HANDLE<INT> = ASYNC { RETURN SSH_RUN($sess.session, $argv, $pin, $pout, $perr) }
         LET $n: INT = SSH_PUMP($pout, $wire)
         LET $code: INT = AWAIT $run
-        LET $pDone: MAP<ANY> = AWAIT $pump
+        LET $pDone: MAP<closed: BOOL> = AWAIT $pump
         ASSERT_EQ $code 0
     }
 
     # One call, one MAP: argv in, collected streams out.
     [family:unix] {
-        LET $res: MAP<ANY> = SSH_EXEC("doc-ssh-exec", "u", "p", ["echo", "exec-hi"], {})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("doc-ssh-exec", "u", "p", ["echo", "exec-hi"], {})
         ASSERT_EQ $res.timed_out false
         ASSERT_EQ $res.exit 0
         ASSERT_CONTAINS $res.stdout "exec-hi"
     }
     [family:windows] {
-        LET $res: MAP<ANY> = SSH_EXEC("doc-ssh-exec", "u", "p", ["cmd", "/c", "echo exec-hi"], {})
+        LET $res: SSH_EXEC_INFO = SSH_EXEC("doc-ssh-exec", "u", "p", ["cmd", "/c", "echo exec-hi"], {})
         ASSERT_EQ $res.timed_out false
         ASSERT_EQ $res.exit 0
         ASSERT_CONTAINS $res.stdout "exec-hi"
@@ -1276,6 +1325,10 @@ pub fn module_with_endpoints<P: ProcessManager>(registry: Arc<EndpointRegistry>)
             RecordSchema {
                 name: "SSH_DEQUEUE_INFO",
                 fields: dequeue_result_fields(),
+            },
+            RecordSchema {
+                name: "SSH_EXEC_INFO",
+                fields: exec_result_fields(),
             },
         ],
         literal_types: vec![],

@@ -18,12 +18,36 @@ IMPORT [STD, "../release/helpers/release-helpers.oxfile" AS REL_HELPERS]
 
 WORKSPACE SYSTEM
 
+# The resolve plan as this gate reads it: core keys required by
+# the HAS_KEY checks below, declared extras optional, toggles
+# BOOL|STRING (string spellings convert at the BOOL binding in
+# GHA_BOOL). Mistyped pinned fields fail at the bind naming
+# their path; missing keys keep the gate's own diagnostics.
+TYPE GATE_LEG = MAP<
+  name?: STRING,
+  os?: STRING,
+  ...
+>
+TYPE GATE_PLAN = MAP<
+  version?: STRING,
+  staging_branch?: STRING,
+  legs?: LIST<GATE_LEG>,
+  github_release?: BOOL|STRING,
+  publish_crates_io?: BOOL|STRING,
+  first_leg_assets?: LIST<STRING>,
+  installer_variant?: STRING,
+  installer_product?: STRING,
+  installer_latest_base?: STRING,
+  installer_tag_base?: STRING,
+  ...
+>
+
 # Single owner for plan-bool to GHA-output conversion: absent
 # keys read as $default, present keys bind BOOL (string
 # spellings convert, unconvertible values fail closed), and
 # the result is the canonical "true"/"false" text that
 # GITHUB_OUTPUT and workflow `== 'true'` checks consume.
-FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING {
+FUNC GHA_BOOL($plan: GATE_PLAN, $key: STRING, $default: BOOL): STRING {
   LET $want: BOOL = MAP_GET($plan, $key, $default)
   IF $want {
     RETURN "true"
@@ -35,7 +59,7 @@ FUNC GHA_BOOL($plan: MAP<ANY>, $key: STRING, $default: BOOL): STRING {
 # branch ride inside it, so no output key can disagree with another
 # (single JSON document, not three env vars).
 LET $raw_plan: STRING = "{{ env:RESOLVE_JSON }}"
-LET $plan: MAP<ANY> = PARSE_JSON($raw_plan)
+LET $plan: GATE_PLAN = PARSE_JSON($raw_plan)
 IF !HAS_KEY($plan, "version") {
   FAIL "resolve plan is missing the version key: DO_RESOLVE must return {version, staging_branch, legs}"
 }
@@ -58,15 +82,14 @@ REL_HELPERS::ASSERT_RELEASE_VERSION($version)
 # runner label and a unique slug-safe name (upload-artifact names
 # and shell handling both break on anything else). Extra leg keys
 # ride along untouched: the pipeline only reads name and os.
-LET $legs_raw: ANY = $plan.legs
-LET $legs: LIST<MAP<ANY>> = $legs_raw
+LET $legs: LIST<GATE_LEG> = $plan.legs
 # The runner parses GITHUB_OUTPUT before this gate runs, so
 # flatten-then-trim keeps the value to one line with no
 # trailing space.
 LET $matrix: STRING = TO_JSON($legs)
 LET $flat_matrix: STRING = TEXT_TRIM(STD::TEXT_REPLACE_REGEX($matrix, "[\\r\\n]+", " "))
 LET $names: LIST<STRING> = []
-FOR $leg: MAP<ANY> IN $legs {
+FOR $leg: GATE_LEG IN $legs {
   IF !HAS_KEY($leg, "name") {
     FAIL "resolve leg is missing the name key: every leg needs {name, os, ...} with a unique slug-safe name"
   }

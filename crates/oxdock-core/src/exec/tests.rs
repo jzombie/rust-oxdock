@@ -7348,7 +7348,7 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
         indoc! {r#"
             IMPORT [STD]
             TYPE P = MAP<name: STRING, ...>
-            LET $d: MAP<ANY> = TYPE_DESCRIBE("P")
+            LET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("P")
             ASSERT_EQ $d.summary "Script type alias for MAP<name: STRING, ...>."
         "#},
     ] {
@@ -7397,6 +7397,170 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
         assert!(
             format!("{err:#}").contains(needle),
             "error must name {needle:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_of_any_binds_into_record_with_runtime_shape_check() {
+    // Accepted side: a `MAP<ANY>`-typed value (the `LOAD_TOML`
+    // shape) binds straight into its declared record at `LET`
+    // and call arguments, with the runtime shape check deciding
+    // field by field; list elements narrow the same way.
+    for script in [
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            LET $m: MAP<ANY> = LOAD_TOML("cfg.toml")
+            LET $r: MAP<version: STRING, ...> = $m
+            ASSERT_EQ $r.version "1.2.3"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC READ_VERSION($m: MAP<version?: STRING, ...>): STRING {
+                IF HAS_KEY($m, "version") {
+                    RETURN $m.version
+                }
+                RETURN "none"
+            }
+            LET $m: MAP<ANY> = {version: "4.5.6"}
+            LET $v: STRING = READ_VERSION($m)
+            ASSERT_EQ $v "4.5.6"
+        "#},
+        indoc! {r#"
+            LET $list: LIST<MAP<ANY>> = [{name: "demo", version: "1.2.3"}]
+            LET $pkgs: LIST<MAP<name: STRING, version: STRING, ...>> = $list
+            ASSERT_EQ $pkgs.0.name "demo"
+        "#},
+        indoc! {r#"
+            LET $m: MAP<MAP<ANY>> = {a: {name: "x"}}
+            LET $r: MAP<MAP<name: STRING, ...>> = $m
+            ASSERT_EQ $r.a.name "x"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+            ASSERT_EQ $R.version "1.2.3"
+        "#},
+    ] {
+        run_script_outcome(script)
+            .unwrap_or_else(|err| panic!("narrowing script must pass: {err:#}"));
+    }
+    // Rejected side: a mistyped pinned field fails the bind naming
+    // its path, and `RETURN` keeps the zero-conversion rejection
+    // (no runtime recheck on the return plan).
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<ANY> = {version: 7}
+                LET $r: MAP<version?: STRING, ...> = $m
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<ANY>> = [{name: 7}]
+                LET $pkgs: LIST<MAP<name: STRING, ...>> = $list
+            "#},
+            "$[0].name: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                FUNC F($m: MAP<ANY>): MAP<version: STRING, ...> {
+                    RETURN $m
+                }
+            "#},
+            "MAP<version: STRING, ...>",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "bad.toml" "version = 7\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("bad.toml")
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+                LET $z: MAP<version: STRING, x: INT, ...> = MAP_SET($R, "x", 1)
+            "#},
+            "cannot mutate CONST",
+        ),
+    ] {
+        let err = run_script_outcome(script).expect_err("bad narrowing must fail closed");
+        // The top diagnostic names the failed step; the deciding
+        // cause (a mistyped field path, the CONST freeze) rides
+        // the source chain, so walk it the way the CLI render does.
+        let mut text = format!("{err:#}");
+        let mut cause = std::error::Error::source(&err);
+        while let Some(node) = cause {
+            text.push_str(&node.to_string());
+            cause = node.source();
+        }
+        assert!(text.contains(needle), "error must name {needle:?}: {text}");
+    }
+    // Homogeneous maps prove their element statically: only the
+    // explicit `MAP<ANY>` element defers to the runtime shape
+    // walk, so a `MAP<STRING>` into a record (directly, through a
+    // list element, as a map-of-records element, or inside an
+    // untaken branch) fails the check naming both shapes instead
+    // of passing until execution.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                LET $r: MAP<version: INT, ...> = $m
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                IF false {
+                    LET $r: MAP<version: INT, ...> = $m
+                }
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<STRING>> = [{version: "bad"}]
+                LET $pkgs: LIST<MAP<version: INT, ...>> = $list
+            "#},
+            "[0].version: TypeMismatch: expected `INT`, got `STRING`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<INT> = {a: 1}
+                LET $r: MAP<MAP<name: STRING, ...>> = $m
+            "#},
+            "expected `MAP<name: STRING, ...>`, got `INT`",
+        ),
+        (
+            indoc! {r#"
+                CONST $M: MAP<STRING> = {version: "bad"}
+                CONST $R: MAP<version: INT, ...> = $M
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+    ] {
+        let err =
+            run_script_outcome(script).expect_err("homogeneous narrowing must fail statically");
+        assert_eq!(
+            err.key(),
+            diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH,
+            "static rejection must carry the exact-mismatch key: {err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(needle)
+                && !text.contains(": expected INT, got STRING")
+                && !text.contains(": expected STRING, got INT"),
+            "error must name both shapes statically, never the runtime walk: {err:#}"
         );
     }
 }
@@ -7977,18 +8141,85 @@ fn func_trailing_return_after_loop_passes() {
 }
 
 #[test]
-fn describe_spells_union_sets() {
+fn func_describe_spells_union_sets() {
     // Introspection renders the same admission sets the boundary
     // enforces: converters name their inputs, path funcs name
     // `STRING|PATH`, strict consumers name `INT`.
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
-        LET $int: MAP<ANY> = DESCRIBE("STD::INT")
+        LET $int: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
         ASSERT_EQ $int.params.0.param_type "INT|FLOAT|STRING|BOOL"
-        LET $glob: MAP<ANY> = DESCRIBE("STD::GLOB")
+        LET $glob: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::GLOB")
         ASSERT_EQ $glob.params.0.param_type "STRING|PATH"
-        LET $fmt: MAP<ANY> = DESCRIBE("STD::FORMAT_BYTE_COUNT")
+        LET $fmt: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::FORMAT_BYTE_COUNT")
         ASSERT_EQ $fmt.params.0.param_type "INT"
+        WRITE out.txt "done"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn func_describe_result_binds_as_func_describe_info() {
+    // The registered `FUNC_DESCRIBE_INFO` schema is the bindable name for
+    // the result bundle: scripts pin the closed shape by name
+    // instead of restating it, nested param entries ride the same
+    // tag, and the name resolves through `TYPE_DESCRIBE` like every
+    // seeded schema.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+        ASSERT_EQ $info.name "STD::INT"
+        ASSERT_EQ $info.returns "INT"
+        ASSERT_EQ $info.params.0.param_type "INT|FLOAT|STRING|BOOL"
+        LET $td: MAP<name: STRING, ...> = TYPE_DESCRIBE("FUNC_DESCRIBE_INFO")
+        ASSERT_EQ $td.name "FUNC_DESCRIBE_INFO"
+        WRITE out.txt "done"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn describe_fails_closed_as_unknown_function_after_rename() {
+    // The function describer answers only to FUNC_DESCRIBE now: a
+    // script still calling DESCRIBE fails closed at parse time as an
+    // unknown function, with no alias path keeping the old spelling
+    // alive. The adjacent legal spelling still resolves.
+    let err = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = DESCRIBE("STD::INT")
+    "#})
+    .expect_err("DESCRIBE must fail closed as an unknown function");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
+    assert!(
+        format!("{err:#}").contains("unknown function `DESCRIBE`"),
+        "error names the retired spelling: {err:#}"
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+        ASSERT_EQ $info.name "STD::INT"
+        WRITE out.txt "done"
+    "#})
+    .expect("FUNC_DESCRIBE parses");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn type_describe_result_binds_as_type_describe_info() {
+    // Same seeded-schema rule for `TYPE_DESCRIBE`: the result binds
+    // by its registered name, and the name itself describes through
+    // `TYPE_DESCRIBE` like every seeded schema.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")
+        ASSERT_EQ $info.name "STRING"
+        LET $td: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TYPE_DESCRIBE_INFO")
+        ASSERT_EQ $td.name "TYPE_DESCRIBE_INFO"
         WRITE out.txt "done"
     "#})
     .expect("parse ok");
@@ -17596,7 +17827,7 @@ fn returns_gate_covers_std_builtins() {
 fn run_start_rejects_unknown_type_tags() {
     // Typo'd `returns` and `params` labels fail before the first step
     // runs, listing every known type. Previously a bad `returns` label
-    // lived forever as a lie in DESCRIBE output and generated docs:
+    // lived forever as a lie in FUNC_DESCRIBE output and generated docs:
     // nothing read it but introspection.
     /// Opaque handle minted here and never registered.
     #[oxdock_func_macro::oxdock_type(name = "TEST_UNREGISTERED")]
@@ -21750,7 +21981,7 @@ fn retained_nested_func_introspection_lists_live_and_describes_bound() {
     // N2 listing parity e2e: a nested `FUNC` lists in `FUNCTIONS()`
     // and describes from its bound row while its block is live
     // (registration order: defined-and-live entries list), and
-    // leaves the listing when the block scope exits. `DESCRIBE()`
+    // leaves the listing when the block scope exits. `FUNC_DESCRIBE()`
     // reports the bound param/return shapes.
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"
@@ -21762,7 +21993,7 @@ fn retained_nested_func_introspection_lists_live_and_describes_bound() {
             }
             LET $names: LIST<STRING> = FUNCTIONS()
             ASSERT_CONTAINS $names "SCRIPT::INNER"
-            LET $info: MAP<ANY> = DESCRIBE("SCRIPT::INNER")
+            LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::INNER")
             ASSERT_EQ $info.name "SCRIPT::INNER"
             ASSERT_CONTAINS $info.returns "STRING"
             LET $v: STRING = INNER(41)
@@ -33243,7 +33474,7 @@ fn retention_sources_script_describe_over_registry() {
     // Sourcing-direction pin: script introspection projects the
     // bound retention table, not the registry copy. Define through
     // spelling (registry holds `STRING`), then publish a verified
-    // retention row with different tags (`INT`): `DESCRIBE()` and
+    // retention row with different tags (`INT`): `FUNC_DESCRIBE()` and
     // `FUNCTIONS()` metadata report the retention tags. Removing the
     // swap returns the registry copy and fails this pin.
     use super::import::ENTRY_UNIT;
@@ -33321,7 +33552,9 @@ fn retention_sources_script_describe_over_registry() {
     let described_before = state
         .describe_function("SCRIPT::f")
         .expect("f describes before retention");
-    let before = described_before.as_map().expect("DESCRIBE returns a MAP");
+    let before = described_before
+        .as_map()
+        .expect("FUNC_DESCRIBE returns a MAP");
     assert_eq!(
         before.get("name").and_then(|v| v.as_str()),
         Some("SCRIPT::f"),
@@ -33376,13 +33609,13 @@ fn retention_sources_script_describe_over_registry() {
             .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
         "listing return projects retention"
     );
-    // Same divergent row through `DESCRIBE()`: the describe surface
+    // Same divergent row through `FUNC_DESCRIBE()`: the describe surface
     // reads the same retention payload, so removing either swap
     // fails this pin.
     let described = state
         .describe_function("SCRIPT::f")
         .expect("f describes after retention publishes");
-    let after = described.as_map().expect("DESCRIBE returns a MAP");
+    let after = described.as_map().expect("FUNC_DESCRIBE returns a MAP");
     assert_eq!(
         after.get("returns").and_then(|v| v.as_str()),
         Some("INT"),
@@ -33391,7 +33624,7 @@ fn retention_sources_script_describe_over_registry() {
     let params = after
         .get("params")
         .and_then(|v| v.as_list())
-        .expect("DESCRIBE params is a LIST");
+        .expect("FUNC_DESCRIBE params is a LIST");
     assert_eq!(params.len(), 1, "describe keeps the single param");
     let first = params
         .first()
@@ -35680,7 +35913,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
                 ASSERT_CONTAINS $names "SCRIPT::F"
                 LET $bare: BOOL = CONTAINS($names, "F")
                 ASSERT_EQ $bare false
-                LET $info: MAP<ANY> = DESCRIBE("SCRIPT::F")
+                LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::F")
                 ASSERT_EQ $info.name "SCRIPT::F"
                 RETURN "ok"
             }
@@ -35697,17 +35930,17 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_CONTAINS $types "STRING"
             LET $miss: BOOL = CONTAINS($types, "WIDGET")
             ASSERT_EQ $miss false
-            LET $taken: MAP<ANY> = TYPE_DESCRIBE("TAKEN")
+            LET $taken: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TAKEN")
             ASSERT_EQ $taken.name "TAKEN"
-            LET $scripted: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::TAKEN")
+            LET $scripted: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::TAKEN")
             ASSERT_EQ $scripted.name "TAKEN"
             ASSERT_CONTAINS $scripted.summary "MAP<name: STRING>"
-            LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<TAKEN>")
+            LET $compound: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<TAKEN>")
             ASSERT_CONTAINS $compound.summary "LIST"
             LET $w: TAKEN = {name: "w"}
             LET $wl: LIST<TAKEN> = [{name: "v"}]
             IMPORT ["lib.oxfile" AS LIB]
-            LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
+            LET $qw: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIB::WIDGET")
             ASSERT_EQ $qw.name "LIB::WIDGET"
             ASSERT_CONTAINS $qw.summary "MAP<name: STRING>"
             LET $names: LIST<STRING> = FUNCTIONS()
@@ -35716,7 +35949,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_EQ $bare false
             LET $has_inspect: BOOL = CONTAINS($names, "INSPECT")
             ASSERT_EQ $has_inspect true
-            LET $insp: MAP<ANY> = DESCRIBE("INSPECT")
+            LET $insp: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("INSPECT")
             ASSERT_EQ $insp.name "INSPECT"
             ASSERT_CONTAINS $insp.summary "variable"
         "#},
@@ -35747,8 +35980,8 @@ fn introspection_exact_parity_for_lists_and_describes() {
     .expect("introspection parity run ok");
     // Unknown names fail closed on both describe paths.
     for probe in [
-        "IMPORT [STD]\nLET $x: MAP<ANY> = DESCRIBE(\"NOPE\")\n",
-        "IMPORT [STD]\nLET $x: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"NOPE\")\n",
     ] {
         let steps = crate::parse_script_with_modules(probe, super::native::std_module_table())
             .expect("probe parses");

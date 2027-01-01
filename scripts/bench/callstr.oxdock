@@ -1,12 +1,20 @@
+# Call-string bench target: call WORK 20,000 times, converting INT
+# to STRING through a template each call. bench.oxdock checks the
+# final value.
+
 IMPORT [STD]
+
 FUNC WORK($x: INT): STRING {
   LET $s: STRING = TEXT_TRIM("  {{ $x }}  ")
   RETURN $s
 }
+
 LET $i: INT = 0
 LET $last: STRING = ""
+
 WHILE $i < 20000 {
   $last = WORK($i)
   $i = $i + 1
 }
+
 ECHO $last

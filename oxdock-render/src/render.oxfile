@@ -7,7 +7,7 @@
 # passes through a pipe that unescapes backslashes, so the backslash
 # gate fails fast naming the violator instead of a corrupted path.
 IMPORT [STD]
-IMPORT [TYPE PLUGIN, TYPE TARGET, TYPE TARGET_FILE, TYPE LIFECYCLE_REF FROM "types.oxfile"]
+IMPORT [TYPE PLUGIN, TYPE TARGET, TYPE TARGET_FILE, TYPE LIFECYCLE_REF, TYPE RENDER_CONFIG FROM "types.oxfile"]
 
 FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): STRING {
     LET $clean: BOOL = STD::CONTAINS($types, "\\")
@@ -65,10 +65,10 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
         INHERIT_ENV [RENDER_CONFIG, OXDOCK_WORKSPACE_ROOT]
         WORKSPACE LOCAL
         IMPORT [STD, RENDER_ENGINE]
-        IMPORT [TYPE CTX, TYPE TARGET, TYPE TARGET_FILE FROM "{{ $types }}"]
+        IMPORT [TYPE CTX, TYPE TARGET, TYPE TARGET_FILE, TYPE RENDER_CONFIG FROM "{{ $types }}"]
         {{ $imports }}LET $cfgpath: STRING = "\{{ env:RENDER_CONFIG }}"
         LET $wsroot: STRING = "\{{ env:OXDOCK_WORKSPACE_ROOT }}"
-        LET $cfg: MAP<ANY> = LOAD_JSON($cfgpath)
+        LET $cfg: RENDER_CONFIG = LOAD_JSON($cfgpath)
         LET $staging_rel: STRING = "target/oxdock-render"
         IF HAS_KEY($cfg, "staging_dir") {
             $staging_rel = $cfg.staging_dir
@@ -78,11 +78,14 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
         IF HAS_KEY($cfg, "merge_policy") {
             $policy = $cfg.merge_policy
         }
-        LET $gvpaths: LIST<ANY> = []
-        IF TYPE_OF($cfg.global_values) == "LIST" {
-            $gvpaths = $cfg.global_values
+        LET $gvpaths: LIST<STRING> = []
+        LET $gv_any: ANY = $cfg.global_values
+        IF TYPE_OF($gv_any) == "LIST" {
+            LET $paths: LIST<STRING> = $gv_any
+            $gvpaths = $paths
         } ELSE {
-            LIST_APPEND $gvpaths $cfg.global_values
+            LET $one_path: STRING = $gv_any
+            LIST_APPEND $gvpaths $one_path
         }
         LET $gvmaps: LIST<MAP<ANY>> = []
         FOR $vp: STRING IN $gvpaths {
@@ -93,7 +96,7 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
         LET $gjson: STRING = TO_JSON($global_map, {pretty: true})
         WRITE "\{{ $staging }}/_globals.json" "\{{ $gjson }}\n"
         LET $run: CTX = {wsroot: $wsroot, config: $cfgpath, staging: $staging, globals: "\{{ $staging }}/_globals.json", exec: false}
-        {{ $setup }}LET $seen: MAP<ANY> = {}
+        {{ $setup }}LET $seen: MAP<STRING> = {}
         LET $count: INT = 0
         FOR $scope: STRING IN $cfg.scopes {
             LET $tjs: LIST<STRING> = GLOB("\{{ $scope }}/**/target.json")
@@ -128,7 +131,7 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
                     LET $template: STRING = $t.template
                     LET $out: STRING = $t.out
                     LET $values: STRING = $t.values
-                    LET $fragments: MAP<ANY> = $t.fragments
+                    LET $fragments: MAP<LIST<STRING>> = $t.fragments
                     # Explicit per-target base: when set, relative
                     # template, values, fragment patterns, and out all
                     # resolve under it (base itself stays
@@ -158,7 +161,7 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
                         IF $rooted_o == false {
                             $out = "\{{ $base }}/\{{ $out }}"
                         }
-                        LET $prefixed: MAP<ANY> = {}
+                        LET $prefixed: MAP<LIST<STRING>> = {}
                         FOR $group: STRING, $patterns: LIST<STRING> IN $fragments {
                             LET $plist: LIST<STRING> = []
                             FOR $pattern: STRING IN $patterns {
@@ -200,7 +203,7 @@ EXPORT RENDER_ALL
 # The default pair is scanner plus generic: discovery plus
 # expansion first, manifest promotion second. A pipeline naming its
 # own files owns the whole list, scanner included.
-FUNC LIFECYCLE_FILES_WITH_DEFAULT($cfg: MAP<ANY>): LIST<STRING> {
+FUNC LIFECYCLE_FILES_WITH_DEFAULT($cfg: RENDER_CONFIG): LIST<STRING> {
     LET $paths: LIST<STRING> = ["oxdock-render/src/lifecycle/scanner.oxfile", "oxdock-render/src/lifecycle/generic.oxfile"]
     LET $has_lc: BOOL = HAS_KEY($cfg, "lifecycle")
     IF $has_lc {
@@ -213,7 +216,7 @@ FUNC LIFECYCLE_FILES_WITH_DEFAULT($cfg: MAP<ANY>): LIST<STRING> {
     RETURN $paths
 }
 
-FUNC TYPES_WITH_DEFAULT($cfg: MAP<ANY>): STRING {
+FUNC TYPES_WITH_DEFAULT($cfg: RENDER_CONFIG): STRING {
     LET $has_lc: BOOL = HAS_KEY($cfg, "lifecycle")
     IF $has_lc == false {
         RETURN "oxdock-render/src/types.oxfile"

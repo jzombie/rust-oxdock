@@ -83,7 +83,7 @@ IF $failing {
     APPEND_LINE "miri-summary.txt" "Miri result: failing (badge set to failing)"
 }
 WRITE miri-output.env "runnable_ratio={{ $ratio_label }}\n"
-LET $badge: MAP<ANY> = {schemaVersion: 1, label: "miri coverage", message: $message, color: $color}
+LET $badge: MAP<schemaVersion: INT, label: STRING, message: STRING, color: STRING> = {schemaVersion: 1, label: "miri coverage", message: $message, color: $color}
 LET $badge_json: STRING = TO_JSON($badge)
 WRITE badges/miri-coverage.json "{{ $badge_json }}\n"
 
