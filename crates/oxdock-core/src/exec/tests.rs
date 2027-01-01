@@ -7414,6 +7414,12 @@ fn map_of_any_binds_into_record_with_runtime_shape_check() {
             LET $r: MAP<MAP<name: STRING, ...>> = $m
             ASSERT_EQ $r.a.name "x"
         "#},
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+            ASSERT_EQ $R.version "1.2.3"
+        "#},
     ] {
         run_script_outcome(script)
             .unwrap_or_else(|err| panic!("narrowing script must pass: {err:#}"));
@@ -7444,12 +7450,35 @@ fn map_of_any_binds_into_record_with_runtime_shape_check() {
             "#},
             "MAP<version: STRING, ...>",
         ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "bad.toml" "version = 7\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("bad.toml")
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+                LET $z: MAP<version: STRING, x: INT, ...> = MAP_SET($R, "x", 1)
+            "#},
+            "cannot mutate CONST",
+        ),
     ] {
         let err = run_script_outcome(script).expect_err("bad narrowing must fail closed");
-        assert!(
-            format!("{err:#}").contains(needle),
-            "error must name {needle:?}: {err:#}"
-        );
+        // The top diagnostic names the failed step; the deciding
+        // cause (a mistyped field path, the CONST freeze) rides
+        // the source chain, so walk it the way the CLI render does.
+        let mut text = format!("{err:#}");
+        let mut cause = std::error::Error::source(&err);
+        while let Some(node) = cause {
+            text.push_str(&node.to_string());
+            cause = node.source();
+        }
+        assert!(text.contains(needle), "error must name {needle:?}: {text}");
     }
     // Homogeneous maps prove their element statically: only the
     // explicit `MAP<ANY>` element defers to the runtime shape
@@ -7487,6 +7516,13 @@ fn map_of_any_binds_into_record_with_runtime_shape_check() {
                 LET $r: MAP<MAP<name: STRING, ...>> = $m
             "#},
             "expected `MAP<name: STRING, ...>`, got `INT`",
+        ),
+        (
+            indoc! {r#"
+                CONST $M: MAP<STRING> = {version: "bad"}
+                CONST $R: MAP<version: INT, ...> = $M
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
         ),
     ] {
         let err =
