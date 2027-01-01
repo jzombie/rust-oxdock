@@ -8183,6 +8183,33 @@ fn func_describe_result_binds_as_func_describe_info() {
 }
 
 #[test]
+fn describe_fails_closed_as_unknown_function_after_rename() {
+    // The function describer answers only to FUNC_DESCRIBE now: a
+    // script still calling DESCRIBE fails closed at parse time as an
+    // unknown function, with no alias path keeping the old spelling
+    // alive. The adjacent legal spelling still resolves.
+    let err = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: MAP<ANY> = DESCRIBE("STD::INT")
+    "#})
+    .expect_err("DESCRIBE must fail closed as an unknown function");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
+    assert!(
+        format!("{err:#}").contains("unknown function `DESCRIBE`"),
+        "error names the retired spelling: {err:#}"
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+        ASSERT_EQ $info.name "STD::INT"
+        WRITE out.txt "done"
+    "#})
+    .expect("FUNC_DESCRIBE parses");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
 fn type_describe_result_binds_as_type_describe_info() {
     // Same seeded-schema rule for `TYPE_DESCRIBE`: the result binds
     // by its registered name, and the name itself describes through
