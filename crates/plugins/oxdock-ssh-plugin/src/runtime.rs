@@ -71,10 +71,9 @@ pub async fn run_remote_exec(
     let shared = Arc::new(std::sync::Mutex::new(Shared::default()));
     let worker = Arc::clone(&shared);
     let timed_out = tokio::time::timeout(timeout, async move {
-        let config = Arc::new(russh::client::Config {
-            inactivity_timeout: Some(DEFAULT_INACTIVITY_TIMEOUT),
-            ..Default::default()
-        });
+        let mut client_config = russh::client::Config::default();
+        client_config.inactivity_timeout = Some(DEFAULT_INACTIVITY_TIMEOUT);
+        let config = Arc::new(client_config);
         let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
             .await
             .map_err(|e| {
@@ -215,17 +214,16 @@ async fn serve_async(
     shutdown_rx: std::sync::mpsc::Receiver<ShutdownSignal>,
     inactivity_timeout: Option<Duration>,
 ) -> DiagnosticResult<()> {
-    let config = Arc::new(russh::server::Config {
-        inactivity_timeout,
-        // Rejection padding stays (user-enumeration resistance), but
-        // sized for an ephemeral proxy: every login waits this out
-        // (the client's opening `none` probe included), so a full
-        // second stalls each password prompt by a noticeable beat.
-        auth_rejection_time: Duration::from_millis(100),
-        auth_rejection_time_initial: Some(Duration::from_millis(100)),
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut server_config = russh::server::Config::default();
+    server_config.inactivity_timeout = inactivity_timeout;
+    // Rejection padding stays (user-enumeration resistance), but
+    // sized for an ephemeral proxy: every login waits this out
+    // (the client's opening `none` probe included), so a full
+    // second stalls each password prompt by a noticeable beat.
+    server_config.auth_rejection_time = Duration::from_millis(100);
+    server_config.auth_rejection_time_initial = Some(Duration::from_millis(100));
+    server_config.keys = vec![key];
+    let config = Arc::new(server_config);
     let mut factory = ServerFactory::new(user, password, queue);
     listener
         .set_nonblocking(true)
@@ -301,10 +299,9 @@ pub async fn connect_session(
     username: &str,
     password: &str,
 ) -> DiagnosticResult<OutboundSession> {
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(DEFAULT_INACTIVITY_TIMEOUT),
-        ..Default::default()
-    });
+    let mut client_config = russh::client::Config::default();
+    client_config.inactivity_timeout = Some(DEFAULT_INACTIVITY_TIMEOUT);
+    let config = Arc::new(client_config);
     let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
         .await
         .map_err(|e| {
