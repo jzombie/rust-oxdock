@@ -6982,13 +6982,15 @@ fn static_literal_shapes_infer_exactly() {
         LET $mixed: LIST<ANY> = [1, "a"]
     "#};
     run_script(&root, script).expect("conforming literals pass exactly");
-    // A dynamic map never satisfies a fixed shape: gate through `LET`.
+    // A dynamic map satisfies a fixed shape only through the
+    // runtime walk: the `MAP<ANY>` bind admits at the call, and
+    // the missing required field fails naming it.
     let err = run_script(
         &root,
         "IMPORT [STD]\nFUNC F($p: MAP<name: STRING>): MAP<name: STRING> {\nRETURN $p\n}\nLET $m: MAP<ANY> = {a: 1}\nLET $r: MAP<ANY> = F($m)\n",
     )
-    .expect_err("dynamic map into shape must fail");
-    assert!(err.to_string().contains("TypeMismatch"), "{err}");
+    .expect_err("dynamic map missing the required field must fail");
+    assert!(err.to_string().contains("missing field 'name'"), "{err}");
     // A mistyped element fails before the first step runs.
     let err = run_script(
         &root,
