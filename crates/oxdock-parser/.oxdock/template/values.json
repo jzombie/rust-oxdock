@@ -1,1 +1,4 @@
-{"name": "oxdock-parser", "description": "Parser and AST definitions for the OxDock DSL."}
+{
+  "description": "Parser and AST definitions for the OxDock DSL.",
+  "name": "oxdock-parser"
+}

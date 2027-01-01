@@ -7,8 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- `STD::TO_JSON($value, {pretty: true})` (#339): the trailing options MAP opts into two-space indented JSON with sorted keys, so DSL pipelines write canonical human-readable artifacts directly. Omitted options and `pretty: false` keep the compact one-line form, and unknown options plus non-BOOL `pretty` values fail closed naming the option.
+- `oxdock_core::value_to_json_string(&Value, pretty)`: Rust-facing JSON text encoder shared with `STD::TO_JSON`. It borrows the value, returns `DiagnosticResult<String>` with no trailing newline, and selects the compact or two-space indented sorted-key form via `pretty`.
+
 ### Changed
 
+- [breaking] `STD::TO_JSON` no longer appends a trailing newline: the output is exactly the compact or pretty JSON text. Scripts that wrote `TO_JSON` output to files and relied on the final newline must append `\n` at the write site, for example `WRITE "file.json" "{{ STD::TO_JSON($v, {pretty: true}) }}\n"`. The `oxdock-render` staging files and per-member values files keep their trailing newline at their write boundaries.
+- `oxdock-render` output is now pretty-printed JSON: `RUST::PACKAGE_VALUES_JSON` writes two-space indented, sorted-key (`description` before `name`) values files instead of the previous single-line form, and the staging files `_globals.json`, `_workspace.json`, and `<target>.source.json` switch to `TO_JSON(..., {pretty: true})`. The next render rewrites committed `.oxdock/template/values.json` files in downstream repositories to the new layout; field values are unchanged.
 - [breaking] `RUN $list` now runs the program directly, with no shell in between (#481). Each list element is passed as exactly one argument. If your script relied on shell features inside a list (pipes, redirects), it will break: keep that text in a `STRING` variable instead, which still runs through the shell. A list inside a larger command, such as `RUN echo $list`, now fails with an error instead of joining elements with spaces. Use `LIST_APPEND` to grow the list, pass it in an exec-form list, or join it into shell text with `STD::SHELL_JOIN_ARGS($list)`. Empty lists and non-text elements also fail before anything runs. `CARGO_BUILD` and the `PUBLISH_WORKSPACE` dry-run probe now use direct argv too.
 
 ## [0.62.0-alpha] - 2026-12-29

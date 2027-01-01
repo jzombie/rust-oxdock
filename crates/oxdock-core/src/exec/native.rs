@@ -900,11 +900,11 @@ impl FuncKind {
 /// keys of a `MAP` options parameter: same single-source rule as
 /// `allowed`, with per-key types, required flags, defaults, and docs.
 /// `optional` marks a trailing `MAP` parameter callers may omit: the
-/// runtime fills an empty MAP, and signatures render `= {}`. Only
+/// runtime fills an empty `MAP`, and signatures render `= {}`. Only
 /// trailing `MAP` params may be optional (run-start validation
 /// rejects anything else), so omission always means "no options".
 /// The macro never emits optional params: only hand-built entries
-/// use them, and only for options MAPs.
+/// use them, and only for options `MAP`s.
 #[derive(Debug, Clone)]
 pub struct FuncParam {
     pub name: String,
@@ -929,7 +929,7 @@ pub fn required_arity(params: &[FuncParam]) -> usize {
 }
 
 /// Neutral value for one omitted trailing optional param: an empty
-/// MAP when the declared type admits one (options MAPs), else `NULL`
+/// `MAP` when the declared type admits one (options `MAP`s), else `NULL`
 /// when only null verifies (optional literal enums). Single owner
 /// for the omission fill, shared by `fill_optional_args` here and
 /// mirrored by the macro-generated arity fill, so the two fills
@@ -2656,7 +2656,7 @@ pub fn std_module_table() -> oxdock_parser::ModuleTable {
 // `builtin_registrations` (consumed by `with_builtins`) and the
 // `FUNCTIONS`/`DESCRIBE`/`TYPES` surface, which all read the same symbols.
 
-/// Convert a value to INT.
+/// Convert a value to `INT`.
 ///
 /// Trims ASCII whitespace and parses i64. Passes Int through; Float only
 /// when integral and finite; Bool as 1/0.
@@ -2680,7 +2680,7 @@ fn int(
     super::args::int_from_value(val)
 }
 
-/// Convert a value to FLOAT.
+/// Convert a value to `FLOAT`.
 ///
 /// Parses f64 (accepts int strings), bails on non-finite or non-numeric.
 ///
@@ -2868,7 +2868,7 @@ fn parse_duration(
 
 /// List workspace paths matching a glob pattern.
 ///
-/// Sorted, root-relative LIST; empty on no match or `..` escape.
+/// Sorted, root-relative `LIST`; empty on no match or `..` escape.
 ///
 #[oxdock_func(rpn, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
 #[example(
@@ -3440,7 +3440,7 @@ fn exists<P: ProcessManager>(
 
 /// Report whether a map holds a key.
 ///
-/// Pure MAP probe so scripts can branch on optional fields without
+/// Pure `MAP` probe so scripts can branch on optional fields without
 /// tripping the strict missing-key error.
 ///
 #[oxdock_func(pure, returns = TypeTag::Bool)]
@@ -3466,7 +3466,7 @@ fn has_key(
 
 /// Read one map entry with a default for missing keys.
 ///
-/// Pure MAP getter so optional flags cost one line instead of a
+/// Pure `MAP` getter so optional flags cost one line instead of a
 /// `HAS_KEY` + index + rebind triple: present keys return their value
 /// verbatim (no coercion), absent keys return `default`.
 #[oxdock_func(pure, returns = TypeTag::Any)]
@@ -3522,14 +3522,14 @@ fn map_set(
     super::args::map_set_from_value(Value::map(map), key, value)
 }
 
-/// Draw a random FLOAT uniformly from [0, 1), optionally seeded.
+/// Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.
 ///
 /// Impure by design: unseeded calls return different values, so this
 /// runs on the AST script path only, never as a `{{ }}` placeholder
 /// call. A seed draws the same value on every run, for deterministic
 /// fixtures. Scale and shift the draw for wider ranges.
 ///
-#[oxdock_func(returns = TypeTag::Float, summary = "Draw a random FLOAT uniformly from [0, 1), optionally seeded.")]
+#[oxdock_func(returns = TypeTag::Float, summary = "Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.")]
 #[example(
     name = "seeded draw",
     code = r###"
@@ -3558,7 +3558,7 @@ fn map_set(
 )]
 fn rand<P: ProcessManager>(
     cx: &mut StepCtx<P>,
-    /// Draw settings: `seed`. Omittable: a missing options MAP fills `{}`.
+    /// Draw settings: `seed`. Omittable: a missing options `MAP` fills `{}`.
     #[options("seed?: INT")]
     #[optional]
     options: BTreeMap<String, Value>,
@@ -3572,7 +3572,7 @@ fn rand<P: ProcessManager>(
     super::args::rand_float_from_value(seed)
 }
 
-/// Encode a STRING as standard base64.
+/// Encode a `STRING` as standard base64.
 ///
 /// Padded RFC 4648 alphabet, so encoded output pastes into any
 /// standard decoder. Pairs with `BASE64_DECODE` for the round trip.
@@ -3594,7 +3594,7 @@ fn base64_encode(
     super::args::base64_encode_from_value(Value::string(text))
 }
 
-/// Decode standard base64 to a STRING.
+/// Decode standard base64 to a `STRING`.
 ///
 /// Fails naming the input on invalid alphabet characters or
 /// non-UTF-8 payloads instead of rendering a silent empty. Pairs
@@ -3617,12 +3617,22 @@ fn base64_decode(
     super::args::base64_decode_from_value(Value::string(text))
 }
 
-/// Encode a script value as JSON with one trailing newline.
+/// Encode a script value as JSON text.
 ///
-/// Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-/// BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
-/// instead of rendering as a silent empty. PATH values encode as
+/// Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
+/// `BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
+/// instead of rendering as a silent empty. `PATH` values encode as
 /// their stored text, including paths nested inside maps and lists.
+/// No trailing newline is added: file writers append `\n` at the
+/// write site when they want POSIX line termination.
+///
+/// A trailing options `MAP` carries `pretty`:
+/// `TO_JSON($value, {pretty: true})` indents with two spaces for
+/// canonical human-readable artifacts, still sorted. The `MAP` omits
+/// freely in every context (AST, compiled math, and `{{ }}`
+/// placeholders alike), and a missing `MAP` or `pretty: false` keeps
+/// the compact single-line form. Unknown options and non-`BOOL`
+/// `pretty` values fail naming the option.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -3630,19 +3640,40 @@ fn base64_decode(
     code = r###"
     IMPORT [STD]
     LET $json: STRING = TO_JSON({a: 1})
-    ASSERT_EQ $json "{\"a\":1}\n"
+    ASSERT_EQ $json "{\"a\":1}"
 
     # PATH values encode as their stored text.
     LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-    ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+    ASSERT_EQ $path_json "\"some-dir/sub\""
+
+    # The pretty option indents with two spaces and keeps sorted keys.
+    LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+    LET $expected_pretty: STRING = """
+        {
+          "a": [
+            true
+          ],
+          "b": 1
+        }
+        """
+    ASSERT_EQ $pretty_json $expected_pretty
+
+    # Omitting the options MAP, or setting pretty to false, stays compact.
+    LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+    ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
     "###
 )]
 fn to_json(
     /// Value to encode as JSON.
     #[union(String, Int, Float, Bool, Null, Path, List, Map)]
     value: Value,
+    /// Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+    #[options("pretty?: BOOL")]
+    #[optional]
+    options: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {
-    super::args::to_json_from_value(value)
+    let pretty = super::args::to_json_pretty_flag(&options)?;
+    super::args::to_json_from_value(value, pretty)
 }
 
 /// Registered spelling of [`type_of`] below: static narrowing
@@ -3735,12 +3766,12 @@ enum MergePolicy {
     Overwrite,
 }
 
-/// Merge a LIST of MAPs in order under one duplicate policy.
+/// Merge a `LIST` of `MAP`s in order under one duplicate policy.
 ///
 /// `fail_on_duplicate` fails naming the repeated key, so two files
 /// claiming one placeholder fail the run instead of shadowing each
 /// other. `overwrite` lets later files win, for environment overlays.
-/// Non MAP elements fail naming their position. The policy argument
+/// Non `MAP` elements fail naming their position. The policy argument
 /// is typed by the exported `STD::MERGE_POLICY` closed set
 /// (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
 /// `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
@@ -3760,7 +3791,7 @@ enum MergePolicy {
     "###
 )]
 fn merge_maps(
-    /// LIST of MAPs to merge in order.
+    /// `LIST` of `MAP`s to merge in order.
     #[reject_frozen]
     maps: Vec<BTreeMap<String, Value>>,
     /// Duplicate policy (`STD::MERGE_POLICY`).
@@ -4031,7 +4062,7 @@ fn compile_info() -> DiagnosticResult<Value> {
 
 /// List all visible function names.
 ///
-/// Sorted LIST of qualified `MODULE::NAME` entries: DSL-defined plus native
+/// Sorted `LIST` of qualified `MODULE::NAME` entries: DSL-defined plus native
 /// plus host-registered names.
 #[oxdock_func(returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
 #[example(
@@ -4668,8 +4699,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
 
 /// Describe one function by qualified name.
 ///
-/// Returns a MAP with name, module, kind, params, returns, rpn, and
-/// summary. `params` is always a LIST (empty for parameterless
+/// Returns a `MAP` with name, module, kind, params, returns, rpn, and
+/// summary. `params` is always a `LIST` (empty for parameterless
 /// functions) of entries carrying name, param_type, allowed, docs,
 /// options, and optional flags, so the shape holds for every entry. Bare names
 /// fail closed: `DESCRIBE` requires the qualified form (except
@@ -4759,7 +4790,7 @@ fn describe<P: ProcessManager>(
 
 /// List all known type names.
 ///
-/// Sorted LIST of startup plus host-registered type descriptors. Reads the
+/// Sorted `LIST` of startup plus host-registered type descriptors. Reads the
 /// run's name directory, so it runs on the AST path like the other
 /// introspection functions.
 #[oxdock_func(returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
@@ -4881,7 +4912,7 @@ fn script_alias_docs(name: &str, target: &str) -> String {
 
 /// Describe one type by name.
 ///
-/// Returns a MAP with name, summary, and docs. Errors on unknown type.
+/// Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 /// Reads the run's name directory, so it runs on the AST path.
 ///
 #[oxdock_func(returns = TypeTag::Record(std::sync::Arc::from([Field {
@@ -5285,7 +5316,7 @@ fn semaphore_new<P: ProcessManager>(
     Ok(Value::semaphore(max as usize))
 }
 
-/// Attempt one non-blocking acquire, always answering a MAP.
+/// Attempt one non-blocking acquire, always answering a `MAP`.
 ///
 /// `held` is `true` with the permit under the `permit` key, or `false`
 /// with no `permit` key: branch on `$m.held` directly. The DSL has no
@@ -6365,7 +6396,7 @@ fn text_match(
     Ok(Value::bool(re.is_match(&text)))
 }
 
-/// Convert a value to BOOL.
+/// Convert a value to `BOOL`.
 ///
 /// Trims ASCII whitespace; accepts `true`/`false`, `1`/`0`,
 /// `yes`/`no`, `on`/`off` in any case. Passes Bool through. Empty
@@ -6776,10 +6807,10 @@ fn text_count_matches(
 ///
 /// Splits with universal newline handling, like `TEXT_LINES`, and
 /// returns every matching line in order: plain `grep`, so a miss
-/// binds an empty list instead of failing. A trailing options MAP
+/// binds an empty list instead of failing. A trailing options `MAP`
 /// carries `invert`: `TEXT_GREP($text, $pattern, {invert: true})`
 /// keeps every non-matching line instead, the `grep -v` shape. The
-/// MAP omits freely; a missing MAP keeps matches. Matching is
+/// `MAP` omits freely; a missing `MAP` keeps matches. Matching is
 /// case-sensitive unless the pattern carries an inline `(?i)` flag,
 /// which makes uppercase and lowercase letters match each other. Bad
 /// patterns fail closed naming the pattern and its position.
@@ -6831,7 +6862,7 @@ fn text_grep(
     text: String,
     /// Regex pattern keeping a line.
     pattern: String,
-    /// Filter settings: `invert`. Omittable: a missing options MAP fills `{}`.
+    /// Filter settings: `invert`. Omittable: a missing options `MAP` fills `{}`.
     #[options("invert?: BOOL")]
     #[optional]
     options: BTreeMap<String, Value>,

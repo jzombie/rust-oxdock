@@ -1,1 +1,4 @@
-{"name": "oxdock-logic-tests", "description": "Workspace-level test harness and fixtures for OxDock"}
+{
+  "description": "Workspace-level test harness and fixtures for OxDock",
+  "name": "oxdock-logic-tests"
+}

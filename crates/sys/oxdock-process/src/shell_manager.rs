@@ -729,7 +729,7 @@ mod tests {
     }
 
     /// No baseline injection: a bare program name without a script
-    /// PATH bails naming the `INHERIT_ENV [PATH]` fix, so missing
+    /// `PATH` bails naming the `INHERIT_ENV [PATH]` fix, so missing
     /// seed entries fail loudly instead of resolving through a
     /// silent default.
     #[test]

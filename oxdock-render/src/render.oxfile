@@ -90,8 +90,8 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
             LIST_APPEND $gvmaps $one
         }
         LET $global_map: MAP<ANY> = STD::MERGE_MAPS($gvmaps, $policy)
-        LET $gjson: STRING = TO_JSON($global_map)
-        WRITE "\{{ $staging }}/_globals.json" $gjson
+        LET $gjson: STRING = TO_JSON($global_map, {pretty: true})
+        WRITE "\{{ $staging }}/_globals.json" "\{{ $gjson }}\n"
         LET $run: CTX = {wsroot: $wsroot, config: $cfgpath, staging: $staging, globals: "\{{ $staging }}/_globals.json", exec: false}
         {{ $setup }}LET $seen: MAP<ANY> = {}
         LET $count: INT = 0
@@ -176,6 +176,8 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
                     LET $tabs: STRING = "\{{ $wsroot }}/\{{ $template }}"
                     LET $oabs: STRING = "\{{ $wsroot }}/\{{ $out }}"
                     LET $vabs: STRING = "\{{ $wsroot }}/\{{ $values }}"
+                    # In-memory transport only: compact JSON text carried in
+                    # ctx and parsed back by scanner SCAN. Never written to disk.
                     LET $fjson: STRING = TO_JSON($fragments)
                     LET $ctx: CTX = {wsroot: $wsroot, config: $cfgpath, staging: $staging, globals: "\{{ $staging }}/_globals.json", target: $name, template: $tabs, out: $oabs, values: $vabs, fragments: $fjson, exec: $exec}
                     ECHO "rendering \{{ $name }} -> \{{ $out }}"

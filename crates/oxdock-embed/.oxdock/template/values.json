@@ -1,1 +1,4 @@
-{"name": "oxdock-embed", "description": "OxDock binary embedding layer."}
+{
+  "description": "OxDock binary embedding layer.",
+  "name": "oxdock-embed"
+}

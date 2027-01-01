@@ -177,7 +177,7 @@ fn null_json_round_trip_and_strict_equality() {
         "#},
     )
     .unwrap();
-    assert_eq!(out, "{\"a\":null}\n\neq-null\nne-empty\n");
+    assert_eq!(out, "{\"a\":null}\neq-null\nne-empty\n");
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn null_literal_typed_binding_and_records() {
         "#},
     )
     .unwrap();
-    assert_eq!(out, "{\"restrictions\":null,\"strict\":true}\n\ntyped-ok\n");
+    assert_eq!(out, "{\"restrictions\":null,\"strict\":true}\ntyped-ok\n");
     let err = run_script(
         &root,
         indoc! {r#"
@@ -547,7 +547,7 @@ fn template_call_arguments_accept_statically_null() {
         "#},
     )
     .unwrap();
-    assert_eq!(out, "null\n\nNULL\n");
+    assert_eq!(out, "null\nNULL\n");
 }
 
 #[test]

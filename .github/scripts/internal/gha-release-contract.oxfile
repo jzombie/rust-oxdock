@@ -60,9 +60,9 @@ REL_HELPERS::ASSERT_RELEASE_VERSION($version)
 # ride along untouched: the pipeline only reads name and os.
 LET $legs_raw: ANY = $plan.legs
 LET $legs: LIST<MAP<ANY>> = $legs_raw
-# TO_JSON emits a trailing newline; the runner parses GITHUB_OUTPUT
-# before this gate runs, so flatten-then-trim keeps the value to
-# one line with no trailing space.
+# The runner parses GITHUB_OUTPUT before this gate runs, so
+# flatten-then-trim keeps the value to one line with no
+# trailing space.
 LET $matrix: STRING = TO_JSON($legs)
 LET $flat_matrix: STRING = TEXT_TRIM(STD::TEXT_REPLACE_REGEX($matrix, "[\\r\\n]+", " "))
 LET $names: LIST<STRING> = []

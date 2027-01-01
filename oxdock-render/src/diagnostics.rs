@@ -351,22 +351,6 @@ pub fn version_missing() -> Diagnostic {
     )
 }
 
-/// Member values JSON that fails to encode. Takes the concrete
-/// serialization failure; the text rides inline so the message
-/// matches the retired `encode values` context chain
-/// byte-identically. Practically unreachable (strings serialize
-/// infallibly); the constructor exists so the fallible signature
-/// stays honest.
-pub fn values_encode_failed(reason: &serde_json::Error) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("encode values: {reason_text}");
-    Diagnostic::new(
-        "render.rust.values_encode_failed",
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, reason_text.as_str())]),
-    )
-}
-
 /// Expression that fails to lower to RPN. Takes the source plus the
 /// concrete parser failure; the text rides inline so the message
 /// matches the retired `cannot lower` mapping byte-identically.
@@ -519,10 +503,6 @@ mod tests {
         "bad = [".parse::<toml_edit::DocumentMut>().unwrap_err()
     }
 
-    fn serde_err() -> serde_json::Error {
-        serde_json::from_slice::<serde_json::Value>(b"{bad}").unwrap_err()
-    }
-
     fn parse_err_sample() -> oxdock_parser::ParseError {
         use oxdock_parser::{ParseErrorKind, SpanContext};
         oxdock_parser::ParseError::from_diagnostic(
@@ -580,7 +560,6 @@ mod tests {
             cargo_author_entry_no_display_name("raw").key(),
             cargo_author_needs_given_family("raw").key(),
             version_missing().key(),
-            values_encode_failed(&serde_err()).key(),
             oxdock_lower_failed("1 +", &parse_err_fallback_sample()).key(),
             oxdock_unknown_generated_key("nope", &["command_index"]).key(),
             oxdock_unknown_plugin_module("NOPE", &["SSH"]).key(),
@@ -730,12 +709,6 @@ mod tests {
         assert_eq!(
             version_missing().message(),
             "workspace.package.version not found in Cargo.toml"
-        );
-        assert!(
-            values_encode_failed(&serde_err())
-                .message()
-                .starts_with("encode values: "),
-            "keeps the retired context prefix with the serializer text inline"
         );
         assert!(
             oxdock_lower_failed("1 +", &parse_err_fallback_sample())

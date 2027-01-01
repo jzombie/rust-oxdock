@@ -120,7 +120,7 @@ impl MemoryPipePair {
 #[derive(Debug, Clone)]
 pub enum AcquiredListener {
     /// Pre-bound (CLI) or inline fallback socket, plus its real address
-    /// for the result MAP.
+    /// for the result `MAP`.
     Tcp {
         listener: Arc<TcpListener>,
         addr: SocketAddr,

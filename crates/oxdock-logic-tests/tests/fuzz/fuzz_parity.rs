@@ -125,7 +125,7 @@ fn safe_msg() -> impl Strategy<Value = String> {
 /// Scalar literal expressions: non-negative ints, bools, finite
 /// fraction-carrying floats, and safe strings. Negatives would lower
 /// through unary negation instead of folding to a literal; integral
-/// floats reparse as INT. Both would diverge from the generated AST.
+/// floats reparse as `INT`. Both would diverge from the generated AST.
 fn arb_scalar_literal() -> impl Strategy<Value = Expr> {
     prop_oneof![
         (0u32..999_999).prop_map(|i| Expr::Literal(Value::int(i as i64))),
@@ -145,7 +145,7 @@ fn arb_math_var() -> impl Strategy<Value = Expr> {
 
 /// Numeric leaves for arithmetic: vars plus non-negative ints and
 /// fraction-carrying floats (negatives lower through unary negation;
-/// integral floats reparse as INT).
+/// integral floats reparse as `INT`).
 fn arb_number_leaf() -> impl Strategy<Value = Expr> {
     prop_oneof![
         arb_math_var(),

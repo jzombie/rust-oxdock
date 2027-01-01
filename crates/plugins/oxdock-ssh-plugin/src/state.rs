@@ -378,7 +378,7 @@ impl ServerState {
         self.local_addr
     }
 
-    /// Address text for display and result MAPs: the physical bind for
+    /// Address text for display and result `MAP`s: the physical bind for
     /// socket servers, the virtual endpoint echo when socketless.
     pub fn addr_text(&self) -> &str {
         &self.addr_text

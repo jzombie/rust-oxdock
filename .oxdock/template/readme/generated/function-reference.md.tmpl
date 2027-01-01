@@ -32,7 +32,7 @@ ASSERT_EQ $n 0
 
 ### STD::BASE64_DECODE
 
-Decode standard base64 to a STRING.
+Decode standard base64 to a `STRING`.
 
 Fails naming the input on invalid alphabet characters or
 non-UTF-8 payloads instead of rendering a silent empty. Pairs
@@ -62,7 +62,7 @@ ASSERT_EQ $decoded "hello"
 
 ### STD::BASE64_ENCODE
 
-Encode a STRING as standard base64.
+Encode a `STRING` as standard base64.
 
 Padded RFC 4648 alphabet, so encoded output pastes into any
 standard decoder. Pairs with `BASE64_DECODE` for the round trip.
@@ -91,7 +91,7 @@ ASSERT_EQ $encoded "aGVsbG8="
 
 ### STD::BOOL
 
-Convert a value to BOOL.
+Convert a value to `BOOL`.
 
 Trims ASCII whitespace; accepts `true`/`false`, `1`/`0`,
 `yes`/`no`, `on`/`off` in any case. Passes Bool through. Empty
@@ -494,8 +494,8 @@ ASSERT_CONTAINS $text "sub"
 
 Describe one function by qualified name.
 
-Returns a MAP with name, module, kind, params, returns, rpn, and
-summary. `params` is always a LIST (empty for parameterless
+Returns a `MAP` with name, module, kind, params, returns, rpn, and
+summary. `params` is always a `LIST` (empty for parameterless
 functions) of entries carrying name, param_type, allowed, docs,
 options, and optional flags, so the shape holds for every entry. Bare names
 fail closed: `DESCRIBE` requires the qualified form (except
@@ -615,7 +615,7 @@ ASSERT_EQ $miss false
 
 ### STD::FLOAT
 
-Convert a value to FLOAT.
+Convert a value to `FLOAT`.
 
 Parses f64 (accepts int strings), bails on non-finite or non-numeric.
 
@@ -710,7 +710,7 @@ ASSERT_EQ $back 90_000
 
 List all visible function names.
 
-Sorted LIST of qualified `MODULE::NAME` entries: DSL-defined plus native
+Sorted `LIST` of qualified `MODULE::NAME` entries: DSL-defined plus native
 plus host-registered names.
 
 **Signature:** `STD::FUNCTIONS(): LIST<STRING>`
@@ -733,7 +733,7 @@ ASSERT_CONTAINS $names "STD::INT"
 
 Read one map entry with a default for missing keys.
 
-Pure MAP getter so optional flags cost one line instead of a
+Pure `MAP` getter so optional flags cost one line instead of a
 `HAS_KEY` + index + rebind triple: present keys return their value
 verbatim (no coercion), absent keys return `default`.
 
@@ -766,7 +766,7 @@ ASSERT_EQ $miss 0
 
 List workspace paths matching a glob pattern.
 
-Sorted, root-relative LIST; empty on no match or `..` escape.
+Sorted, root-relative `LIST`; empty on no match or `..` escape.
 
 
 **Signature:** `STD::GLOB($pattern: STRING|PATH): LIST<STRING>`
@@ -830,7 +830,7 @@ ASSERT_EQ $digest "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9
 
 Report whether a map holds a key.
 
-Pure MAP probe so scripts can branch on optional fields without
+Pure `MAP` probe so scripts can branch on optional fields without
 tripping the strict missing-key error.
 
 
@@ -860,7 +860,7 @@ ASSERT_EQ $miss false
 
 ### STD::INT
 
-Convert a value to INT.
+Convert a value to `INT`.
 
 Trims ASCII whitespace and parses i64. Passes Int through; Float only
 when integral and finite; Bool as 1/0.
@@ -1302,12 +1302,12 @@ ASSERT_EQ $m.a 1
 
 ### STD::MERGE_MAPS
 
-Merge a LIST of MAPs in order under one duplicate policy.
+Merge a `LIST` of `MAP`s in order under one duplicate policy.
 
 `fail_on_duplicate` fails naming the repeated key, so two files
 claiming one placeholder fail the run instead of shadowing each
 other. `overwrite` lets later files win, for environment overlays.
-Non MAP elements fail naming their position. The policy argument
+Non `MAP` elements fail naming their position. The policy argument
 is typed by the exported `STD::MERGE_POLICY` closed set
 (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
 `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
@@ -1323,7 +1323,7 @@ mutable map.
 
 **Parameters:**
 
-- `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
+- `$maps` (`LIST<MAP<ANY>>`): `LIST` of `MAP`s to merge in order.
 - `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy (`STD::MERGE_POLICY`).
 
 **Returns:** `MAP<ANY>`
@@ -2047,7 +2047,7 @@ ASSERT_EQ $empty false
 
 ### STD::RAND
 
-Draw a random FLOAT uniformly from [0, 1), optionally seeded.
+Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.
 
 Impure by design: unseeded calls return different values, so this
 runs on the AST script path only, never as a `\{{ }}` placeholder
@@ -2061,7 +2061,7 @@ fixtures. Scale and shift the draw for wider ranges.
 
 **Parameters:**
 
-- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options `MAP` fills `{}`.
   - `seed` (`INT`, optional)
 
 **Returns:** `FLOAT`
@@ -2165,7 +2165,7 @@ ASSERT_EQ $free 2
 
 ### STD::SEMAPHORE_TRY_ACQUIRE
 
-Attempt one non-blocking acquire, always answering a MAP.
+Attempt one non-blocking acquire, always answering a `MAP`.
 
 `held` is `true` with the permit under the `permit` key, or `false`
 with no `permit` key: branch on `$m.held` directly. The DSL has no
@@ -2532,10 +2532,10 @@ Keep the lines matching a regex pattern.
 
 Splits with universal newline handling, like `TEXT_LINES`, and
 returns every matching line in order: plain `grep`, so a miss
-binds an empty list instead of failing. A trailing options MAP
+binds an empty list instead of failing. A trailing options `MAP`
 carries `invert`: `TEXT_GREP($text, $pattern, {invert: true})`
 keeps every non-matching line instead, the `grep -v` shape. The
-MAP omits freely; a missing MAP keeps matches. Matching is
+`MAP` omits freely; a missing `MAP` keeps matches. Matching is
 case-sensitive unless the pattern carries an inline `(?i)` flag,
 which makes uppercase and lowercase letters match each other. Bad
 patterns fail closed naming the pattern and its position.
@@ -2549,7 +2549,7 @@ patterns fail closed naming the pattern and its position.
 
 - `$text` (`STRING`): Text whose lines to filter.
 - `$pattern` (`STRING`): Regex pattern keeping a line.
-- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options `MAP` fills `{}`.
   - `invert` (`BOOL`, optional)
 
 **Returns:** `LIST<STRING>`
@@ -3228,21 +3228,33 @@ ASSERT_EQ $msg "bare:archive.tar"
 
 ### STD::TO_JSON
 
-Encode a script value as JSON with one trailing newline.
+Encode a script value as JSON text.
 
-Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
-instead of rendering as a silent empty. PATH values encode as
+Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
+`BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
+instead of rendering as a silent empty. `PATH` values encode as
 their stored text, including paths nested inside maps and lists.
+No trailing newline is added: file writers append `\n` at the
+write site when they want POSIX line termination.
+
+A trailing options `MAP` carries `pretty`:
+`TO_JSON($value, {pretty: true})` indents with two spaces for
+canonical human-readable artifacts, still sorted. The `MAP` omits
+freely in every context (AST, compiled math, and `\{{ }}`
+placeholders alike), and a missing `MAP` or `pretty: false` keeps
+the compact single-line form. Unknown options and non-`BOOL`
+`pretty` values fail naming the option.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP, $options?: MAP<pretty?: BOOL>): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
+- `$options?` (`MAP<pretty?: BOOL>`): Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+  - `pretty` (`BOOL`, optional)
 
 **Returns:** `STRING`
 
@@ -3253,18 +3265,34 @@ their stored text, including paths nested inside maps and lists.
 ```oxdock
 IMPORT [STD]
 LET $json: STRING = TO_JSON({a: 1})
-ASSERT_EQ $json "{\"a\":1}\n"
+ASSERT_EQ $json "{\"a\":1}"
 
 # PATH values encode as their stored text.
 LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+ASSERT_EQ $path_json "\"some-dir/sub\""
+
+# The pretty option indents with two spaces and keeps sorted keys.
+LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+LET $expected_pretty: STRING = """
+    {
+      "a": [
+        true
+      ],
+      "b": 1
+    }
+    """
+ASSERT_EQ $pretty_json $expected_pretty
+
+# Omitting the options MAP, or setting pretty to false, stays compact.
+LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
 ```
 
 ### STD::TYPES
 
 List all known type names.
 
-Sorted LIST of startup plus host-registered type descriptors. Reads the
+Sorted `LIST` of startup plus host-registered type descriptors. Reads the
 run's name directory, so it runs on the AST path like the other
 introspection functions.
 
@@ -3288,7 +3316,7 @@ ASSERT_CONTAINS $names "STRING"
 
 Describe one type by name.
 
-Returns a MAP with name, summary, and docs. Errors on unknown type.
+Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 Reads the run's name directory, so it runs on the AST path.
 
 

@@ -772,7 +772,7 @@ fn expect_numeric_value(ctx: NumericContext, val: &Value) -> DiagnosticResult<()
     }
 }
 
-/// Evaluate an `INSPECT($var)` node to a MAP snapshot: declared type and
+/// Evaluate an `INSPECT($var)` node to a `MAP` snapshot: declared type and
 /// value plus live details (pipe backend stats, task phase). Like
 /// `LOAD_JSON`/`LOAD_TOML`, this evaluates to a value without running
 /// script steps. The parser guarantees the argument is a `$variable`, so
@@ -1134,7 +1134,7 @@ fn as_f64_value(val: &Value) -> Option<f64> {
 /// (checked, integer division, div-by-zero and overflow bail); any
 /// `Float` operand promotes (`Int as f64`) to `Float`; float
 /// div-by-zero bails; non-finite results bail rather than storing.
-/// Modulo is INT only: a `Float` operand never promotes into a
+/// Modulo is `INT` only: a `Float` operand never promotes into a
 /// float remainder. Operand admissibility is not decided here:
 /// binder-inserted numeric guards guarantee numeric operands
 /// (integer guards for modulo), and the failures above are
@@ -1341,7 +1341,7 @@ pub(crate) fn map_set_from_value(map: Value, key: String, value: Value) -> Diagn
     Ok(Value::map(next))
 }
 
-/// Value-semantics core of `MERGE_MAPS()`: merge a LIST of MAPs in
+/// Value-semantics core of `MERGE_MAPS()`: merge a `LIST` of `MAP`s in
 /// order. `policy` must be one of the values the DSL extractor
 /// enforces (`fail_on_duplicate`, `overwrite`); the core compares
 /// against `fail_on_duplicate` only and treats anything else as
@@ -1375,7 +1375,7 @@ pub(crate) fn type_of_from_value(value: Value) -> DiagnosticResult<Value> {
     Ok(Value::string(value.type_name().to_string()))
 }
 
-/// Value-semantics core of `RAND()`: draw a FLOAT uniformly from
+/// Value-semantics core of `RAND()`: draw a `FLOAT` uniformly from
 /// `[0, 1)`. Without a seed the draw comes from the thread RNG;
 /// with one it is the first draw of a `StdRng` stream, so the same
 /// seed draws the same value on every run. Impure by design either
@@ -1391,7 +1391,7 @@ pub(crate) fn rand_float_from_value(seed: Option<i64>) -> DiagnosticResult<Value
 }
 
 /// Value-semantics core of `BASE64_ENCODE()`: standard-alphabet
-/// base64 with padding. Rejects non-STRING input naming the type
+/// base64 with padding. Rejects non-`STRING` input naming the type
 /// instead of rendering a silent empty.
 pub(crate) fn base64_encode_from_value(text: Value) -> DiagnosticResult<Value> {
     use base64::Engine as _;
@@ -1419,21 +1419,41 @@ pub(crate) fn base64_decode_from_value(text: Value) -> DiagnosticResult<Value> {
     Ok(Value::string(decoded))
 }
 
-/// Value-semantics core of `TO_JSON()`: encode a script value as JSON
-/// with one trailing newline. Only template-safe shapes survive;
-/// anything else fails here instead of rendering as a silent empty.
-pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
-    let json = value_to_json(&value)?;
-    let mut out =
-        serde_json::to_string(&json).map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
-    out.push('\n');
-    Ok(Value::string(out))
+/// Value-semantics core of `TO_JSON()`: encode a script value as
+/// JSON text. Only template-safe shapes survive; anything else
+/// fails here instead of rendering as a silent empty. `pretty`
+/// selects the two-space indented form; the compact form stays
+/// the default and both keep sorted keys.
+pub(crate) fn to_json_from_value(value: Value, pretty: bool) -> DiagnosticResult<Value> {
+    value_to_json_string(&value, pretty).map(Value::string)
+}
+
+/// Read the `pretty` flag from a `TO_JSON` options `MAP`: missing means
+/// compact output, `true` selects the indented form. A present
+/// non-`BOOL` value (including `null`) fails the `BOOL` shape check with
+/// the same keyed diagnostic `check_options` produces, so a dynamic
+/// map reaching here unvalidated fails closed instead of panicking.
+pub(crate) fn to_json_pretty_flag(options: &BTreeMap<String, Value>) -> DiagnosticResult<bool> {
+    match options.get("pretty") {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(pretty) => Ok(pretty),
+            None => Err(args_diag::check_option_value(
+                &oxdock_parser::check_value_at(
+                    &TypeTag::Bool,
+                    value,
+                    &format!("{}() option 'pretty'", super::function_names::FUNC_TO_JSON),
+                )
+                .expect_err("a non-BOOL word fails the BOOL shape check"),
+            )),
+        },
+    }
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
-/// only STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, and MAP survive, plus
-/// HANDLE words, which project as `{"task_id": N}` so task handles cross
-/// JSON boundaries the same shape the typed helpers enforce. PATH words
+/// only `STRING`, `INT`, `FLOAT`, `BOOL`, `NULL`, `PATH`, `LIST`, and `MAP` survive, plus
+/// `HANDLE` words, which project as `{"task_id": N}` so task handles cross
+/// JSON boundaries the same shape the typed helpers enforce. `PATH` words
 /// project as their stored text, the same rendering the `PATH` to
 /// `STRING` coercion produces. Anything else fails naming the type
 /// instead of rendering a silent empty. Shared by `TO_JSON` and any host
@@ -1479,6 +1499,23 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
         return Ok(serde_json::Value::Bool(b));
     }
     Err(args_diag::std_to_json_unencodable(value.type_name()))
+}
+
+/// Serialize a script value to JSON text: the Rust-facing `TO_JSON`
+/// encoder alongside [`value_to_json`]. `pretty` selects the
+/// two-space indented form; the compact form stays available and
+/// both keep sorted keys. No trailing newline is added: callers
+/// whose output contract promises one append it at their boundary.
+/// Shapes `value_to_json` rejects fail here with the same diagnostic.
+pub fn value_to_json_string(value: &Value, pretty: bool) -> DiagnosticResult<String> {
+    let json = value_to_json(value)?;
+    let out = if pretty {
+        serde_json::to_string_pretty(&json)
+    } else {
+        serde_json::to_string(&json)
+    }
+    .map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
+    Ok(out)
 }
 
 /// Descend one value through map keys / list indices: the shared
@@ -2084,7 +2121,7 @@ pub fn value_to_json_typed(
 
 /// Convert a `serde_json::Value` to a DSL `Value`. The strict inverse
 /// of [`value_to_json`] over the shapes it emits: numbers that fit
-/// `i64` bind INT, the rest bind FLOAT, and null binds the NULL
+/// `i64` bind `INT`, the rest bind `FLOAT`, and null binds the `NULL`
 /// word (never a string), so `TO_JSON(PARSE_JSON(s))` round-trips
 /// null exactly. Shared by `PARSE_JSON` and any host decoding
 /// values back across a JSON boundary.
@@ -2623,7 +2660,7 @@ pub(crate) fn text_count_matches_str(s: &str, pattern: &str, func: &str) -> Diag
     Ok(text_grep_str(s, pattern, false, func)?.len() as i64)
 }
 
-/// Read the `invert` flag from a `TEXT_GREP` options MAP: missing
+/// Read the `invert` flag from a `TEXT_GREP` options `MAP`: missing
 /// means keep matching lines, `true` flips to the `grep -v` shape.
 /// `check_options` verified the shape above; the read below narrows
 /// infallibly after.
@@ -3507,7 +3544,7 @@ mod tests {
     }
 
     #[test]
-    fn to_json_sorts_keys_and_appends_newline() {
+    fn to_json_sorts_keys() {
         use std::collections::BTreeMap;
         let mut entries = BTreeMap::new();
         entries.insert("b".to_string(), Value::int(2));
@@ -3515,26 +3552,151 @@ mod tests {
             "a".to_string(),
             Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
         );
-        let encoded = to_json_from_value(Value::map(entries))
+        let encoded = to_json_from_value(Value::map(entries), false)
             .expect("encode")
             .as_str()
             .expect("string")
             .to_string();
-        assert_eq!(encoded, "{\"a\":[\"x\",true],\"b\":2}\n");
+        assert_eq!(encoded, "{\"a\":[\"x\",true],\"b\":2}");
         assert_eq!(
-            to_json_from_value(Value::handle(1))
+            to_json_from_value(Value::handle(1), false)
                 .expect("handles project")
                 .as_str()
                 .expect("string"),
-            "{\"task_id\":1}\n"
+            "{\"task_id\":1}"
         );
+    }
+
+    #[test]
+    fn value_to_json_string_omits_trailing_newline() {
+        use std::collections::BTreeMap;
+        let mut entries = BTreeMap::new();
+        entries.insert("b".to_string(), Value::int(2));
+        entries.insert("a".to_string(), Value::bool(true));
+        let compact =
+            value_to_json_string(&Value::map(entries.clone()), false).expect("encode compact");
+        assert_eq!(compact, "{\"a\":true,\"b\":2}");
+        assert!(
+            !compact.ends_with('\n'),
+            "compact form adds no trailing newline"
+        );
+        let pretty = value_to_json_string(&Value::map(entries), true).expect("encode pretty");
+        assert_eq!(
+            pretty,
+            indoc::indoc! {r#"
+                {
+                  "a": true,
+                  "b": 2
+                }"#}
+        );
+        assert!(
+            !pretty.ends_with('\n'),
+            "pretty form adds no trailing newline"
+        );
+        for pretty_flag in [false, true] {
+            let scalar = value_to_json_string(&Value::int(1), pretty_flag).expect("encode scalar");
+            assert_eq!(scalar, "1");
+            assert!(
+                !scalar.ends_with('\n'),
+                "scalar form adds no trailing newline"
+            );
+        }
+    }
+
+    #[test]
+    fn to_json_pretty_indents_sorted_keys() {
+        use std::collections::BTreeMap;
+        let encode = |v: Value| -> String {
+            to_json_from_value(v, true)
+                .expect("encode")
+                .as_str()
+                .expect("string")
+                .to_string()
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("b".to_string(), Value::int(2));
+        entries.insert(
+            "a".to_string(),
+            Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
+        );
+        assert_eq!(
+            encode(Value::map(entries)),
+            indoc::indoc! {r#"
+                {
+                  "a": [
+                    "x",
+                    true
+                  ],
+                  "b": 2
+                }"#},
+            "pretty MAP keeps sorted keys under two-space indent"
+        );
+        assert_eq!(
+            encode(Value::map(BTreeMap::new())),
+            "{}",
+            "empty MAP stays on one line"
+        );
+        assert_eq!(
+            encode(Value::list(Vec::new())),
+            "[]",
+            "empty LIST stays on one line"
+        );
+        assert_eq!(
+            encode(Value::int(1)),
+            "1",
+            "pretty scalar matches compact scalar"
+        );
+        assert_eq!(
+            encode(Value::string("x".to_string())),
+            "\"x\"",
+            "pretty STRING matches compact STRING"
+        );
+        assert_eq!(
+            encode(Value::handle(1)),
+            indoc::indoc! {r#"
+                {
+                  "task_id": 1
+                }"#},
+            "handle projection indents like any MAP"
+        );
+        assert!(
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), true).is_err(),
+            "DURATION still refuses in pretty mode"
+        );
+    }
+
+    #[test]
+    fn to_json_pretty_flag_rejects_non_bool_without_panicking() {
+        use std::collections::BTreeMap;
+        let flag = |value: Option<Value>| -> DiagnosticResult<bool> {
+            let mut options = BTreeMap::new();
+            if let Some(value) = value {
+                options.insert("pretty".to_string(), value);
+            }
+            to_json_pretty_flag(&options)
+        };
+        assert!(!flag(None).expect("missing reads compact"));
+        assert!(flag(Some(Value::bool(true))).expect("true reads pretty"));
+        assert!(!flag(Some(Value::bool(false))).expect("false reads compact"));
+        for value in [
+            Value::null(),
+            Value::string("yes".to_string()),
+            Value::int(1),
+        ] {
+            let err = flag(Some(value)).expect_err("non-BOOL pretty must fail closed");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("option 'pretty'") && text.contains("expected BOOL"),
+                "names the option and shape: {text}"
+            );
+        }
     }
 
     #[test]
     fn to_json_encodes_paths_as_stored_text() {
         use std::collections::BTreeMap;
         let encode = |v: Value| -> String {
-            to_json_from_value(v)
+            to_json_from_value(v, false)
                 .expect("encode")
                 .as_str()
                 .expect("string")
@@ -3542,24 +3704,42 @@ mod tests {
         };
         assert_eq!(
             encode(path_value("some-dir/sub")),
-            "\"some-dir/sub\"\n",
+            "\"some-dir/sub\"",
             "top level PATH encodes as its stored text"
         );
         let mut entries = BTreeMap::new();
         entries.insert("out".to_string(), path_value("some-dir/sub"));
         assert_eq!(
             encode(Value::map(entries)),
-            "{\"out\":\"some-dir/sub\"}\n",
+            "{\"out\":\"some-dir/sub\"}",
             "nested PATH in a MAP encodes as stored text"
         );
         assert_eq!(
             encode(Value::list(vec![path_value("some-dir/sub")])),
-            "[\"some-dir/sub\"]\n",
+            "[\"some-dir/sub\"]",
             "nested PATH in a LIST encodes as stored text"
         );
         assert!(
-            to_json_from_value(Value::duration(std::time::Duration::from_secs(1))).is_err(),
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), false).is_err(),
             "DURATION still refuses: no defined JSON projection"
+        );
+        assert_eq!(
+            to_json_from_value(
+                Value::map({
+                    let mut entries = BTreeMap::new();
+                    entries.insert("out".to_string(), path_value("some-dir/sub"));
+                    entries
+                }),
+                true
+            )
+            .expect("encode pretty")
+            .as_str()
+            .expect("string"),
+            indoc::indoc! {r#"
+                {
+                  "out": "some-dir/sub"
+                }"#},
+            "nested PATH in a pretty MAP encodes as stored text"
         );
     }
 

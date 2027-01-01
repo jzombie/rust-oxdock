@@ -1795,7 +1795,7 @@ fn rust_lib_resolve_first_leg_assets_defaults_and_validates() -> Result<()> {
 
 /// Publish is opt-in (absent key means off, so a repo that never
 /// set it can never publish by accident); the GitHub release is
-/// on by default. Values ride the engine BOOL binding: string
+/// on by default. Values ride the engine `BOOL` binding: string
 /// spellings convert, unconvertible values fail closed there.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -3650,7 +3650,7 @@ fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
 
 /// Arity and type gate the publish: a missing dry_run or a
 /// non-bool dry_run fails before any registry probe runs. Polarity
-/// itself rides the engine's BOOL param, so the pipeline passes
+/// itself rides the engine's `BOOL` param, so the pipeline passes
 /// real booleans and never hand-rolls "true"/"false" strings.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -3857,7 +3857,7 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
 
 /// The plan github_release key defaults true when absent and
 /// rides through when false. String spellings convert through
-/// the engine BOOL binding like every typed BOOL parameter;
+/// the engine `BOOL` binding like every typed `BOOL` parameter;
 /// unconvertible values fail closed there.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -3893,8 +3893,8 @@ fn contract_github_release_toggle() -> Result<()> {
 /// non-Rust plans never trigger the wrapper's crates.io OIDC
 /// exchange) and rides through when true. The inverse default
 /// to github_release: absence is the safe shape here. String
-/// spellings convert through the engine BOOL binding like every
-/// typed BOOL parameter; unconvertible values fail closed there.
+/// spellings convert through the engine `BOOL` binding like every
+/// typed `BOOL` parameter; unconvertible values fail closed there.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_publish_crates_io_toggle() -> Result<()> {
@@ -5058,9 +5058,9 @@ fn rel_capture_usage_section_renders_titles_and_provenance() -> Result<()> {
 /// step (the entry title rides the preceding stderr line;
 /// see the #243 TODO in the capture owner), empty output
 /// and a triple-backtick fence fail naming the entry, and
-/// a missing runner OS, arch, or PATH fails naming the env
+/// a missing runner OS, arch, or `PATH` fails naming the env
 /// var instead of guessing a platform, while a non-blank
-/// `$path_override` rescues an empty PATH. The runner-env
+/// `$path_override` rescues an empty `PATH`. The runner-env
 /// cases pin every inherit key capture reads (blank in
 /// `bare` below) so ambient CI runner variables cannot
 /// leak through the engine's `std::env` fallback.

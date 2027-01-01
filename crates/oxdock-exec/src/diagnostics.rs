@@ -137,7 +137,7 @@ pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnost
 
 pub const KEY_DSL_FUNC_ARG_ARITY_RANGE: &str = "dsl.func.arg_arity_range";
 
-/// Ranged arity mismatch (trailing optional MAP params). Takes the
+/// Ranged arity mismatch (trailing optional `MAP` params). Takes the
 /// caller-rendered base name and the required/max/got counts.
 pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
@@ -387,7 +387,7 @@ pub fn eval_call_arity_exact(func: &str, expected: usize, got: usize) -> Diagnos
 
 pub const KEY_DSL_EVAL_CALL_ARITY_RANGE: &str = "dsl.eval.call_arity_range";
 
-/// Ranged arity mismatch (trailing optional MAP params). Takes the
+/// Ranged arity mismatch (trailing optional `MAP` params). Takes the
 /// caller-rendered base name and the required/max/got counts.
 pub fn eval_call_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
@@ -2361,7 +2361,7 @@ pub fn eval_undeclared(key: &str) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_LIST_NOT_LIST: &str = "dsl.eval.list_not_list";
 
-/// `LIST_APPEND` on a non-LIST binding. Takes the key and the actual
+/// `LIST_APPEND` on a non-`LIST` binding. Takes the key and the actual
 /// type name; quoting lives here.
 pub fn eval_list_not_list(key: &str, actual: &str) -> Diagnostic {
     let message =
@@ -2637,7 +2637,7 @@ pub fn std_pipe_handle_spent() -> Diagnostic {
 
 pub const KEY_DSL_STD_PIPE_NEEDS_PIPE: &str = "dsl.std.pipe_needs_pipe";
 
-/// Host pipe accessor handed a non-PIPE word. Takes the invoking
+/// Host pipe accessor handed a non-`PIPE` word. Takes the invoking
 /// function and the offending type; quoting lives here.
 pub fn std_pipe_needs_pipe(func: &str, actual: &str) -> Diagnostic {
     let message = format!("host {func} needs a {PIPE_TYPE_NAME} value, got {actual}");
@@ -3551,7 +3551,7 @@ pub fn eval_arith_operand_needs_numeric(got: &Value) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_MOD_OPERAND_NEEDS_INT: &str = "dsl.eval.mod_operand_needs_int";
 
-/// Non-INT operand to modulo, reported by the binder-inserted
+/// Non-`INT` operand to modulo, reported by the binder-inserted
 /// integer guard. Takes the operand; `Debug` rendering lives here.
 pub fn eval_mod_operand_needs_int(got: &Value) -> Diagnostic {
     let message = format!("Type Error: modulo requires Int, found {got:?}");
@@ -3775,7 +3775,7 @@ pub fn eval_with_io_duplicate_stream(stream: &str) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH: &str = "dsl.eval.pipe_handle_mismatch";
 
-/// `WITH_IO` pipe endpoint holding a non-PIPE value. Takes the actual
+/// `WITH_IO` pipe endpoint holding a non-`PIPE` value. Takes the actual
 /// type name and the offending value; `Debug` rendering lives here.
 /// One key covers both match arms since the outer text is identical.
 pub fn eval_pipe_handle_mismatch(actual: &str, value: &Value) -> Diagnostic {
@@ -4053,7 +4053,7 @@ pub fn eval_for_needs_key_value() -> Diagnostic {
 
 pub const KEY_DSL_EVAL_FOR_MAP_KEY_TYPE: &str = "dsl.eval.for_map_key_type";
 
-/// `FOR` loop over a map with a non-STRING key variable. Takes the
+/// `FOR` loop over a map with a non-`STRING` key variable. Takes the
 /// actual key type name.
 pub fn eval_for_map_key_type(actual: &str) -> Diagnostic {
     Diagnostic::new(
@@ -4250,7 +4250,7 @@ pub fn std_parse_args_arity(got: usize) -> Diagnostic {
 
 pub const KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG: &str = "dsl.std.parse_args_bool_flag";
 
-/// `PARSE_ARGS` BOOL flag with an unparseable string. Takes the flag
+/// `PARSE_ARGS` `BOOL` flag with an unparseable string. Takes the flag
 /// and the rendered value; quoting lives here.
 pub fn std_parse_args_bool_flag(flag: &str, got: &str) -> Diagnostic {
     let message = format!(
@@ -4265,7 +4265,7 @@ pub fn std_parse_args_bool_flag(flag: &str, got: &str) -> Diagnostic {
 
 pub const KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE: &str = "dsl.std.parse_args_bool_type";
 
-/// `PARSE_ARGS` BOOL flag with a non-string value. Takes the flag and
+/// `PARSE_ARGS` `BOOL` flag with a non-string value. Takes the flag and
 /// the actual type name.
 pub fn std_parse_args_bool_type(flag: &str, actual: &str) -> Diagnostic {
     let message =
@@ -4291,7 +4291,7 @@ pub fn std_parse_args_needs_value(flag: &str) -> Diagnostic {
 
 pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT: &str = "dsl.std.parse_args_expects_int";
 
-/// `PARSE_ARGS` INT flag with an unparseable value.
+/// `PARSE_ARGS` `INT` flag with an unparseable value.
 pub fn std_parse_args_expects_int(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {INT_TYPE_NAME}");
     Diagnostic::new(
@@ -4303,7 +4303,7 @@ pub fn std_parse_args_expects_int(flag: &str) -> Diagnostic {
 
 pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT: &str = "dsl.std.parse_args_expects_float";
 
-/// `PARSE_ARGS` FLOAT flag with an unparseable value.
+/// `PARSE_ARGS` `FLOAT` flag with an unparseable value.
 pub fn std_parse_args_expects_float(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {FLOAT_TYPE_NAME}");
     Diagnostic::new(
@@ -4410,7 +4410,7 @@ pub fn std_parse_args_schema_type(name: &str, reason: &Diagnostic) -> Diagnostic
 
 pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE: &str = "dsl.std.parse_args_schema_shape";
 
-/// `PARSE_ARGS` schema type that is not a MAP of scalars.
+/// `PARSE_ARGS` schema type that is not a `MAP` of scalars.
 pub fn std_parse_args_schema_shape(name: &str) -> Diagnostic {
     let message = format!(
         "{FUNC_PARSE_ARGS} schema type {name:?} must be a {MAP_TYPE_NAME} shape with scalar fields"

@@ -7,7 +7,7 @@ Reroute standard streams.
 Reroutes the standard streams of the next command or, in block form,
 of every enclosed command.
 
-Bindings map streams (`stdin`, `stdout`, `stderr`) to a PIPE-typed
+Bindings map streams (`stdin`, `stdout`, `stderr`) to a `PIPE`-typed
 variable (`stdout=$p`, `stdin=$p`), resolved from the variable
 when the step runs. Both stdout and stderr pipes capture output
 the same way. Declare the handle first with `LET $p: PIPE`.
@@ -618,8 +618,8 @@ Bind script-local variables.
 
 **Syntax:** `LET $var: TYPE = <expr> | LET $p: PIPE | LET $var: TYPE = ASYNC { <commands> } | LET $var: TYPE = <command> | LET $var: TYPE = AWAIT $task | LET $var: TYPE = { <commands> }`
 
-Declares a script-local variable with an explicit type (STRING, INT,
-FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
+Declares a script-local variable with an explicit type (`STRING`, `INT`,
+`FLOAT`, `BOOL`, `PIPE`, `LIST`, `MAP`, `HANDLE`, `DURATION`, `PATH`). Duplicate LET
 in the same scope frame is a redeclaration error; mutate with
 `$var = <expr>`.
 
@@ -661,7 +661,7 @@ never share a channel.
 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-Remainder `%` (same tier as `*` and `/`) is INT only and
+Remainder `%` (same tier as `*` and `/`) is `INT` only and
 keeps the dividend sign, so `2026 % 4` is `2` and
 `-7 % 3` is `-1`. Division or remainder by zero, overflow,
 and non-finite results are errors.
@@ -722,7 +722,7 @@ strictly:
 | | Bash `output=$(...)` | OxDock `LET $out: STRING = ...` |
 | --- | --- | --- |
 | Trailing newlines | Stripped (all of them) | Preserved byte-exact |
-| Variable type | Always an untyped string | Declared: STRING, INT, FLOAT, ... |
+| Variable type | Always an untyped string | Declared: `STRING`, `INT`, `FLOAT`, ... |
 | Math on output | Implicit: `$((var + 1))` | Explicit: `INT($out) + 1` |
 | Failing command | Continues with empty output unless `set -e` | Step fails immediately, binds nothing |
 
@@ -1212,7 +1212,7 @@ Reassigns an existing variable, converting the new value to
 the type declared at LET time through the same narrow
 coercion pairs as declaration. Strings never parse to
 numbers implicitly: `$n = "42"` is a TypeMismatch for an
-INT, write `$n = INT("42")` instead.
+`INT`, write `$n = INT("42")` instead.
 Expressions never convert: `"100" + 1` is a Type Error, use
 `INT()` / `FLOAT()` to cross that boundary explicitly.
 
@@ -1903,7 +1903,7 @@ imported; see IMPORT.
 
 Invoke any function with one syntax: `NAME(...)` as a statement
 (discarding the value) or `LET $var: TYPE = NAME(...)` to capture
-the RETURN value (fallthrough without RETURN is a static error unless RET is VOID).
+the RETURN value (fallthrough without RETURN is a static error unless RET is `VOID`).
 
 `ASYNC FUNC` does not spawn on call. The body runs
 synchronously on the caller thread up to its inner `ASYNC`
@@ -2270,7 +2270,7 @@ LET $no: STRING = PICK(false)
 ASSERT_EQ $no "no"
 ```
 
-**Example: PATH result returned as STRING**
+**Example: `PATH` result returned as `STRING`**
 
 ```oxdock
 IMPORT [STD]
@@ -2969,7 +2969,7 @@ interpolate there.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as STRING |
+| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as `STRING` |
 
 **Examples:**
 
@@ -3876,7 +3876,7 @@ assigns accumulated bytes and returns.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as `STRING` |
 
 **Examples:**
 
@@ -3909,7 +3909,7 @@ a default binds with a stderr note, while no default bails.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as `STRING` |
 | `message` | [`STRING`](#value-type-string) | yes | Prompt message |
 | `default` | [`STRING`](#value-type-string) | no | Default on empty input |
 
@@ -4255,7 +4255,7 @@ instead of the raw bytes (`stderr` is unsupported).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Expected (required unless --hash) |
 
 **Flags:**
@@ -4319,7 +4319,7 @@ must differ from the given hash.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Value the actual must differ from (required unless --hash) |
 
 **Flags:**
@@ -4376,7 +4376,7 @@ holding a `PIPE` observes its backend bytes.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `needle` | `<any>...` | yes | Substring, element, or key |
 
 **Examples:**
@@ -4465,11 +4465,11 @@ SLEEP $bare
 
 ### LIST_APPEND
 
-Append an item to a LIST variable in place.
+Append an item to a `LIST` variable in place.
 
 **Syntax:** `LIST_APPEND $list <item>`
 
-Appends the item to the LIST variable in place.
+Appends the item to the `LIST` variable in place.
 
 When the binding holds the only reference the push runs in
 amortized constant time. Aliased buffers detach first, so
@@ -4480,7 +4480,7 @@ other holders keep their contents.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `list` | [`LIST`](#value-type-list) | yes | Target LIST variable (`$name`) |
+| `list` | [`LIST`](#value-type-list) | yes | Target `LIST` variable (`$name`) |
 | `item` | `<any>` | yes | Item to append (any value) |
 
 **Examples:**

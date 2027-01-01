@@ -44,9 +44,9 @@ Accept one connection into pipes.
 
 Accept one connection and pump it through explicit pipes until it
 closes. Must run inside `ASYNC`. `options` holds optional
-`no_half_close` BOOL. Memory listeners pop a queued pipe pair instead
+`no_half_close` `BOOL`. Memory listeners pop a queued pipe pair instead
 of accepting a socket; offline listeners wait for close/cancel. Returns
-a MAP with `closed` (BOOL); the example below asserts the key on the
+a `MAP` with `closed` (`BOOL`); the example below asserts the key on the
 awaited result. The server sends first: the client side never EOFs
 its input, so the reply cannot race teardown.
 
@@ -141,7 +141,7 @@ NET_CLOSE($l.listener)
 
 Shut down a NET listener.
 
-Shut a listener down. Idempotent: returns BOOL true. A blocked
+Shut a listener down. Idempotent: returns `BOOL` true. A blocked
 `NET_ACCEPT` observes the shutdown flag on its next tick and returns
 instead of hanging.
 
@@ -172,11 +172,11 @@ Dial a TCP endpoint into pipes.
 
 Dial a runner-mapped service and pump it through explicit pipes
 until it closes. Must run inside `ASYNC`. `options` holds optional
-`timeout` (DURATION, default 10s) and `no_half_close` BOOL. `target`
+`timeout` (`DURATION`, default 10s) and `no_half_close` `BOOL`. `target`
 is a service name resolved through runner mappings (or an
 explicitly-mapped memory rendezvous): physical dials come only from
 mappings, never from script text. Under `--offline` every dial bails
-before any socket work. Returns a MAP with `closed` (BOOL).
+before any socket work. Returns a `MAP` with `closed` (`BOOL`).
 
 **Signature:** `NET_CONNECT($target: STRING, $in_pipe: PIPE, $out_pipe: PIPE, $options: MAP<timeout?: DURATION|STRING, no_half_close?: BOOL>): MAP<closed: BOOL>`
 
@@ -230,10 +230,10 @@ and `PARSE_TOML`. `HostCtx` (never pure) so the entry never reaches
 the pure table that backs `{{ }}` placeholders: fetching touches
 the network.
 
-`options` carries `headers` (a MAP of STRING to STRING, sent on
-every request including redirect hops), `timeout` (a DURATION
-whole-request deadline, default 30s), `max_body_bytes` (an INT body
-cap, default 10 MiB), and `max_redirects` (an INT hop budget,
+`options` carries `headers` (a `MAP` of `STRING` to `STRING`, sent on
+every request including redirect hops), `timeout` (a `DURATION`
+whole-request deadline, default 30s), `max_body_bytes` (an `INT` body
+cap, default 10 MiB), and `max_redirects` (an `INT` hop budget,
 default 5, `0` disables following). Streaming is out of scope:
 a streamed body would arrive as a `PIPE`, not text, so it needs
 its own function rather than an option on this one.
@@ -255,7 +255,7 @@ filesystem.
 **Parameters:**
 
 - `$url` (`STRING`): `https` URL to fetch; cleartext `http` reaches loopback hosts only.
-- `$options?` (`MAP<headers?: MAP<STRING>, timeout?: DURATION|STRING, max_body_bytes?: INT, max_redirects?: INT>`): Fetch settings: `headers`, `timeout`, `max_body_bytes`, and `max_redirects`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<headers?: MAP<STRING>, timeout?: DURATION|STRING, max_body_bytes?: INT, max_redirects?: INT>`): Fetch settings: `headers`, `timeout`, `max_body_bytes`, and `max_redirects`. Omittable: a missing options `MAP` fills `{}`.
   - `headers` (`MAP<STRING>`, optional)
   - `timeout` (`DURATION|STRING`, optional)
   - `max_body_bytes` (`INT`, optional)
@@ -289,10 +289,10 @@ Claim a runner-mapped service endpoint and report its address.
 `bind` is a service name; the runner maps it to a physical bind with
 `-p`/`--listen` or to memory explicitly. Unmapped names are a hard
 error before execution. Scripts never bind. `options` is reserved for
-future socket settings and must be an empty MAP today. Non-blocking:
-returns a MAP with `listener` (NET_LISTENER), `addr` (STRING: the
+future socket settings and must be an empty `MAP` today. Non-blocking:
+returns a `MAP` with `listener` (`NET_LISTENER`), `addr` (`STRING`: the
 physical bind, or the virtual endpoint echo when socketless), and
-`virtual` (STRING echo).
+`virtual` (`STRING` echo).
 
 **Signature:** `NET_LISTEN($bind: STRING, $options: MAP): MAP<listener: NET_LISTENER, addr: STRING, virtual: STRING>`
 
@@ -301,7 +301,7 @@ physical bind, or the virtual endpoint echo when socketless), and
 **Parameters:**
 
 - `$bind` (`STRING`): Service name; the runner maps it with -p/--listen or memory.
-- `$options` (`MAP`): Reserved for future socket settings; must be an empty MAP today.
+- `$options` (`MAP`): Reserved for future socket settings; must be an empty `MAP` today.
 
 **Returns:** `MAP<listener: NET_LISTENER, addr: STRING, virtual: STRING>`
 
