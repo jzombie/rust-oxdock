@@ -11,7 +11,7 @@ See the [changelog](https://github.com/jzombie/rust-oxdock/blob/main/CHANGELOG.m
 | [`INHERIT_ENV`](#inherit_env) | `INHERIT_ENV [<key>, ...]` |
 | [`ECHO`](#echo) | `ECHO <message>` |
 | [`ECHO_STDERR`](#echo_stderr) | `ECHO_STDERR <message>` |
-| [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...]` |
+| [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...] \| RUN $list` |
 | [`COPY`](#copy) | `COPY [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] [--from-host \| --to-host] <from> <to>` |
 | [`COPY_GIT`](#copy_git) | `COPY_GIT [--include-dirty] <rev> <src> <dst>` |
 | [`SYMLINK`](#symlink) | `SYMLINK [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] <from> <to>` |
@@ -64,7 +64,7 @@ Reroute standard streams.
 Reroutes the standard streams of the next command or, in block form,
 of every enclosed command.
 
-Bindings map streams (`stdin`, `stdout`, `stderr`) to a PIPE-typed
+Bindings map streams (`stdin`, `stdout`, `stderr`) to a `PIPE`-typed
 variable (`stdout=$p`, `stdin=$p`), resolved from the variable
 when the step runs. Both stdout and stderr pipes capture output
 the same way. Declare the handle first with `LET $p: PIPE`.
@@ -237,7 +237,11 @@ through the `BOOL` spellings, and handles and `VOID`
 fail statically. A long condition may wrap
 across lines after a binary operator (`&&`, `||`, a
 comparison, arithmetic) or before a leading one: the
-continuation line belongs to the same `IF`.
+continuation line belongs to the same `IF`. A lone
+`|` is not a binary operator (`||` is the joint
+spelling), so it cannot continue a condition; a
+single `|` joins union members in type spellings
+only.
 
 
 **Examples:**
@@ -313,6 +317,43 @@ ASSERT_EQ $an "and-false"
 LET $t2: STRING = PATH_TYPE("unexpected-too.txt")
 ASSERT_EQ $t2 "absent"
 ```
+
+**Example: wrapped condition**
+
+```oxdock
+IMPORT [STD]
+LET $a: INT = 1
+LET $b: INT = 2
+
+# A condition may wrap after a trailing binary operator.
+IF $a == 1 &&
+$b == 2 {
+  WRITE wrapped.txt taken
+}
+
+# A condition may also wrap before a leading joint operator.
+IF $a == 2
+|| $b == 2 {
+  WRITE leading.txt taken
+}
+
+LET $w: STRING = READ wrapped.txt
+ASSERT_EQ $w "taken"
+LET $l: STRING = READ leading.txt
+ASSERT_EQ $l "taken"
+```
+
+**Example: lone pipe cannot continue a condition**
+
+```oxdock expect_error:"statement must open with a command word"
+# A lone `|` is not a binary operator, so it cannot
+# open a continuation line. The joint spelling is `||`.
+LET $a: INT = 1
+IF $a == 1
+| $a == 1 { ECHO hi }
+```
+
+**Expected error:** `statement must open with a command word`
 
 **Example: truthy conditions**
 
@@ -675,8 +716,8 @@ Bind script-local variables.
 
 **Syntax:** `LET $var: TYPE = <expr> | LET $p: PIPE | LET $var: TYPE = ASYNC { <commands> } | LET $var: TYPE = <command> | LET $var: TYPE = AWAIT $task | LET $var: TYPE = { <commands> }`
 
-Declares a script-local variable with an explicit type (STRING, INT,
-FLOAT, BOOL, PIPE, LIST, MAP, HANDLE, DURATION, PATH). Duplicate LET
+Declares a script-local variable with an explicit type (`STRING`, `INT`,
+`FLOAT`, `BOOL`, `PIPE`, `LIST`, `MAP`, `HANDLE`, `DURATION`, `PATH`). Duplicate LET
 in the same scope frame is a redeclaration error; mutate with
 `$var = <expr>`.
 
@@ -718,7 +759,7 @@ never share a channel.
 Numbers are numeric literals: `42` binds `INT`, `3.14` binds
 `FLOAT`. `Int x Int` stays `INT` (checked, integer division,
 so `7 / 2` is `3`); any `Float` operand promotes to `FLOAT`.
-Remainder `%` (same tier as `*` and `/`) is INT only and
+Remainder `%` (same tier as `*` and `/`) is `INT` only and
 keeps the dividend sign, so `2026 % 4` is `2` and
 `-7 % 3` is `-1`. Division or remainder by zero, overflow,
 and non-finite results are errors.
@@ -779,7 +820,7 @@ strictly:
 | | Bash `output=$(...)` | OxDock `LET $out: STRING = ...` |
 | --- | --- | --- |
 | Trailing newlines | Stripped (all of them) | Preserved byte-exact |
-| Variable type | Always an untyped string | Declared: STRING, INT, FLOAT, ... |
+| Variable type | Always an untyped string | Declared: `STRING`, `INT`, `FLOAT`, ... |
 | Math on output | Implicit: `$((var + 1))` | Explicit: `INT($out) + 1` |
 | Failing command | Continues with empty output unless `set -e` | Step fails immediately, binds nothing |
 
@@ -1036,7 +1077,17 @@ ASSERT_EQ $ok "yes"
 IMPORT [STD]
 LET $p: PIPE
 WITH_IO [stdout=$p] ECHO hello
-LET $info: MAP<ANY> = INSPECT($p)
+LET $info: MAP<
+  type: STRING,
+  variable: STRING,
+  name: STRING,
+  value: STRING,
+  is_os_pipe: BOOL,
+  pipe_kind: STRING,
+  buffer_bytes: INT,
+  readers: INT,
+  writers: INT
+> = INSPECT($p)
 IF $info.is_os_pipe {
     WRITE unexpected.txt "should be a script pipe"
 }
@@ -1241,8 +1292,8 @@ LIST_APPEND $alias "b"
 ```oxdock expect_error:"cannot mutate CONST"
 # MAP_SET on a CONST fails instead of deriving.
 IMPORT [STD]
-CONST $M: MAP<ANY> = {a: 1}
-LET $z: MAP<ANY> = MAP_SET($M, "x", 1)
+CONST $M: MAP<a: INT> = {a: 1}
+LET $z: MAP<a: INT, x: INT> = MAP_SET($M, "x", 1)
 ```
 
 **Expected error:** `cannot mutate CONST`
@@ -1252,8 +1303,8 @@ LET $z: MAP<ANY> = MAP_SET($M, "x", 1)
 ```oxdock expect_error:"cannot mutate CONST"
 # MERGE_MAPS over a CONST fails instead of merging.
 IMPORT [STD]
-CONST $M: MAP<ANY> = {a: 1}
-LET $n: MAP<ANY> = MERGE_MAPS([$M], "overwrite")
+CONST $M: MAP<a: INT> = {a: 1}
+LET $n: MAP<a: INT> = MERGE_MAPS([$M], "overwrite")
 ```
 
 **Expected error:** `cannot mutate CONST`
@@ -1269,7 +1320,7 @@ Reassigns an existing variable, converting the new value to
 the type declared at LET time through the same narrow
 coercion pairs as declaration. Strings never parse to
 numbers implicitly: `$n = "42"` is a TypeMismatch for an
-INT, write `$n = INT("42")` instead.
+`INT`, write `$n = INT("42")` instead.
 Expressions never convert: `"100" + 1` is a Type Error, use
 `INT()` / `FLOAT()` to cross that boundary explicitly.
 
@@ -1306,7 +1357,7 @@ ASSERT_EQ $count 2
 # Reassignment rebinds: a map built from `$s` still
 # reads the original string after `$s` moves on.
 LET $s: STRING = "test"
-LET $m: MAP<ANY> = {a: $s}
+LET $m: MAP<a: STRING> = {a: $s}
 $s = "changed"
 ASSERT_EQ $m.a "test"
 
@@ -1344,7 +1395,7 @@ ASSERT_EQ $f 2.75
 ```oxdock expect_error:"cannot assign to $M.a"
 # Rebind the whole variable to update one entry.
 IMPORT [STD]
-LET $M: MAP<ANY> = {a: 1}
+LET $M: MAP<a: INT> = {a: 1}
 $M = MAP_SET($M, "a", 2)
 ASSERT_EQ $M.a 2
 
@@ -1960,7 +2011,7 @@ imported; see IMPORT.
 
 Invoke any function with one syntax: `NAME(...)` as a statement
 (discarding the value) or `LET $var: TYPE = NAME(...)` to capture
-the RETURN value (fallthrough without RETURN is a static error unless RET is VOID).
+the RETURN value (fallthrough without RETURN is a static error unless RET is `VOID`).
 
 `ASYNC FUNC` does not spawn on call. The body runs
 synchronously on the caller thread up to its inner `ASYNC`
@@ -2327,7 +2378,7 @@ LET $no: STRING = PICK(false)
 ASSERT_EQ $no "no"
 ```
 
-**Example: PATH result returned as STRING**
+**Example: `PATH` result returned as `STRING`**
 
 ```oxdock
 IMPORT [STD]
@@ -3026,7 +3077,7 @@ interpolate there.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as STRING |
+| `assignment` | [`STRING`](#value-type-string) | yes | KEY=value pair; the value resolves as `STRING` |
 
 **Examples:**
 
@@ -3325,21 +3376,37 @@ ASSERT_CONTAINS stderr "braced:World\nWorld\nhello dear World\n"
 
 Execute shell command or direct executable.
 
-**Syntax:** `RUN <command...> | RUN ["exe", "arg", ...]`
+**Syntax:** `RUN <command...> | RUN ["exe", "arg", ...] | RUN $list`
 
-Shell form (`RUN <command...>`) runs the joined command string in the
-batch shell (`sh -c` / `cmd /C`). Never the operator's login
-shell: login shells re-pollute scrubbed children from system
-profiles and break script portability, so step execution is
-pinned to POSIX `sh` (interactive `oxdock --shell` still uses
-`$SHELL`).
+Three forms, picked by the argument shape:
 
-Exec form (`RUN ["exe", "arg", ...]`) spawns the executable directly
-with no shell, so there is no shell expansion, globbing, redirection,
-or pipes; use it for portable commands.
+- Shell form (`RUN <command...>`): runs the joined command
+  string in the batch shell (`sh -c` / `cmd /C`). A `STRING`
+  argument, literal or variable, keeps this form.
+- Exec form (`RUN ["exe", "arg", ...]`): spawns the executable
+  directly, with no shell (no expansion, globbing, redirection,
+  or pipes). Quoted `{{ ... }}` templates interpolate per
+  literal element.
+- Variable form (`RUN $list`): any `LIST` value takes the
+  direct-argv path, including `LIST<STRING>`, `LIST<PATH>`, and
+  nested lists flattened like the exec form. Each element is
+  one literal word: spaces stay inside the word, shell
+  metacharacters are never interpreted, and `{{ ... }}` text
+  inside an element passes verbatim as data.
 
-Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`, `LET`) apply to
-both forms.
+Never the operator's login shell: login shells re-pollute
+scrubbed children from system profiles and break script
+portability, so step execution is pinned to POSIX `sh`
+(interactive `oxdock --shell` still uses `$SHELL`).
+
+A `LIST` inside a mixed shell line (`RUN $list --flag`,
+`RUN cmd $list`, `RUN "{{ $list }}"`) fails closed instead of
+space-joining. Extend the list with `LIST_APPEND`, pass it as
+one exec-form element, or build shell text explicitly with
+`STD::SHELL_JOIN_ARGS($list)`.
+
+Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`, `LET`)
+apply to all forms.
 
 
 **Arguments:**
@@ -3376,6 +3443,34 @@ ASSERT_CONTAINS stdout "cargo"
 
 LET $t: STRING = PATH_TYPE("x.txt")
 ASSERT_EQ $t "absent"
+```
+
+**Example: run variable form**
+
+```oxdock
+# Variable form: a LIST value spawns direct argv, exactly
+# like the exec form. Toolchain spawns bridge the host
+# home explicitly, as in the exec form example.
+IMPORT [STD]
+[family:unix] INHERIT_ENV [HOME]
+[family:windows] INHERIT_ENV [USERPROFILE]
+LET $argv: LIST<STRING> = ["cargo", "--version"]
+RUN $argv
+ASSERT_CONTAINS stdout "cargo"
+
+# Elements stay single literal words on Unix: the space
+# inside "hello world" survives, and the semicolon never
+# reaches a shell, so no second command runs.
+[family:unix] {
+  LET $words: LIST<STRING> = [
+    "/bin/echo",
+    "hello world",
+    "a; echo not-run"
+  ]
+  RUN $words
+  ASSERT_CONTAINS stdout "hello world"
+  ASSERT_CONTAINS stdout "a; echo not-run"
+}
 ```
 
 **Example: run binding reads**
@@ -3889,7 +3984,7 @@ assigns accumulated bytes and returns.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the line binds as `STRING` |
 
 **Examples:**
 
@@ -3922,7 +4017,7 @@ a default binds with a stderr note, while no default bails.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as STRING |
+| `var` | [`STRING`](#value-type-string) | yes | Target variable (`$name`); the answer binds as `STRING` |
 | `message` | [`STRING`](#value-type-string) | yes | Prompt message |
 | `default` | [`STRING`](#value-type-string) | no | Default on empty input |
 
@@ -4268,7 +4363,7 @@ instead of the raw bytes (`stderr` is unsupported).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Expected (required unless --hash) |
 
 **Flags:**
@@ -4332,7 +4427,7 @@ must differ from the given hash.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `actual` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `expected` | `<any>...` | no | Value the actual must differ from (required unless --hash) |
 
 **Flags:**
@@ -4389,7 +4484,7 @@ holding a `PIPE` observes its backend bytes.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a PIPE |
+| `haystack` | `<any>` | yes | Value, stdout, stderr, or a $var holding a `PIPE` |
 | `needle` | `<any>...` | yes | Substring, element, or key |
 
 **Examples:**
@@ -4478,11 +4573,11 @@ SLEEP $bare
 
 ### LIST_APPEND
 
-Append an item to a LIST variable in place.
+Append an item to a `LIST` variable in place.
 
 **Syntax:** `LIST_APPEND $list <item>`
 
-Appends the item to the LIST variable in place.
+Appends the item to the `LIST` variable in place.
 
 When the binding holds the only reference the push runs in
 amortized constant time. Aliased buffers detach first, so
@@ -4493,7 +4588,7 @@ other holders keep their contents.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `list` | [`LIST`](#value-type-list) | yes | Target LIST variable (`$name`) |
+| `list` | [`LIST`](#value-type-list) | yes | Target `LIST` variable (`$name`) |
 | `item` | `<any>` | yes | Item to append (any value) |
 
 **Examples:**
@@ -4523,7 +4618,7 @@ before the first step runs. An `ANY` operand defers to a
 runtime guard that names the found value, and a concrete
 non-numeric beside an `ANY` sibling still fails statically:
 it can never become numeric, whatever the sibling holds.
-Remainder (`%`) is INT only, at the `*` and `/` tier: a
+Remainder (`%`) is `INT` only, at the `*` and `/` tier: a
 `FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
 fails at the runtime guard, and the remainder keeps the
 dividend sign. Division or remainder by zero fails at
@@ -4531,7 +4626,7 @@ runtime. Equality is separate: `==` and `!=` never error on
 type, and cross-type words are unequal. A nonzero `INT` is
 also truthy where a condition is expected (see `BOOL`).
 
-**Example: numeric ANY operands pass at runtime**
+**Example: numeric `ANY` operands pass at runtime**
 
 ```oxdock
 # An ANY holding a number passes the runtime guard.
@@ -4547,7 +4642,7 @@ LET $b: BOOL = $a < 3
 ASSERT_EQ $b true
 ```
 
-**Example: numeric ANY holding text fails at runtime**
+**Example: numeric `ANY` holding text fails at runtime**
 
 ```oxdock expect_error:"arithmetic requires Int or Float, found STRING"
 # An ANY holding text reaches the runtime guard, which names the found value.
@@ -4557,7 +4652,7 @@ LET $n: INT = $a + 1
 
 **Expected error:** `arithmetic requires Int or Float, found STRING`
 
-**Example: concrete text beside ANY fails statically**
+**Example: concrete text beside `ANY` fails statically**
 
 ```oxdock expect_error:"arithmetic requires Int or Float"
 # A concrete STRING beside ANY never defers: it can never become numeric, so the check fails before any step runs.
@@ -4584,7 +4679,7 @@ LET $neg: INT = -1
 ASSERT_EQ $n $neg
 ```
 
-**Example: FLOAT remainder fails statically**
+**Example: `FLOAT` remainder fails statically**
 
 ```oxdock expect_error:"modulo requires Int"
 # FLOAT never takes a remainder, even beside an INT.
@@ -4670,7 +4765,7 @@ IF $p {
 
 **Expected error:** `condition requires a truthy value, got PIPE`
 
-**Example: ANY holding unparseable text fails at runtime**
+**Example: `ANY` holding unparseable text fails at runtime**
 
 ```oxdock expect_error:"condition requires a truthy value, found STRING"
 # ANY defers to the runtime guard, which names the found value.
@@ -4682,7 +4777,7 @@ IF $x {
 
 **Expected error:** `condition requires a truthy value, found STRING`
 
-**Example: short-circuited ANY operands never reach the guard**
+**Example: short-circuited `ANY` operands never reach the guard**
 
 ```oxdock
 # false && skips the right operand, so the guard never sees the unparseable STRING.
@@ -4857,7 +4952,7 @@ ECHO $y
 <!-- GENERATED by oxdock-render from STD function metadata. Do not edit by hand. -->
 ## Built-in functions
 
-The STD standard library: built-in functions available to every script. Callable as `MODULE::NAME(...)` in expressions (or bare `NAME(...)` with the module imported via `IMPORT`). Plugin modules ([`NET`, `SSH`, `MARKDOWN`](https://github.com/jzombie/rust-oxdock#plugin-references)) add more functions the same way, and hosts can extend the language with their own modules ([Extending OxDock from Rust](https://github.com/jzombie/rust-oxdock#extending-oxdock-from-rust)). Introspectable from scripts with `FUNCTIONS()` and `DESCRIBE(name)`.
+The STD standard library: built-in functions available to every script. Callable as `MODULE::NAME(...)` in expressions (or bare `NAME(...)` with the module imported via `IMPORT`). Plugin modules ([`NET`, `SSH`, `MARKDOWN`](https://github.com/jzombie/rust-oxdock#plugin-references)) add more functions the same way, and hosts can extend the language with their own modules ([Extending OxDock from Rust](https://github.com/jzombie/rust-oxdock#extending-oxdock-from-rust)). Introspectable from scripts with `FUNCTIONS()` and `FUNC_DESCRIBE(name)`.
 
 ### STD::ARGV
 
@@ -4888,7 +4983,7 @@ ASSERT_EQ $n 0
 
 ### STD::BASE64_DECODE
 
-Decode standard base64 to a STRING.
+Decode standard base64 to a `STRING`.
 
 Fails naming the input on invalid alphabet characters or
 non-UTF-8 payloads instead of rendering a silent empty. Pairs
@@ -4918,7 +5013,7 @@ ASSERT_EQ $decoded "hello"
 
 ### STD::BASE64_ENCODE
 
-Encode a STRING as standard base64.
+Encode a `STRING` as standard base64.
 
 Padded RFC 4648 alphabet, so encoded output pastes into any
 standard decoder. Pairs with `BASE64_DECODE` for the round trip.
@@ -4947,7 +5042,7 @@ ASSERT_EQ $encoded "aGVsbG8="
 
 ### STD::BOOL
 
-Convert a value to BOOL.
+Convert a value to `BOOL`.
 
 Trims ASCII whitespace; accepts `true`/`false`, `1`/`0`,
 `yes`/`no`, `on`/`off` in any case. Passes Bool through. Empty
@@ -5346,51 +5441,6 @@ LET $text: STRING = $c
 ASSERT_CONTAINS $text "sub"
 ```
 
-### STD::DESCRIBE
-
-Describe one function by qualified name.
-
-Returns a MAP with name, module, kind, params, returns, rpn, and
-summary. `params` is always a LIST (empty for parameterless
-functions) of entries carrying name, param_type, allowed, docs,
-options, and optional flags, so the shape holds for every entry. Bare names
-fail closed: `DESCRIBE` requires the qualified form (except
-`INSPECT`, which is syntax rather than a registry entry). Errors
-on unknown function.
-
-Field table for the `DESCRIBE` result bundle: one source for the
-shape the host mints, so introspection, enforcement, and
-documentation cannot drift apart.
-
-**Signature:** `STD::DESCRIBE($name: STRING): MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING>`
-
-**Contexts:** [`AST`](#context-ast) only
-
-**Parameters:**
-
-- `$name` (`STRING`): Qualified function name (`MODULE::NAME`).
-
-**Returns:** `MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING>`
-
-  - `name` (`STRING`): Qualified function name.
-  - `module` (`STRING`): Owning module.
-  - `kind` (`STRING`): Origin label (`host` or `script`).
-  - `params` (`LIST<MAP<ANY>>`): Parameter entries (empty for parameterless functions).
-  - `returns` (`STRING`): Structural return shape (empty when untagged).
-  - `rpn` (`BOOL`): True when callable in RPN position.
-  - `summary` (`STRING`): One-line description.
-
-**Examples:**
-
-**Example: describe**
-
-```oxdock
-IMPORT [STD]
-LET $info: MAP<ANY> = DESCRIBE("STD::INT")
-ASSERT_EQ $info.name "STD::INT"
-ASSERT_EQ $info.returns "INT"
-```
-
 ### STD::EOF
 
 True when a pipe sits at end of stream: closed with nothing buffered,
@@ -5471,7 +5521,7 @@ ASSERT_EQ $miss false
 
 ### STD::FLOAT
 
-Convert a value to FLOAT.
+Convert a value to `FLOAT`.
 
 Parses f64 (accepts int strings), bails on non-finite or non-numeric.
 
@@ -5566,7 +5616,7 @@ ASSERT_EQ $back 90_000
 
 List all visible function names.
 
-Sorted LIST of qualified `MODULE::NAME` entries: DSL-defined plus native
+Sorted `LIST` of qualified `MODULE::NAME` entries: DSL-defined plus native
 plus host-registered names.
 
 **Signature:** `STD::FUNCTIONS(): LIST<STRING>`
@@ -5585,44 +5635,52 @@ LET $names: LIST<STRING> = FUNCTIONS()
 ASSERT_CONTAINS $names "STD::INT"
 ```
 
-### STD::GET
+### STD::FUNC_DESCRIBE
 
-Read one map entry with a default for missing keys.
+Describe one function by qualified name.
 
-Pure MAP getter so optional flags cost one line instead of a
-`HAS_KEY` + index + rebind triple: present keys return their value
-verbatim (no coercion), absent keys return `default`.
+Returns a `MAP` with name, module, kind, params, returns, rpn, and
+summary. `params` is always a `LIST` (empty for parameterless
+functions) of entries carrying name, param_type, allowed, docs,
+options, and optional flags, so the shape holds for every entry. Bare names
+fail closed: `FUNC_DESCRIBE` requires the qualified form (except
+`INSPECT`, which is syntax rather than a registry entry). Errors
+on unknown function.
 
-**Signature:** `STD::GET($map: MAP<ANY>, $key: STRING, $default: ANY): ANY`
+**Signature:** `STD::FUNC_DESCRIBE($name: STRING): MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>, returns: STRING, rpn: BOOL, summary: STRING>`
 
-**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+**Contexts:** [`AST`](#context-ast) only
 
 **Parameters:**
 
-- `$map` (`MAP<ANY>`): Map to read.
-- `$key` (`STRING`): Key to look up.
-- `$default` (`ANY`): Default for absent keys.
+- `$name` (`STRING`): Qualified function name (`MODULE::NAME`).
 
-**Returns:** `ANY`
+**Returns:** `MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>, returns: STRING, rpn: BOOL, summary: STRING>`
+
+  - `name` (`STRING`): Qualified function name.
+  - `module` (`STRING`): Owning module.
+  - `kind` (`STRING`): Origin label (`host` or `script`).
+  - `params` (`LIST<MAP<name: STRING, param_type: STRING, allowed: STRING, docs: STRING, optional: BOOL, options: LIST<MAP<name: STRING, value_type: STRING, required: BOOL, default: STRING>>|STRING>>`): Parameter entries (empty for parameterless functions).
+  - `returns` (`STRING`): Structural return shape (empty when untagged).
+  - `rpn` (`BOOL`): True when callable in RPN position.
+  - `summary` (`STRING`): One-line description.
 
 **Examples:**
 
-**Example: present and absent**
+**Example: describe**
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
-LET $hit: INT = GET($m, "a", 0)
-ASSERT_EQ $hit 1
-LET $miss: INT = GET($m, "b", 0)
-ASSERT_EQ $miss 0
+LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+ASSERT_EQ $info.name "STD::INT"
+ASSERT_EQ $info.returns "INT"
 ```
 
 ### STD::GLOB
 
 List workspace paths matching a glob pattern.
 
-Sorted, root-relative LIST; empty on no match or `..` escape.
+Sorted, root-relative `LIST`; empty on no match or `..` escape.
 
 
 **Signature:** `STD::GLOB($pattern: STRING|PATH): LIST<STRING>`
@@ -5686,7 +5744,7 @@ ASSERT_EQ $digest "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9
 
 Report whether a map holds a key.
 
-Pure MAP probe so scripts can branch on optional fields without
+Pure `MAP` probe so scripts can branch on optional fields without
 tripping the strict missing-key error.
 
 
@@ -5707,7 +5765,7 @@ tripping the strict missing-key error.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
 LET $hit: BOOL = HAS_KEY($m, "a")
 ASSERT_EQ $hit true
 LET $miss: BOOL = HAS_KEY($m, "b")
@@ -5716,7 +5774,7 @@ ASSERT_EQ $miss false
 
 ### STD::INT
 
-Convert a value to INT.
+Convert a value to `INT`.
 
 Trims ASCII whitespace and parses i64. Passes Int through; Float only
 when integral and finite; Bool as 1/0.
@@ -6090,7 +6148,7 @@ assignment.
 ```oxdock
 IMPORT [STD]
 WRITE "data.json" "{\"a\": 1}"
-LET $doc: MAP<ANY> = LOAD_JSON("data.json")
+LET $doc: MAP<a: INT, ...> = LOAD_JSON("data.json")
 ASSERT_EQ $doc.a 1
 ```
 
@@ -6118,9 +6176,99 @@ Reads a workspace file and parses TOML into a DSL value.
 ```oxdock
 IMPORT [STD]
 WRITE "cfg.toml" "title = \"demo\""
-LET $cfg: MAP<ANY> = LOAD_TOML("cfg.toml")
+LET $cfg: MAP<title: STRING, ...> = LOAD_TOML("cfg.toml")
 ASSERT_EQ $cfg.title "demo"
 ```
+
+### STD::MAP_GET
+
+Read one map entry, or a nested entry by key path, with a
+default for absent keys or segments.
+
+Pure `MAP` getter so optional flags cost one line instead of a
+`HAS_KEY` + index + rebind triple: present keys return their
+value verbatim (no coercion), absent keys return `default`.
+A `STRING` key reads one level (a dot inside it stays one key);
+a `LIST<STRING>` key walks one `MAP` level per segment, an absent
+segment at any depth returns `default`, and a
+present-but-non-`MAP` intermediate fails naming the consumed
+path prefix instead of silently returning the default. An
+empty `LIST` returns the input map itself. The found value
+returns verbatim: typed bindings runtime-check it.
+
+**Signature:** `STD::MAP_GET($map: MAP<ANY>, $key: STRING|LIST<STRING>, $default: ANY): ANY`
+
+**Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
+
+**Parameters:**
+
+- `$map` (`MAP<ANY>`): Map to read.
+- `$key` (`STRING|LIST<STRING>`): Key to look up: one `STRING` key, or a `LIST<STRING>` path.
+- `$default` (`ANY`): Default for absent keys or segments.
+
+**Returns:** `ANY`
+
+**Examples:**
+
+**Example: present and absent**
+
+```oxdock
+# Present keys return verbatim; absent keys return the default.
+IMPORT [STD]
+LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
+LET $hit: INT = MAP_GET($m, "a", 0)
+ASSERT_EQ $hit 1
+LET $miss: INT = MAP_GET($m, "b", 0)
+ASSERT_EQ $miss 0
+```
+
+**Example: nested path present and absent at depth**
+
+```oxdock
+# A LIST<STRING> key walks nested maps; an absent segment returns the default.
+IMPORT [STD]
+LET $m: MAP<
+  workspace: MAP<
+    metadata: MAP<
+      release: MAP<
+        github: MAP<
+          installer_variant: STRING,
+          ...
+        >,
+        ...
+      >,
+      ...
+    >,
+    ...
+  >,
+  ...
+> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
+LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
+ASSERT_EQ $variant "oxdock"
+LET $missing: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "")
+ASSERT_EQ $missing ""
+```
+
+**Example: empty list returns the input**
+
+```oxdock
+# An empty LIST key returns the input map itself.
+IMPORT [STD]
+LET $m: MAP<a: INT> = {a: 1}
+LET $same: MAP<a: INT> = MAP_GET($m, [], {})
+ASSERT_EQ $same.a 1
+```
+
+**Example: non-map intermediate fails**
+
+```oxdock expect_error:"MAP_GET path 'workspace' is STRING, not MAP"
+# A present non-MAP segment fails instead of returning the default.
+IMPORT [STD]
+LET $m: MAP<workspace: STRING> = {workspace: "nope"}
+LET $v: STRING = MAP_GET($m, ["workspace", "metadata"], "")
+```
+
+**Expected error:** `MAP_GET path 'workspace' is STRING, not MAP`
 
 ### STD::MAP_SET
 
@@ -6152,18 +6300,18 @@ through a `LET` copy of unfrozen data if derivation is intended.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = MAP_SET({seed: 0}, "a", 1)
+LET $m: MAP<seed: INT, a: INT> = MAP_SET({seed: 0}, "a", 1)
 ASSERT_EQ $m.a 1
 ```
 
 ### STD::MERGE_MAPS
 
-Merge a LIST of MAPs in order under one duplicate policy.
+Merge a `LIST` of `MAP`s in order under one duplicate policy.
 
 `fail_on_duplicate` fails naming the repeated key, so two files
 claiming one placeholder fail the run instead of shadowing each
 other. `overwrite` lets later files win, for environment overlays.
-Non MAP elements fail naming their position. The policy argument
+Non `MAP` elements fail naming their position. The policy argument
 is typed by the exported `STD::MERGE_POLICY` closed set
 (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
 `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
@@ -6179,7 +6327,7 @@ mutable map.
 
 **Parameters:**
 
-- `$maps` (`LIST<MAP<ANY>>`): LIST of MAPs to merge in order.
+- `$maps` (`LIST<MAP<ANY>>`): `LIST` of `MAP`s to merge in order.
 - `$policy` (`"fail_on_duplicate" | "overwrite"`): Duplicate policy (`STD::MERGE_POLICY`).
 
 **Returns:** `MAP<ANY>`
@@ -6190,7 +6338,7 @@ mutable map.
 
 ```oxdock
 IMPORT [STD]
-LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
+LET $m: MAP<a: INT, b: INT> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
 ASSERT_EQ $m.a 1
 ASSERT_EQ $m.b 2
 ```
@@ -6281,13 +6429,13 @@ ASSERT_EQ $parsed.positionals.0 "serve"
 
 ```oxdock
 IMPORT [STD]
-# Absent optionals stay absent; read them with a typed GET default.
+# Absent optionals stay absent; read them with a typed MAP_GET default.
 TYPE FLAGS = MAP<model: STRING, propose?: BOOL>
 TYPE POSITIONS = LIST<STRING>
 TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
 LET $flags: FLAGS = $parsed.flags
-LET $propose: BOOL = GET($flags, "propose", false)
+LET $propose: BOOL = MAP_GET($flags, "propose", false)
 ASSERT_EQ $propose false
 ```
 
@@ -6620,7 +6768,7 @@ contents, and captured text share one JSON/TOML shape.
 
 ```oxdock
 IMPORT [STD]
-LET $doc: MAP<ANY> = PARSE_TOML("title = \"demo\"")
+LET $doc: MAP<title: STRING, ...> = PARSE_TOML("title = \"demo\"")
 ASSERT_EQ $doc.title "demo"
 ```
 
@@ -6903,7 +7051,7 @@ ASSERT_EQ $empty false
 
 ### STD::RAND
 
-Draw a random FLOAT uniformly from [0, 1), optionally seeded.
+Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.
 
 Impure by design: unseeded calls return different values, so this
 runs on the AST script path only, never as a `{{ }}` placeholder
@@ -6917,7 +7065,7 @@ fixtures. Scale and shift the draw for wider ranges.
 
 **Parameters:**
 
-- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<seed?: INT>`): Draw settings: `seed`. Omittable: a missing options `MAP` fills `{}`.
   - `seed` (`INT`, optional)
 
 **Returns:** `FLOAT`
@@ -7021,7 +7169,7 @@ ASSERT_EQ $free 2
 
 ### STD::SEMAPHORE_TRY_ACQUIRE
 
-Attempt one non-blocking acquire, always answering a MAP.
+Attempt one non-blocking acquire, always answering a `MAP`.
 
 `held` is `true` with the permit under the `permit` key, or `false`
 with no `permit` key: branch on `$m.held` directly. The DSL has no
@@ -7186,7 +7334,16 @@ clean finishes add `result`, failed ones add `error` instead.
 # A sleeping task is still running on the first poll.
 IMPORT [STD]
 LET $t: HANDLE<STRING> = ASYNC { SLEEP 30s; RETURN "done" }
-LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+LET $m: MAP<
+  state: STRING,
+  ok: BOOL,
+  stdout_tail: STRING,
+  stderr_tail: STRING,
+  truncated_bytes: INT,
+  exit_code?: INT,
+  result?: ANY,
+  error?: STRING
+> = TASK_POLL($t)
 ASSERT_EQ $m.state "running"
 ASSERT_EQ $m.ok true
 # Clean up the sleeper so the run ends promptly.
@@ -7201,7 +7358,16 @@ IMPORT [STD]
 LET $t: HANDLE<STRING> = ASYNC { ECHO "hi"; SLEEP 1s; RETURN "done" }
 # Do other work while the task runs; poll once it should be done.
 SLEEP 2s
-LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+LET $m: MAP<
+  state: STRING,
+  ok: BOOL,
+  stdout_tail: STRING,
+  stderr_tail: STRING,
+  truncated_bytes: INT,
+  exit_code?: INT,
+  result?: ANY,
+  error?: STRING
+> = TASK_POLL($t)
 ASSERT_EQ $m.state "finished"
 ASSERT_EQ $m.result "done"
 LET $o: STRING = AWAIT $t
@@ -7388,10 +7554,10 @@ Keep the lines matching a regex pattern.
 
 Splits with universal newline handling, like `TEXT_LINES`, and
 returns every matching line in order: plain `grep`, so a miss
-binds an empty list instead of failing. A trailing options MAP
+binds an empty list instead of failing. A trailing options `MAP`
 carries `invert`: `TEXT_GREP($text, $pattern, {invert: true})`
 keeps every non-matching line instead, the `grep -v` shape. The
-MAP omits freely; a missing MAP keeps matches. Matching is
+`MAP` omits freely; a missing `MAP` keeps matches. Matching is
 case-sensitive unless the pattern carries an inline `(?i)` flag,
 which makes uppercase and lowercase letters match each other. Bad
 patterns fail closed naming the pattern and its position.
@@ -7405,7 +7571,7 @@ patterns fail closed naming the pattern and its position.
 
 - `$text` (`STRING`): Text whose lines to filter.
 - `$pattern` (`STRING`): Regex pattern keeping a line.
-- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options MAP fills `{}`.
+- `$options?` (`MAP<invert?: BOOL>`): Filter settings: `invert`. Omittable: a missing options `MAP` fills `{}`.
   - `invert` (`BOOL`, optional)
 
 **Returns:** `LIST<STRING>`
@@ -8084,21 +8250,33 @@ ASSERT_EQ $msg "bare:archive.tar"
 
 ### STD::TO_JSON
 
-Encode a script value as JSON with one trailing newline.
+Encode a script value as JSON text.
 
-Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
-instead of rendering as a silent empty. PATH values encode as
+Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
+`BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
+instead of rendering as a silent empty. `PATH` values encode as
 their stored text, including paths nested inside maps and lists.
+No trailing newline is added: file writers append `\n` at the
+write site when they want POSIX line termination.
+
+A trailing options `MAP` carries `pretty`:
+`TO_JSON($value, {pretty: true})` indents with two spaces for
+canonical human-readable artifacts, still sorted. The `MAP` omits
+freely in every context (AST, compiled math, and `{{ }}`
+placeholders alike), and a missing `MAP` or `pretty: false` keeps
+the compact single-line form. Unknown options and non-`BOOL`
+`pretty` values fail naming the option.
 
 
-**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP): STRING`
+**Signature:** `STD::TO_JSON($value: STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP, $options?: MAP<pretty?: BOOL>): STRING`
 
 **Contexts:** [`AST`](#context-ast), [`RPN`](#context-rpn)
 
 **Parameters:**
 
 - `$value` (`STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP`): Value to encode as JSON.
+- `$options?` (`MAP<pretty?: BOOL>`): Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+  - `pretty` (`BOOL`, optional)
 
 **Returns:** `STRING`
 
@@ -8109,18 +8287,34 @@ their stored text, including paths nested inside maps and lists.
 ```oxdock
 IMPORT [STD]
 LET $json: STRING = TO_JSON({a: 1})
-ASSERT_EQ $json "{\"a\":1}\n"
+ASSERT_EQ $json "{\"a\":1}"
 
 # PATH values encode as their stored text.
 LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+ASSERT_EQ $path_json "\"some-dir/sub\""
+
+# The pretty option indents with two spaces and keeps sorted keys.
+LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+LET $expected_pretty: STRING = """
+    {
+      "a": [
+        true
+      ],
+      "b": 1
+    }
+    """
+ASSERT_EQ $pretty_json $expected_pretty
+
+# Omitting the options MAP, or setting pretty to false, stays compact.
+LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
 ```
 
 ### STD::TYPES
 
 List all known type names.
 
-Sorted LIST of startup plus host-registered type descriptors. Reads the
+Sorted `LIST` of startup plus host-registered type descriptors. Reads the
 run's name directory, so it runs on the AST path like the other
 introspection functions.
 
@@ -8144,7 +8338,7 @@ ASSERT_CONTAINS $names "STRING"
 
 Describe one type by name.
 
-Returns a MAP with name, summary, and docs. Errors on unknown type.
+Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 Reads the run's name directory, so it runs on the AST path.
 
 
@@ -8168,7 +8362,7 @@ Reads the run's name directory, so it runs on the AST path.
 
 ```oxdock
 IMPORT [STD]
-LET $info: MAP<ANY> = TYPE_DESCRIBE("STRING")
+LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")
 ASSERT_EQ $info.name "STRING"
 ```
 

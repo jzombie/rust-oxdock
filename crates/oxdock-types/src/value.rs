@@ -107,7 +107,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
 /// runtime guard that names the found value, and a concrete
 /// non-numeric beside an `ANY` sibling still fails statically:
 /// it can never become numeric, whatever the sibling holds.
-/// Remainder (`%`) is INT only, at the `*` and `/` tier: a
+/// Remainder (`%`) is `INT` only, at the `*` and `/` tier: a
 /// `FLOAT` operand fails statically, an `ANY` holding a `FLOAT`
 /// fails at the runtime guard, and the remainder keeps the
 /// dividend sign. Division or remainder by zero fails at
@@ -116,7 +116,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
 /// also truthy where a condition is expected (see `BOOL`).
 #[oxdock_type(crate_path = "::oxdock_types", name = "INT", inline)]
 #[example(
-    name = "numeric ANY operands pass at runtime",
+    name = "numeric `ANY` operands pass at runtime",
     code = r###"
     # An ANY holding a number passes the runtime guard.
     LET $a: ANY = 2
@@ -132,7 +132,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
     "###
 )]
 #[example(
-    name = "numeric ANY holding text fails at runtime",
+    name = "numeric `ANY` holding text fails at runtime",
     fence_meta = "expect_error:\"arithmetic requires Int or Float, found STRING\"",
     code = r###"
     # An ANY holding text reaches the runtime guard, which names the found value.
@@ -141,7 +141,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
     "###
 )]
 #[example(
-    name = "concrete text beside ANY fails statically",
+    name = "concrete text beside `ANY` fails statically",
     fence_meta = "expect_error:\"arithmetic requires Int or Float\"",
     code = r###"
     # A concrete STRING beside ANY never defers: it can never become numeric, so the check fails before any step runs.
@@ -167,7 +167,7 @@ pub fn startup_descriptors() -> [(&'static str, &'static TypeDescriptor); 13] {
     "###
 )]
 #[example(
-    name = "FLOAT remainder fails statically",
+    name = "`FLOAT` remainder fails statically",
     fence_meta = "expect_error:\"modulo requires Int\"",
     code = r###"
     # FLOAT never takes a remainder, even beside an INT.
@@ -258,7 +258,7 @@ struct StringValue(pub String);
     "###
 )]
 #[example(
-    name = "ANY holding unparseable text fails at runtime",
+    name = "`ANY` holding unparseable text fails at runtime",
     fence_meta = "expect_error:\"condition requires a truthy value, found STRING\"",
     code = r###"
     # ANY defers to the runtime guard, which names the found value.
@@ -269,7 +269,7 @@ struct StringValue(pub String);
     "###
 )]
 #[example(
-    name = "short-circuited ANY operands never reach the guard",
+    name = "short-circuited `ANY` operands never reach the guard",
     code = r###"
     # false && skips the right operand, so the guard never sees the unparseable STRING.
     LET $x: ANY = "hello"

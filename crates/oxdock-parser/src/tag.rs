@@ -439,9 +439,10 @@ fn peek_second_alias(after: &str) -> Option<String> {
 }
 
 /// Optional `field:` or `field?:` prefix of one generic argument. A
-/// lowercase name followed by an optional `?` and `:` claims the
-/// prefix (recording optionality); anything else leaves the text
-/// untouched for the bare-argument path.
+/// lowercase-initial name (mixed case allowed: external keys such as
+/// `schemaVersion` stay typable) followed by an optional `?` and `:`
+/// claims the prefix (recording optionality); anything else leaves
+/// the text untouched for the bare-argument path.
 fn parse_spelled_field_name(text: &str) -> (Option<String>, bool, &str) {
     let mut chars = text.char_indices();
     let Some((_, first)) = chars.next() else {
@@ -452,7 +453,7 @@ fn parse_spelled_field_name(text: &str) -> (Option<String>, bool, &str) {
     };
     let mut end = first.len_utf8();
     for (idx, ch) in chars {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
+        if ch.is_ascii_lowercase() || ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_' {
             end = idx + ch.len_utf8();
         } else {
             break;
@@ -892,6 +893,45 @@ mod tests {
         assert_eq!(
             canonicalize_spelling("MAP<permit ? : PERMIT>"),
             "MAP<permit?: PERMIT>"
+        );
+    }
+
+    #[test]
+    fn mixed_case_field_spelling_parses_and_renders() {
+        // External JSON keys are often camelCase (`schemaVersion` on
+        // the shields badge schema): the field prefix accepts mixed
+        // case so such records stay precisely typable instead of
+        // forcing `MAP<ANY>`.
+        assert_eq!(
+            parse_spelling("MAP<schemaVersion: INT, label: STRING>").expect("parses"),
+            Spelled::Generic {
+                name: "MAP".to_string(),
+                args: vec![
+                    SpelledField {
+                        name: Some("schemaVersion".to_string()),
+                        optional: false,
+                        ty: Spelled::Named("INT".to_string()),
+                        default: None,
+                        alias: None,
+                    },
+                    SpelledField {
+                        name: Some("label".to_string()),
+                        optional: false,
+                        ty: Spelled::Named("STRING".to_string()),
+                        default: None,
+                        alias: None,
+                    },
+                ],
+                allow_extra: false,
+            }
+        );
+        assert_eq!(
+            canonicalize_spelling("MAP<schemaVersion:INT>"),
+            "MAP<schemaVersion: INT>"
+        );
+        assert_eq!(
+            canonicalize_spelling("MAP<schemaVersion?: INT, ...>"),
+            "MAP<schemaVersion?: INT, ...>"
         );
     }
 

@@ -485,6 +485,1001 @@ fn run_exec_treats_variable_values_as_opaque() {
 }
 
 #[test]
+fn run_variable_list_uses_direct_argv() {
+    // Issue #481: a LIST<STRING> held in a variable (here grown by a
+    // conditional LIST_APPEND) must spawn through direct argv exactly
+    // like the literal exec form, never a shell join.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $skip_verify: BOOL = true
+        LET $argv: LIST<STRING> = ["cargo", "publish", "--workspace", "--dry-run"]
+        IF $skip_verify {
+          LIST_APPEND $argv "--no-verify"
+        }
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].argv,
+        vec![
+            "cargo",
+            "publish",
+            "--workspace",
+            "--dry-run",
+            "--no-verify"
+        ]
+    );
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_keeps_elements_as_single_argv_words() {
+    // Elements holding spaces or shell metacharacters are already
+    // tokenized in a LIST<STRING>: each reaches the program as one
+    // literal argv word, never split or interpreted by a shell.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["echo", "hello world", "a; rm -rf x"]
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["echo", "hello world", "a; rm -rf x"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_capture_uses_direct_argv() {
+    // The capture form rides the same dispatch: LET ... = RUN $list
+    // spawns argv and binds the captured output.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["cargo", "--version"]
+        LET $out: STRING = RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    let (_, _, bindings) =
+        run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+            .expect("captured argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["cargo", "--version"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+    assert_eq!(bindings.get("out").and_then(|v| v.as_str()), Some(""));
+}
+
+#[test]
+fn run_string_variable_stays_on_shell_path() {
+    // A STRING variable is shell source text: it reaches the shell
+    // verbatim as one command string, pipes and all.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $prog: STRING = "echo hello | wc -c"
+        RUN $prog
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("shell run succeeds");
+    let runs = mock.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].script, "echo hello | wc -c");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_empty_list_fails_before_spawn() {
+    // Fail closed like literal RUN []: an empty LIST<STRING> has no
+    // program to spawn, so it errors before any process call.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = []
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("empty argv list must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form requires at least one argument"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_rejects_non_string_element_by_index() {
+    use oxdock_parser::{Arg, Expr, Value};
+
+    // A map element inside the variable list cannot become an argv
+    // word: the run fails keyed, naming the flattened element index,
+    // before any process call.
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("k".to_string(), Value::string("v".to_string()));
+    let steps = vec![
+        Step {
+            guard: None,
+            kind: StepKind::Bind {
+                var: "argv".into(),
+                decl_type: "LIST<ANY>".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(Expr::List(vec![
+                    Expr::Literal(Value::string("cargo".to_string())),
+                    Expr::Literal(Value::map(map)),
+                ])),
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+        Step {
+            guard: None,
+            kind: StepKind::Run(Arg::Expr(Expr::Var {
+                name: "argv".to_string(),
+            })),
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+    ];
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("non-string argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 1 must be a string, got map"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_from_function_parameter_uses_direct_argv() {
+    // The list arrives through a LIST<STRING> parameter: routing
+    // rides the evaluated value, so parameter lists take argv too.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        FUNC GO($argv: LIST<STRING>): VOID {
+          RUN $argv
+        }
+        LET $a: LIST<STRING> = ["echo", "from-param"]
+        GO($a)
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["echo", "from-param"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_function_returning_list_uses_direct_argv_once() {
+    // A call returning LIST<STRING> is a whole-expression list: it
+    // evaluates exactly once and spawns through direct argv. The
+    // capture inside MAKE is the witness: evaluated twice, the mock
+    // log would record it twice. The mock capture returns empty, so
+    // the returned list is ["echo", ""].
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        FUNC MAKE(): LIST<STRING> {
+          LET $v: STRING = RUN ["echo", "counted"]
+          RETURN ["echo", $v]
+        }
+        RUN MAKE()
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].argv, vec!["echo", "counted"]);
+    assert_eq!(runs[1].argv, vec!["echo", ""]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_elements_stay_opaque() {
+    // Template-looking text held inside list elements is data, never
+    // re-expanded: the escaped literal reaches argv byte-identical.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        ENV SECRET=leaked
+        LET $argv: LIST<STRING> = ["echo", "\{{ env:SECRET }}"]
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["echo", "{{ env:SECRET }}"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_flattens_like_literal_exec_form() {
+    // Consistency pin: a variable list flattens through the same
+    // owner as literal RUN [...]: nested lists recurse, scalars
+    // stringify, strings stay single words.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<ANY> = ["echo", ["a b", 3], true]
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["echo", "a b", "3", "true"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_in_async_block_spawns_argv() {
+    // ASYNC rides the same dispatch: inside_async spawns background
+    // argv (the literal exec form path), never a background shell.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["server", "--flag"]
+        LET $t: HANDLE<VOID> = ASYNC {
+          RUN $argv
+        }
+        AWAIT $t
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("async argv run succeeds");
+    let spawns = mock.argv_spawn_log();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].argv, vec!["server", "--flag"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+    assert!(
+        mock.spawn_log().is_empty(),
+        "no shell spawn may be recorded"
+    );
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "background spawn must not record a foreground run"
+    );
+}
+
+/// Hand-built `LET $argv: LIST<ANY> = [...]` plus `RUN $argv` steps:
+/// one builder for the flattened-index tests below.
+fn argv_bind_run_steps(elems: Vec<oxdock_parser::Expr>) -> Vec<Step> {
+    use oxdock_parser::{Arg, Expr};
+    vec![
+        Step {
+            guard: None,
+            kind: StepKind::Bind {
+                var: "argv".into(),
+                decl_type: "LIST<ANY>".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(Expr::List(elems)),
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+        Step {
+            guard: None,
+            kind: StepKind::Run(Arg::Expr(Expr::Var {
+                name: "argv".to_string(),
+            })),
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+    ]
+}
+
+#[test]
+fn run_list_with_extra_token_fails_closed_statically() {
+    // SEV-1 regression: appending one token to `RUN $list` must not
+    // silently flip back to unescaped shell joining. A statically
+    // LIST<STRING> parts slot fails the check gate before any spawn.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["cargo", "publish"]
+        RUN $argv extra
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("mixed shell line with LIST must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("cannot expand LIST value in shell-form RUN"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_command_with_list_arg_fails_closed_statically() {
+    // `RUN echo $list`: the list parts slot is statically LIST, so
+    // the check gate rejects it before the shell ever sees a join.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN echo $argv
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("shell line expanding LIST must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+                "{err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_list_in_shell_template_fails_closed_statically() {
+    // `RUN echo "{{ $list }}"`: the placeholder is statically LIST,
+    // so the template gate rejects it like the parts slot.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN echo "{{ $argv }}"
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("shell template expanding LIST must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+                "{err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_any_list_in_shell_line_fails_at_runtime() {
+    // An ANY-typed binding hides the list shape from the static
+    // gate: the runtime guard owns the same rule and fails before
+    // spawn with the eval key.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $words: ANY = ["ab", "cd"]
+        RUN echo $words
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("ANY list in shell line must fail at runtime"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("STD::SHELL_JOIN_ARGS($list)"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_list_bare_sigil_in_shell_text_fails_closed_statically() {
+    // Embedded bare sigil (`hi-$argv`): the static bare-sigil scan
+    // sees the live LIST<STRING> binding and fails the check gate
+    // before the `$var` post-pass (or any spawn) runs.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN echo hi-$argv
+    "#});
+    let mock = MockProcessManager::default();
+    match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("bare-sigil LIST in shell text must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+                "{err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_shell_join_args_in_template_stays_legal() {
+    // Boundary: explicitly joining a list to shell text stays
+    // legal. The placeholder call argument is an input, not a
+    // rendered list, so neither gate fires.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab", "cd"]
+        RUN echo "{{ STD::SHELL_JOIN_ARGS($argv) }}"
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("explicit shell join succeeds");
+    let runs = mock.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].script, "echo ab cd");
+}
+
+/// Run one script that must fail before any spawn; returns the mock
+/// (for zero-spawn pins) and the failure.
+fn run_fails_before_spawn(script: &str) -> (MockProcessManager, oxdock_diagnostics::Diagnostic) {
+    let fs = MockFs::new();
+    let steps = parse_entry(script);
+    let mock = MockProcessManager::default();
+    let err = match run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("script must fail before spawn"),
+        Err(err) => err,
+    };
+    (mock, err)
+}
+
+fn assert_no_spawns(mock: &MockProcessManager) {
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_single_token_template_list_fails_closed_statically() {
+    // `RUN "{{ $list }}"` alone: the placeholder is statically
+    // LIST, so the check gate rejects it like the mixed line.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN "{{ $argv }}"
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_single_token_template_any_list_fails_at_runtime() {
+    // Same single-token shape through an ANY holding: the static
+    // gate cannot see the list, so the runtime template guard
+    // owns the rejection.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        RUN "{{ $argv }}"
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_paren_whole_arg_list_fails_closed_statically() {
+    // Parenthesized whole-arg shell text: the placeholder inside
+    // the group is statically LIST and fails the check gate.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN ("echo {{ $argv }}")
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_paren_whole_arg_any_list_fails_at_runtime() {
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        RUN ("echo {{ $argv }}")
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_block_whole_arg_list_fails_closed_statically() {
+    // Inline block whole-arg: the `RETURN` literal reaches shell
+    // text through block execution, so the shell gate rides the
+    // block inference and rejects the statically LIST placeholder.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN { RETURN "echo {{ $argv }}" }
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_block_whole_arg_any_list_fails_at_runtime() {
+    // Block whole-arg through ANY: the runtime gate rides the
+    // block's steps (same execution state), so the `RETURN`
+    // literal fails closed instead of space-joining.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        RUN { RETURN "echo {{ $argv }}" }
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_block_rpn_constant_list_fails_at_runtime() {
+    // RPN constant inside the block `RETURN`: the compiled-math
+    // literal expands under the same runtime gate as plain
+    // literals, so an ANY-held list fails closed there too.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        LET $flag: BOOL = true
+        RUN { RETURN "{{ $argv }}" == $flag }
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_expr_part_paren_list_fails_closed_statically() {
+    // Expression part carrying parenthesized template text: the
+    // part is statically LIST-shaped and fails the check gate.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: LIST<STRING> = ["ab | rev"]
+        RUN echo ("{{ $argv }}")
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_expr_part_paren_any_list_fails_at_runtime() {
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        RUN echo ("{{ $argv }}")
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_template_call_returning_list_fails_statically() {
+    // A template call whose host return is statically LIST would
+    // space-join into the shell string: the placeholder gate
+    // reads the callee's return tag and fails the check.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        IMPORT [STD]
+        RUN echo "{{ STD::SHELL_SPLIT_ARGS('a b') }}"
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_template_call_returning_list_fails_statically_untaken() {
+    // Same call behind an untaken branch: static validation
+    // covers dead paths, so the check gate still rejects it.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        IMPORT [STD]
+        IF false {
+          RUN echo "{{ STD::SHELL_SPLIT_ARGS('a b') }}"
+        }
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_any_list_bare_sigil_in_shell_text_fails_at_runtime() {
+    // Bare sigil through ANY: statically invisible, so the
+    // runtime `$var` post-pass guard owns the rejection.
+    let (mock, err) = run_fails_before_spawn(indoc! {r#"
+        LET $argv: ANY = ["ab | rev"]
+        RUN echo hi-$argv
+    "#});
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_RUN_LIST_IN_SHELL);
+    assert_no_spawns(&mock);
+}
+
+#[test]
+fn run_block_returning_string_still_uses_shell() {
+    // Boundary: a block returning plain shell text (no list
+    // expansion) still takes the shell form unchanged.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        RUN { RETURN "echo hi" }
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("block shell text succeeds");
+    let runs = mock.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].script, "echo hi");
+}
+
+#[test]
+fn run_func_returning_shell_string_keeps_body_expansion() {
+    // Boundary: the shell gate clears across a script `FUNC`
+    // boundary, so a function may build shell text from its
+    // arguments with ordinary template expansion; the caller
+    // receives a `STRING` and keeps the shell form.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        FUNC MAKE($p: LIST<STRING>): STRING {
+          RETURN "echo {{ $p }}"
+        }
+        LET $argv: LIST<STRING> = ["hi", "there"]
+        RUN MAKE($argv)
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("function-built shell text succeeds");
+    let runs = mock.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].script, "echo hi there");
+}
+
+#[test]
+fn run_variable_nested_list_map_reports_flattened_index() {
+    use oxdock_parser::{Expr, Value};
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("k".to_string(), Value::string("v".to_string()));
+    let steps = argv_bind_run_steps(vec![
+        Expr::Literal(Value::string("cargo".to_string())),
+        Expr::List(vec![
+            Expr::Literal(Value::string("build".to_string())),
+            Expr::Literal(Value::string("--release".to_string())),
+        ]),
+        Expr::Literal(Value::map(map)),
+    ]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("non-string argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 3 must be a string, got map"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_empty_nested_list_map_reports_index_zero() {
+    use oxdock_parser::{Expr, Value};
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("k".to_string(), Value::string("v".to_string()));
+    let steps = argv_bind_run_steps(vec![Expr::List(vec![]), Expr::Literal(Value::map(map))]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("non-string argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 0 must be a string, got map"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_all_empty_nested_lists_fail_before_spawn() {
+    use oxdock_parser::Expr;
+    let steps = argv_bind_run_steps(vec![Expr::List(vec![]), Expr::List(vec![])]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("empty flattened argv must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
+                "{err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_pipe_element_reports_flattened_index() {
+    use oxdock_parser::{Expr, Value};
+    let steps = argv_bind_run_steps(vec![
+        Expr::Literal(Value::string("echo".to_string())),
+        Expr::Literal(Value::pipe_fresh()),
+    ]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("pipe argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 1: cannot pass PIPE"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_semaphore_element_reports_flattened_index() {
+    use oxdock_parser::{Expr, Value};
+    let steps = argv_bind_run_steps(vec![
+        Expr::Literal(Value::string("echo".to_string())),
+        Expr::List(vec![Expr::Literal(Value::string("x".to_string()))]),
+        Expr::Literal(Value::semaphore(1)),
+    ]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("semaphore argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 2: cannot pass SEMAPHORE"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_permit_element_reports_flattened_index() {
+    use oxdock_parser::{Expr, Value};
+    let sem = Value::semaphore(1)
+        .as_semaphore()
+        .expect("semaphore backend");
+    let steps = argv_bind_run_steps(vec![Expr::Literal(Value::permit(&sem))]);
+    let root = GuardedPath::new_root_from_str(".").unwrap();
+    let mock = MockProcessManager::default();
+    let fs = Box::new(PathResolver::new_guarded(root.clone(), root.clone()).unwrap());
+    match run_steps_with_manager(fs, &steps, mock.clone(), ExecIo::new()) {
+        Ok(_) => panic!("permit argv element must fail"),
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
+                "{err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("RUN exec form element 0: cannot pass PERMIT"),
+                "unexpected error: {err:#}"
+            );
+        }
+    }
+    assert!(mock.recorded_runs().is_empty(), "no shell call may spawn");
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "no argv call may spawn"
+    );
+}
+
+#[test]
+fn run_variable_list_path_typed_uses_direct_argv() {
+    // A LIST<PATH> value takes the same direct-argv path: each path
+    // element flattens to its text as one literal word.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $argv: LIST<PATH> = [PATH_JOIN("bin", "echo"), PATH_JOIN("hello world", "x.txt")]
+        RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("path-list argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv.len(), 2);
+    assert!(
+        runs[0].argv[0].ends_with("echo"),
+        "argv: {:?}",
+        runs[0].argv
+    );
+    assert!(
+        runs[0].argv[1].contains("hello world"),
+        "space stays inside one word: {:?}",
+        runs[0].argv
+    );
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
+fn run_variable_list_in_timeout_spawns_argv() {
+    // TIMEOUT rides the same dispatch as ASYNC: the inner run
+    // spawns direct argv, never a shell.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["echo", "hi"]
+        TIMEOUT 30s RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("timeout argv run succeeds");
+    // TIMEOUT executes its body on the spawn path: the shared log is
+    // the argv spawn log, never a shell spawn.
+    let spawns = mock.argv_spawn_log();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].argv, vec!["echo", "hi"]);
+    assert!(
+        mock.spawn_log().is_empty(),
+        "no shell spawn may be recorded"
+    );
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+    assert!(
+        mock.recorded_argv_runs().is_empty(),
+        "timeout spawn must not record a foreground run"
+    );
+}
+
+#[test]
+fn run_variable_list_in_with_io_spawns_argv() {
+    // WITH_IO rides the same dispatch: stdout binding wraps the
+    // direct-argv spawn, never a shell.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $argv: LIST<STRING> = ["echo", "hi"]
+        LET $p: PIPE
+        WITH_IO [stdout=$p] RUN $argv
+    "#});
+    let mock = MockProcessManager::default();
+    run_steps_with_manager(Box::new(fs), &steps, mock.clone(), ExecIo::new())
+        .expect("with-io argv run succeeds");
+    let runs = mock.recorded_argv_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].argv, vec!["echo", "hi"]);
+    assert!(
+        mock.recorded_runs().is_empty(),
+        "no shell call may be recorded"
+    );
+}
+
+#[test]
 fn async_completion_short_circuits_pipeline() {
     let root = GuardedPath::new_root_from_str(".").unwrap();
     let steps = vec![
@@ -1291,6 +2286,7 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         next_task_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         live_tasks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         inside_async: false,
+        in_run_shell_arg: false,
         keeper_expiry: None,
         cancellable: false,
         reap_floor: None,
@@ -6110,10 +7106,33 @@ fn parse_text_matches_file_loader_and_placeholder() {
     "#})
     .expect("parse ok");
     let (_, files) = run_with_mock_fs(&steps);
-    assert_eq!(file_content(&files, "parity.txt"), b"{\"a\":1}\n");
+    assert_eq!(file_content(&files, "parity.txt"), b"{\"a\":1}");
     assert_eq!(
         file_content(&files, "expanded.txt"),
         b"parsed \"a\": 1 and \"a\": 1"
+    );
+}
+
+#[test]
+fn to_json_placeholder_forms_match_let_forms() {
+    // Pure placeholder calls carry the same argument counts as LET
+    // calls: omitted options fill `{}` compact, and an inline
+    // options literal pretty-prints, byte for byte.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = PARSE_JSON("{\"b\": 1, \"a\": [true]}")
+        WRITE compact.txt "{{ STD::TO_JSON($m) }}"
+        WRITE pretty.txt "{{ STD::TO_JSON($m, {pretty: true}) }}"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(
+        file_content(&files, "compact.txt"),
+        b"{\"a\":[true],\"b\":1}"
+    );
+    assert_eq!(
+        file_content(&files, "pretty.txt"),
+        b"{\n  \"a\": [\n    true\n  ],\n  \"b\": 1\n}"
     );
 }
 
@@ -6329,7 +7348,7 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
         indoc! {r#"
             IMPORT [STD]
             TYPE P = MAP<name: STRING, ...>
-            LET $d: MAP<ANY> = TYPE_DESCRIBE("P")
+            LET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("P")
             ASSERT_EQ $d.summary "Script type alias for MAP<name: STRING, ...>."
         "#},
     ] {
@@ -6378,6 +7397,170 @@ fn open_record_binds_pinned_fields_and_rejects_unpinned_reads() {
         assert!(
             format!("{err:#}").contains(needle),
             "error must name {needle:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_of_any_binds_into_record_with_runtime_shape_check() {
+    // Accepted side: a `MAP<ANY>`-typed value (the `LOAD_TOML`
+    // shape) binds straight into its declared record at `LET`
+    // and call arguments, with the runtime shape check deciding
+    // field by field; list elements narrow the same way.
+    for script in [
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            LET $m: MAP<ANY> = LOAD_TOML("cfg.toml")
+            LET $r: MAP<version: STRING, ...> = $m
+            ASSERT_EQ $r.version "1.2.3"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC READ_VERSION($m: MAP<version?: STRING, ...>): STRING {
+                IF HAS_KEY($m, "version") {
+                    RETURN $m.version
+                }
+                RETURN "none"
+            }
+            LET $m: MAP<ANY> = {version: "4.5.6"}
+            LET $v: STRING = READ_VERSION($m)
+            ASSERT_EQ $v "4.5.6"
+        "#},
+        indoc! {r#"
+            LET $list: LIST<MAP<ANY>> = [{name: "demo", version: "1.2.3"}]
+            LET $pkgs: LIST<MAP<name: STRING, version: STRING, ...>> = $list
+            ASSERT_EQ $pkgs.0.name "demo"
+        "#},
+        indoc! {r#"
+            LET $m: MAP<MAP<ANY>> = {a: {name: "x"}}
+            LET $r: MAP<MAP<name: STRING, ...>> = $m
+            ASSERT_EQ $r.a.name "x"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+            CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+            ASSERT_EQ $R.version "1.2.3"
+        "#},
+    ] {
+        run_script_outcome(script)
+            .unwrap_or_else(|err| panic!("narrowing script must pass: {err:#}"));
+    }
+    // Rejected side: a mistyped pinned field fails the bind naming
+    // its path, and `RETURN` keeps the zero-conversion rejection
+    // (no runtime recheck on the return plan).
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<ANY> = {version: 7}
+                LET $r: MAP<version?: STRING, ...> = $m
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<ANY>> = [{name: 7}]
+                LET $pkgs: LIST<MAP<name: STRING, ...>> = $list
+            "#},
+            "$[0].name: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                FUNC F($m: MAP<ANY>): MAP<version: STRING, ...> {
+                    RETURN $m
+                }
+            "#},
+            "MAP<version: STRING, ...>",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "bad.toml" "version = 7\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("bad.toml")
+            "#},
+            "$.version: expected STRING, got INT",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                WRITE "cfg.toml" "version = \"1.2.3\"\nextra = 1\n"
+                CONST $R: MAP<version: STRING, ...> = LOAD_TOML("cfg.toml")
+                LET $z: MAP<version: STRING, x: INT, ...> = MAP_SET($R, "x", 1)
+            "#},
+            "cannot mutate CONST",
+        ),
+    ] {
+        let err = run_script_outcome(script).expect_err("bad narrowing must fail closed");
+        // The top diagnostic names the failed step; the deciding
+        // cause (a mistyped field path, the CONST freeze) rides
+        // the source chain, so walk it the way the CLI render does.
+        let mut text = format!("{err:#}");
+        let mut cause = std::error::Error::source(&err);
+        while let Some(node) = cause {
+            text.push_str(&node.to_string());
+            cause = node.source();
+        }
+        assert!(text.contains(needle), "error must name {needle:?}: {text}");
+    }
+    // Homogeneous maps prove their element statically: only the
+    // explicit `MAP<ANY>` element defers to the runtime shape
+    // walk, so a `MAP<STRING>` into a record (directly, through a
+    // list element, as a map-of-records element, or inside an
+    // untaken branch) fails the check naming both shapes instead
+    // of passing until execution.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                LET $r: MAP<version: INT, ...> = $m
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<STRING> = {version: "bad"}
+                IF false {
+                    LET $r: MAP<version: INT, ...> = $m
+                }
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+        (
+            indoc! {r#"
+                LET $list: LIST<MAP<STRING>> = [{version: "bad"}]
+                LET $pkgs: LIST<MAP<version: INT, ...>> = $list
+            "#},
+            "[0].version: TypeMismatch: expected `INT`, got `STRING`",
+        ),
+        (
+            indoc! {r#"
+                LET $m: MAP<INT> = {a: 1}
+                LET $r: MAP<MAP<name: STRING, ...>> = $m
+            "#},
+            "expected `MAP<name: STRING, ...>`, got `INT`",
+        ),
+        (
+            indoc! {r#"
+                CONST $M: MAP<STRING> = {version: "bad"}
+                CONST $R: MAP<version: INT, ...> = $M
+            "#},
+            "expected `MAP<version: INT, ...>`, got `MAP<STRING>`",
+        ),
+    ] {
+        let err =
+            run_script_outcome(script).expect_err("homogeneous narrowing must fail statically");
+        assert_eq!(
+            err.key(),
+            diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH,
+            "static rejection must carry the exact-mismatch key: {err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(needle)
+                && !text.contains(": expected INT, got STRING")
+                && !text.contains(": expected STRING, got INT"),
+            "error must name both shapes statically, never the runtime walk: {err:#}"
         );
     }
 }
@@ -6821,7 +8004,7 @@ fn builtin_union_signatures_are_honest() {
     assert_eq!(signature("STD::GLOB"), "STRING|PATH");
     assert_eq!(
         signature("STD::TO_JSON"),
-        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP"
+        "STRING|INT|FLOAT|BOOL|NULL|PATH|LIST|MAP, MAP"
     );
 }
 
@@ -6958,18 +8141,85 @@ fn func_trailing_return_after_loop_passes() {
 }
 
 #[test]
-fn describe_spells_union_sets() {
+fn func_describe_spells_union_sets() {
     // Introspection renders the same admission sets the boundary
     // enforces: converters name their inputs, path funcs name
     // `STRING|PATH`, strict consumers name `INT`.
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
-        LET $int: MAP<ANY> = DESCRIBE("STD::INT")
+        LET $int: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
         ASSERT_EQ $int.params.0.param_type "INT|FLOAT|STRING|BOOL"
-        LET $glob: MAP<ANY> = DESCRIBE("STD::GLOB")
+        LET $glob: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::GLOB")
         ASSERT_EQ $glob.params.0.param_type "STRING|PATH"
-        LET $fmt: MAP<ANY> = DESCRIBE("STD::FORMAT_BYTE_COUNT")
+        LET $fmt: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::FORMAT_BYTE_COUNT")
         ASSERT_EQ $fmt.params.0.param_type "INT"
+        WRITE out.txt "done"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn func_describe_result_binds_as_func_describe_info() {
+    // The registered `FUNC_DESCRIBE_INFO` schema is the bindable name for
+    // the result bundle: scripts pin the closed shape by name
+    // instead of restating it, nested param entries ride the same
+    // tag, and the name resolves through `TYPE_DESCRIBE` like every
+    // seeded schema.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+        ASSERT_EQ $info.name "STD::INT"
+        ASSERT_EQ $info.returns "INT"
+        ASSERT_EQ $info.params.0.param_type "INT|FLOAT|STRING|BOOL"
+        LET $td: MAP<name: STRING, ...> = TYPE_DESCRIBE("FUNC_DESCRIBE_INFO")
+        ASSERT_EQ $td.name "FUNC_DESCRIBE_INFO"
+        WRITE out.txt "done"
+    "#})
+    .expect("parse ok");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn describe_fails_closed_as_unknown_function_after_rename() {
+    // The function describer answers only to FUNC_DESCRIBE now: a
+    // script still calling DESCRIBE fails closed at parse time as an
+    // unknown function, with no alias path keeping the old spelling
+    // alive. The adjacent legal spelling still resolves.
+    let err = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = DESCRIBE("STD::INT")
+    "#})
+    .expect_err("DESCRIBE must fail closed as an unknown function");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
+    assert!(
+        format!("{err:#}").contains("unknown function `DESCRIBE`"),
+        "error names the retired spelling: {err:#}"
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
+        ASSERT_EQ $info.name "STD::INT"
+        WRITE out.txt "done"
+    "#})
+    .expect("FUNC_DESCRIBE parses");
+    let (_, files) = run_with_mock_fs(&steps);
+    assert_eq!(file_content(&files, "out.txt"), b"done");
+}
+
+#[test]
+fn type_describe_result_binds_as_type_describe_info() {
+    // Same seeded-schema rule for `TYPE_DESCRIBE`: the result binds
+    // by its registered name, and the name itself describes through
+    // `TYPE_DESCRIBE` like every seeded schema.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")
+        ASSERT_EQ $info.name "STRING"
+        LET $td: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TYPE_DESCRIBE_INFO")
+        ASSERT_EQ $td.name "TYPE_DESCRIBE_INFO"
         WRITE out.txt "done"
     "#})
     .expect("parse ok");
@@ -16106,6 +17356,355 @@ fn merge_maps_rejects_unknown_policy_at_boundary() {
 }
 
 #[test]
+fn map_get_reads_single_keys_and_nested_paths() {
+    // Present keys and leaves return verbatim at every depth, absent
+    // segments at the first, middle, and last level return the
+    // caller default, an empty path returns the input, and a LIST
+    // leaf binds for ordinary index syntax to finish the lookup.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $single: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+        LET $get_hit: INT = MAP_GET($single, "a", 0)
+        LET $get_miss: INT = MAP_GET($single, "b", 9)
+        LET $list_one: INT = MAP_GET($single, ["a"], 0)
+        LET $m: MAP<ANY> = {workspace: {metadata: {release: {github: {installer_variant: "oxdock", bins: ["oxdock"]}}}}}
+        LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
+        LET $gh: MAP<ANY> = MAP_GET($m, ["workspace", "metadata", "release", "github"], {})
+        LET $gh_variant: STRING = $gh.installer_variant
+        LET $absent_first: STRING = MAP_GET($m, ["nope", "metadata"], "fallback")
+        LET $absent_middle: STRING = MAP_GET($m, ["workspace", "nope", "release"], "fallback")
+        LET $absent_last: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "fallback")
+        LET $same: MAP<ANY> = MAP_GET($m, [], {})
+        LET $same_len: INT = LEN($same)
+        LET $bins: LIST<STRING> = MAP_GET($m, ["workspace", "metadata", "release", "github", "bins"], [])
+        LET $bin0: STRING = $bins.0
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("map accessors evaluate");
+    assert_eq!(bindings.get("get_hit").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(bindings.get("get_miss").and_then(|v| v.as_i64()), Some(9));
+    assert_eq!(bindings.get("list_one").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(
+        bindings.get("variant").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+    assert_eq!(
+        bindings.get("gh_variant").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+    for name in ["absent_first", "absent_middle", "absent_last"] {
+        assert_eq!(
+            bindings.get(name).and_then(|v| v.as_str()),
+            Some("fallback"),
+            "{name} returns the default: {bindings:?}"
+        );
+    }
+    assert_eq!(
+        bindings.get("same_len").and_then(|v| v.as_i64()),
+        Some(1),
+        "empty path returns the input map: {bindings:?}"
+    );
+    assert_eq!(
+        bindings.get("bin0").and_then(|v| v.as_str()),
+        Some("oxdock")
+    );
+}
+
+#[test]
+fn map_get_non_map_intermediate_fails_naming_consumed_prefix() {
+    // A present-but-non-MAP intermediate fails closed with the keyed
+    // diagnostic naming the consumed prefix, at the first segment
+    // and deeper alike: wrong shapes never silently become the
+    // default.
+    for (script, prefix) in [
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {workspace: "nope"}
+                LET $v: STRING = MAP_GET($m, ["workspace", "metadata", "release"], "")
+            "#},
+            "workspace",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {workspace: {metadata: "nope"}}
+                LET $v: STRING = MAP_GET($m, ["workspace", "metadata", "release"], "")
+            "#},
+            "workspace.metadata",
+        ),
+    ] {
+        let steps = crate::parse_script(script).expect("parses");
+        let err = match run_steps_with_manager(
+            Box::new(MockFs::new()),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        ) {
+            Ok(_) => panic!("non-map intermediate must fail: {script}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_CALL_FAILED);
+        use std::error::Error as _;
+        let inner = err
+            .source()
+            .and_then(|cause| cause.downcast_ref::<oxdock_diagnostics::Diagnostic>())
+            .expect("call failure carries the MAP_GET diagnostic as source");
+        assert_eq!(
+            inner.key(),
+            diagnostics::KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE,
+            "script: {script}"
+        );
+        assert_eq!(
+            inner.message(),
+            format!("MAP_GET path '{prefix}' is STRING, not MAP")
+        );
+        assert!(
+            format!("{err:#}").contains("function `STD::MAP_GET` failed"),
+            "outer wrapper names the function: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_get_wrong_typed_leaf_fails_typed_rebind() {
+    // DIG returns the found value verbatim as ANY, so a leaf of the
+    // wrong shape fails the typed LET rebind instead of coercing
+    // through the default.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "text"}}
+        LET $x: INT = MAP_GET($m, ["a", "b"], 0)
+    "#})
+    .expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("wrong-typed leaf must fail the INT rebind"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
+fn get_fails_closed_as_unknown_function_after_rename() {
+    // The single-level getter answers only to MAP_GET now: a script
+    // still calling GET fails closed at parse time as an unknown
+    // function, with no alias path keeping the old spelling alive.
+    let err = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+        LET $x: INT = GET($m, "a", 0)
+    "#})
+    .expect_err("GET must fail closed as an unknown function");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ENGINE_PARSE_FAILED);
+    assert!(
+        format!("{err:#}").contains("unknown function `GET`"),
+        "error names the retired spelling: {err:#}"
+    );
+}
+
+#[test]
+fn map_get_rejects_any_typed_bad_arguments_statically() {
+    // An untyped ANY holding a non-MAP (or a non-LIST path) never
+    // reaches the host body: the static check rejects ANY flowing
+    // into the declared MAP<ANY> / LIST<STRING> parameters first,
+    // in LET position and in template position alike. The adjacent
+    // legal shapes (typed MAP / LIST<STRING> bindings) pass in
+    // map_get_reads_single_keys_and_nested_paths.
+    for (script, needle) in [
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $v: STRING = MAP_GET($bad, ["a"], "")
+            "#},
+            "MAP_GET() argument `$map`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $v: STRING = MAP_GET($bad, "a", "")
+            "#},
+            "MAP_GET() argument `$map`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $m: MAP<ANY> = {a: 1}
+                LET $p: ANY = [1]
+                LET $v: STRING = MAP_GET($m, $p, "")
+            "#},
+            "MAP_GET() argument `$key`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                LET $bad: ANY = "nope"
+                LET $path: LIST<STRING> = ["a"]
+                LET $s: STRING = 'v:{{ STD::MAP_GET($bad, $path, "fallback") }}'
+            "#},
+            "`$map`",
+        ),
+    ] {
+        let steps = crate::parse_script(script).expect("parses");
+        let err = match run_steps_with_manager(
+            Box::new(MockFs::new()),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        ) {
+            Ok(_) => panic!("ANY-typed bad argument must fail statically: {script}"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.key(),
+            diagnostics::KEY_DSL_CHECK_ANY_INTO_CONCRETE,
+            "script: {script}"
+        );
+        assert!(
+            format!("{err:#}").contains(needle),
+            "error names the offending argument {needle}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn map_get_rejects_non_string_path_elements_at_boundary() {
+    // A statically LIST<ANY> path slips past the static check (ANY
+    // elements are compatible), so the boundary extractor owns the
+    // shape: the INT element fails the STRING|LIST<STRING> union,
+    // wrapped as a call failure. The adjacent legal LIST<STRING>
+    // path digs.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "inner"}}
+        LET $p: LIST<STRING> = ["a", "b"]
+        LET $ok: STRING = MAP_GET($m, $p, "fallback")
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("string path digs");
+    assert_eq!(bindings.get("ok").and_then(|v| v.as_str()), Some("inner"));
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: 1}
+        LET $p: LIST<ANY> = [1]
+        LET $v: STRING = MAP_GET($m, $p, "")
+    "#})
+    .expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("non-string path element must fail at the boundary"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_CALL_FAILED);
+    use std::error::Error as _;
+    let inner = err
+        .source()
+        .and_then(|cause| cause.downcast_ref::<oxdock_diagnostics::Diagnostic>())
+        .expect("call failure carries the boundary diagnostic as source");
+    assert_eq!(inner.key(), "dsl.type.mismatch");
+    assert_eq!(
+        inner.message(),
+        "MAP_GET() argument `$key`: expected STRING|LIST<STRING>, got LIST"
+    );
+}
+
+#[test]
+fn map_get_works_in_template_and_condition_positions() {
+    // Pure builtins run in every expression position the docs
+    // advertise: template placeholders (list-literal path included)
+    // and compiled IF conditions, not only LET initializers. A
+    // segment containing a dot is one key, never two levels.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = {a: {b: "inner"}, n: 7}
+        LET $s: STRING = 'get:{{ STD::MAP_GET($m, "n", 0) }}:dig:{{ STD::MAP_GET($m, ["a", "b"], "fallback") }}:miss:{{ STD::MAP_GET($m, ["a", "nope"], "fallback") }}'
+        LET $hit_dig: BOOL = false
+        LET $hit_get: BOOL = false
+        IF MAP_GET($m, ["a", "b"], "") == "inner" {
+          $hit_dig = true
+        }
+        IF MAP_GET($m, "n", 0) == 7 {
+          $hit_get = true
+        }
+        LET $dotm: MAP<ANY> = {"a.b": "flat", a: {b: "nested"}}
+        LET $dot_flat: STRING = MAP_GET($dotm, ["a.b"], "fallback")
+        LET $dot_nested: STRING = MAP_GET($dotm, ["a", "b"], "fallback")
+        LET $files: MAP<ANY> = {"Cargo.toml": "manifest"}
+        LET $fname: STRING = "Cargo.toml"
+        LET $file_hit: STRING = MAP_GET($files, $fname, "fallback")
+        LET $emptym: MAP<ANY> = {"": "blank", a: {b: "nested"}}
+        LET $blank_hit: STRING = MAP_GET($emptym, "", "fallback")
+        LET $same: MAP<ANY> = MAP_GET($emptym, [], {})
+        LET $same_len: INT = LEN($same)
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("template and condition positions evaluate");
+    assert_eq!(
+        bindings.get("s").and_then(|v| v.as_str()),
+        Some("get:7:dig:inner:miss:fallback")
+    );
+    assert_eq!(
+        bindings.get("hit_dig").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        bindings.get("hit_get").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        bindings.get("dot_flat").and_then(|v| v.as_str()),
+        Some("flat")
+    );
+    assert_eq!(
+        bindings.get("dot_nested").and_then(|v| v.as_str()),
+        Some("nested")
+    );
+    // A dynamic STRING key is never parsed: "Cargo.toml" and ""
+    // stay single literal keys, while [] alone means empty path.
+    assert_eq!(
+        bindings.get("file_hit").and_then(|v| v.as_str()),
+        Some("manifest")
+    );
+    assert_eq!(
+        bindings.get("blank_hit").and_then(|v| v.as_str()),
+        Some("blank")
+    );
+    assert_eq!(
+        bindings.get("same_len").and_then(|v| v.as_i64()),
+        Some(2),
+        "empty LIST returns the input map: {bindings:?}"
+    );
+}
+
+#[test]
 fn check_options_enforces_present_values() {
     // Declared option values check through the single shape path:
     // unknown keys fail as before, present wrong-typed values fail
@@ -16170,6 +17769,7 @@ fn function_names_match_registry() {
         FUNC_LEN,
         FUNC_LOAD_JSON,
         FUNC_LOAD_TOML,
+        FUNC_MAP_GET,
         FUNC_MAP_SET,
         FUNC_MERGE_MAPS,
         FUNC_PARSE_ARGS,
@@ -16227,7 +17827,7 @@ fn returns_gate_covers_std_builtins() {
 fn run_start_rejects_unknown_type_tags() {
     // Typo'd `returns` and `params` labels fail before the first step
     // runs, listing every known type. Previously a bad `returns` label
-    // lived forever as a lie in DESCRIBE output and generated docs:
+    // lived forever as a lie in FUNC_DESCRIBE output and generated docs:
     // nothing read it but introspection.
     /// Opaque handle minted here and never registered.
     #[oxdock_func_macro::oxdock_type(name = "TEST_UNREGISTERED")]
@@ -20381,7 +21981,7 @@ fn retained_nested_func_introspection_lists_live_and_describes_bound() {
     // N2 listing parity e2e: a nested `FUNC` lists in `FUNCTIONS()`
     // and describes from its bound row while its block is live
     // (registration order: defined-and-live entries list), and
-    // leaves the listing when the block scope exits. `DESCRIBE()`
+    // leaves the listing when the block scope exits. `FUNC_DESCRIBE()`
     // reports the bound param/return shapes.
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"
@@ -20393,7 +21993,7 @@ fn retained_nested_func_introspection_lists_live_and_describes_bound() {
             }
             LET $names: LIST<STRING> = FUNCTIONS()
             ASSERT_CONTAINS $names "SCRIPT::INNER"
-            LET $info: MAP<ANY> = DESCRIBE("SCRIPT::INNER")
+            LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::INNER")
             ASSERT_EQ $info.name "SCRIPT::INNER"
             ASSERT_CONTAINS $info.returns "STRING"
             LET $v: STRING = INNER(41)
@@ -25901,6 +27501,7 @@ fn workflow_inline_scripts_pass_static_gate() {
                 next_task_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 live_tasks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 inside_async: false,
+                in_run_shell_arg: false,
                 keeper_expiry: None,
                 cancellable: false,
                 reap_floor: None,
@@ -31873,7 +33474,7 @@ fn retention_sources_script_describe_over_registry() {
     // Sourcing-direction pin: script introspection projects the
     // bound retention table, not the registry copy. Define through
     // spelling (registry holds `STRING`), then publish a verified
-    // retention row with different tags (`INT`): `DESCRIBE()` and
+    // retention row with different tags (`INT`): `FUNC_DESCRIBE()` and
     // `FUNCTIONS()` metadata report the retention tags. Removing the
     // swap returns the registry copy and fails this pin.
     use super::import::ENTRY_UNIT;
@@ -31951,7 +33552,9 @@ fn retention_sources_script_describe_over_registry() {
     let described_before = state
         .describe_function("SCRIPT::f")
         .expect("f describes before retention");
-    let before = described_before.as_map().expect("DESCRIBE returns a MAP");
+    let before = described_before
+        .as_map()
+        .expect("FUNC_DESCRIBE returns a MAP");
     assert_eq!(
         before.get("name").and_then(|v| v.as_str()),
         Some("SCRIPT::f"),
@@ -32006,13 +33609,13 @@ fn retention_sources_script_describe_over_registry() {
             .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
         "listing return projects retention"
     );
-    // Same divergent row through `DESCRIBE()`: the describe surface
+    // Same divergent row through `FUNC_DESCRIBE()`: the describe surface
     // reads the same retention payload, so removing either swap
     // fails this pin.
     let described = state
         .describe_function("SCRIPT::f")
         .expect("f describes after retention publishes");
-    let after = described.as_map().expect("DESCRIBE returns a MAP");
+    let after = described.as_map().expect("FUNC_DESCRIBE returns a MAP");
     assert_eq!(
         after.get("returns").and_then(|v| v.as_str()),
         Some("INT"),
@@ -32021,7 +33624,7 @@ fn retention_sources_script_describe_over_registry() {
     let params = after
         .get("params")
         .and_then(|v| v.as_list())
-        .expect("DESCRIBE params is a LIST");
+        .expect("FUNC_DESCRIBE params is a LIST");
     assert_eq!(params.len(), 1, "describe keeps the single param");
     let first = params
         .first()
@@ -34310,7 +35913,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
                 ASSERT_CONTAINS $names "SCRIPT::F"
                 LET $bare: BOOL = CONTAINS($names, "F")
                 ASSERT_EQ $bare false
-                LET $info: MAP<ANY> = DESCRIBE("SCRIPT::F")
+                LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("SCRIPT::F")
                 ASSERT_EQ $info.name "SCRIPT::F"
                 RETURN "ok"
             }
@@ -34327,17 +35930,17 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_CONTAINS $types "STRING"
             LET $miss: BOOL = CONTAINS($types, "WIDGET")
             ASSERT_EQ $miss false
-            LET $taken: MAP<ANY> = TYPE_DESCRIBE("TAKEN")
+            LET $taken: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("TAKEN")
             ASSERT_EQ $taken.name "TAKEN"
-            LET $scripted: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::TAKEN")
+            LET $scripted: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("SCRIPT::TAKEN")
             ASSERT_EQ $scripted.name "TAKEN"
             ASSERT_CONTAINS $scripted.summary "MAP<name: STRING>"
-            LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<TAKEN>")
+            LET $compound: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIST<TAKEN>")
             ASSERT_CONTAINS $compound.summary "LIST"
             LET $w: TAKEN = {name: "w"}
             LET $wl: LIST<TAKEN> = [{name: "v"}]
             IMPORT ["lib.oxfile" AS LIB]
-            LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
+            LET $qw: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("LIB::WIDGET")
             ASSERT_EQ $qw.name "LIB::WIDGET"
             ASSERT_CONTAINS $qw.summary "MAP<name: STRING>"
             LET $names: LIST<STRING> = FUNCTIONS()
@@ -34346,7 +35949,7 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_EQ $bare false
             LET $has_inspect: BOOL = CONTAINS($names, "INSPECT")
             ASSERT_EQ $has_inspect true
-            LET $insp: MAP<ANY> = DESCRIBE("INSPECT")
+            LET $insp: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("INSPECT")
             ASSERT_EQ $insp.name "INSPECT"
             ASSERT_CONTAINS $insp.summary "variable"
         "#},
@@ -34377,8 +35980,8 @@ fn introspection_exact_parity_for_lists_and_describes() {
     .expect("introspection parity run ok");
     // Unknown names fail closed on both describe paths.
     for probe in [
-        "IMPORT [STD]\nLET $x: MAP<ANY> = DESCRIBE(\"NOPE\")\n",
-        "IMPORT [STD]\nLET $x: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"NOPE\")\n",
     ] {
         let steps = crate::parse_script_with_modules(probe, super::native::std_module_table())
             .expect("probe parses");

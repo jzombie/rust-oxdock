@@ -20,8 +20,6 @@ use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
 
-use crate::diagnostics as render_diag;
-
 fn docs_resolver(
     cx: &StepCtx<impl ProcessManager>,
 ) -> DiagnosticResult<(GuardedPath, PathResolver)> {
@@ -160,10 +158,11 @@ fn cargo_package<P: ProcessManager>(
 }
 
 /// Render one member values file: manifest name and description with the
-/// committed `name` override winning, stable key order, serde escaping,
-/// and one trailing newline. `existing` may be an empty map when no
-/// values file exists yet; a missing `name` there keeps the manifest
-/// name instead of failing. Shared with the run-once intake.
+/// committed `name` override winning, encoded through the core pretty
+/// form (sorted keys, two-space indent) plus one trailing newline for
+/// the file. `existing` may be an empty map when no values file exists
+/// yet; a missing `name` there keeps the manifest name instead of
+/// failing. Shared with the run-once intake.
 #[oxdock_func(pure, returns = TypeTag::String)]
 fn package_values_json(
     /// Manifest name and description; closed: extras fail at the boundary.
@@ -190,21 +189,11 @@ fn package_values_json(
     if let Some(override_name) = existing.get("name").and_then(|v| v.as_str()) {
         final_name = override_name.to_string();
     }
-    let merged = [("name", final_name), ("description", description)];
-    let mut out = String::from("{");
-    for (idx, (key, value)) in merged.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(
-            &serde_json::to_string(key).map_err(|err| render_diag::values_encode_failed(&err))?,
-        );
-        out.push_str(": ");
-        out.push_str(
-            &serde_json::to_string(value).map_err(|err| render_diag::values_encode_failed(&err))?,
-        );
-    }
-    out.push_str("}\n");
+    let mut entries = BTreeMap::new();
+    entries.insert("name".to_string(), Value::string(final_name));
+    entries.insert("description".to_string(), Value::string(description));
+    let mut out = oxdock_core::value_to_json_string(&Value::map(entries), true)?;
+    out.push('\n');
     Ok(Value::string(out))
 }
 
@@ -286,7 +275,12 @@ mod tests {
             .to_string();
         assert_eq!(
             out,
-            "{\"name\": \"demo-pkg\", \"description\": \"fresh\"}\n"
+            indoc::indoc! {r#"
+                {
+                  "description": "fresh",
+                  "name": "demo-pkg"
+                }
+                "#}
         );
     }
 
@@ -303,7 +297,12 @@ mod tests {
             .to_string();
         assert_eq!(
             out,
-            "{\"name\": \"demo\", \"description\": \"says \\\"hi\\\"\"}\n"
+            indoc::indoc! {r#"
+                {
+                  "description": "says \"hi\"",
+                  "name": "demo"
+                }
+                "#}
         );
     }
 

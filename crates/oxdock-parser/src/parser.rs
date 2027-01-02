@@ -10720,6 +10720,16 @@ mod tests {
         // fails loudly instead of riding.
         crate::parse_script("LET $n: INT = $a %\n$b", lower)
             .expect_err("modulo wrap must fail: % is not an operator");
+        // A lone `|` in value position is not an operator either:
+        // union `|` belongs to type spellings, so an initializer
+        // cannot join alternatives with it.
+        let err = crate::parse_script("LET $a: STRING = \"A\" | \"B\"", lower)
+            .expect_err("lone | in an initializer must fail");
+        assert!(
+            err.to_string()
+                .contains("statement must open with a command word"),
+            "names the statement rule: {err}"
+        );
         // A `#` comment on a ridden line bounds only that line: the
         // statement ends at its complete expression, and the next
         // statement survives (the scan never reaches back across the
@@ -10761,10 +10771,11 @@ mod tests {
                 "capture ends at its line end: {wrapped:?} gave {steps:?}"
             );
         }
-        // Lone `&`/`=` cannot open a continuation (only the joint
-        // pairs `&&`/`==` are binary operators).
+        // Lone `&`/`|`/`=` cannot open a continuation (only the
+        // joint pairs `&&`/`||`/`==` are binary operators).
         for text in [
             "IF $a == 1\n& $a { ECHO hi }",
+            "IF $a == 1\n| $a { ECHO hi }",
             "IF $a == 1\n= $a { ECHO hi }",
         ] {
             crate::parse_script(text, lower)

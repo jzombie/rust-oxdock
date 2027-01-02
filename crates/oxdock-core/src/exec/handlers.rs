@@ -28,7 +28,7 @@ use oxdock_parser::{
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
     INHERIT_STDOUT_ENV_VAR, PROCESS_DEBUG_ENV_VAR, ProcessManager, SharedInput, batch_shell,
-    check_spawn_anchors, read_pump_chunk,
+    check_spawn_anchors, format_value_for_string, read_pump_chunk,
 };
 use oxdock_pty::{PtyInput, PtyOutcome, PtyRequest, WatchSize, run_pty_session};
 use oxdock_utils::sha256_hex;
@@ -632,6 +632,64 @@ pub(super) fn resolve_bound_run_exec_argv<P: ProcessManager>(
     Ok(out)
 }
 
+/// Resolved execution form of one bound `RUN` argument: shell text
+/// for `handlers::run`, or a direct argv vector for
+/// `handlers::run_argv`.
+pub(super) enum BoundRunForm {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+/// Resolve one bound `RUN` argument to its execution form:
+/// - A whole-argument `Expr` evaluating to a list spawns through
+///   direct argv (`RUN $list`), flattened by the shared
+///   `flatten_exec_value` owner and empty-checked exactly like the
+///   literal exec form.
+/// - Anything else keeps the shell form: templates and parts render
+///   through `resolve_bound_arg_for_run_shell`, whole expressions
+///   through one `evaluate_expr` plus `format_value_for_string`, both
+///   followed by the `expand_dsl_vars_for_run` post-pass. The
+///   run-specific owners fail closed on any `LIST` value, so a list
+///   can never space-join into shell text from a mixed line
+///   (`RUN $list --flag`, `RUN cmd $list`, `RUN "{{ $list }}"`).
+/// - Expression arguments evaluate exactly once: routing rides the
+///   evaluated value, so calls and blocks never run twice.
+pub(super) fn resolve_bound_run_form<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> oxdock_diagnostics::DiagnosticResult<BoundRunForm> {
+    use super::type_binder::BoundArg;
+    if let BoundArg::Expr(expr) = arg {
+        // Evaluate under the shell gate: string literals reachable
+        // from this expression (inline blocks, parenthesized text,
+        // RPN constants) expand templates through the run owner, so
+        // a `LIST` expanded on the way to shell text fails closed
+        // here instead of arriving pre-joined. Script function
+        // calls clear the gate inside their bodies (see
+        // `execute_call_entry`), so direct-argv returns and
+        // function-built strings keep their ordinary expansion.
+        let saved_run_arg = cx.state.in_run_shell_arg;
+        cx.state.in_run_shell_arg = true;
+        let evaluated = super::args::evaluate_expr(expr, cx);
+        cx.state.in_run_shell_arg = saved_run_arg;
+        let val = evaluated?;
+        if val.as_list().is_some() {
+            let mut out = Vec::new();
+            flatten_exec_value(&val, &mut out)?;
+            ensure_exec_argv_nonempty(&out)?;
+            return Ok(BoundRunForm::Argv(out));
+        }
+        let cmd = format_value_for_string(&val)?;
+        return Ok(BoundRunForm::Shell(super::args::expand_dsl_vars_for_run(
+            &cmd, cx.state,
+        )?));
+    }
+    let cmd = super::args::resolve_bound_arg_for_run_shell(arg, cx)?;
+    Ok(BoundRunForm::Shell(super::args::expand_dsl_vars_for_run(
+        &cmd, cx.state,
+    )?))
+}
+
 /// Single owner for one exec-form expression element: string literals
 /// expand once via `expand_string` (script-literal source text only),
 /// every other expression evaluates through `evaluate_expr` plus the
@@ -686,14 +744,15 @@ fn flatten_exec_value(
     }
     if val.as_pipe_handle().is_some() {
         // A pipe in argv position is always a bug: a child process
-        // cannot receive a handle as an argument string.
-        return Err(diag::eval_run_exec_pipe_arg());
+        // cannot receive a handle as an argument string. The index
+        // is the flattened argv position (`out.len()` at failure).
+        return Err(diag::eval_run_exec_pipe_arg(out.len()));
     }
     if val.as_semaphore().is_some() {
-        return Err(diag::eval_run_exec_semaphore_arg());
+        return Err(diag::eval_run_exec_semaphore_arg(out.len()));
     }
     if val.as_permit().is_some() {
-        return Err(diag::eval_run_exec_permit_arg());
+        return Err(diag::eval_run_exec_permit_arg(out.len()));
     }
     if let Some(d) = val.as_duration() {
         out.push(oxdock_parser::command::format_duration(&d));
@@ -713,14 +772,18 @@ fn flatten_exec_value(
         // Runtime kind word derives from the value's own descriptor
         // name (`MAP` renders `map`), matching the `KEYWORD_*`
         // lowercase-rendering convention elsewhere; never restated.
+        // The index is the flattened argv position the element would
+        // have occupied (`out.len()` at the failure point).
         return Err(diag::eval_run_exec_element_needs_string(
             &val.type_name().to_lowercase(),
+            out.len(),
         ));
     }
     if let Some(id) = val.as_handle() {
-        return Err(diag::eval_run_exec_element_needs_string(&format!(
-            "task handle task#{id}"
-        )));
+        return Err(diag::eval_run_exec_element_needs_string(
+            &format!("task handle task#{id}"),
+            out.len(),
+        ));
     }
     // Every other type stringifies through its descriptor rendering
     // (host values through their `Display`).
@@ -3737,7 +3800,7 @@ pub(crate) fn resolve_call_entry<P: ProcessManager>(
 }
 
 /// Depth budget and arity gate for one invocation: exact counts, or
-/// the optional-MAP range. Single owner; every routed call gates here
+/// the optional-`MAP` range. Single owner; every routed call gates here
 /// before any argument evaluates.
 pub(crate) fn gate_call<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -3973,6 +4036,13 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     diag::eval_call_zero_value_failed(super::base_name(name), pname, err)
                 })?);
             }
+            // A callee body never inherits the caller's shell gate:
+            // string building inside the body is ordinary expansion,
+            // and only the caller's own `RUN` resolution (arguments
+            // evaluated before entry, the returned value after) is
+            // fail-closed. Restored with the other saved frames.
+            let saved_run_arg = cx.state.in_run_shell_arg;
+            cx.state.in_run_shell_arg = false;
             let outcome: oxdock_diagnostics::DiagnosticResult<Value> = (|| {
                 // Function-local imports scope to this invocation: push
                 // a fresh frame for this unit so the body's own top-level
@@ -4037,6 +4107,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 cx.state.const_scopes = saved;
             }
             cx.state.isolated_stack = saved_isolated;
+            cx.state.in_run_shell_arg = saved_run_arg;
             // Lexical scope restore: the caller's exact cursor and
             // unit set return (including across recursive calls),
             // discarding whatever the callee marked.
@@ -5202,7 +5273,7 @@ pub(super) fn prompt<P: ProcessManager>(
     Ok(())
 }
 
-/// Dispatch `LIST_APPEND $list <item>` : append to a LIST binding in
+/// Dispatch `LIST_APPEND $list <item>` : append to a `LIST` binding in
 /// place (copy-on-write: sole owners mutate with no copy, aliases
 /// detach). Touches no stream: like SLEEP it is a step effect, not an
 /// IO filter, so pipeline bindings resolve but carry no bytes.
@@ -5799,7 +5870,7 @@ fn resolve_task_entry<P: ProcessManager>(
 }
 
 /// Resolve a task id to its shared registry entry. Backs single-handle
-/// AWAIT plus the per-member path of LIST AWAIT so double-await and
+/// AWAIT plus the per-member path of `LIST` AWAIT so double-await and
 /// already-reaped reporting never diverge. `TASK_POLL` reuses the same
 /// lookup so deserialized ids resolve without a scope variable.
 pub(crate) fn resolve_task_entry_by_id<P: ProcessManager>(

@@ -11,7 +11,7 @@
 # descriptor before any glob runs, so a typo fails without touching
 # the filesystem.
 IMPORT [STD, RENDER_ENGINE]
-IMPORT [TYPE CTX, TYPE VARS, TYPE WORKSPACE_SNAPSHOT FROM "../types.oxfile"]
+IMPORT [TYPE CTX, TYPE VARS, TYPE WORKSPACE_SNAPSHOT, TYPE WORKSPACE_PACKAGE, TYPE RENDER_CONFIG FROM "../types.oxfile"]
 
 # Run-once intake: generic passthrough, no source state to create.
 FUNC SETUP($ctx: CTX): CTX {
@@ -27,7 +27,7 @@ FUNC INGEST($ctx: CTX): CTX {
 # map overrides either (plus `workspace_pkg` when staging is
 # present), so pipelines that accept the defaults declare nothing.
 FUNC SCAN($ctx: CTX): CTX {
-    LET $cfg: MAP<ANY> = LOAD_JSON($ctx.config)
+    LET $cfg: RENDER_CONFIG = LOAD_JSON($ctx.config)
     LET $vglobal: STRING = "global"
     LET $vctx: STRING = "ctx"
     LET $vars: VARS = {}
@@ -62,7 +62,14 @@ FUNC SCAN($ctx: CTX): CTX {
     LET $global_map: MAP<ANY> = LOAD_JSON($ctx.globals)
     LET $ctx_map: MAP<ANY> = LOAD_JSON($ctx.values)
     LET $ws_version: STRING = ""
-    LET $ws_pkg: MAP<ANY> = {}
+    LET $ws_pkg: WORKSPACE_PACKAGE = {
+        author: "",
+        author_given: "",
+        author_family: "",
+        author_email: "",
+        license: "",
+        repository: ""
+    }
     IF $has_ws {
         LET $ws: WORKSPACE_SNAPSHOT = LOAD_JSON("{{ $ctx.staging }}/_workspace.json")
         $ws_version = $ws.version
@@ -100,8 +107,8 @@ FUNC SCAN($ctx: CTX): CTX {
         }
         $manifest = MAP_SET($manifest, $group, $group_map)
     }
-    LET $json: STRING = TO_JSON($manifest)
-    WRITE "{{ $ctx.staging }}/{{ $ctx.target }}.source.json" $json
+    LET $json: STRING = TO_JSON($manifest, {pretty: true})
+    WRITE "{{ $ctx.staging }}/{{ $ctx.target }}.source.json" "{{ $json }}\n"
     RETURN $ctx
 }
 

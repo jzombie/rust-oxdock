@@ -11,8 +11,8 @@ use oxdock_types::{
     ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
     KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
     KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
-    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, REST_MARKER,
-    STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_RUN, KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME,
+    REST_MARKER, STRING_TYPE_NAME, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 /// Structured field keys used by the constructors below.
 const FIELD_ACTUAL: &str = "actual";
@@ -62,7 +62,7 @@ const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
 pub const KEY_DSL_MAP_DUPLICATE_FIELD: &str = "dsl.map.duplicate_field";
 
-/// Duplicate field name inside one MAP spelling.
+/// Duplicate field name inside one `MAP` spelling.
 pub fn map_duplicate_field(field: &str) -> Diagnostic {
     let message = format!("duplicate field `{field}` in `{MAP_TYPE_NAME}` spelling");
     Diagnostic::new(
@@ -902,6 +902,23 @@ pub fn check_render_null(var: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_CHECK_RUN_LIST_IN_SHELL: &str = "dsl.check.run_list_in_shell";
+
+/// Statically `LIST`-typed value expanded inside a shell-form `RUN`
+/// argument (a template placeholder or a parts expression). Joining
+/// elements with spaces loses word boundaries and exposes shell
+/// metacharacters, so the check fails closed with the direct-argv
+/// and explicit-join recipes, mirroring `eval_run_list_in_shell`.
+pub fn check_run_list_in_shell() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
+        format!(
+            "cannot expand {LIST_TYPE_NAME} value in shell-form {KEYWORD_RUN}: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use {KEYWORD_RUN} [\"cmd\", $list, ...] for direct argv, {KEYWORD_LIST_APPEND} to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG: &str = "dsl.check.empty_placeholder_arg";
 
 /// Static empty template call argument. Parameterless: fixed wording.
@@ -1700,7 +1717,7 @@ pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
 
 pub const KEY_DSL_CHECK_MOD_TYPE: &str = "dsl.check.mod_type";
 
-/// Static non-INT modulo operand. Takes the location prefix.
+/// Static non-`INT` modulo operand. Takes the location prefix.
 pub fn check_mod_type(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}Type Error: modulo requires Int");
     Diagnostic::new(
@@ -1889,7 +1906,7 @@ pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
 pub const KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP: &str = "dsl.func.optional_without_map";
 
 /// Optional parameter whose type admits no neutral omission fill:
-/// neither an empty MAP nor `NULL` verifies against it, so the
+/// neither an empty `MAP` nor `NULL` verifies against it, so the
 /// declaration fails naming the parameter and function.
 pub fn func_optional_without_map(param: &str, func: &str) -> Diagnostic {
     let message = format!(
@@ -2034,6 +2051,7 @@ mod tests {
             KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
             KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH,
             KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG,
+            KEY_DSL_CHECK_RUN_LIST_IN_SHELL,
             KEY_DSL_CHECK_DEPTH_FUNCTION,
             KEY_DSL_CHECK_DEPTH_SCOPE,
             KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
@@ -2104,8 +2122,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            112,
-            "all one hundred twelve owned keys are listed"
+            113,
+            "all one hundred thirteen owned keys are listed"
         );
     }
 
@@ -2641,6 +2659,15 @@ mod tests {
         assert_eq!(
             diag.message(),
             "invalid placeholder call argument: empty variable reference"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = check_run_list_in_shell();
+        assert_eq!(diag.key(), KEY_DSL_CHECK_RUN_LIST_IN_SHELL);
+        assert_eq!(
+            diag.message(),
+            "cannot expand LIST value in shell-form RUN: joining elements with spaces loses word boundaries and exposes shell metacharacters. Use RUN [\"cmd\", $list, ...] for direct argv, LIST_APPEND to extend the list, or STD::SHELL_JOIN_ARGS($list) to build shell text explicitly."
         );
         assert!(diag.fields().is_empty());
         assert!(diag.source().is_none());

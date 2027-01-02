@@ -48,7 +48,7 @@ fn is_schema_identifier(name: &str) -> bool {
 /// Origin of a callable in the unified function registry. `Script` is an
 /// interpreted `FUNC` body; `HostCtx` and `HostPure` are compiled Rust
 /// functions (the `#[oxdock_func]` host export macro). Builtins and
-/// runtime-registered hosts share the host kinds; only `DESCRIBE` output
+/// runtime-registered hosts share the host kinds; only `FUNC_DESCRIBE` output
 /// shows the label, and both host kinds keep rendering as `host`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuncKind {
@@ -900,11 +900,11 @@ impl FuncKind {
 /// keys of a `MAP` options parameter: same single-source rule as
 /// `allowed`, with per-key types, required flags, defaults, and docs.
 /// `optional` marks a trailing `MAP` parameter callers may omit: the
-/// runtime fills an empty MAP, and signatures render `= {}`. Only
+/// runtime fills an empty `MAP`, and signatures render `= {}`. Only
 /// trailing `MAP` params may be optional (run-start validation
 /// rejects anything else), so omission always means "no options".
 /// The macro never emits optional params: only hand-built entries
-/// use them, and only for options MAPs.
+/// use them, and only for options `MAP`s.
 #[derive(Debug, Clone)]
 pub struct FuncParam {
     pub name: String,
@@ -929,7 +929,7 @@ pub fn required_arity(params: &[FuncParam]) -> usize {
 }
 
 /// Neutral value for one omitted trailing optional param: an empty
-/// MAP when the declared type admits one (options MAPs), else `NULL`
+/// `MAP` when the declared type admits one (options `MAP`s), else `NULL`
 /// when only null verifies (optional literal enums). Single owner
 /// for the omission fill, shared by `fill_optional_args` here and
 /// mirrored by the macro-generated arity fill, so the two fills
@@ -975,7 +975,7 @@ pub fn fill_optional_args(params: &[FuncParam], mut values: Vec<Value>) -> Vec<V
 /// keys, and what it controls. Declared once per options parameter
 /// (macro `#[options(...)]` plus the `# Options` doc section, or
 /// inline for hand-built entries) and rendered into signatures,
-/// `DESCRIBE` output, and generated references alike.
+/// `FUNC_DESCRIBE` output, and generated references alike.
 #[derive(Debug, Clone)]
 pub struct ParamOption {
     pub name: &'static str,
@@ -985,7 +985,7 @@ pub struct ParamOption {
 }
 
 /// Introspectable metadata for one function. Single source for
-/// `DESCRIBE(name)` output and the static function reference. `rpn` names
+/// `FUNC_DESCRIBE(name)` output and the static function reference. `rpn` names
 /// whether the function also runs on the compiled math path (`true` for
 /// pure functions and opted-in stateful ones); everything runs on the AST
 /// path.
@@ -994,7 +994,7 @@ pub struct FuncMeta {
     pub name: String,
     /// Owning module (`STD` for builtins, `SCRIPT` for DSL definitions,
     /// the host module name otherwise). `name` is always the qualified
-    /// `MODULE::BASE` form, so listings and `DESCRIBE` never lose origin.
+    /// `MODULE::BASE` form, so listings and `FUNC_DESCRIBE` never lose origin.
     pub module: String,
     pub kind: FuncKind,
     pub params: Option<Vec<FuncParam>>,
@@ -1882,7 +1882,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             IsDir::registration(),
             Exists::registration(),
             HasKey::registration(),
-            Get::registration(),
+            MapGet::registration(),
             MapSet::registration(),
             MergeMaps::registration(),
             Base64Encode::registration(),
@@ -1892,7 +1892,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             TypeOf::registration(),
             ValidateOxdockEngineSchema::registration(),
             Functions::registration(),
-            Describe::registration(),
+            FuncDescribe::registration(),
             IsMain::registration(),
             IsTerminal::registration(),
             Eof::registration(),
@@ -2654,9 +2654,9 @@ pub fn std_module_table() -> oxdock_parser::ModuleTable {
 // unpacking derive from the signature plus doc comments, so adding a native
 // means writing one small typed function plus one line each in
 // `builtin_registrations` (consumed by `with_builtins`) and the
-// `FUNCTIONS`/`DESCRIBE`/`TYPES` surface, which all read the same symbols.
+// `FUNCTIONS`/`FUNC_DESCRIBE`/`TYPES` surface, which all read the same symbols.
 
-/// Convert a value to INT.
+/// Convert a value to `INT`.
 ///
 /// Trims ASCII whitespace and parses i64. Passes Int through; Float only
 /// when integral and finite; Bool as 1/0.
@@ -2680,7 +2680,7 @@ fn int(
     super::args::int_from_value(val)
 }
 
-/// Convert a value to FLOAT.
+/// Convert a value to `FLOAT`.
 ///
 /// Parses f64 (accepts int strings), bails on non-finite or non-numeric.
 ///
@@ -2868,7 +2868,7 @@ fn parse_duration(
 
 /// List workspace paths matching a glob pattern.
 ///
-/// Sorted, root-relative LIST; empty on no match or `..` escape.
+/// Sorted, root-relative `LIST`; empty on no match or `..` escape.
 ///
 #[oxdock_func(rpn, returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
 #[example(
@@ -2903,7 +2903,7 @@ fn glob<P: ProcessManager>(
     code = r###"
     IMPORT [STD]
     WRITE "cfg.toml" "title = \"demo\""
-    LET $cfg: MAP<ANY> = LOAD_TOML("cfg.toml")
+    LET $cfg: MAP<title: STRING, ...> = LOAD_TOML("cfg.toml")
     ASSERT_EQ $cfg.title "demo"
     "###
 )]
@@ -2930,7 +2930,7 @@ fn load_toml<P: ProcessManager>(
     code = r###"
     IMPORT [STD]
     WRITE "data.json" "{\"a\": 1}"
-    LET $doc: MAP<ANY> = LOAD_JSON("data.json")
+    LET $doc: MAP<a: INT, ...> = LOAD_JSON("data.json")
     ASSERT_EQ $doc.a 1
     "###
 )]
@@ -3211,7 +3211,7 @@ fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     name = "parse",
     code = r###"
     IMPORT [STD]
-    LET $doc: MAP<ANY> = PARSE_TOML("title = \"demo\"")
+    LET $doc: MAP<title: STRING, ...> = PARSE_TOML("title = \"demo\"")
     ASSERT_EQ $doc.title "demo"
     "###
 )]
@@ -3440,7 +3440,7 @@ fn exists<P: ProcessManager>(
 
 /// Report whether a map holds a key.
 ///
-/// Pure MAP probe so scripts can branch on optional fields without
+/// Pure `MAP` probe so scripts can branch on optional fields without
 /// tripping the strict missing-key error.
 ///
 #[oxdock_func(pure, returns = TypeTag::Bool)]
@@ -3448,7 +3448,7 @@ fn exists<P: ProcessManager>(
     name = "probe",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
+    LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
     LET $hit: BOOL = HAS_KEY($m, "a")
     ASSERT_EQ $hit true
     LET $miss: BOOL = HAS_KEY($m, "b")
@@ -3464,32 +3464,89 @@ fn has_key(
     super::args::has_key_from_value(Value::map(map), &key)
 }
 
-/// Read one map entry with a default for missing keys.
+/// Read one map entry, or a nested entry by key path, with a
+/// default for absent keys or segments.
 ///
-/// Pure MAP getter so optional flags cost one line instead of a
-/// `HAS_KEY` + index + rebind triple: present keys return their value
-/// verbatim (no coercion), absent keys return `default`.
+/// Pure `MAP` getter so optional flags cost one line instead of a
+/// `HAS_KEY` + index + rebind triple: present keys return their
+/// value verbatim (no coercion), absent keys return `default`.
+/// A `STRING` key reads one level (a dot inside it stays one key);
+/// a `LIST<STRING>` key walks one `MAP` level per segment, an absent
+/// segment at any depth returns `default`, and a
+/// present-but-non-`MAP` intermediate fails naming the consumed
+/// path prefix instead of silently returning the default. An
+/// empty `LIST` returns the input map itself. The found value
+/// returns verbatim: typed bindings runtime-check it.
 #[oxdock_func(pure, returns = TypeTag::Any)]
 #[example(
     name = "present and absent",
     code = r###"
+    # Present keys return verbatim; absent keys return the default.
     IMPORT [STD]
-    LET $m: MAP<ANY> = PARSE_JSON("{\"a\": 1}")
-    LET $hit: INT = GET($m, "a", 0)
+    LET $m: MAP<a: INT, ...> = PARSE_JSON("{\"a\": 1}")
+    LET $hit: INT = MAP_GET($m, "a", 0)
     ASSERT_EQ $hit 1
-    LET $miss: INT = GET($m, "b", 0)
+    LET $miss: INT = MAP_GET($m, "b", 0)
     ASSERT_EQ $miss 0
     "###
 )]
-fn get(
+#[example(
+    name = "nested path present and absent at depth",
+    code = r###"
+    # A LIST<STRING> key walks nested maps; an absent segment returns the default.
+    IMPORT [STD]
+    LET $m: MAP<
+      workspace: MAP<
+        metadata: MAP<
+          release: MAP<
+            github: MAP<
+              installer_variant: STRING,
+              ...
+            >,
+            ...
+          >,
+          ...
+        >,
+        ...
+      >,
+      ...
+    > = {workspace: {metadata: {release: {github: {installer_variant: "oxdock"}}}}}
+    LET $variant: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_variant"], "")
+    ASSERT_EQ $variant "oxdock"
+    LET $missing: STRING = MAP_GET($m, ["workspace", "metadata", "release", "github", "installer_product"], "")
+    ASSERT_EQ $missing ""
+    "###
+)]
+#[example(
+    name = "empty list returns the input",
+    code = r###"
+    # An empty LIST key returns the input map itself.
+    IMPORT [STD]
+    LET $m: MAP<a: INT> = {a: 1}
+    LET $same: MAP<a: INT> = MAP_GET($m, [], {})
+    ASSERT_EQ $same.a 1
+    "###
+)]
+#[example(
+    name = "non-map intermediate fails",
+    fence_meta = "expect_error:\"MAP_GET path 'workspace' is STRING, not MAP\"",
+    code = r###"
+    # A present non-MAP segment fails instead of returning the default.
+    IMPORT [STD]
+    LET $m: MAP<workspace: STRING> = {workspace: "nope"}
+    LET $v: STRING = MAP_GET($m, ["workspace", "metadata"], "")
+    "###
+)]
+fn map_get(
     /// Map to read.
     map: BTreeMap<String, Value>,
-    /// Key to look up.
-    key: String,
-    /// Default for absent keys.
+    /// Key to look up: one `STRING` key, or a `LIST<STRING>` path.
+    #[union(String, List<String>)]
+    key: Value,
+    /// Default for absent keys or segments.
     default: Value,
 ) -> DiagnosticResult<Value> {
-    Ok(map.get(&key).cloned().unwrap_or(default))
+    super::args::map_get_from_value(&map, &key, default)
 }
 
 /// Insert one key into a map, returning the extended map.
@@ -3506,7 +3563,7 @@ fn get(
     name = "insert",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = MAP_SET({seed: 0}, "a", 1)
+    LET $m: MAP<seed: INT, a: INT> = MAP_SET({seed: 0}, "a", 1)
     ASSERT_EQ $m.a 1
     "###
 )]
@@ -3522,14 +3579,14 @@ fn map_set(
     super::args::map_set_from_value(Value::map(map), key, value)
 }
 
-/// Draw a random FLOAT uniformly from [0, 1), optionally seeded.
+/// Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.
 ///
 /// Impure by design: unseeded calls return different values, so this
 /// runs on the AST script path only, never as a `{{ }}` placeholder
 /// call. A seed draws the same value on every run, for deterministic
 /// fixtures. Scale and shift the draw for wider ranges.
 ///
-#[oxdock_func(returns = TypeTag::Float, summary = "Draw a random FLOAT uniformly from [0, 1), optionally seeded.")]
+#[oxdock_func(returns = TypeTag::Float, summary = "Draw a random `FLOAT` uniformly from [0, 1), optionally seeded.")]
 #[example(
     name = "seeded draw",
     code = r###"
@@ -3558,7 +3615,7 @@ fn map_set(
 )]
 fn rand<P: ProcessManager>(
     cx: &mut StepCtx<P>,
-    /// Draw settings: `seed`. Omittable: a missing options MAP fills `{}`.
+    /// Draw settings: `seed`. Omittable: a missing options `MAP` fills `{}`.
     #[options("seed?: INT")]
     #[optional]
     options: BTreeMap<String, Value>,
@@ -3572,7 +3629,7 @@ fn rand<P: ProcessManager>(
     super::args::rand_float_from_value(seed)
 }
 
-/// Encode a STRING as standard base64.
+/// Encode a `STRING` as standard base64.
 ///
 /// Padded RFC 4648 alphabet, so encoded output pastes into any
 /// standard decoder. Pairs with `BASE64_DECODE` for the round trip.
@@ -3594,7 +3651,7 @@ fn base64_encode(
     super::args::base64_encode_from_value(Value::string(text))
 }
 
-/// Decode standard base64 to a STRING.
+/// Decode standard base64 to a `STRING`.
 ///
 /// Fails naming the input on invalid alphabet characters or
 /// non-UTF-8 payloads instead of rendering a silent empty. Pairs
@@ -3617,12 +3674,22 @@ fn base64_decode(
     super::args::base64_decode_from_value(Value::string(text))
 }
 
-/// Encode a script value as JSON with one trailing newline.
+/// Encode a script value as JSON text.
 ///
-/// Maps stay sorted; only template-safe shapes (STRING, INT, FLOAT,
-/// BOOL, NULL, PATH, LIST, MAP) survive, anything else fails here
-/// instead of rendering as a silent empty. PATH values encode as
+/// Maps stay sorted; only template-safe shapes (`STRING`, `INT`, `FLOAT`,
+/// `BOOL`, `NULL`, `PATH`, `LIST`, `MAP`) survive, anything else fails here
+/// instead of rendering as a silent empty. `PATH` values encode as
 /// their stored text, including paths nested inside maps and lists.
+/// No trailing newline is added: file writers append `\n` at the
+/// write site when they want POSIX line termination.
+///
+/// A trailing options `MAP` carries `pretty`:
+/// `TO_JSON($value, {pretty: true})` indents with two spaces for
+/// canonical human-readable artifacts, still sorted. The `MAP` omits
+/// freely in every context (AST, compiled math, and `{{ }}`
+/// placeholders alike), and a missing `MAP` or `pretty: false` keeps
+/// the compact single-line form. Unknown options and non-`BOOL`
+/// `pretty` values fail naming the option.
 ///
 #[oxdock_func(pure, returns = TypeTag::String)]
 #[example(
@@ -3630,19 +3697,40 @@ fn base64_decode(
     code = r###"
     IMPORT [STD]
     LET $json: STRING = TO_JSON({a: 1})
-    ASSERT_EQ $json "{\"a\":1}\n"
+    ASSERT_EQ $json "{\"a\":1}"
 
     # PATH values encode as their stored text.
     LET $path_json: STRING = TO_JSON(PATH_DIR("some-dir/sub/some-file"))
-    ASSERT_EQ $path_json "\"some-dir/sub\"\n"
+    ASSERT_EQ $path_json "\"some-dir/sub\""
+
+    # The pretty option indents with two spaces and keeps sorted keys.
+    LET $pretty_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+    LET $expected_pretty: STRING = """
+        {
+          "a": [
+            true
+          ],
+          "b": 1
+        }
+        """
+    ASSERT_EQ $pretty_json $expected_pretty
+
+    # Omitting the options MAP, or setting pretty to false, stays compact.
+    LET $compact_json: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+    ASSERT_EQ $compact_json "{\"a\":[true],\"b\":1}"
     "###
 )]
 fn to_json(
     /// Value to encode as JSON.
     #[union(String, Int, Float, Bool, Null, Path, List, Map)]
     value: Value,
+    /// Encoding settings: `pretty`. Omittable: a missing options `MAP` fills `{}`.
+    #[options("pretty?: BOOL")]
+    #[optional]
+    options: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {
-    super::args::to_json_from_value(value)
+    let pretty = super::args::to_json_pretty_flag(&options)?;
+    super::args::to_json_from_value(value, pretty)
 }
 
 /// Registered spelling of [`type_of`] below: static narrowing
@@ -3735,12 +3823,12 @@ enum MergePolicy {
     Overwrite,
 }
 
-/// Merge a LIST of MAPs in order under one duplicate policy.
+/// Merge a `LIST` of `MAP`s in order under one duplicate policy.
 ///
 /// `fail_on_duplicate` fails naming the repeated key, so two files
 /// claiming one placeholder fail the run instead of shadowing each
 /// other. `overwrite` lets later files win, for environment overlays.
-/// Non MAP elements fail naming their position. The policy argument
+/// Non `MAP` elements fail naming their position. The policy argument
 /// is typed by the exported `STD::MERGE_POLICY` closed set
 /// (`"fail_on_duplicate" | "overwrite"`), so scripts bind it as
 /// `LET $p: MERGE_POLICY = "overwrite"` and pass `$p` typed.
@@ -3754,13 +3842,13 @@ enum MergePolicy {
     name = "merge",
     code = r###"
     IMPORT [STD]
-    LET $m: MAP<ANY> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
+    LET $m: MAP<a: INT, b: INT> = MERGE_MAPS([{a: 1}, {b: 2}], "overwrite")
     ASSERT_EQ $m.a 1
     ASSERT_EQ $m.b 2
     "###
 )]
 fn merge_maps(
-    /// LIST of MAPs to merge in order.
+    /// `LIST` of `MAP`s to merge in order.
     #[reject_frozen]
     maps: Vec<BTreeMap<String, Value>>,
     /// Duplicate policy (`STD::MERGE_POLICY`).
@@ -3821,14 +3909,40 @@ const COMPILE_INFO_CRT_STATIC_KEY: &str = "crt_static";
 /// by `std_record_schemas` below.
 pub(super) const COMPILE_INFO_TYPE_NAME: &str = "COMPILE_INFO";
 
+/// Name of the exported `STD` record type carrying `FUNC_DESCRIBE`
+/// results: scripts bind it by name
+/// (`LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")`) instead of
+/// restating the bundle shape inline. Seeded into every run's type
+/// directory by `std_record_schemas` below, beside the field table
+/// it projects.
+pub(super) const FUNC_DESCRIBE_INFO_TYPE_NAME: &str = "FUNC_DESCRIBE_INFO";
+
+/// Name of the exported `STD` record type carrying `TYPE_DESCRIBE`
+/// results: scripts bind it by name
+/// (`LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")`)
+/// instead of restating the shape inline. Seeded into every run's
+/// type directory by `std_record_schemas` below, beside the field
+/// table it projects.
+pub(super) const TYPE_DESCRIBE_INFO_TYPE_NAME: &str = "TYPE_DESCRIBE_INFO";
+
 /// `STD` record schemas seeded into every run's type directory
 /// (`TypeSnapshot::new`). Single owner beside the field tables
 /// they project: a schema travels with its producer builtin.
 pub(super) fn std_record_schemas() -> Vec<RecordSchema> {
-    vec![RecordSchema {
-        name: COMPILE_INFO_TYPE_NAME,
-        fields: compile_info_fields(),
-    }]
+    vec![
+        RecordSchema {
+            name: COMPILE_INFO_TYPE_NAME,
+            fields: compile_info_fields(),
+        },
+        RecordSchema {
+            name: FUNC_DESCRIBE_INFO_TYPE_NAME,
+            fields: func_describe_result_fields(),
+        },
+        RecordSchema {
+            name: TYPE_DESCRIBE_INFO_TYPE_NAME,
+            fields: type_describe_result_fields(),
+        },
+    ]
 }
 
 /// `STD` literal-union types seeded into every run's type directory
@@ -4031,7 +4145,7 @@ fn compile_info() -> DiagnosticResult<Value> {
 
 /// List all visible function names.
 ///
-/// Sorted LIST of qualified `MODULE::NAME` entries: DSL-defined plus native
+/// Sorted `LIST` of qualified `MODULE::NAME` entries: DSL-defined plus native
 /// plus host-registered names.
 #[oxdock_func(returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
 #[example(
@@ -4100,7 +4214,7 @@ fn argv<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
 /// `BOOL`, and double-quoted `STRING`. A variable or expression in
 /// place of a literal fails the `TYPE` statement, so defaults stay
 /// plain data in the shape. Absent optional flags without a default stay
-/// absent (read them with a typed `GET` default). `positionals` is
+/// absent (read them with a typed `MAP_GET` default). `positionals` is
 /// omitted when empty, so a flags only `MAP<flags: FLAGS>` binds clean.
 pub struct ParseArgs;
 
@@ -4186,13 +4300,13 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                         fence_meta: None,
                         code: indoc::indoc! {r#"
                             IMPORT [STD]
-                            # Absent optionals stay absent; read them with a typed GET default.
+                            # Absent optionals stay absent; read them with a typed MAP_GET default.
                             TYPE FLAGS = MAP<model: STRING, propose?: BOOL>
                             TYPE POSITIONS = LIST<STRING>
                             TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
                             LET $flags: FLAGS = $parsed.flags
-                            LET $propose: BOOL = GET($flags, "propose", false)
+                            LET $propose: BOOL = MAP_GET($flags, "propose", false)
                             ASSERT_EQ $propose false
                         "#},
                     },
@@ -4666,85 +4780,225 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     }
 }
 
-/// Describe one function by qualified name.
-///
-/// Returns a MAP with name, module, kind, params, returns, rpn, and
-/// summary. `params` is always a LIST (empty for parameterless
-/// functions) of entries carrying name, param_type, allowed, docs,
-/// options, and optional flags, so the shape holds for every entry. Bare names
-/// fail closed: `DESCRIBE` requires the qualified form (except
-/// `INSPECT`, which is syntax rather than a registry entry). Errors
-/// on unknown function.
-///
-/// Field table for the `DESCRIBE` result bundle: one source for the
+/// Single owners for the `FUNC_DESCRIBE` result-bundle keys: the field
+/// tables below and the minting loop further down read every key
+/// from here, never as inline literals, so the declared shape and
+/// the built maps cannot drift apart. Param-entry and option-entry
+/// keys stay separate constants even where the strings agree
+/// (`name`): the two shapes may diverge independently.
+const FUNC_DESCRIBE_RESULT_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_RESULT_MODULE_KEY: &str = "module";
+const FUNC_DESCRIBE_RESULT_KIND_KEY: &str = "kind";
+const FUNC_DESCRIBE_RESULT_PARAMS_KEY: &str = "params";
+const FUNC_DESCRIBE_RESULT_RETURNS_KEY: &str = "returns";
+const FUNC_DESCRIBE_RESULT_RPN_KEY: &str = "rpn";
+const FUNC_DESCRIBE_RESULT_SUMMARY_KEY: &str = "summary";
+const FUNC_DESCRIBE_PARAM_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY: &str = "param_type";
+const FUNC_DESCRIBE_PARAM_ALLOWED_KEY: &str = "allowed";
+const FUNC_DESCRIBE_PARAM_DOCS_KEY: &str = "docs";
+const FUNC_DESCRIBE_PARAM_OPTIONAL_KEY: &str = "optional";
+const FUNC_DESCRIBE_PARAM_OPTIONS_KEY: &str = "options";
+const FUNC_DESCRIBE_OPTION_NAME_KEY: &str = "name";
+const FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY: &str = "value_type";
+const FUNC_DESCRIBE_OPTION_REQUIRED_KEY: &str = "required";
+const FUNC_DESCRIBE_OPTION_DEFAULT_KEY: &str = "default";
+
+/// Field table for one `FUNC_DESCRIBE` option entry. Shared by the
+/// declared return tag and the generated reference docs, so the
+/// shape scripts bind against is the shape the builtin builds.
+fn func_describe_param_option_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: FUNC_DESCRIBE_OPTION_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Option key name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Option value shape.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the option must be supplied.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Default spelling, empty when none.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Field table for one `FUNC_DESCRIBE` param entry. Beside
+/// [`func_describe_param_option_fields`]: one source for the param
 /// shape the host mints, so introspection, enforcement, and
 /// documentation cannot drift apart.
+fn func_describe_param_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: FUNC_DESCRIBE_PARAM_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Parameter name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Declared parameter shape.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Admitted literal values, comma-joined.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_PARAM_DOCS_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Parameter documentation text.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when the parameter may be omitted.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
+            ty: TypeTag::union(vec![
+                TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
+                    func_describe_param_option_fields(),
+                    false,
+                ))),
+                TypeTag::String,
+            ]),
+            docs: "Option entries, or empty text when none apply.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
 
+/// Field table for the `FUNC_DESCRIBE` result bundle. Shared by the
+/// declared return tag, the `FUNC_DESCRIBE_INFO` schema, and the
+/// generated reference docs: one source for the shape the host
+/// mints, so introspection, enforcement, and documentation cannot
+/// drift apart.
+fn func_describe_result_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: FUNC_DESCRIBE_RESULT_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Qualified function name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_MODULE_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Owning module.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_KIND_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Origin label (`host` or `script`).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_PARAMS_KEY.to_string(),
+            ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::Record(
+                func_describe_param_fields(),
+                false,
+            ))),
+            docs: "Parameter entries (empty for parameterless functions).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_RETURNS_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Structural return shape (empty when untagged).",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_RPN_KEY.to_string(),
+            ty: TypeTag::Bool,
+            docs: "True when callable in RPN position.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: FUNC_DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "One-line description.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
+/// Describe one function by qualified name.
+///
+/// Returns a `MAP` with name, module, kind, params, returns, rpn, and
+/// summary. `params` is always a `LIST` (empty for parameterless
+/// functions) of entries carrying name, param_type, allowed, docs,
+/// options, and optional flags, so the shape holds for every entry. Bare names
+/// fail closed: `FUNC_DESCRIBE` requires the qualified form (except
+/// `INSPECT`, which is syntax rather than a registry entry). Errors
+/// on unknown function.
 #[oxdock_func(
-    returns = TypeTag::Record(std::sync::Arc::from([Field {
-        name: "name".to_string(),
-        ty: TypeTag::String,
-        docs: "Qualified function name.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "module".to_string(),
-        ty: TypeTag::String,
-        docs: "Owning module.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "kind".to_string(),
-        ty: TypeTag::String,
-        docs: "Origin label (`host` or `script`).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "params".to_string(),
-        ty: TypeTag::ListOf(std::sync::Arc::new(TypeTag::MapOf(std::sync::Arc::new(
-            TypeTag::Any,
-        )))),
-        docs: "Parameter entries (empty for parameterless functions).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "returns".to_string(),
-        ty: TypeTag::String,
-        docs: "Structural return shape (empty when untagged).",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "rpn".to_string(),
-        ty: TypeTag::Bool,
-        docs: "True when callable in RPN position.",
-        optional: false,
-        default: None,
-
-        alias: None,}, Field {
-        name: "summary".to_string(),
-        ty: TypeTag::String,
-        docs: "One-line description.",
-        optional: false,
-        default: None,
-
-        alias: None,}]), false)
+    returns = TypeTag::Record(func_describe_result_fields(), false),
     summary = "Describe one function by qualified name."
 )]
 #[example(
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<ANY> = DESCRIBE("STD::INT")
+    LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::INT")
     ASSERT_EQ $info.name "STD::INT"
     ASSERT_EQ $info.returns "INT"
     "###
 )]
-fn describe<P: ProcessManager>(
+fn func_describe<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Qualified function name (`MODULE::NAME`).
     name: String,
@@ -4759,7 +5013,7 @@ fn describe<P: ProcessManager>(
 
 /// List all known type names.
 ///
-/// Sorted LIST of startup plus host-registered type descriptors. Reads the
+/// Sorted `LIST` of startup plus host-registered type descriptors. Reads the
 /// run's name directory, so it runs on the AST path like the other
 /// introspection functions.
 #[oxdock_func(returns = TypeTag::ListOf(std::sync::Arc::new(TypeTag::String)))]
@@ -4879,38 +5133,51 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
+/// Field table for the `TYPE_DESCRIBE` result record. Shared by
+/// the declared return tag, the `TYPE_DESCRIBE_INFO` schema, and
+/// the generated reference docs: one source for the shape the host
+/// mints, so introspection, enforcement, and documentation cannot
+/// drift apart.
+fn type_describe_result_fields() -> Arc<[Field]> {
+    Arc::from(vec![
+        Field {
+            name: TYPE_DESCRIBE_NAME_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Queried type name.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: TYPE_DESCRIBE_SUMMARY_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "One-line description.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+        Field {
+            name: TYPE_DESCRIBE_DOCS_KEY.to_string(),
+            ty: TypeTag::String,
+            docs: "Full documentation text.",
+            optional: false,
+            default: None,
+            alias: None,
+        },
+    ])
+}
+
 /// Describe one type by name.
 ///
-/// Returns a MAP with name, summary, and docs. Errors on unknown type.
+/// Returns a `MAP` with name, summary, and docs. Errors on unknown type.
 /// Reads the run's name directory, so it runs on the AST path.
 ///
-#[oxdock_func(returns = TypeTag::Record(std::sync::Arc::from([Field {
-    name: "name".to_string(),
-    ty: TypeTag::String,
-    docs: "Queried type name.",
-    optional: false,
-    default: None,
-
-    alias: None,}, Field {
-    name: "summary".to_string(),
-    ty: TypeTag::String,
-    docs: "One-line description.",
-    optional: false,
-    default: None,
-
-    alias: None,}, Field {
-    name: "docs".to_string(),
-    ty: TypeTag::String,
-    docs: "Full documentation text.",
-    optional: false,
-    default: None,
-
-    alias: None,}]), false))]
+#[oxdock_func(returns = TypeTag::Record(type_describe_result_fields(), false))]
 #[example(
     name = "describe",
     code = r###"
     IMPORT [STD]
-    LET $info: MAP<ANY> = TYPE_DESCRIBE("STRING")
+    LET $info: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("STRING")
     ASSERT_EQ $info.name "STRING"
     "###
 )]
@@ -5285,7 +5552,7 @@ fn semaphore_new<P: ProcessManager>(
     Ok(Value::semaphore(max as usize))
 }
 
-/// Attempt one non-blocking acquire, always answering a MAP.
+/// Attempt one non-blocking acquire, always answering a `MAP`.
 ///
 /// `held` is `true` with the permit under the `permit` key, or `false`
 /// with no `permit` key: branch on `$m.held` directly. The DSL has no
@@ -6365,7 +6632,7 @@ fn text_match(
     Ok(Value::bool(re.is_match(&text)))
 }
 
-/// Convert a value to BOOL.
+/// Convert a value to `BOOL`.
 ///
 /// Trims ASCII whitespace; accepts `true`/`false`, `1`/`0`,
 /// `yes`/`no`, `on`/`off` in any case. Passes Bool through. Empty
@@ -6776,10 +7043,10 @@ fn text_count_matches(
 ///
 /// Splits with universal newline handling, like `TEXT_LINES`, and
 /// returns every matching line in order: plain `grep`, so a miss
-/// binds an empty list instead of failing. A trailing options MAP
+/// binds an empty list instead of failing. A trailing options `MAP`
 /// carries `invert`: `TEXT_GREP($text, $pattern, {invert: true})`
 /// keeps every non-matching line instead, the `grep -v` shape. The
-/// MAP omits freely; a missing MAP keeps matches. Matching is
+/// `MAP` omits freely; a missing `MAP` keeps matches. Matching is
 /// case-sensitive unless the pattern carries an inline `(?i)` flag,
 /// which makes uppercase and lowercase letters match each other. Bad
 /// patterns fail closed naming the pattern and its position.
@@ -6831,7 +7098,7 @@ fn text_grep(
     text: String,
     /// Regex pattern keeping a line.
     pattern: String,
-    /// Filter settings: `invert`. Omittable: a missing options MAP fills `{}`.
+    /// Filter settings: `invert`. Omittable: a missing options `MAP` fills `{}`.
     #[options("invert?: BOOL")]
     #[optional]
     options: BTreeMap<String, Value>,
@@ -6986,7 +7253,16 @@ fn task_poll_result_fields() -> Arc<[Field]> {
     # A sleeping task is still running on the first poll.
     IMPORT [STD]
     LET $t: HANDLE<STRING> = ASYNC { SLEEP 30s; RETURN "done" }
-    LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+    LET $m: MAP<
+      state: STRING,
+      ok: BOOL,
+      stdout_tail: STRING,
+      stderr_tail: STRING,
+      truncated_bytes: INT,
+      exit_code?: INT,
+      result?: ANY,
+      error?: STRING
+    > = TASK_POLL($t)
     ASSERT_EQ $m.state "running"
     ASSERT_EQ $m.ok true
     # Clean up the sleeper so the run ends promptly.
@@ -7001,7 +7277,16 @@ fn task_poll_result_fields() -> Arc<[Field]> {
     LET $t: HANDLE<STRING> = ASYNC { ECHO "hi"; SLEEP 1s; RETURN "done" }
     # Do other work while the task runs; poll once it should be done.
     SLEEP 2s
-    LET $m: MAP<state: STRING, ok: BOOL, stdout_tail: STRING, stderr_tail: STRING, truncated_bytes: INT, exit_code?: INT, result?: ANY, error?: STRING> = TASK_POLL($t)
+    LET $m: MAP<
+      state: STRING,
+      ok: BOOL,
+      stdout_tail: STRING,
+      stderr_tail: STRING,
+      truncated_bytes: INT,
+      exit_code?: INT,
+      result?: ANY,
+      error?: STRING
+    > = TASK_POLL($t)
     ASSERT_EQ $m.state "finished"
     ASSERT_EQ $m.result "done"
     LET $o: STRING = AWAIT $t
@@ -7043,10 +7328,16 @@ fn task_poll<P: ProcessManager>(
 
 fn meta_to_value(meta: &FuncMeta) -> Value {
     let mut map = BTreeMap::new();
-    map.insert("name".to_string(), Value::string(meta.name.clone()));
-    map.insert("module".to_string(), Value::string(meta.module.clone()));
     map.insert(
-        "kind".to_string(),
+        FUNC_DESCRIBE_RESULT_NAME_KEY.to_string(),
+        Value::string(meta.name.clone()),
+    );
+    map.insert(
+        FUNC_DESCRIBE_RESULT_MODULE_KEY.to_string(),
+        Value::string(meta.module.clone()),
+    );
+    map.insert(
+        FUNC_DESCRIBE_RESULT_KIND_KEY.to_string(),
         Value::string(meta.kind.label().to_string()),
     );
     let params = match &meta.params {
@@ -7055,9 +7346,12 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .iter()
                 .map(|p| {
                     let mut entry = BTreeMap::new();
-                    entry.insert("name".to_string(), Value::string(p.name.clone()));
                     entry.insert(
-                        "param_type".to_string(),
+                        FUNC_DESCRIBE_PARAM_NAME_KEY.to_string(),
+                        Value::string(p.name.clone()),
+                    );
+                    entry.insert(
+                        FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY.to_string(),
                         Value::string(
                             p.param_type
                                 .as_ref()
@@ -7066,36 +7360,42 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                         ),
                     );
                     entry.insert(
-                        "allowed".to_string(),
+                        FUNC_DESCRIBE_PARAM_ALLOWED_KEY.to_string(),
                         Value::string(
                             p.allowed
                                 .map(|values| values.join(", "))
                                 .unwrap_or_default(),
                         ),
                     );
-                    entry.insert("docs".to_string(), Value::string(String::new()));
-                    entry.insert("optional".to_string(), Value::bool(p.optional));
                     entry.insert(
-                        "options".to_string(),
+                        FUNC_DESCRIBE_PARAM_DOCS_KEY.to_string(),
+                        Value::string(String::new()),
+                    );
+                    entry.insert(
+                        FUNC_DESCRIBE_PARAM_OPTIONAL_KEY.to_string(),
+                        Value::bool(p.optional),
+                    );
+                    entry.insert(
+                        FUNC_DESCRIBE_PARAM_OPTIONS_KEY.to_string(),
                         match p.options {
                             Some(keys) => Value::list(
                                 keys.iter()
                                     .map(|key| {
                                         let mut option = BTreeMap::new();
                                         option.insert(
-                                            "name".to_string(),
+                                            FUNC_DESCRIBE_OPTION_NAME_KEY.to_string(),
                                             Value::string(key.name.to_string()),
                                         );
                                         option.insert(
-                                            "value_type".to_string(),
+                                            FUNC_DESCRIBE_OPTION_VALUE_TYPE_KEY.to_string(),
                                             Value::string(render_structural(&key.value)),
                                         );
                                         option.insert(
-                                            "required".to_string(),
+                                            FUNC_DESCRIBE_OPTION_REQUIRED_KEY.to_string(),
                                             Value::bool(key.required),
                                         );
                                         option.insert(
-                                            "default".to_string(),
+                                            FUNC_DESCRIBE_OPTION_DEFAULT_KEY.to_string(),
                                             Value::string(
                                                 key.default.unwrap_or_default().to_string(),
                                             ),
@@ -7112,13 +7412,13 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .collect(),
         ),
         // Parameterless functions mint an empty LIST, never an empty
-        // STRING: the `DESCRIBE` return tag promises `LIST<MAP<ANY>>`
-        // for every entry, and the boundary enforces it.
+        // STRING: the `FUNC_DESCRIBE` return tag promises the param
+        // entry record for every entry, and the boundary enforces it.
         None => Value::list(Vec::new()),
     };
-    map.insert("params".to_string(), params);
+    map.insert(FUNC_DESCRIBE_RESULT_PARAMS_KEY.to_string(), params);
     map.insert(
-        "returns".to_string(),
+        FUNC_DESCRIBE_RESULT_RETURNS_KEY.to_string(),
         Value::string(
             meta.returns
                 .as_ref()
@@ -7126,9 +7426,12 @@ fn meta_to_value(meta: &FuncMeta) -> Value {
                 .unwrap_or_default(),
         ),
     );
-    map.insert("rpn".to_string(), Value::bool(meta.rpn));
     map.insert(
-        "summary".to_string(),
+        FUNC_DESCRIBE_RESULT_RPN_KEY.to_string(),
+        Value::bool(meta.rpn),
+    );
+    map.insert(
+        FUNC_DESCRIBE_RESULT_SUMMARY_KEY.to_string(),
         Value::string(meta.summary.to_string()),
     );
     Value::map(map)
@@ -7388,7 +7691,7 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
 /// taking a variable, never a registry entry, so introspection
 /// cannot read it from the registry like every other function.
 /// Single owner for the virtual entry: `FUNCTIONS()` and
-/// `DESCRIBE()` project from here instead of restating the
+/// `FUNC_DESCRIBE()` project from here instead of restating the
 /// literal, so the two surfaces cannot drift. A free function
 /// (not an `ExecState` method): the entry depends on no run state,
 /// so one definition serves every `P: ProcessManager`.
@@ -8186,7 +8489,7 @@ mod tests {
     #[test]
     fn describe_entry_renders_union_spellings() {
         // Union params and returns render through the same structural
-        // renderer every other tag uses: `DESCRIBE` (and the generated
+        // renderer every other tag uses: `FUNC_DESCRIBE` (and the generated
         // reference built on it) names the admission set, never a
         // bare word or an empty string. Built by macro, so the
         // spelling cannot drift from the members.
@@ -8218,7 +8521,9 @@ mod tests {
             .expect("params is a list");
         let first = params[0].as_map().expect("entry is a map");
         assert_eq!(
-            first.get("param_type").and_then(Value::as_str),
+            first
+                .get(FUNC_DESCRIBE_PARAM_PARAM_TYPE_KEY)
+                .and_then(Value::as_str),
             Some("STRING|PIPE"),
             "param renders the set"
         );
@@ -8233,7 +8538,7 @@ mod tests {
     fn describe_entry_renders_handle_payload() {
         // Shaped handles render structurally (HANDLE<STRING>, not
         // bare HANDLE): script ASYNC FUNC declarations surface their
-        // payload through DESCRIBE exactly as declared.
+        // payload through FUNC_DESCRIBE exactly as declared.
         let meta = FuncMeta {
             name: "SCRIPT::FETCH".to_string(),
             module: "SCRIPT".to_string(),
@@ -8298,12 +8603,16 @@ mod tests {
         let first = params[0].as_map().expect("entry is a map");
         let second = params[1].as_map().expect("entry is a map");
         assert_eq!(
-            first.get("optional").and_then(Value::as_bool),
+            first
+                .get(FUNC_DESCRIBE_PARAM_OPTIONAL_KEY)
+                .and_then(Value::as_bool),
             Some(false),
             "required param must read false"
         );
         assert_eq!(
-            second.get("optional").and_then(Value::as_bool),
+            second
+                .get(FUNC_DESCRIBE_PARAM_OPTIONAL_KEY)
+                .and_then(Value::as_bool),
             Some(true),
             "omittable param must read true"
         );

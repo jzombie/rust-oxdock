@@ -47,7 +47,6 @@ FUNC TIME_EVENT($label: STRING, $cmd: STRING, $want: STRING): STRING {
 
 # The release binary running this script is the binary under test:
 # invoke as `target/release/oxdock --script scripts/bench/bench.oxdock`.
-
 LET $r1: STRING = TIME_EVENT("arith/oxdock", "target/release/oxdock --script scripts/bench/arith.oxdock", "499999500000")
 LET $r2: STRING = TIME_EVENT("arith/python", "python3 scripts/bench/arith.py", "499999500000")
 LET $r3: STRING = TIME_EVENT("arith/bash", "bash scripts/bench/arith.sh", "499999500000")

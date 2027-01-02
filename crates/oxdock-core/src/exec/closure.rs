@@ -29,7 +29,7 @@ pub struct ImportSiteId(pub u32);
 
 /// Bit set over a unit's `ImportSiteId` values: one bit per site
 /// index. Single owner for executed-import tracking (`TYPES()` /
-/// `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` filter the same
+/// `TYPE_DESCRIBE()` / `FUNCS()` / `FUNC_DESCRIBE()` filter the same
 /// `ScopeGraph` through these bits). Dense, no hash lookups at
 /// runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

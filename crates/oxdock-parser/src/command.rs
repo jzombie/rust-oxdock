@@ -38,7 +38,7 @@ pub enum ArgType {
     Path,
     Int,
     Duration,
-    /// A `$variable` that must hold a LIST at runtime. Non-variable
+    /// A `$variable` that must hold a `LIST` at runtime. Non-variable
     /// expressions fail at lower time; renders linked as `LIST`.
     List,
     /// Any evaluated value (plus stream markers like `stdout` where the

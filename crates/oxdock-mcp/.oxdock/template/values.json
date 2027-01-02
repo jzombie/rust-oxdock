@@ -1,1 +1,4 @@
-{"name": "oxdock-mcp", "description": "MCP tool hosting for exported OxDock script functions over stdio JSON-RPC."}
+{
+  "description": "MCP tool hosting for exported OxDock script functions over stdio JSON-RPC.",
+  "name": "oxdock-mcp"
+}

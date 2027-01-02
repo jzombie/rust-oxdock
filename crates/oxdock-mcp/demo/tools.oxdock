@@ -2,19 +2,23 @@
 IMPORT [STD]
 ENV APP_NAME=oxdock-demo
 WORKSPACE LOCAL
+
 # Adds two integers. Returns the sum.
 FUNC ADD($a: INT, $b: INT): INT {
   RETURN $a + $b
 }
+
 # Greets a name. Echoes a line (captured into the result, never onto the wire) and returns a greeting.
 FUNC GREET($name: STRING): STRING {
   ECHO "greeting requested"
   RETURN "Hello, {{ $name }}"
 }
+
 # Returns the demo app name from the ambient environment. Proves linear init ran.
 FUNC APP_NAME(): STRING {
   RETURN env:APP_NAME
 }
+
 # Counts from $from toward $to by ones: upward when $from is below $to, downward otherwise. Returns the full sequence.
 FUNC COUNT($from: INT, $to: INT): LIST<INT> {
   LET $out: LIST<INT> = []
@@ -39,28 +43,43 @@ FUNC WHEREAMI(): STRING {
   LET $trimmed: STRING = TEXT_TRIM($dir)
   RETURN $trimmed
 }
+
+TYPE HELP_RESULT = MAP<
+  kind: STRING,
+  info: FUNC_DESCRIBE_INFO|TYPE_DESCRIBE_INFO
+> | MAP<
+  kind: STRING,
+  functions: LIST<STRING>,
+  types: LIST<STRING>
+>
+
 # Agent self-help: one tool over the whole introspection surface.
 # Topic "" (or anything unprefixed) returns the index: every visible
 # function name plus every known type name. "FUNC:MOD::NAME" returns
-# the full DESCRIBE map for one function. "TYPE:NAME" returns the
-# TYPE_DESCRIBE map for one type. Always returns a MAP so the shape
-# never varies. Unknown names fail with the registry error.
-FUNC HELP($topic: STRING): MAP<ANY> {
+# the full FUNC_DESCRIBE map for one function. "TYPE:NAME" returns the
+# TYPE_DESCRIBE map for one type. Every branch returns the one
+# hoisted HELP_RESULT envelope. Unknown names fail with the registry
+# error.
+FUNC HELP($topic: STRING): HELP_RESULT {
   IF TEXT_STARTS_WITH($topic, "FUNC:") {
     LET $name: STRING = TEXT_TRIM_PREFIX($topic, "FUNC:")
-    LET $info: MAP<ANY> = DESCRIBE($name)
-    LET $fout: MAP<ANY> = {kind: "func", info: $info}
+    LET $info: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE($name)
+    LET $fout: HELP_RESULT = {kind: "func", info: $info}
     RETURN $fout
   }
   IF TEXT_STARTS_WITH($topic, "TYPE:") {
     LET $tname: STRING = TEXT_TRIM_PREFIX($topic, "TYPE:")
-    LET $tinfo: MAP<ANY> = TYPE_DESCRIBE($tname)
-    LET $tout: MAP<ANY> = {kind: "type", info: $tinfo}
+    LET $tinfo: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE($tname)
+    LET $tout: HELP_RESULT = {kind: "type", info: $tinfo}
     RETURN $tout
   }
   LET $funcs: LIST<STRING> = FUNCTIONS()
   LET $types: LIST<STRING> = TYPES()
-  LET $iout: MAP<ANY> = {kind: "index", functions: $funcs, types: $types}
+  LET $iout: HELP_RESULT = {kind: "index", functions: $funcs, types: $types}
   RETURN $iout
 }
+
+# Exported tools: the MCP server serves the FUNCs exported by the
+# main file. If this file is imported, the importing main file
+# uses these exports; unexported FUNCs stay internal.
 EXPORT [ADD, GREET, APP_NAME, COUNT, WHEREAMI, HELP]

@@ -209,9 +209,9 @@ fn expect_truthy(ctx: TruthinessContext, expr: BoundExpr) -> BoundExpr {
 /// a word in the context domain lower directly. Elision is
 /// domain-aware: an arithmetic node or existing guard elides
 /// only when its guaranteed domain satisfies the context domain
-/// (a FLOAT-capable `+` result never satisfies modulo's INT
+/// (a `FLOAT`-capable `+` result never satisfies modulo's `INT`
 /// requirement), and a literal elides only when the domain
-/// admits it, so a FLOAT literal under modulo still takes the
+/// admits it, so a `FLOAT` literal under modulo still takes the
 /// guard.
 fn expect_numeric(ctx: NumericContext, expr: BoundExpr) -> BoundExpr {
     let required = ctx.domain();
@@ -575,9 +575,10 @@ pub struct BoundSwitchCase {
 /// pre-lowered payload (headers clone verbatim, bodies lower
 /// recursively, args pre-lower once). The key stays a verbatim
 /// `String` on `Env` (never a template); the `Run` command resolves
-/// through `resolve_bound_arg` plus the
-/// existing `expand_dsl_vars` post-pass, byte-identical to raw
-/// dispatch.
+/// through `resolve_bound_run_form` (whole-expression lists take the
+/// direct argv form, everything else the shell form through the
+/// run-specific resolvers, which fail closed on `LIST` values),
+/// byte-identical to raw dispatch for shell forms.
 ///
 /// One prebound tag dependency clause: conjunction across clauses,
 /// disjunction within `ImportAny`. `ImportAny` names the consulted

@@ -10,9 +10,9 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.62.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.63.0-alpha/oxdock/)
 
-Add it to your Rust build with `cargo add oxdock@0.62.0-alpha`, or install the standalone runner with `cargo install oxdock@0.62.0-alpha`.
+Add it to your Rust build with `cargo add oxdock@0.63.0-alpha`, or install the standalone runner with `cargo install oxdock@0.63.0-alpha`.
 
 ### Run a script with the CLI
 
@@ -67,8 +67,8 @@ ASSERT_EQ $c "2"
 Shapes enforce at the binding: a bad element fails naming its position.
 
 ```oxdock
-# A list of unknown maps and an inline record bind shaped values.
-LET $ms: LIST<MAP<ANY>> = [{a: 1}]
+# A list of shaped records and an inline record bind shaped values.
+LET $ms: LIST<MAP<a: INT>> = [{a: 1}]
 LET $p: MAP<name: STRING, age: INT> = {name: "x", age: 3}
 ASSERT_EQ $p.name "x"
 
@@ -155,7 +155,15 @@ ASSERT_CONTAINS stdout "two"
 
 ### RUN shell and exec forms
 
-Shell form (`RUN <command...>`) joins its arguments and runs the string in the system shell. Exec form (`RUN ["exe", "arg", ...]`) spawns the executable directly with no shell. Exec form has no shell expansion, globbing, redirection, or pipes. Quoted `{{ ... }}` templates still interpolate per element, and guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`) apply to both forms.
+Three forms, picked by the argument shape:
+
+- Shell form (`RUN <command...>`): joins its arguments and runs the string in the system shell. A `STRING` argument, literal or variable, keeps this form.
+- Exec form (`RUN ["exe", "arg", ...]`): spawns the executable directly with no shell. Exec form has no shell expansion, globbing, redirection, or pipes. Quoted `{{ ... }}` templates still interpolate per literal element.
+- Variable form (`RUN $list`): any `LIST` value takes the same direct argv path, including `LIST<STRING>`, `LIST<PATH>`, and nested lists flattened like the exec form. Each element is one literal word: spaces and shell metacharacters inside an element are never split or interpreted, and element values pass verbatim as data without re-expanding `{{ ... }}` text.
+
+A `LIST` inside a mixed shell line (`RUN $list --flag`, `RUN cmd $list`, `RUN "{{ $list }}"`) fails closed instead of space-joining. Extend the list with `LIST_APPEND`, pass it as one element of the exec form, or build shell text explicitly with `STD::SHELL_JOIN_ARGS($list)`.
+
+Guards and wrappers (`ASYNC`, `TIMEOUT`, `WITH_IO`) apply to all forms.
 
 ```oxdock
 RUN ["cargo", "--version"]
@@ -573,7 +581,7 @@ ASSERT_EQ $t "absent"
 Install the binary from the registry:
 
 ```sh
-cargo install oxdock@0.62.0-alpha
+cargo install oxdock@0.63.0-alpha
 ```
 
 Run a script file:
@@ -872,8 +880,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.62.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.62.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.63.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.63.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -885,7 +893,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.62.0-alpha"
+    "alpha OxDock 0.63.0-alpha"
 );
 ```
 
@@ -1484,7 +1492,7 @@ Or pin the version in `Cargo.toml`:
 
 ```toml
 [dependencies]
-oxdock = { version = "0.62.0-alpha", default-features = false }
+oxdock = { version = "0.63.0-alpha", default-features = false }
 ```
 
 ## Glossary

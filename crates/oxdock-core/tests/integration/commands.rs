@@ -1930,6 +1930,203 @@ fn grep_rejects_wrong_typed_invert_option() {
 }
 
 #[test]
+fn to_json_pretty_option_formats_canonically() {
+    // The trailing options MAP opts into two-space indent with
+    // sorted keys, while omitted options and `pretty: false` stay
+    // compact. No trailing newline in either form.
+    // Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $compact: STRING = TO_JSON({b: 1, a: [true]})
+        ASSERT_EQ $compact "{\"a\":[true],\"b\":1}"
+        LET $explicit_compact: STRING = TO_JSON({b: 1, a: [true]}, {pretty: false})
+        ASSERT_EQ $explicit_compact "{\"a\":[true],\"b\":1}"
+        LET $empty_opts: STRING = TO_JSON({b: 1, a: [true]}, {})
+        ASSERT_EQ $empty_opts "{\"a\":[true],\"b\":1}"
+        LET $pretty: STRING = TO_JSON({b: 1, a: [true]}, {pretty: true})
+        LET $expected_pretty: STRING = """
+            {
+              "a": [
+                true
+              ],
+              "b": 1
+            }
+            """
+        ASSERT_EQ $pretty $expected_pretty
+        LET $dyn_opts: MAP<ANY> = PARSE_JSON("{\"pretty\": true}")
+        LET $dyn_pretty: STRING = TO_JSON({b: 1, a: [true]}, $dyn_opts)
+        ASSERT_EQ $dyn_pretty $expected_pretty
+        LET $dyn_off: MAP<ANY> = PARSE_JSON("{\"pretty\": false}")
+        LET $dyn_compact: STRING = TO_JSON({b: 1, a: [true]}, $dyn_off)
+        ASSERT_EQ $dyn_compact "{\"a\":[true],\"b\":1}"
+        LET $scalar: STRING = TO_JSON(1, {pretty: true})
+        ASSERT_EQ $scalar "1"
+        LET $text: STRING = TO_JSON("x", {pretty: true})
+        ASSERT_EQ $text "\"x\""
+    "#};
+    run_script(&root, script).expect("pretty and compact forms run");
+}
+
+#[test]
+fn to_json_rejects_wrong_typed_pretty_option() {
+    // `check_options` validates option value types before the body
+    // runs: a non-BOOL `pretty` fails naming the option instead of
+    // reaching the body. Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $json: STRING = TO_JSON({a: 1}, {pretty: 123})
+    "#};
+    let err = run_script(&root, script).expect_err("wrong-typed option must fail");
+    assert!(
+        err.to_string().contains("option 'pretty'"),
+        "names the option: {err}"
+    );
+}
+
+#[test]
+fn to_json_rejects_unknown_option() {
+    // Unknown keys fail closed naming the known set instead of
+    // being silently ignored. Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $json: STRING = TO_JSON({a: 1}, {bogus: true})
+    "#};
+    let err = run_script(&root, script).expect_err("unknown option must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains("unknown option 'bogus'"),
+        "names the key: {text}"
+    );
+    assert!(text.contains("pretty"), "names the known set: {text}");
+}
+
+#[test]
+fn to_json_rejects_null_pretty_option() {
+    // A present `null` is not an absent key: it fails the BOOL shape
+    // check naming the option, inline and through a dynamic MAP<ANY>
+    // alike, instead of reading as compact or panicking.
+    // Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let inline = indoc! {r#"
+        IMPORT [STD]
+        LET $json: STRING = TO_JSON({a: 1}, {pretty: null})
+    "#};
+    let err = run_script(&root, inline).expect_err("null pretty must fail");
+    assert!(
+        err.to_string().contains("option 'pretty'"),
+        "names the option: {err}"
+    );
+    let dynamic = indoc! {r#"
+        IMPORT [STD]
+        LET $opts: MAP<ANY> = PARSE_JSON("{\"pretty\": null}")
+        LET $json: STRING = TO_JSON({a: 1}, $opts)
+    "#};
+    let err = run_script(&root, dynamic).expect_err("dynamic null pretty must fail");
+    assert!(
+        err.to_string().contains("option 'pretty'"),
+        "names the option: {err}"
+    );
+}
+
+#[test]
+fn to_json_rejects_dynamic_bad_options() {
+    // Runtime validation covers variable-bound maps whose keys are
+    // invisible at the call site: wrong-typed values and unknown
+    // keys fail exactly like their inline literal forms.
+    // Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let wrong_typed = indoc! {r#"
+        IMPORT [STD]
+        LET $opts: MAP<ANY> = PARSE_JSON("{\"pretty\": 123}")
+        LET $json: STRING = TO_JSON({a: 1}, $opts)
+    "#};
+    let err = run_script(&root, wrong_typed).expect_err("dynamic wrong-typed pretty must fail");
+    assert!(
+        err.to_string().contains("option 'pretty'"),
+        "names the option: {err}"
+    );
+    let unknown = indoc! {r#"
+        IMPORT [STD]
+        LET $opts: MAP<ANY> = PARSE_JSON("{\"bogus\": 1}")
+        LET $json: STRING = TO_JSON({a: 1}, $opts)
+    "#};
+    let err = run_script(&root, unknown).expect_err("dynamic unknown option must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains("unknown option 'bogus'"),
+        "names the key: {text}"
+    );
+    assert!(text.contains("pretty"), "names the known set: {text}");
+}
+
+#[test]
+fn to_json_rejects_bare_bool_second_argument() {
+    // The second argument is an options MAP, not a bare BOOL flag:
+    // `TO_JSON($value, true)` fails closed naming the mismatch
+    // instead of reading `true` as the value or the flag.
+    // Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $json: STRING = TO_JSON({a: 1}, true)
+    "#};
+    let run = oxdock_core::parse_script(script)
+        .map_err(anyhow::Error::from)
+        .and_then(|steps| {
+            run_steps_with_context_result_with_io(&root, &root, &steps, ExecIo::new())
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
+        });
+    let err = run.expect_err("bare BOOL options must fail");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("$options") || text.contains("MAP<pretty"),
+        "names the options parameter: {text}"
+    );
+}
+
+#[test]
+fn to_json_condition_position_omitted_variable_and_literal_options() {
+    // Both option shapes must answer identically in conditions: the
+    // omitted MAP fills `{}` and variable arguments run on the
+    // compiled math (RPN) path with the call site's argument count,
+    // while a MAP literal has no RPN encoding and evaluates on the
+    // AST fallback. Miri-clean: no filesystem.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let script = indoc! {r#"
+        IMPORT [STD]
+        LET $m: MAP<ANY> = PARSE_JSON("{\"b\": 1, \"a\": [true]}")
+        LET $compact: STRING = TO_JSON($m)
+        LET $which: STRING = "neither"
+        IF TO_JSON($m) == $compact {
+            $which = "rpn"
+        }
+        ASSERT_EQ $which "rpn"
+        LET $pretty: STRING = TO_JSON($m, {pretty: true})
+        IF TO_JSON($m, {pretty: true}) == $pretty {
+            $which = "ast-fallback"
+        }
+        ASSERT_EQ $which "ast-fallback"
+        LET $opts: MAP<ANY> = {pretty: true}
+        IF TO_JSON($m, $opts) == $pretty {
+            $which = "rpn-two-arg"
+        }
+        ASSERT_EQ $which "rpn-two-arg"
+    "#};
+    run_script(&root, script).expect("condition-position calls run");
+}
+
+#[test]
 fn recursion_depth_limit_names_function() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
@@ -6982,13 +7179,15 @@ fn static_literal_shapes_infer_exactly() {
         LET $mixed: LIST<ANY> = [1, "a"]
     "#};
     run_script(&root, script).expect("conforming literals pass exactly");
-    // A dynamic map never satisfies a fixed shape: gate through `LET`.
+    // A dynamic map satisfies a fixed shape only through the
+    // runtime walk: the `MAP<ANY>` bind admits at the call, and
+    // the missing required field fails naming it.
     let err = run_script(
         &root,
         "IMPORT [STD]\nFUNC F($p: MAP<name: STRING>): MAP<name: STRING> {\nRETURN $p\n}\nLET $m: MAP<ANY> = {a: 1}\nLET $r: MAP<ANY> = F($m)\n",
     )
-    .expect_err("dynamic map into shape must fail");
-    assert!(err.to_string().contains("TypeMismatch"), "{err}");
+    .expect_err("dynamic map missing the required field must fail");
+    assert!(err.to_string().contains("missing field 'name'"), "{err}");
     // A mistyped element fails before the first step runs.
     let err = run_script(
         &root,
@@ -7039,7 +7238,7 @@ fn type_describe_reports_alias_targets() {
     let script = indoc! {r#"
         IMPORT [STD]
         TYPE PERSON = MAP<name: STRING, age: INT>
-        LET $d: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("PERSON")
+        LET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE("PERSON")
         ASSERT_EQ $d.name "PERSON"
         ASSERT_CONTAINS $d.summary "MAP<name: STRING, age: INT>"
         ASSERT_CONTAINS $d.docs "TYPE PERSON = MAP<name: STRING, age: INT>"
@@ -7047,7 +7246,7 @@ fn type_describe_reports_alias_targets() {
     run_script(&root, script).expect("alias describes its target");
     let err = run_script(
         &root,
-        "IMPORT [STD]\nLET $d: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $d: TYPE_DESCRIBE_INFO = TYPE_DESCRIBE(\"NOPE\")\n",
     )
     .expect_err("unknown type must still fail");
     assert!(err.to_string().contains("unknown type `NOPE`"), "{err}");
@@ -7055,15 +7254,15 @@ fn type_describe_reports_alias_targets() {
 
 #[test]
 fn describe_enforces_its_documented_shape() {
-    // The `DESCRIBE` return tag promises a record, so the boundary
+    // The `FUNC_DESCRIBE` return tag promises a record, so the boundary
     // enforces it: even a parameterless function mints a LIST for
-    // `params`, never an empty STRING. Binding the full documented
-    // shape proves the tag and the minted value agree.
+    // `params`, never an empty STRING. Binding the result as
+    // `FUNC_DESCRIBE_INFO` proves the tag and the minted value agree.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD]
-        LET $d: MAP<name: STRING, module: STRING, kind: STRING, params: LIST<MAP<ANY>>, returns: STRING, rpn: BOOL, summary: STRING> = DESCRIBE("STD::TYPES")
+        LET $d: FUNC_DESCRIBE_INFO = FUNC_DESCRIBE("STD::TYPES")
         ASSERT_EQ $d.name "STD::TYPES"
         ASSERT_EQ $d.module "STD"
         ASSERT_EQ $d.kind "host"

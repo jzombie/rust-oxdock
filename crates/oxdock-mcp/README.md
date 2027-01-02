@@ -66,7 +66,17 @@ FUNC SLOW_OP(): HANDLE<VOID> {
   RETURN $t
 }
 # Poll the handle: running with tails so far, then finished.
-FUNC POLL_WRAP($t: HANDLE<ANY>): MAP<ANY> {
+TYPE TASK_POLL_RESULT = MAP<
+  state: STRING,
+  ok: BOOL,
+  stdout_tail: STRING,
+  stderr_tail: STRING,
+  truncated_bytes: INT,
+  exit_code?: INT,
+  result?: ANY,
+  error?: STRING
+>
+FUNC POLL_WRAP($t: HANDLE<ANY>): TASK_POLL_RESULT {
   RETURN TASK_POLL($t)
 }
 # The export marks the tools without changing linear calls.

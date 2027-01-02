@@ -518,7 +518,7 @@ fn render_param_type(param: &FuncParam) -> String {
 }
 
 /// Render one parameter's name: a `?` suffix marks an omittable
-/// trailing options MAP (omission fills `{}`), matching the `?`
+/// trailing options `MAP` (omission fills `{}`), matching the `?`
 /// convention optional options keys and record fields already use.
 fn render_param_name(param: &FuncParam) -> String {
     if param.optional {
@@ -531,7 +531,7 @@ fn render_param_name(param: &FuncParam) -> String {
 /// Render one tag structurally: shaped tags name their contents
 /// (`LIST<MAP>`, `MAP<name: TYPE, ...>`), so the signature shows the
 /// generics the extractor enforces instead of the coarse word kind.
-/// Single renderer shared with the core (`DESCRIBE` output).
+/// Single renderer shared with the core (`FUNC_DESCRIBE` output).
 fn render_tag(tag: &TypeTag) -> String {
     oxdock_parser::render_structural(tag)
 }
@@ -638,14 +638,14 @@ pub(crate) fn render_plugin_reference(
              add more functions the same way, and hosts can extend the language \
              with their own modules \
              ([Extending OxDock from Rust]({{ $global.workspace_url }}#extending-oxdock-from-rust)). \
-             Introspectable from scripts with `FUNCTIONS()` and `DESCRIBE(name)`.\n\n",
+             Introspectable from scripts with `FUNCTIONS()` and `FUNC_DESCRIBE(name)`.\n\n",
         );
     } else {
         out.push_str("## Functions\n\n");
         out.push_str(
             "Callable as `MODULE::NAME(...)` in expressions (or bare `NAME(...)` \
              with the module imported via `IMPORT`). Introspectable from scripts \
-             with `FUNCTIONS()` and `DESCRIBE(name)`.\n\n",
+             with `FUNCTIONS()` and `FUNC_DESCRIBE(name)`.\n\n",
         );
     }
     for meta in metas {
@@ -1226,7 +1226,7 @@ mod tests {
             "STD::TYPES",
             "STD::TYPE_DESCRIBE",
             "STD::FUNCTIONS",
-            "STD::DESCRIBE",
+            "STD::FUNC_DESCRIBE",
             "STD::GLOB",
         ] {
             assert!(

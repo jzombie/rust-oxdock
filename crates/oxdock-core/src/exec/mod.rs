@@ -36,7 +36,8 @@ pub use self::remote::{
 };
 
 pub use self::args::{
-    json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
+    json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_string,
+    value_to_json_typed,
 };
 pub use self::captured::{ExecOutput, SpawnedExec, run_steps_captured, spawn_steps_captured};
 pub use self::closure::{
@@ -311,7 +312,7 @@ pub fn run_steps_with_fs_with_io(
 
 /// Base name of a qualified `MODULE::NAME` reference for human-facing
 /// errors. Single source lives in `oxdock-parser`; listings (`FUNCTIONS()`,
-/// `DESCRIBE`) keep the qualified form while step errors name the callable
+/// `FUNC_DESCRIBE`) keep the qualified form while step errors name the callable
 /// as written.
 pub(crate) use oxdock_parser::base_name;
 
@@ -439,6 +440,7 @@ pub(crate) fn new_state<P: ProcessManager>(
         next_task_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         live_tasks: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         inside_async: false,
+        in_run_shell_arg: false,
         keeper_expiry: None,
         cancellable,
         reap_floor: None,
@@ -522,7 +524,7 @@ fn new_state_with_modules<P: ProcessManager>(
 
 /// Shared run boundary: typo'd param and return tags plus the full
 /// script-side closure check (terminal unification, MissingReturn,
-/// undeclared variables, ungated ANY). Every entry point funnels
+/// undeclared variables, ungated `ANY`). Every entry point funnels
 /// through here so `--dry-run`, execution, and `--mcp` agree. Restores
 /// type aliases on success. Returns every type name exported anywhere
 /// in the closure for callers needing export metadata (the closure
@@ -890,12 +892,11 @@ fn wants_json_arg(tag: &TypeTag) -> bool {
 }
 
 /// Single owner for `--call` result rendering: a returned [`Value`]
-/// as compact single-line JSON, mirroring `TO_JSON` without the
-/// trailing newline. Fails closed on unencodable words (handles),
-/// so the pipeline never captures a half-rendered map.
+/// as compact single-line JSON, matching the compact `TO_JSON`
+/// form. Fails closed on unencodable words (handles), so the
+/// pipeline never captures a half-rendered map.
 pub fn call_result_json(value: &Value) -> DiagnosticResult<String> {
-    let json = self::args::value_to_json(value)?;
-    serde_json::to_string(&json).map_err(|err| self::diagnostics::std_to_json_encode_failed(&err))
+    self::args::value_to_json_string(value, false)
 }
 
 /// Single owner for exported-function invocation: resolve through

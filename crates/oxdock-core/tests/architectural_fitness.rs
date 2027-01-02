@@ -1058,6 +1058,7 @@ fn exec_state_allowlist() -> BTreeSet<&'static str> {
         "inside_async",
         "keeper_expiry",
         "cancellable",
+        "in_run_shell_arg",
         "reap_floor",
         "functions",
         "entry_file",

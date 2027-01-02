@@ -9,7 +9,7 @@
 # expansion lives in scanner.oxfile SCAN; ASSEMBLE below only
 # promotes the staged source manifest.
 IMPORT [STD, RENDER_ENGINE, DEFER]
-IMPORT [TYPE CTX, TYPE VARS, TYPE WORKSPACE_SNAPSHOT FROM "../types.oxfile"]
+IMPORT [TYPE CTX, TYPE VARS, TYPE WORKSPACE_SNAPSHOT, TYPE WORKSPACE_PACKAGE, TYPE RENDER_CONFIG FROM "../types.oxfile"]
 
 # Run-once intake: generic passthrough. A domain pipeline that needs
 # intake work registers its own plugin file providing SETUP.
@@ -66,7 +66,7 @@ FUNC ASSEMBLE($ctx: CTX): CTX {
 # map overrides either (plus `workspace_pkg` when staging is
 # present), so pipelines that accept the defaults declare nothing.
 FUNC RENDER($ctx: CTX): CTX {
-    LET $cfg: MAP<ANY> = LOAD_JSON($ctx.config)
+    LET $cfg: RENDER_CONFIG = LOAD_JSON($ctx.config)
     LET $vglobal: STRING = "global"
     LET $vctx: STRING = "ctx"
     LET $vars: VARS = {}
@@ -113,7 +113,7 @@ FUNC RENDER($ctx: CTX): CTX {
     IF $has_ws {
         LET $ws: WORKSPACE_SNAPSHOT = LOAD_JSON("{{ $ctx.staging }}/_workspace.json")
         LET $ws_version: STRING = $ws.version
-        LET $ws_pkg: MAP<ANY> = $ws.package
+        LET $ws_pkg: WORKSPACE_PACKAGE = $ws.package
         $scope = MAP_SET($scope, $vpkg, $ws_pkg)
         $envmap = MAP_SET($envmap, $vkey, $ws_version)
     }

@@ -399,7 +399,7 @@ fn empty_product_fails_naming_the_variable() -> Result<()> {
     Ok(())
 }
 
-/// A non-oxdock product publishes PATH with no version gate: with
+/// A non-oxdock product publishes `PATH` with no version gate: with
 /// GITHUB_PATH bridged to a real file, the run succeeds and the file
 /// holds the destination dir, proving the branch executes (a test
 /// that only checks parsing would miss a dead branch here).

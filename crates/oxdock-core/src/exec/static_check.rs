@@ -436,6 +436,19 @@ struct Scope<'x> {
     idx: usize,
 }
 
+/// Bundled `{{ MODULE::FUNC(args) }}` check input: callee
+/// spelling, caller-split args, walk scope/depth, and the
+/// shell-list gate flag. Threaded as one struct (never positional)
+/// so the gate flag cannot transpose with depth at call sites.
+struct TemplateCallInput<'a, 'x> {
+    module: &'a str,
+    name: &'a str,
+    args: &'a [String],
+    scope: &'a Scope<'x>,
+    depth: usize,
+    reject_list: bool,
+}
+
 /// Template argument context (`step N in label: QUAL() argument
 /// `$param``). Single owner for the shape, so the static gate and
 /// any future caller render it identically.
@@ -643,6 +656,13 @@ struct Checker<'a, P: ProcessManager> {
     /// block-local siblings at runtime. Resolution fails those
     /// names closed with `unknown function` instead of widening.
     func_jail: Vec<HashSet<String>>,
+    /// Shell-form `RUN` argument inference in progress: while set,
+    /// string literals (and RPN constants) check their embedded
+    /// templates with the list gate on, mirroring the runtime
+    /// `in_run_shell_arg` flag. Set by `check_step_args` for
+    /// `StepKind::Run`, inherited by inline blocks, cleared across
+    /// function-body checks (`check_function_body_probed`).
+    in_run_shell_arg: bool,
     /// Per-unit `FUNC` visibility (see [`FuncVisibilityMap`]):
     /// seeded once per closure so sealed-name resolution is scoped
     /// to the owning unit, never the merged cross-unit function
@@ -4189,6 +4209,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             active_unit: super::import::ENTRY_UNIT.to_string(),
             func_harvest_stack: Vec::new(),
             func_jail: Vec::new(),
+            in_run_shell_arg: false,
             func_visibility: HashMap::new(),
         }
     }
@@ -4436,13 +4457,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// splits once via `split_placeholder_args` and every pre-split
     /// arg rides the shared `template::call_arg_vars` owner, so var
     /// detection can never disagree with call detection on what
-    /// counts as one call, one arg, or one variable.
+    /// counts as one call, one arg, or one variable. `reject_list`
+    /// marks shell-form `RUN` text: a placeholder statically typed
+    /// `LIST` would space-join into the shell string, so it fails
+    /// closed here (`check_run_list_in_shell`), mirroring the
+    /// runtime guard for `ANY`-typed reads.
     fn check_template_env(
         &mut self,
         text: &str,
         env: &mut Env,
         scope: &Scope,
         depth: usize,
+        reject_list: bool,
     ) -> DiagnosticResult<()> {
         use oxdock_parser::template::{
             PlaceholderKey, TemplateSegment, TemplateSegments, TemplateVar, call_arg_vars,
@@ -4484,7 +4510,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         keys: keys.clone(),
                     };
                     let idx = scope.idx;
-                    let _ = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
+                    let ty = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
+                    if reject_list
+                        && let StaticTy::Ty(tag) = &ty
+                        && is_listlike(tag)
+                    {
+                        return Err(check_diag::check_run_list_in_shell());
+                    }
                 }
                 PlaceholderKey::Dollar(rest) => {
                     // One classification plus one path parse per `$`
@@ -4497,7 +4529,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let Some(path) = parse_var_path(rest) else {
                         return Err(check_diag::check_empty_placeholder_var());
                     };
-                    self.check_template_var(&TemplateVar::Path(path), true, env, scope, depth)?;
+                    self.check_template_var(
+                        &TemplateVar::Path(path),
+                        true,
+                        reject_list,
+                        env,
+                        scope,
+                        depth,
+                    )?;
                 }
                 PlaceholderKey::Invalid(rest) => {
                     return Err(check_diag::check_invalid_placeholder_key(rest));
@@ -4516,6 +4555,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     self.check_template_var(
                         &TemplateVar::Bare(bare.to_string()),
                         true,
+                        reject_list,
                         env,
                         scope,
                         depth,
@@ -4535,14 +4575,26 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             // Call arguments are inputs, not rendered
                             // output: no render gate here. Null args
                             // are legal wherever the callee admits
-                            // them (`TO_JSON($x)`, `TYPE_OF($x)`).
-                            self.check_template_var(&var, false, env, scope, depth)?;
+                            // them (`TO_JSON($x)`, `TYPE_OF($x)`), and
+                            // list args stay legal shell inputs
+                            // (`TEXT_JOIN($list, " ")`).
+                            self.check_template_var(&var, false, false, env, scope, depth)?;
                         }
                     }
                     let Some(module) = call.module else {
                         return Err(check_diag::check_undefined_script_var(key));
                     };
-                    self.check_template_call(module, call.name, &args, env, scope, depth)?;
+                    self.check_template_call(
+                        env,
+                        TemplateCallInput {
+                            module,
+                            name: call.name,
+                            args: &args,
+                            scope,
+                            depth,
+                            reject_list,
+                        },
+                    )?;
                 }
             }
         }
@@ -4558,11 +4610,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// (`Bare`) read as plain undeclared variable reads. `rendered`
     /// marks top-level output positions, where a statically null
     /// read fails closed; call arguments pass `false` because they
-    /// are inputs to the callee, never rendered text.
+    /// are inputs to the callee, never rendered text. `reject_list`
+    /// marks shell-form `RUN` text, where a statically list-typed
+    /// read fails closed instead of space-joining into the shell.
     fn check_template_var(
         &mut self,
         var: &oxdock_parser::template::TemplateVar,
         rendered: bool,
+        reject_list: bool,
         env: &mut Env,
         scope: &Scope,
         depth: usize,
@@ -4599,6 +4654,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         };
         let idx = scope.idx;
         let ty = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
+        if reject_list
+            && let StaticTy::Ty(tag) = &ty
+            && is_listlike(tag)
+        {
+            return Err(check_diag::check_run_list_in_shell());
+        }
         if rendered && matches!(ty, StaticTy::Ty(TypeTag::Null)) {
             let name = match var {
                 TemplateVar::Path(parts) => parts.first().map_or("", String::as_str),
@@ -4622,13 +4683,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// already split.
     fn check_template_call(
         &mut self,
-        module: &str,
-        name: &str,
-        args: &[String],
         env: &mut Env,
-        scope: &Scope,
-        depth: usize,
+        input: TemplateCallInput<'_, '_>,
     ) -> DiagnosticResult<()> {
+        let TemplateCallInput {
+            module,
+            name,
+            args,
+            scope,
+            depth,
+            reject_list,
+        } = input;
         let qualified = qualify(module, name);
         let Some(meta) = self.pure_hosts.get(&qualified).cloned() else {
             // Sibling-leakage gate through the shared alias-target
@@ -4700,6 +4765,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // return can never render as text.
         if matches!(meta.returns, Some(TypeTag::Null)) {
             return Err(check_diag::check_render_null(name));
+        }
+        // Shell-form `RUN` text: a statically `LIST` return would
+        // space-join into the shell string, so it fails closed
+        // here like a list-typed variable placeholder. Untyped
+        // (`Any`) returns defer to the runtime guard.
+        if reject_list && meta.returns.as_ref().is_some_and(is_listlike) {
+            return Err(check_diag::check_run_list_in_shell());
         }
         if let Some(host_params) = meta.params.as_deref() {
             let required = super::required_arity(host_params);
@@ -5514,7 +5586,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Check one function body: terminal unification, MissingReturn,
-    /// VOID classification. Module-owned bodies resolve against the
+    /// `VOID` classification. Module-owned bodies resolve against the
     /// owning file's top-level `LET`s beneath the params, mirroring
     /// the runtime shared store.
     fn check_function_body(
@@ -5681,7 +5753,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             ))
             .cloned();
         let saved = overlay.map(|targets| std::mem::replace(&mut self.alias_targets, targets));
+        // A callee body never inherits a caller's shell gate:
+        // bodies check under ordinary expansion (their own `RUN`
+        // steps set the gate again), mirroring the runtime reset
+        // in `execute_call_entry`.
+        let saved_run_arg = self.in_run_shell_arg;
+        self.in_run_shell_arg = false;
         let out = self.walk_body_steps(&info.body, &mut env, &scope, depth + 1);
+        self.in_run_shell_arg = saved_run_arg;
         if pushed_harvest {
             let _ = self.func_harvest_stack.pop();
         }
@@ -7183,6 +7262,36 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
     ) -> DiagnosticResult<()> {
+        // Shell-form `RUN` inference runs under the list gate:
+        // string literals anywhere inside the argument (including
+        // inline-block bodies reached through expression inference)
+        // check their templates fail-closed, mirroring the runtime
+        // flag. The outer value restores afterward on every path,
+        // so sibling steps and enclosing `RUN` arguments keep
+        // their own context.
+        let saved_run_arg = self.in_run_shell_arg;
+        if matches!(kind, StepKind::Run(_)) {
+            self.in_run_shell_arg = true;
+        }
+        let result = self.check_step_args_scoped(kind, env, scope, idx, depth);
+        self.in_run_shell_arg = saved_run_arg;
+        result
+    }
+
+    fn check_step_args_scoped(
+        &mut self,
+        kind: &StepKind,
+        env: &mut Env,
+        scope: &Scope,
+        idx: usize,
+        depth: usize,
+    ) -> DiagnosticResult<()> {
+        // The shell-form `RUN` list gate runs first: a list parts
+        // slot must name the list failure even when a later token on
+        // the same line would fail inference for its own reasons.
+        if let StepKind::Run(arg) = kind {
+            self.check_run_shell_lists(arg, env, scope, idx, depth)?;
+        }
         let mut failed: Option<Diagnostic> = None;
         kind.walk_exprs(&mut |expr| {
             if failed.is_none()
@@ -7197,17 +7306,72 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // Embedded `{{ ... }}` placeholders in literal text expand
         // at runtime through the same `expand_string` as whole-arg
         // expressions, so they read through the same declaration gate.
-        // `Arg::String` and `ArgPart::Text` carry nothing else.
+        // `Arg::String` and `ArgPart::Text` carry nothing else. For
+        // shell-form `RUN`, statically list-typed placeholders fail
+        // closed here instead of space-joining into the shell.
+        let run_shell = matches!(kind, StepKind::Run(_));
         let mut failed: Option<Diagnostic> = None;
         kind.walk_raw_strings(&mut |text| {
-            if failed.is_none()
-                && let Err(err) = self.check_template_env(text, env, scope, depth)
-            {
-                failed = Some(err);
+            if failed.is_none() {
+                if let Err(err) = self.check_template_env(text, env, scope, depth, run_shell) {
+                    failed = Some(err);
+                } else if run_shell && let Err(err) = self.check_run_bare_sigils(text, env, scope) {
+                    failed = Some(err);
+                }
             }
         });
         if let Some(err) = failed {
             return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Shell-form `RUN` parts gate: an `ArgPart::Expr` slot inferred
+    /// list-shaped (`LIST` / `LIST<T>`) would space-join into the
+    /// shell string at runtime, so it fails here with
+    /// `check_run_list_in_shell`. Whole-expression lists never
+    /// reach here (direct argv dispatch owns them), and `ANY` reads
+    /// defer to the runtime guard, which owns the same rule.
+    fn check_run_shell_lists(
+        &mut self,
+        arg: &oxdock_parser::Arg,
+        env: &mut Env,
+        scope: &Scope,
+        idx: usize,
+        depth: usize,
+    ) -> DiagnosticResult<()> {
+        let oxdock_parser::Arg::Parts(parts) = arg else {
+            return Ok(());
+        };
+        for part in parts {
+            if let oxdock_parser::ArgPart::Expr(expr) = part {
+                let ty = self.infer_expr(expr, env, scope, idx, depth + 1)?;
+                if let StaticTy::Ty(tag) = &ty
+                    && is_listlike(tag)
+                {
+                    return Err(check_diag::check_run_list_in_shell());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bare-sigil gate for shell-form `RUN` text: an unescaped
+    /// `$ident` whose live binding is statically `LIST`-typed
+    /// would space-join at runtime (`expand_dsl_vars_for_run`), so
+    /// it fails here with `check_run_list_in_shell`. Reference
+    /// boundaries ride the shared `bare_dsl_var_idents` scanner
+    /// (the runtime post-pass owner); undeclared or non-live
+    /// names stay shell text exactly as runtime leaves them, and
+    /// `ANY`-typed holdings defer to the runtime guard.
+    fn check_run_bare_sigils(&self, text: &str, env: &Env, scope: &Scope) -> DiagnosticResult<()> {
+        for ident in super::args::bare_dsl_var_idents(text) {
+            let key = clean_var(&ident);
+            if let Ok(tag) = check_var_binding_access(env, &key, scope.site.as_ref(), "")
+                && is_listlike(&tag)
+            {
+                return Err(check_diag::check_run_list_in_shell());
+            }
         }
         Ok(())
     }
@@ -8410,7 +8574,7 @@ fn numeric_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> Diagnostic
 
 /// Modulo rule: the shared `OperandDomain::Integer` verdict.
 /// `INT % INT` is `INT`, `ANY` defers to the binder's integer
-/// guard, and every concrete non-INT operand (FLOAT included)
+/// guard, and every concrete non-`INT` operand (`FLOAT` included)
 /// is a static Type Error here.
 fn int_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> DiagnosticResult<StaticTy> {
     match pair_verdict(left, right, OperandDomain::Integer) {
@@ -8628,9 +8792,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             Expr::Literal(value) => {
                 // String literals expand `{{ ... }}` at runtime
                 // through `expand_string`, so embedded reads gate here
-                // exactly like whole-arg expressions.
+                // exactly like whole-arg expressions. Inside a
+                // shell-form `RUN` argument the list gate rides
+                // along, and bare `$ident` references gate the same
+                // way the shell post-pass joins them.
                 if let Some(text) = value.as_str() {
-                    self.check_template_env(text, env, scope, depth)?;
+                    self.check_template_env(text, env, scope, depth, self.in_run_shell_arg)?;
+                    if self.in_run_shell_arg {
+                        self.check_run_bare_sigils(text, env, scope)?;
+                    }
                 }
                 Ok(StaticTy::Ty(literal_tag(value)))
             }
@@ -8779,7 +8949,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             match op {
                 MathOp::PushConst(value) => {
                     if let Some(text) = value.as_str() {
-                        self.check_template_env(text, env, scope, depth)?;
+                        self.check_template_env(text, env, scope, depth, self.in_run_shell_arg)?;
+                        if self.in_run_shell_arg {
+                            self.check_run_bare_sigils(text, env, scope)?;
+                        }
                     }
                     stack.push(StaticTy::Ty(literal_tag(value)))
                 }
@@ -9301,7 +9474,7 @@ mod tests {
             idx: 0,
         };
         let err = checker
-            .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0)
+            .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0, false)
             .expect_err("bare nested arg must fail before callee check");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
     }
@@ -9398,12 +9571,12 @@ mod tests {
         };
         for text in ["{{ $ }}", "{{ $a. }}", "{{ $.a }}"] {
             let err = checker
-                .check_template_env(text, &mut env, &scope, 0)
+                .check_template_env(text, &mut env, &scope, 0, false)
                 .expect_err("malformed dollar must fail closed");
             assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR);
         }
         let err = checker
-            .check_template_env("{{ $missing }}", &mut env, &scope, 0)
+            .check_template_env("{{ $missing }}", &mut env, &scope, 0, false)
             .expect_err("undefined dollar path must fail through the var owner");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
     }
@@ -9440,11 +9613,11 @@ mod tests {
             idx: 0,
         };
         let err = checker
-            .check_template_env("{{ mykey }}", &mut env, &scope, 0)
+            .check_template_env("{{ mykey }}", &mut env, &scope, 0, false)
             .expect_err("bare identifier must fail with the bare-sigil key");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
         let err = checker
-            .check_template_env("{{ my-key }}", &mut env, &scope, 0)
+            .check_template_env("{{ my-key }}", &mut env, &scope, 0, false)
             .expect_err("undefined bare key must fail through the var owner");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
     }
@@ -9858,7 +10031,7 @@ mod tests {
 
     /// Tag universe for the subtyping laws: the full constructor
     /// inventory (macro-generated above) plus representative
-    /// compounds (VOID payloads, nested containers, wider unions).
+    /// compounds (`VOID` payloads, nested containers, wider unions).
     fn law_universe() -> Vec<TypeTag> {
         use std::sync::Arc;
         let mut universe = variant_inventory();

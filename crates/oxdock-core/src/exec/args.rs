@@ -453,15 +453,60 @@ pub(crate) fn resolve_bound_arg<P: ProcessManager>(
     arg: &super::type_binder::BoundArg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<String> {
+    resolve_bound_arg_inner(arg, cx, false)
+}
+
+/// [`resolve_bound_arg`] for shell-form `RUN` arguments: identical,
+/// except a `LIST` value in any template or parts slot fails closed
+/// (`eval_run_list_in_shell`) instead of space-joining into the
+/// shell string. Whole-expression lists never reach here: `RUN`
+/// dispatch routes them to direct argv first.
+pub(crate) fn resolve_bound_arg_for_run_shell<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
+    resolve_bound_arg_inner(arg, cx, true)
+}
+
+fn resolve_bound_arg_inner<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+    reject_list: bool,
+) -> DiagnosticResult<String> {
     use super::type_binder::{BoundArg, BoundArgPart};
-    match arg {
-        BoundArg::Template(template) => expand_bound_template(ExpandBoundTemplate {
+    // One template-expansion owner per mode, selected once here so
+    // the parts loop below never restates the branch.
+    let expand = |template: &super::type_binder::BoundTemplate,
+                  cx: &StepCtx<'_, P>|
+     -> DiagnosticResult<String> {
+        let input = ExpandBoundTemplate {
             template,
             env: &cx.state.envs,
             state: cx.state,
-        }),
+        };
+        if reject_list {
+            expand_bound_template_run(input)
+        } else {
+            expand_bound_template(input)
+        }
+    };
+    // Expression slots evaluate under the shell gate: string
+    // literals inside the expression (parenthesized text, inline
+    // blocks, RPN constants) expand through `expand_string`, so the
+    // gate flag rides the state for this call and restores after,
+    // on success and failure alike.
+    let saved_run_arg = cx.state.in_run_shell_arg;
+    if reject_list {
+        cx.state.in_run_shell_arg = true;
+    }
+    // The closure captures the outcome as a value first, so the
+    // restore below runs on every path (the `?`s inside exit the
+    // closure, never this function).
+    let result = (|| match arg {
+        BoundArg::Template(template) => expand(template, cx),
         BoundArg::Expr(expr) => {
             let val = evaluate_expr(expr, cx)?;
+            reject_run_shell_list(&val, reject_list)?;
             Ok(format_value_for_string(&val)?)
         }
         BoundArg::Parts(parts) => {
@@ -469,21 +514,29 @@ pub(crate) fn resolve_bound_arg<P: ProcessManager>(
             for part in parts {
                 match part {
                     BoundArgPart::Text(template) => {
-                        out.push_str(&expand_bound_template(ExpandBoundTemplate {
-                            template,
-                            env: &cx.state.envs,
-                            state: cx.state,
-                        })?);
+                        out.push_str(&expand(template, cx)?);
                     }
                     BoundArgPart::Expr(expr) => {
                         let val = evaluate_expr(expr, cx)?;
+                        reject_run_shell_list(&val, reject_list)?;
                         out.push_str(&format_value_for_string(&val)?);
                     }
                 }
             }
             Ok(out)
         }
+    })();
+    cx.state.in_run_shell_arg = saved_run_arg;
+    result
+}
+
+/// Single owner for the shell-form `RUN` list guard: one `LIST`
+/// value in a shell slot fails closed before it can space-join.
+fn reject_run_shell_list(val: &Value, reject_list: bool) -> DiagnosticResult<()> {
+    if reject_list && val.as_list().is_some() {
+        return Err(args_diag::eval_run_list_in_shell());
     }
+    Ok(())
 }
 
 /// Resolve an optional [`super::type_binder::BoundArg`] with the same `None`-passthrough, byte-identical
@@ -719,7 +772,7 @@ fn expect_numeric_value(ctx: NumericContext, val: &Value) -> DiagnosticResult<()
     }
 }
 
-/// Evaluate an `INSPECT($var)` node to a MAP snapshot: declared type and
+/// Evaluate an `INSPECT($var)` node to a `MAP` snapshot: declared type and
 /// value plus live details (pipe backend stats, task phase). Like
 /// `LOAD_JSON`/`LOAD_TOML`, this evaluates to a value without running
 /// script steps. The parser guarantees the argument is a `$variable`, so
@@ -1081,7 +1134,7 @@ fn as_f64_value(val: &Value) -> Option<f64> {
 /// (checked, integer division, div-by-zero and overflow bail); any
 /// `Float` operand promotes (`Int as f64`) to `Float`; float
 /// div-by-zero bails; non-finite results bail rather than storing.
-/// Modulo is INT only: a `Float` operand never promotes into a
+/// Modulo is `INT` only: a `Float` operand never promotes into a
 /// float remainder. Operand admissibility is not decided here:
 /// binder-inserted numeric guards guarantee numeric operands
 /// (integer guards for modulo), and the failures above are
@@ -1288,7 +1341,65 @@ pub(crate) fn map_set_from_value(map: Value, key: String, value: Value) -> Diagn
     Ok(Value::map(next))
 }
 
-/// Value-semantics core of `MERGE_MAPS()`: merge a LIST of MAPs in
+/// Value-semantics core of `MAP_GET()`: resolve one key, or walk
+/// nested maps by a key path, returning `default` when a key or
+/// segment is absent at any depth. A present-but-non-`MAP`
+/// intermediate fails naming the consumed path prefix instead of
+/// silently returning the default. An empty path returns the input
+/// map itself.
+///
+/// - `key` as `STRING` names exactly one level; a segment containing
+///   a dot is one key, never two levels.
+/// - `key` as `LIST<STRING>` names one level per segment; a
+///   single-element list and the bare string agree.
+///
+/// The root arrives as the extractor's `BTreeMap` directly: the
+/// macro boundary already rejected non-`MAP` roots and non-key
+/// shapes against the declared `MAP<ANY>` / `STRING|LIST<STRING>`
+/// signature, so no needs-map diagnostic lives here. Intermediates
+/// are untyped `Value`s, so their shape is checked during the walk.
+pub(crate) fn map_get_from_value(
+    map: &BTreeMap<String, Value>,
+    key: &Value,
+    default: Value,
+) -> DiagnosticResult<Value> {
+    if let Some(single) = key.as_str() {
+        return Ok(map.get(single).cloned().unwrap_or(default));
+    }
+    let items = key
+        .as_list()
+        .expect("union extractor enforces STRING|LIST<STRING>");
+    let path: Vec<&str> = items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .expect("union extractor enforces LIST<STRING>")
+        })
+        .collect();
+    if path.is_empty() {
+        return Ok(Value::map(map.clone()));
+    }
+    let mut current = map;
+    for (index, segment) in path.iter().enumerate() {
+        let Some(found) = current.get(*segment) else {
+            return Ok(default);
+        };
+        if index + 1 == path.len() {
+            return Ok(found.clone());
+        }
+        let Some(next) = found.as_map() else {
+            let prefix = path[..=index].join(".");
+            return Err(args_diag::std_map_get_non_map_intermediate(
+                &prefix,
+                found.type_name(),
+            ));
+        };
+        current = next;
+    }
+    Ok(default)
+}
+
+/// Value-semantics core of `MERGE_MAPS()`: merge a `LIST` of `MAP`s in
 /// order. `policy` must be one of the values the DSL extractor
 /// enforces (`fail_on_duplicate`, `overwrite`); the core compares
 /// against `fail_on_duplicate` only and treats anything else as
@@ -1322,7 +1433,7 @@ pub(crate) fn type_of_from_value(value: Value) -> DiagnosticResult<Value> {
     Ok(Value::string(value.type_name().to_string()))
 }
 
-/// Value-semantics core of `RAND()`: draw a FLOAT uniformly from
+/// Value-semantics core of `RAND()`: draw a `FLOAT` uniformly from
 /// `[0, 1)`. Without a seed the draw comes from the thread RNG;
 /// with one it is the first draw of a `StdRng` stream, so the same
 /// seed draws the same value on every run. Impure by design either
@@ -1338,7 +1449,7 @@ pub(crate) fn rand_float_from_value(seed: Option<i64>) -> DiagnosticResult<Value
 }
 
 /// Value-semantics core of `BASE64_ENCODE()`: standard-alphabet
-/// base64 with padding. Rejects non-STRING input naming the type
+/// base64 with padding. Rejects non-`STRING` input naming the type
 /// instead of rendering a silent empty.
 pub(crate) fn base64_encode_from_value(text: Value) -> DiagnosticResult<Value> {
     use base64::Engine as _;
@@ -1366,21 +1477,41 @@ pub(crate) fn base64_decode_from_value(text: Value) -> DiagnosticResult<Value> {
     Ok(Value::string(decoded))
 }
 
-/// Value-semantics core of `TO_JSON()`: encode a script value as JSON
-/// with one trailing newline. Only template-safe shapes survive;
-/// anything else fails here instead of rendering as a silent empty.
-pub(crate) fn to_json_from_value(value: Value) -> DiagnosticResult<Value> {
-    let json = value_to_json(&value)?;
-    let mut out =
-        serde_json::to_string(&json).map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
-    out.push('\n');
-    Ok(Value::string(out))
+/// Value-semantics core of `TO_JSON()`: encode a script value as
+/// JSON text. Only template-safe shapes survive; anything else
+/// fails here instead of rendering as a silent empty. `pretty`
+/// selects the two-space indented form; the compact form stays
+/// the default and both keep sorted keys.
+pub(crate) fn to_json_from_value(value: Value, pretty: bool) -> DiagnosticResult<Value> {
+    value_to_json_string(&value, pretty).map(Value::string)
+}
+
+/// Read the `pretty` flag from a `TO_JSON` options `MAP`: missing means
+/// compact output, `true` selects the indented form. A present
+/// non-`BOOL` value (including `null`) fails the `BOOL` shape check with
+/// the same keyed diagnostic `check_options` produces, so a dynamic
+/// map reaching here unvalidated fails closed instead of panicking.
+pub(crate) fn to_json_pretty_flag(options: &BTreeMap<String, Value>) -> DiagnosticResult<bool> {
+    match options.get("pretty") {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(pretty) => Ok(pretty),
+            None => Err(args_diag::check_option_value(
+                &oxdock_parser::check_value_at(
+                    &TypeTag::Bool,
+                    value,
+                    &format!("{}() option 'pretty'", super::function_names::FUNC_TO_JSON),
+                )
+                .expect_err("a non-BOOL word fails the BOOL shape check"),
+            )),
+        },
+    }
 }
 
 /// Script values to JSON. Maps stay sorted (the word holds a BTreeMap);
-/// only STRING, INT, FLOAT, BOOL, NULL, PATH, LIST, and MAP survive, plus
-/// HANDLE words, which project as `{"task_id": N}` so task handles cross
-/// JSON boundaries the same shape the typed helpers enforce. PATH words
+/// only `STRING`, `INT`, `FLOAT`, `BOOL`, `NULL`, `PATH`, `LIST`, and `MAP` survive, plus
+/// `HANDLE` words, which project as `{"task_id": N}` so task handles cross
+/// JSON boundaries the same shape the typed helpers enforce. `PATH` words
 /// project as their stored text, the same rendering the `PATH` to
 /// `STRING` coercion produces. Anything else fails naming the type
 /// instead of rendering a silent empty. Shared by `TO_JSON` and any host
@@ -1426,6 +1557,23 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
         return Ok(serde_json::Value::Bool(b));
     }
     Err(args_diag::std_to_json_unencodable(value.type_name()))
+}
+
+/// Serialize a script value to JSON text: the Rust-facing `TO_JSON`
+/// encoder alongside [`value_to_json`]. `pretty` selects the
+/// two-space indented form; the compact form stays available and
+/// both keep sorted keys. No trailing newline is added: callers
+/// whose output contract promises one append it at their boundary.
+/// Shapes `value_to_json` rejects fail here with the same diagnostic.
+pub fn value_to_json_string(value: &Value, pretty: bool) -> DiagnosticResult<String> {
+    let json = value_to_json(value)?;
+    let out = if pretty {
+        serde_json::to_string_pretty(&json)
+    } else {
+        serde_json::to_string(&json)
+    }
+    .map_err(|err| args_diag::std_to_json_encode_failed(&err))?;
+    Ok(out)
 }
 
 /// Descend one value through map keys / list indices: the shared
@@ -2031,7 +2179,7 @@ pub fn value_to_json_typed(
 
 /// Convert a `serde_json::Value` to a DSL `Value`. The strict inverse
 /// of [`value_to_json`] over the shapes it emits: numbers that fit
-/// `i64` bind INT, the rest bind FLOAT, and null binds the NULL
+/// `i64` bind `INT`, the rest bind `FLOAT`, and null binds the `NULL`
 /// word (never a string), so `TO_JSON(PARSE_JSON(s))` round-trips
 /// null exactly. Shared by `PARSE_JSON` and any host decoding
 /// values back across a JSON boundary.
@@ -2078,6 +2226,22 @@ pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
 /// by construction.
 pub(crate) fn expand_bound_template<P: ProcessManager>(
     input: ExpandBoundTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    expand_bound_template_impl(input, false)
+}
+
+/// [`expand_bound_template`] for shell-form `RUN` arguments: a
+/// placeholder resolving to a `LIST` fails closed
+/// (`eval_run_list_in_shell`) instead of space-joining.
+pub(crate) fn expand_bound_template_run<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    expand_bound_template_impl(input, true)
+}
+
+fn expand_bound_template_impl<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
+    reject_list: bool,
 ) -> DiagnosticResult<String> {
     use super::type_binder::{BoundTemplateExpr, BoundTemplatePart};
     let template = input.template;
@@ -2137,6 +2301,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                 BoundTemplateExpr::DollarQualified { alias, name, keys } => {
                     let base = super::import::resolve_const_ref(state, alias, name)?;
                     let value = descend_value(base, keys)?;
+                    reject_run_shell_list(&value, reject_list)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
                 BoundTemplateExpr::Dollar { base, keys } => {
@@ -2148,6 +2313,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     // reader loads directly with no fallback.
                     let base_value = load_var_binding(state, base)?;
                     let value = descend_value(base_value, keys)?;
+                    reject_run_shell_list(&value, reject_list)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
                 BoundTemplateExpr::Invalid { rest } => {
@@ -2212,6 +2378,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                             return Err(err);
                         }
                     };
+                    reject_run_shell_list(&result, reject_list)?;
                     output.push_str(&format_value_for_string(&result)?);
                 }
             },
@@ -2257,11 +2424,21 @@ pub(crate) fn expand_string<P: ProcessManager>(
     state: &ExecState<P>,
 ) -> DiagnosticResult<String> {
     let bound = super::type_binder::lower_inline_template(input);
-    expand_bound_template(ExpandBoundTemplate {
+    let input = ExpandBoundTemplate {
         template: &bound,
         env,
         state,
-    })
+    };
+    // Single owner for the mode choice: while a shell-form `RUN`
+    // argument is resolving (`in_run_shell_arg`), literal templates
+    // expand through the run gate so a `LIST` placeholder fails
+    // closed instead of space-joining. Every other context keeps
+    // the plain expansion.
+    if state.in_run_shell_arg {
+        expand_bound_template_run(input)
+    } else {
+        expand_bound_template(input)
+    }
 }
 
 /// Expand bare `$var` references in a string using DSL scope.
@@ -2276,25 +2453,56 @@ pub(crate) fn expand_string<P: ProcessManager>(
 /// from `\$var` at this stage (`expand_string` already collapsed `\\`), so it
 /// also yields a literal `$var`; prefer `{{ $var }}`-adjacent forms when a
 /// literal backslash must precede an interpolated value.
+#[cfg(test)]
 pub(crate) fn expand_dsl_vars<P: ProcessManager>(
     input: &str,
     state: &ExecState<P>,
 ) -> DiagnosticResult<String> {
-    let mut output = String::with_capacity(input.len());
+    expand_dsl_vars_impl(input, state, false)
+}
+
+/// `expand_dsl_vars` for shell-form `RUN` arguments: a `$var`
+/// holding a `LIST` fails closed (`eval_run_list_in_shell`) instead
+/// of space-joining into the shell string.
+pub(crate) fn expand_dsl_vars_for_run<P: ProcessManager>(
+    input: &str,
+    state: &ExecState<P>,
+) -> DiagnosticResult<String> {
+    expand_dsl_vars_impl(input, state, true)
+}
+
+/// One segment of shell text under the bare-`$var` rule: literal
+/// text (escapes already folded, `{{ ... }}` spans verbatim) or one
+/// unescaped `$ident` reference (sigil stripped).
+enum DslVarSegment {
+    Text(String),
+    Var(String),
+}
+
+/// Single owner for the bare-`$var` boundary rule: `\$` folds to a
+/// literal `$`, `$` inside a `{{ ... }}` span is never a reference,
+/// and a reference is `$` plus a maximal `[A-Za-z0-9_]` run. The
+/// runtime post-pass (`expand_dsl_vars_impl`) and the static
+/// shell-list scan (`bare_dsl_var_idents`) both ride this
+/// segmentation, so what counts as one bare reference can never
+/// drift between the gates.
+fn dsl_var_segments(input: &str) -> Vec<DslVarSegment> {
+    let mut segments = Vec::new();
+    let mut text = String::new();
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek() == Some(&VAR_SIGIL_CHAR) {
-            output.push(VAR_SIGIL_CHAR);
+            text.push(VAR_SIGIL_CHAR);
             chars.next();
             continue;
         }
         if c == '{' && chars.peek() == Some(&'{') {
-            output.push('{');
-            output.push(chars.next().unwrap_or('{'));
+            text.push('{');
+            text.push(chars.next().unwrap_or('{'));
             while let Some(ch) = chars.next() {
-                output.push(ch);
+                text.push(ch);
                 if ch == '}' && chars.peek() == Some(&'}') {
-                    output.push(chars.next().unwrap_or('}'));
+                    text.push(chars.next().unwrap_or('}'));
                     break;
                 }
             }
@@ -2311,17 +2519,56 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
                 }
             }
             if var_name.is_empty() {
-                output.push(VAR_SIGIL_CHAR);
+                text.push(VAR_SIGIL_CHAR);
                 continue;
             }
-            if let Some(val) = state.get_var(&var_name) {
-                output.push_str(&format_value_for_string(&val)?);
-            } else {
-                output.push(VAR_SIGIL_CHAR);
-                output.push_str(&var_name);
+            if !text.is_empty() {
+                segments.push(DslVarSegment::Text(std::mem::take(&mut text)));
             }
-        } else {
-            output.push(c);
+            segments.push(DslVarSegment::Var(var_name));
+            continue;
+        }
+        text.push(c);
+    }
+    if !text.is_empty() {
+        segments.push(DslVarSegment::Text(text));
+    }
+    segments
+}
+
+/// Bare `$ident` references in shell text, sigils stripped, in
+/// occurrence order: the static twin of the runtime post-pass. The
+/// checker rejects references whose binding is statically
+/// `LIST`-typed; undeclared names stay shell text here exactly as
+/// they do at runtime.
+pub(crate) fn bare_dsl_var_idents(input: &str) -> Vec<String> {
+    dsl_var_segments(input)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            DslVarSegment::Var(name) => Some(name),
+            DslVarSegment::Text(_) => None,
+        })
+        .collect()
+}
+
+fn expand_dsl_vars_impl<P: ProcessManager>(
+    input: &str,
+    state: &ExecState<P>,
+    reject_list: bool,
+) -> DiagnosticResult<String> {
+    let mut output = String::with_capacity(input.len());
+    for segment in dsl_var_segments(input) {
+        match segment {
+            DslVarSegment::Text(text) => output.push_str(&text),
+            DslVarSegment::Var(var_name) => {
+                if let Some(val) = state.get_var(&var_name) {
+                    reject_run_shell_list(&val, reject_list)?;
+                    output.push_str(&format_value_for_string(&val)?);
+                } else {
+                    output.push(VAR_SIGIL_CHAR);
+                    output.push_str(&var_name);
+                }
+            }
         }
     }
     Ok(output)
@@ -2471,7 +2718,7 @@ pub(crate) fn text_count_matches_str(s: &str, pattern: &str, func: &str) -> Diag
     Ok(text_grep_str(s, pattern, false, func)?.len() as i64)
 }
 
-/// Read the `invert` flag from a `TEXT_GREP` options MAP: missing
+/// Read the `invert` flag from a `TEXT_GREP` options `MAP`: missing
 /// means keep matching lines, `true` flips to the `grep -v` shape.
 /// `check_options` verified the shape above; the read below narrows
 /// infallibly after.
@@ -3187,6 +3434,159 @@ mod tests {
     }
 
     #[test]
+    fn map_get_walks_present_paths_and_defaults_absent_segments() {
+        fn map(entries: Vec<(&str, Value)>) -> Value {
+            Value::map(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        }
+        fn root_map(entries: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect()
+        }
+        fn path_key(segments: &[&str]) -> Value {
+            Value::list(
+                segments
+                    .iter()
+                    .map(|segment| Value::string(segment.to_string()))
+                    .collect(),
+            )
+        }
+        let manifest = root_map(vec![(
+            "workspace",
+            map(vec![(
+                "metadata",
+                map(vec![(
+                    "release",
+                    map(vec![(
+                        "github",
+                        map(vec![(
+                            "installer_variant",
+                            Value::string("oxdock".to_string()),
+                        )]),
+                    )]),
+                )]),
+            )]),
+        )]);
+        let default = Value::string("fallback".to_string());
+        // Present leaves return verbatim at depth 1 and beyond: a
+        // bare STRING key and a one-element LIST key agree.
+        assert!(
+            map_get_from_value(
+                &manifest,
+                &Value::string("workspace".to_string()),
+                default.clone()
+            )
+            .expect("depth 1 string")
+            .as_map()
+            .expect("map")
+            .contains_key("metadata")
+        );
+        assert!(
+            map_get_from_value(&manifest, &path_key(&["workspace"]), default.clone())
+                .expect("depth 1 list")
+                .as_map()
+                .expect("map")
+                .contains_key("metadata")
+        );
+        assert_eq!(
+            map_get_from_value(
+                &manifest,
+                &path_key(&[
+                    "workspace",
+                    "metadata",
+                    "release",
+                    "github",
+                    "installer_variant",
+                ]),
+                default.clone(),
+            )
+            .expect("deep leaf")
+            .as_str(),
+            Some("oxdock")
+        );
+        // Absent segments at the first, middle, and last level return
+        // the default.
+        for path in [
+            vec!["nope"],
+            vec!["workspace", "nope"],
+            vec!["workspace", "metadata", "release", "github", "nope"],
+        ] {
+            assert_eq!(
+                map_get_from_value(&manifest, &path_key(&path), default.clone())
+                    .expect("absent returns default")
+                    .as_str(),
+                Some("fallback"),
+                "path {path:?} defaults"
+            );
+        }
+        // An absent STRING key returns the default too.
+        assert_eq!(
+            map_get_from_value(
+                &manifest,
+                &Value::string("nope".to_string()),
+                default.clone()
+            )
+            .expect("absent string")
+            .as_str(),
+            Some("fallback")
+        );
+        // An empty path returns the input itself.
+        assert_eq!(
+            map_get_from_value(&manifest, &Value::list(vec![]), default).expect("empty path"),
+            Value::map(manifest.clone())
+        );
+    }
+
+    #[test]
+    fn map_get_rejects_non_map_intermediates_but_returns_non_map_leaves() {
+        use std::collections::BTreeMap;
+        let mut inner = BTreeMap::new();
+        inner.insert("metadata".to_string(), Value::string("nope".to_string()));
+        let mut root = BTreeMap::new();
+        root.insert("workspace".to_string(), Value::map(inner));
+        // A non-MAP leaf at the final segment returns verbatim: only
+        // intermediates must be maps.
+        assert_eq!(
+            map_get_from_value(
+                &root,
+                &Value::list(vec![
+                    Value::string("workspace".to_string()),
+                    Value::string("metadata".to_string()),
+                ]),
+                Value::string("fallback".to_string()),
+            )
+            .expect("leaf returns verbatim")
+            .as_str(),
+            Some("nope")
+        );
+        // A non-MAP intermediate fails naming the consumed prefix.
+        let err = map_get_from_value(
+            &root,
+            &Value::list(vec![
+                Value::string("workspace".to_string()),
+                Value::string("metadata".to_string()),
+                Value::string("release".to_string()),
+            ]),
+            Value::string("fallback".to_string()),
+        )
+        .expect_err("non-map intermediate must fail");
+        assert_eq!(
+            err.key(),
+            args_diag::KEY_DSL_STD_MAP_GET_NON_MAP_INTERMEDIATE
+        );
+        assert_eq!(
+            err.message(),
+            "MAP_GET path 'workspace.metadata' is STRING, not MAP"
+        );
+    }
+
+    #[test]
     fn parse_text_matches_file_load_shapes() {
         let json = parse_json_from_value(Value::string("{\"a\": 1}".to_string())).expect("parse");
         assert_eq!(
@@ -3355,7 +3755,7 @@ mod tests {
     }
 
     #[test]
-    fn to_json_sorts_keys_and_appends_newline() {
+    fn to_json_sorts_keys() {
         use std::collections::BTreeMap;
         let mut entries = BTreeMap::new();
         entries.insert("b".to_string(), Value::int(2));
@@ -3363,26 +3763,151 @@ mod tests {
             "a".to_string(),
             Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
         );
-        let encoded = to_json_from_value(Value::map(entries))
+        let encoded = to_json_from_value(Value::map(entries), false)
             .expect("encode")
             .as_str()
             .expect("string")
             .to_string();
-        assert_eq!(encoded, "{\"a\":[\"x\",true],\"b\":2}\n");
+        assert_eq!(encoded, "{\"a\":[\"x\",true],\"b\":2}");
         assert_eq!(
-            to_json_from_value(Value::handle(1))
+            to_json_from_value(Value::handle(1), false)
                 .expect("handles project")
                 .as_str()
                 .expect("string"),
-            "{\"task_id\":1}\n"
+            "{\"task_id\":1}"
         );
+    }
+
+    #[test]
+    fn value_to_json_string_omits_trailing_newline() {
+        use std::collections::BTreeMap;
+        let mut entries = BTreeMap::new();
+        entries.insert("b".to_string(), Value::int(2));
+        entries.insert("a".to_string(), Value::bool(true));
+        let compact =
+            value_to_json_string(&Value::map(entries.clone()), false).expect("encode compact");
+        assert_eq!(compact, "{\"a\":true,\"b\":2}");
+        assert!(
+            !compact.ends_with('\n'),
+            "compact form adds no trailing newline"
+        );
+        let pretty = value_to_json_string(&Value::map(entries), true).expect("encode pretty");
+        assert_eq!(
+            pretty,
+            indoc::indoc! {r#"
+                {
+                  "a": true,
+                  "b": 2
+                }"#}
+        );
+        assert!(
+            !pretty.ends_with('\n'),
+            "pretty form adds no trailing newline"
+        );
+        for pretty_flag in [false, true] {
+            let scalar = value_to_json_string(&Value::int(1), pretty_flag).expect("encode scalar");
+            assert_eq!(scalar, "1");
+            assert!(
+                !scalar.ends_with('\n'),
+                "scalar form adds no trailing newline"
+            );
+        }
+    }
+
+    #[test]
+    fn to_json_pretty_indents_sorted_keys() {
+        use std::collections::BTreeMap;
+        let encode = |v: Value| -> String {
+            to_json_from_value(v, true)
+                .expect("encode")
+                .as_str()
+                .expect("string")
+                .to_string()
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("b".to_string(), Value::int(2));
+        entries.insert(
+            "a".to_string(),
+            Value::list(vec![Value::string("x".to_string()), Value::bool(true)]),
+        );
+        assert_eq!(
+            encode(Value::map(entries)),
+            indoc::indoc! {r#"
+                {
+                  "a": [
+                    "x",
+                    true
+                  ],
+                  "b": 2
+                }"#},
+            "pretty MAP keeps sorted keys under two-space indent"
+        );
+        assert_eq!(
+            encode(Value::map(BTreeMap::new())),
+            "{}",
+            "empty MAP stays on one line"
+        );
+        assert_eq!(
+            encode(Value::list(Vec::new())),
+            "[]",
+            "empty LIST stays on one line"
+        );
+        assert_eq!(
+            encode(Value::int(1)),
+            "1",
+            "pretty scalar matches compact scalar"
+        );
+        assert_eq!(
+            encode(Value::string("x".to_string())),
+            "\"x\"",
+            "pretty STRING matches compact STRING"
+        );
+        assert_eq!(
+            encode(Value::handle(1)),
+            indoc::indoc! {r#"
+                {
+                  "task_id": 1
+                }"#},
+            "handle projection indents like any MAP"
+        );
+        assert!(
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), true).is_err(),
+            "DURATION still refuses in pretty mode"
+        );
+    }
+
+    #[test]
+    fn to_json_pretty_flag_rejects_non_bool_without_panicking() {
+        use std::collections::BTreeMap;
+        let flag = |value: Option<Value>| -> DiagnosticResult<bool> {
+            let mut options = BTreeMap::new();
+            if let Some(value) = value {
+                options.insert("pretty".to_string(), value);
+            }
+            to_json_pretty_flag(&options)
+        };
+        assert!(!flag(None).expect("missing reads compact"));
+        assert!(flag(Some(Value::bool(true))).expect("true reads pretty"));
+        assert!(!flag(Some(Value::bool(false))).expect("false reads compact"));
+        for value in [
+            Value::null(),
+            Value::string("yes".to_string()),
+            Value::int(1),
+        ] {
+            let err = flag(Some(value)).expect_err("non-BOOL pretty must fail closed");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("option 'pretty'") && text.contains("expected BOOL"),
+                "names the option and shape: {text}"
+            );
+        }
     }
 
     #[test]
     fn to_json_encodes_paths_as_stored_text() {
         use std::collections::BTreeMap;
         let encode = |v: Value| -> String {
-            to_json_from_value(v)
+            to_json_from_value(v, false)
                 .expect("encode")
                 .as_str()
                 .expect("string")
@@ -3390,24 +3915,42 @@ mod tests {
         };
         assert_eq!(
             encode(path_value("some-dir/sub")),
-            "\"some-dir/sub\"\n",
+            "\"some-dir/sub\"",
             "top level PATH encodes as its stored text"
         );
         let mut entries = BTreeMap::new();
         entries.insert("out".to_string(), path_value("some-dir/sub"));
         assert_eq!(
             encode(Value::map(entries)),
-            "{\"out\":\"some-dir/sub\"}\n",
+            "{\"out\":\"some-dir/sub\"}",
             "nested PATH in a MAP encodes as stored text"
         );
         assert_eq!(
             encode(Value::list(vec![path_value("some-dir/sub")])),
-            "[\"some-dir/sub\"]\n",
+            "[\"some-dir/sub\"]",
             "nested PATH in a LIST encodes as stored text"
         );
         assert!(
-            to_json_from_value(Value::duration(std::time::Duration::from_secs(1))).is_err(),
+            to_json_from_value(Value::duration(std::time::Duration::from_secs(1)), false).is_err(),
             "DURATION still refuses: no defined JSON projection"
+        );
+        assert_eq!(
+            to_json_from_value(
+                Value::map({
+                    let mut entries = BTreeMap::new();
+                    entries.insert("out".to_string(), path_value("some-dir/sub"));
+                    entries
+                }),
+                true
+            )
+            .expect("encode pretty")
+            .as_str()
+            .expect("string"),
+            indoc::indoc! {r#"
+                {
+                  "out": "some-dir/sub"
+                }"#},
+            "nested PATH in a pretty MAP encodes as stored text"
         );
     }
 
