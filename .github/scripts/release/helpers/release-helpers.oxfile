@@ -22,7 +22,9 @@ FUNC RELEASE_NOTES_CREDIT_TEXT(): STRING {
     FAIL "PIPELINE_DIR is unset: refusing to compose release notes without the pinned pipeline checkout"
   }
   LET $pipeline: PATH = $pipeline_env
-  LET $raw_credit: STRING = READ "{{ $pipeline }}/.github/scripts/release/helpers/release-notes-credit.txt"
+  LET $credit_dir: PATH = PATH_JOIN(PATH_JOIN(PATH_JOIN($pipeline, ".github"), "scripts"), "release")
+  LET $credit_path: PATH = PATH_JOIN(PATH_JOIN($credit_dir, "helpers"), "release-notes-credit.txt")
+  LET $raw_credit: STRING = READ $credit_path
   LET $credit: STRING = TEXT_TRIM($raw_credit)
   IF $credit == "" {
     FAIL "release notes credit snippet is empty: refusing to compose release notes without the OxDock credit"
@@ -276,14 +278,12 @@ FUNC CREATE_RELEASE_NOTES($sections: LIST<STRING>): STRING {
   LET $composed: STRING = TEXT_JOIN($ordered, "\n\n")
   LET $credit: STRING = RELEASE_NOTES_CREDIT_TEXT()
   LET $final: STRING = "{{ $composed }}\n\n{{ $credit }}\n"
-  LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
-  LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
-  IF $parent != $out {
-    MKDIR $parent
-  }
+  LET $out_dir: PATH = PATH_JOIN($run_tmp, "oxdock-release")
+  LET $out: PATH = PATH_JOIN($out_dir, "release-notes.md")
+  MKDIR $out_dir
   WRITE $out $final
   LET $digest: STRING = HASH_SHA256($out)
-  WRITE "{{ $run_tmp }}/oxdock-release/release-notes.sha256" "{{ $digest }}\n"
+  WRITE PATH_JOIN($out_dir, "release-notes.sha256") "{{ $digest }}\n"
   RETURN $final
 }
 

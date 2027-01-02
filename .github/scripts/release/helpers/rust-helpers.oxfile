@@ -42,10 +42,13 @@ IMPORT [TYPE CARGO_METADATA_PACKAGE, TYPE CARGO_METADATA_TARGET FROM "../../help
   ENV RUSTUP_WIN_ARM64="https://win.rustup.rs/aarch64"
   ENV RUSTUP_WIN_X64="https://win.rustup.rs/x86_64"
 }
-[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
-[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin"
-[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
-[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
+LET $cargo_bin_dir: PATH = ""
+[os:windows, env:USERPROFILE] $cargo_bin_dir = PATH_JOIN(PATH_JOIN(env:USERPROFILE, ".cargo"), "bin")
+[not(os:windows), env:HOME] $cargo_bin_dir = PATH_JOIN(PATH_JOIN(env:HOME, ".cargo"), "bin")
+[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ $cargo_bin_dir }};{{ env:PATH }}"
+[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ $cargo_bin_dir }}"
+[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ $cargo_bin_dir }}:{{ env:PATH }}"
+[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ $cargo_bin_dir }}"
 
 # One build leg: a unique slug-safe name, one GitHub-hosted runner
 # label, and the Rust coordinates that leg builds. The pipeline
@@ -1201,9 +1204,10 @@ FUNC ASSERT_STATIC_CRT($target: STRING): VOID {
     IF LEN($exes) == 0 {
       FAIL "no Windows executables under target/{{ $target }}/release after cargo build: refusing to ship binaries whose CRT linkage went unchecked"
     }
+    LET $release_dir: PATH = PATH_JOIN(PATH_JOIN(PATH_JOIN(env:GITHUB_WORKSPACE, "target"), $target), "release")
     FOR $found: STRING IN $exes {
       LET $base: STRING = PATH_BASE($found)
-      LET $exe: STRING = "{{ env:GITHUB_WORKSPACE }}/target/{{ $target }}/release/{{ $base }}"
+      LET $exe: PATH = PATH_JOIN($release_dir, $base)
       LET $imports: LIST<STRING> = WINDOWS_PE_IMPORTS($exe)
       FOR $dll: STRING IN $imports {
         IF TEXT_MATCH($dll, "^(?i)(vcruntime[0-9]+|msvcp[0-9]+|ucrtbase|msvcr[0-9]+|concrt[0-9]+|vccorlib[0-9]+|api-ms-win-crt-).*\\.dll$") {
@@ -1314,17 +1318,20 @@ FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: PATH,
     }
   }
   MKDIR $out_dir
-  LET $stage: PATH = "{{ $out_dir }}/pkg-stage"
+  LET $stage: PATH = PATH_JOIN($out_dir, "pkg-stage")
   MKDIR $stage
   FOR $b: STRING IN $names {
-    COPY "target/{{ $target }}/release/{{ $b }}{{ $exe }}" "{{ $stage }}/"
+    LET $bin_name: STRING = "{{ $b }}{{ $exe }}"
+    LET $built: PATH = PATH_JOIN(PATH_JOIN(PATH_JOIN("target", $target), "release"), $bin_name)
+    COPY $built PATH_JOIN($stage, $bin_name)
   }
   IF $want_tarball {
-    ARCHIVE $stage "{{ $out_dir }}/{{ $pkg }}-{{ $target }}.tar.gz"
+    ARCHIVE $stage PATH_JOIN($out_dir, "{{ $pkg }}-{{ $target }}.tar.gz")
   }
   IF $want_raw {
     FOR $b: STRING IN $names {
-      COPY "{{ $stage }}/{{ $b }}{{ $exe }}" "{{ $out_dir }}/{{ $b }}-{{ $target }}{{ $exe }}"
+      LET $bin_name: STRING = "{{ $b }}{{ $exe }}"
+      COPY PATH_JOIN($stage, $bin_name) PATH_JOIN($out_dir, "{{ $b }}-{{ $target }}{{ $exe }}")
     }
   }
   REMOVE --recursive $stage
@@ -1395,13 +1402,11 @@ FUNC ASSERT_INSTALLER_ASSETS_DISJOINT($assets: LIST<STRING>, $variant: STRING): 
 # Isolated target dir for oxdock-installer builds: pipeline
 # checkout by default, runner temp when present.
 FUNC INSTALLER_TARGET_DIR(): PATH {
-  LET $pipeline: STRING = "{{ env:PIPELINE_DIR }}"
-  LET $target_dir: STRING = "{{ $pipeline }}/target/oxdock-installer-target"
   LET $runner_tmp: STRING = "{{ env:RUNNER_TEMP }}"
   IF $runner_tmp != "" {
-    $target_dir = "{{ $runner_tmp }}/oxdock-installer-target"
+    RETURN PATH_JOIN($runner_tmp, "oxdock-installer-target")
   }
-  RETURN $target_dir
+  RETURN PATH_JOIN(PATH_JOIN(env:PIPELINE_DIR, "target"), "oxdock-installer-target")
 }
 
 # Comma-joined pkg@version pairs for one installer config:
@@ -1485,6 +1490,7 @@ FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_
     FAIL "PIPELINE_DIR is unset: the pinned pipeline checkout must sit beside the job so oxdock-installer can build from it"
   }
   LET $pipeline: PATH = $pipeline_env
+  LET $manifest_path: PATH = PATH_JOIN($pipeline, "Cargo.toml")
   WORKSPACE SYSTEM
   LET $target_dir: PATH = INSTALLER_TARGET_DIR()
   LET $targets: STRING = INSTALLER_TRIPLES($specs)
@@ -1492,10 +1498,10 @@ FUNC RUN_OXDOCK_INSTALLER($config: INSTALLER_CONFIG, $specs: LIST<STRING>, $out_
   LET $bins_arg: STRING = INSTALLER_BINS_ARG($config)
   WORKDIR "{{ $pipeline }}"
   IF $print_instructions {
-    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
+    LET $printed: STRING = RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $manifest_path }}", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--print-instructions", "--targets", $targets]
     RETURN $printed
   }
-  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $pipeline }}/Cargo.toml", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", "{{ $out_dir }}", "--instructions-out-dir", "{{ $out_dir }}", "--targets", $targets]
+  RUN ["cargo", "run", "--quiet", "--locked", "--target-dir", "{{ $target_dir }}", "--manifest-path", "{{ $manifest_path }}", "-p", "oxdock-installer", "--", "--product", $config.product, "--variant", $variant, "--latest-base", $config.latest_base, "--tag-base", $config.tag_base, "--pinned-version", $config.version, "--cargo-installs", $cargo_arg, "--bins", $bins_arg, "--out-dir", "{{ $out_dir }}", "--instructions-out-dir", "{{ $out_dir }}", "--targets", $targets]
   RETURN ""
 }
 
@@ -1551,6 +1557,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
       $probedir_env = "/tmp"
     }
     LET $probedir: PATH = $probedir_env
+    LET $round_log: PATH = PATH_JOIN($probedir, "publish-round.log")
     LET $packages: LIST<CARGO_METADATA_PACKAGE> = CARGO::WORKSPACE_PACKAGES()
     LET $round: INT = 0
     LET $landed: BOOL = false
@@ -1574,10 +1581,10 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL, $skip_verify: BOOL): VOID {
       IF $missing == 0 {
         $landed = true
       } ELSE {
-        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }}{{ $verify_suffix }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf {{ $failed_sentinel }}'
+        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }}{{ $verify_suffix }} >"{{ $round_log }}" 2>&1 || printf {{ $failed_sentinel }}'
         IF $round_out == $failed_sentinel {
           ECHO "publish round failed; last output:"
-          LET $diag: STRING = RUN cat "{{ $probedir }}/publish-round.log"
+          LET $diag: STRING = RUN cat "{{ $round_log }}"
           ECHO "{{ $diag }}"
           ECHO "rechecking the registry"
           SLEEP 30s

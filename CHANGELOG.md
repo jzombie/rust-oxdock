@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- CI and release pipeline scripts build filesystem paths with `STD::PATH_JOIN` and `STD::PATH_DIR` (#436) instead of manual string interpolation and regex parent stripping, binding results as `PATH` and demoting to `STRING` only at string boundaries such as argv elements, shell strings, and `ENV` values. URL joins, glob patterns, and shell-pattern strings stay string-built. Behavior is unchanged: credit text reading, composed release notes, and the pinned `release-notes.sha256` digest are byte-identical.
+
 ## [0.63.0-alpha] - 2027-01-01
 
 ### Added

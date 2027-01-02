@@ -2270,8 +2270,8 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
     // manifest-derived coordinates verbatim: bases derived from
     // the https repository URL, product the first bin, version
     // the manifest version, output the first leg's out dir.
-    let pipeline = root.join("pipeline")?.as_path().display().to_string();
-    let runner_tmp = root.join("runner-tmp")?.as_path().display().to_string();
+    let pipeline = engine_path(&root.join("pipeline")?);
+    let runner_tmp = engine_path(&root.join("runner-tmp")?);
     let expected = vec![
         "cargo".to_string(),
         "run".to_string(),
@@ -2299,9 +2299,9 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
         "--bins".to_string(),
         "oxdock,oxdock-render".to_string(),
         "--out-dir".to_string(),
-        first_out.as_path().display().to_string(),
+        engine_path(&first_out),
         "--instructions-out-dir".to_string(),
-        first_out.as_path().display().to_string(),
+        engine_path(&first_out),
         "--targets".to_string(),
         "x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc"
             .to_string(),
@@ -2321,6 +2321,16 @@ fn oxdock_build_installer_leg_generates_scripts() -> Result<()> {
                 Some(args.clone())
             }
             _ => None,
+        })
+        .collect();
+    // PATH_JOIN renders native separators: compare slash-normalized
+    // so the proof pins elements and coordinates, not the separator.
+    let generations: Vec<Vec<String>> = generations
+        .into_iter()
+        .map(|args| {
+            args.iter()
+                .map(|arg| to_forward_slashes(arg))
+                .collect::<Vec<String>>()
         })
         .collect();
     assert_eq!(

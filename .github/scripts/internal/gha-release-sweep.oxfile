@@ -35,10 +35,11 @@ IF $art_dir_env == "" {
   FAIL "ARTIFACT_DIR is empty: the pipeline must set the per-leg artifact directory"
 }
 LET $art_dir: PATH = $art_dir_env
-LET $sweep_list: STRING = TEXT_TRIM("{{ env:SWEEP_LIST }}")
-IF $sweep_list == "" {
+LET $sweep_list_env: STRING = TEXT_TRIM("{{ env:SWEEP_LIST }}")
+IF $sweep_list_env == "" {
   FAIL "SWEEP_LIST is empty: the pipeline must set the swept-assets list path"
 }
+LET $sweep_list: PATH = $sweep_list_env
 LET $raw_matrix: STRING = "{{ env:RESOLVE_MATRIX_JSON }}"
 LET $legs: LIST<SWEEP_LEG> = PARSE_JSON($raw_matrix)
 IF LEN($legs) == 0 {
@@ -104,7 +105,7 @@ FOR $entry: STRING IN $all {
 LET $seen: LIST<STRING> = []
 FOR $leg: SWEEP_LEG IN $legs {
   LET $lname: STRING = $leg.name
-  LET $ldir: PATH = "{{ $by_leg }}/leg-{{ $lname }}"
+  LET $ldir: PATH = PATH_JOIN($by_leg, "leg-{{ $lname }}")
   LET $ldir_base: STRING = PATH_BASE($ldir)
   LET $ldir_type: STRING = PATH_TYPE($ldir)
   IF $ldir_type != "dir" {
@@ -153,11 +154,11 @@ FOR $leg: SWEEP_LEG IN $legs {
       }
     }
     LIST_APPEND $seen $base
-    COPY "{{ $ldir }}/{{ $base }}" "{{ $art_dir }}/"
+    COPY PATH_JOIN($ldir, $base) PATH_JOIN($art_dir, $base)
   }
 }
-LET $sweep_parent: STRING = STD::TEXT_REPLACE_REGEX($sweep_list, "[/\\\\][^/\\\\]+$", "")
-IF $sweep_parent != $sweep_list {
+LET $sweep_parent: PATH = PATH_DIR($sweep_list)
+IF "{{ $sweep_parent }}" != "" && "{{ $sweep_parent }}" != "." {
   MKDIR $sweep_parent
 }
 WRITE $sweep_list ""

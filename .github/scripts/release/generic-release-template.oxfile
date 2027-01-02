@@ -91,9 +91,10 @@ FUNC DO_RESOLVE(): RELEASE_PLAN {
 FUNC DO_BUILD($leg: RELEASE_LEG, $out_dir: PATH): VOID {
   # CUSTOMIZE (2/3): build one leg and stage finished files.
   LET $name: STRING = $leg.name
+  LET $archive: STRING = "{{ $name }}.tar.gz"
   MKDIR $out_dir
   RUN ["make", "release"]
-  COPY "dist/{{ $name }}.tar.gz" "{{ $out_dir }}/"
+  COPY PATH_JOIN("dist", $archive) PATH_JOIN($out_dir, $archive)
 }
 
 # Publish: WHERE does it go.

@@ -14,10 +14,13 @@ IMPORT [STD]
 # presence: an empty HOME would resolve to `/.cargo/bin` at the
 # filesystem root, and an empty PATH would leave a trailing `:`
 # that POSIX reads as `.` (the checkout) in executable lookup.
-[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
-[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin"
-[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
-[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ env:HOME }}/.cargo/bin"
+LET $cargo_bin_dir: PATH = ""
+[os:windows, env:USERPROFILE] $cargo_bin_dir = PATH_JOIN(PATH_JOIN(env:USERPROFILE, ".cargo"), "bin")
+[not(os:windows), env:HOME] $cargo_bin_dir = PATH_JOIN(PATH_JOIN(env:HOME, ".cargo"), "bin")
+[os:windows, env:USERPROFILE, env:PATH] ENV PATH="{{ $cargo_bin_dir }};{{ env:PATH }}"
+[os:windows, env:USERPROFILE, not(env:PATH)] ENV PATH="{{ $cargo_bin_dir }}"
+[not(os:windows), env:HOME, env:PATH] ENV PATH="{{ $cargo_bin_dir }}:{{ env:PATH }}"
+[not(os:windows), env:HOME, not(env:PATH)] ENV PATH="{{ $cargo_bin_dir }}"
 
 # One `cargo metadata` target: name and kind list are the fields
 # every reader below consumes; the rest of the entry rides open.
