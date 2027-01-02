@@ -490,6 +490,30 @@ fn macro_std_call_through_import() {
 }
 
 #[test]
+fn macro_trailing_commas_parse_like_comma_free() {
+    // The one trailing-comma rule on the real macro frontend:
+    // same-line `IMPORT`/`STD::LEN` commas and multi-line
+    // `INHERIT_ENV`/list commas execute exactly like comma-free.
+    let steps = oxdock! {
+        INHERIT_ENV [
+            OXDOCK_CORPUS_FLAG,
+        ]
+        IMPORT [STD,]
+        LET $items: LIST<STRING> = [
+            "a",
+            "b",
+        ]
+        LET $n: INT = STD::LEN("hi",)
+        WRITE trailing.txt "{{ $items.0 }}{{ $items.1 }}|{{ $n }}"
+    };
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = temp.as_guarded_path().clone();
+    run_steps_without_snapshot(&root, &steps);
+    assert_macro_string_roundtrip(&steps);
+    assert_eq!(read_file(&root, "trailing.txt"), "ab|2");
+}
+
+#[test]
 fn macro_dynamic_math_and_inline_block() {
     let steps = oxdock! {
         LET $a: INT = 3
