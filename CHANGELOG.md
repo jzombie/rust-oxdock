@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+
+- Trailing commas in comma-separated bracket and parenthesized lists (#461): `INHERIT_ENV`, `IMPORT`, `EXPORT`, `WITH_IO`, `REMOTE` bindings, `RUN [...]` exec form, list and map literals, and call arguments now accept a trailing comma, same-line or multi-line, and parse exactly like the comma-free spelling. Leading, doubled, and comma-only lists (`[,]`, `(,)`) still fail instead of swallowing an empty item, and each position keeps its existing comment policy. `FUNC` parameter lists keep their existing explicit trailing-comma rejection.
+
 ### Changed
 
 - CI and release pipeline scripts build filesystem paths with `STD::PATH_JOIN` and `STD::PATH_DIR` (#436) instead of manual string interpolation and regex parent stripping, binding results as `PATH` and demoting to `STRING` only at string boundaries such as argv elements, shell strings, and `ENV` values. URL joins, glob patterns, and shell-pattern strings stay string-built. Behavior is unchanged: credit text reading, composed release notes, and the pinned `release-notes.sha256` digest are byte-identical.

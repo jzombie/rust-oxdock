@@ -33,6 +33,26 @@ fn run_exec_form_parses_quoted_list() {
 }
 
 #[test]
+fn run_exec_form_accepts_trailing_comma_same_line_and_multi_line() {
+    // A trailing comma parses as exec form (never shell fallthrough
+    // reading the bracket literally), identically to comma-free.
+    let want = single_kind(r#"RUN ["echo", "hi"]"#);
+    assert_eq!(single_kind(r#"RUN ["echo", "hi",]"#), want);
+    assert_eq!(
+        single_kind(indoc! {r#"
+            RUN [
+            "echo",
+            "hi",
+            ]"#}),
+        want
+    );
+    match single_kind(r#"RUN ["echo", "hi",]"#) {
+        StepKind::RunExec { argv } => assert_eq!(argv.len(), 2),
+        other => panic!("expected RunExec, got {other:?}"),
+    }
+}
+
+#[test]
 fn run_exec_form_allows_no_spaces_and_single_quotes() {
     match single_kind(r#"RUN ["echo","hi"]"#) {
         StepKind::RunExec { argv } => assert_eq!(argv.len(), 2),

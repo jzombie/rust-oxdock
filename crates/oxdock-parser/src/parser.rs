@@ -2444,9 +2444,33 @@ impl<'t> Cursor<'t> {
     }
 }
 
+/// Final-segment trivia a comma-split caller admits after its last
+/// comma (see [`split_top_commas`]): the caller declares which trivia
+/// its own edge handling already skips, so the trailing-comma rule
+/// never widens one position's comment policy past its siblings.
+#[derive(Debug, Clone, Copy)]
+enum FinalTrivia {
+    /// Newline tokens only. Comments stay content and fail or miss
+    /// exactly like a comment-only segment anywhere else in the list.
+    NewlinesOnly,
+    /// Newline and whole-line comment tokens.
+    NewlinesAndComments,
+    /// Full `gap_nl`: newlines, comment tokens, and inline
+    /// `/* */` / `#` runs (`skip_gap_nl` reaches the segment end).
+    GapNl,
+}
+
 /// Split a flat token slice on top-level commas (nesting lives inside
 /// atomic groups, so a flat scan is exact).
-fn split_top_commas(toks: &[Tok]) -> Vec<&[Tok]> {
+///
+/// This splitter owns the one trailing-comma rule for every
+/// comma-separated list routed through it: a final segment holding
+/// only the caller's declared [`FinalTrivia`] after a comma is
+/// dropped, so multi-line and same-line trailing commas parse
+/// exactly like the comma-free spelling. Empty segments anywhere
+/// else (leading or doubled commas) survive, so each caller still
+/// fails or misses on them instead of silently swallowing an item.
+fn split_top_commas(toks: &[Tok], final_trivia: FinalTrivia) -> Vec<&[Tok]> {
     let mut parts = Vec::new();
     let mut start = 0;
     for (i, t) in toks.iter().enumerate() {
@@ -2456,6 +2480,24 @@ fn split_top_commas(toks: &[Tok]) -> Vec<&[Tok]> {
         }
     }
     parts.push(&toks[start..]);
+    if parts.len() > 1
+        && let Some(last) = parts.last()
+    {
+        let trivia_only = match final_trivia {
+            FinalTrivia::NewlinesOnly => last.iter().all(|t| matches!(&t.kind, TokKind::Newline)),
+            FinalTrivia::NewlinesAndComments => last
+                .iter()
+                .all(|t| matches!(&t.kind, TokKind::Newline | TokKind::Comment(_))),
+            FinalTrivia::GapNl => {
+                let mut cur = Cursor::expr(last, 0);
+                cur.skip_gap_nl();
+                cur.done()
+            }
+        };
+        if trivia_only {
+            parts.pop();
+        }
+    }
     parts
 }
 
@@ -2752,7 +2794,7 @@ fn parse_guard_primary(cur: &mut Cursor) -> Result<GuardExpr, TokenError> {
             let inner = cur
                 .eat_paren_group()
                 .ok_or_else(|| cur.err("unreachable"))?;
-            let parts = split_top_commas(&inner);
+            let parts = split_top_commas(&inner, FinalTrivia::NewlinesOnly);
             match name {
                 "not" => {
                     if parts.len() != 1 {
@@ -3197,31 +3239,30 @@ fn call_shape_at(toks: &[Tok], pos: usize, joint_paren: bool) -> Option<(String,
 /// expressions with `gap_nl` newlines at the edges (each arg rejects
 /// a stray boundary).
 fn parse_call_args(inner: &[Tok], stmt: usize, ctx: &ParseCtx) -> Result<Vec<Expr>, TokenError> {
-    let mut cur = Cursor::expr(inner, stmt);
-    cur.skip_gap_nl();
-    if cur.done() {
+    let mut probe = Cursor::expr(inner, stmt);
+    probe.skip_gap_nl();
+    if probe.done() {
         return Ok(vec![]);
     }
+    // Items ride the shared splitter, so the trailing-comma rule is
+    // the one owner in `split_top_commas` (see there).
     let mut args = Vec::new();
-    loop {
+    for part in split_top_commas(inner, FinalTrivia::GapNl) {
+        let mut cur = Cursor::expr(part, stmt);
+        cur.skip_gap_nl();
         let arg = parse_expr_or(&mut cur, ctx)?;
         reject_boundary(&lowering_ctx(stmt), &arg).map_err(|e| cur.err(e.to_string()))?;
-        args.push(arg);
         cur.skip_gap_nl();
-        if cur.eat_punct(',') {
-            cur.skip_gap_nl();
-            continue;
+        if !cur.done() {
+            return Err(trailing_items_error(
+                &cur,
+                ctx,
+                stmt,
+                "call arguments",
+                "unexpected text in call",
+            ));
         }
-        break;
-    }
-    if !cur.done() {
-        return Err(trailing_items_error(
-            &cur,
-            ctx,
-            stmt,
-            "call arguments",
-            "unexpected text in call",
-        ));
+        args.push(arg);
     }
     Ok(args)
 }
@@ -3332,13 +3373,18 @@ fn parse_bracket_list(
     ctx: &ParseCtx,
     items: BracketItems,
 ) -> Result<Option<Expr>, TokenError> {
-    let mut cur = Cursor::expr(inner, stmt);
-    cur.skip_gap_nl();
-    if cur.done() {
+    let mut probe = Cursor::expr(inner, stmt);
+    probe.skip_gap_nl();
+    if probe.done() {
         return Ok(Some(Expr::List(vec![])));
     }
+    // Items ride the shared splitter, so the trailing-comma rule is
+    // the one owner in `split_top_commas` (see there): a trailing
+    // comma in `Exec` mode parses as exec, never as shell fallthrough.
     let mut list = Vec::new();
-    loop {
+    for part in split_top_commas(inner, FinalTrivia::GapNl) {
+        let mut cur = Cursor::expr(part, stmt);
+        cur.skip_gap_nl();
         let item = match items {
             BracketItems::Expr => parse_expr_checked(&mut cur, ctx),
             BracketItems::Exec => match parse_run_exec_atom(&mut cur, ctx) {
@@ -3357,25 +3403,20 @@ fn parse_bracket_list(
             }
             Err(_) => return Ok(None),
         }
-        list.push(item);
         cur.skip_gap_nl();
-        if cur.eat_punct(',') {
-            cur.skip_gap_nl();
-            continue;
+        if !cur.done() {
+            return match items {
+                BracketItems::Expr => Err(trailing_items_error(
+                    &cur,
+                    ctx,
+                    stmt,
+                    "list items",
+                    "unexpected text in list",
+                )),
+                BracketItems::Exec => Ok(None),
+            };
         }
-        break;
-    }
-    if !cur.done() {
-        return match items {
-            BracketItems::Expr => Err(trailing_items_error(
-                &cur,
-                ctx,
-                stmt,
-                "list items",
-                "unexpected text in list",
-            )),
-            BracketItems::Exec => Ok(None),
-        };
+        list.push(item);
     }
     Ok(Some(Expr::List(list)))
 }
@@ -3541,17 +3582,12 @@ fn parse_io_bindings(
     stmt: usize,
     ctx: &ParseCtx,
 ) -> Result<Option<Vec<IoBinding>>, TokenError> {
-    let mut parts: Vec<&[Tok]> = Vec::new();
-    let mut start = 0;
-    for (i, tok) in inner.iter().enumerate() {
-        // Newlines skip freely like `ws` (filtered per part below);
-        // commas split bindings; everything else is content.
-        if matches!(&tok.kind, TokKind::Punct(',')) {
-            parts.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&inner[start..]);
+    // Newlines skip freely like `ws` (filtered per part below);
+    // commas split bindings through the shared splitter, so a
+    // trailing comma drops its empty final segment there. Final
+    // trivia is newline-only: comments stay content, as elsewhere
+    // in this list.
+    let parts = split_top_commas(inner, FinalTrivia::NewlinesOnly);
     // An empty flag list (`[]`, `[,]`) misses the shape.
     if parts.len() == 1 && parts[0].iter().all(|t| matches!(&t.kind, TokKind::Newline)) {
         return Ok(None);
@@ -3915,15 +3951,11 @@ fn parse_single_inner(
 /// this serves wrapper inners, where the nesting check (or the
 /// isolated rewrite) consumes the result.
 fn parse_inherit_keys(inner: &[Tok], stmt: usize) -> Result<Option<Vec<String>>, TokenError> {
-    let mut parts: Vec<&[Tok]> = Vec::new();
-    let mut start = 0;
-    for (i, tok) in inner.iter().enumerate() {
-        if matches!(&tok.kind, TokKind::Punct(',')) {
-            parts.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&inner[start..]);
+    // Shared splitter: a trailing comma drops its empty final
+    // segment there (see `split_top_commas`), same- or multi-line.
+    // Final trivia is newline-only, matching the edge trim below:
+    // a comment-only final segment stays content and misses.
+    let parts = split_top_commas(inner, FinalTrivia::NewlinesOnly);
     let mut out = Vec::new();
     for part in parts {
         // Newlines skip at the edges only, like `ws?`.
@@ -5687,20 +5719,16 @@ fn parse_remote_bindings(
     _ctx: &ParseCtx,
 ) -> Result<Option<(Vec<String>, Vec<String>)>, TokenError> {
     let _ = stmt;
-    let mut parts: Vec<&[Tok]> = Vec::new();
-    let mut start = 0;
-    for (i, tok) in inner.iter().enumerate() {
-        if matches!(&tok.kind, TokKind::Punct(',')) {
-            parts.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&inner[start..]);
+    // Shared splitter: a trailing comma drops its empty final
+    // segment there (see `split_top_commas`). Final trivia matches
+    // the edge trim below: newlines and comment tokens.
+    let parts = split_top_commas(inner, FinalTrivia::NewlinesAndComments);
     // An empty list (`[]`, whitespace/comment-only) holds no bindings.
-    if parts.len() == 1
-        && parts[0]
-            .iter()
-            .all(|t| matches!(&t.kind, TokKind::Newline | TokKind::Comment(_)))
+    // The check reads the raw inner tokens, so a comma-only list
+    // (`[,]`) keeps its empty segment and misses below.
+    if inner
+        .iter()
+        .all(|t| matches!(&t.kind, TokKind::Newline | TokKind::Comment(_)))
     {
         return Ok(Some((Vec::new(), Vec::new())));
     }
@@ -5865,14 +5893,12 @@ fn parse_import_statement(
         if whole.is_some() {
             parts.push(inner);
         } else {
-            let mut start = 0;
-            for (i, tok) in inner.iter().enumerate() {
-                if matches!(&tok.kind, TokKind::Punct(',')) {
-                    parts.push(&inner[start..i]);
-                    start = i + 1;
-                }
-            }
-            parts.push(&inner[start..]);
+            // Shared splitter: a trailing comma drops its empty
+            // final segment there (see `split_top_commas`). Comment
+            // tokens already hard-fail above (`find_bracket_comment`);
+            // remaining punct comments stay content, so the final
+            // trivia is newline-only like the dense filter below.
+            parts = split_top_commas(inner, FinalTrivia::NewlinesOnly);
         }
         for part in parts {
             let dense: Vec<&Tok> = part
@@ -6560,11 +6586,6 @@ fn parse_export_at(
             let mut const_names = Vec::new();
             for part in split_bracket_entries(inner) {
                 let part = trim_export_part(part);
-                // A trailing comma leaves an empty final entry; it
-                // carries no name and must not fail the list.
-                if part.is_empty() {
-                    continue;
-                }
                 let require_sigil = kind == KEYWORD_CONST;
                 let Some((name, used)) = parse_export_name(part, 0, require_sigil, stmt)? else {
                     return Ok(None);
@@ -6650,11 +6671,6 @@ fn parse_export_at(
         let mut const_names = Vec::new();
         for part in split_bracket_entries(inner) {
             let part = trim_export_part(part);
-            // A trailing comma leaves an empty final entry; it
-            // carries no name and must not fail the list.
-            if part.is_empty() {
-                continue;
-            }
             let (kind, rest) = split_export_prefix(part);
             let is_const = matches!(&kind, TokKind::Word(w) if w == KEYWORD_CONST);
             let is_type = matches!(&kind, TokKind::Word(w) if w == KEYWORD_TYPE);
@@ -6742,17 +6758,13 @@ fn split_export_prefix(part: &[Tok]) -> (TokKind, &[Tok]) {
 
 /// Split bracket inner tokens on top-level commas, preserving entries
 /// for per-entry `TYPE`/`FUNC` handling. Newlines trim at the caller.
+/// Delegates to the shared splitter, so the trailing-comma rule
+/// (final trivia-only segment dropped) lives there alone.
 fn split_bracket_entries(inner: &[Tok]) -> Vec<&[Tok]> {
-    let mut parts: Vec<&[Tok]> = Vec::new();
-    let mut start = 0;
-    for (i, tok) in inner.iter().enumerate() {
-        if matches!(&tok.kind, TokKind::Punct(',')) {
-            parts.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&inner[start..]);
-    parts
+    // Comment tokens already hard-fail at the EXPORT call sites
+    // (`find_bracket_comment`); punct comments stay content, so the
+    // final trivia is newline-only, matching `trim_export_part`.
+    split_top_commas(inner, FinalTrivia::NewlinesOnly)
 }
 
 /// First comment token inside a bracket name list, if any. Single
@@ -7608,7 +7620,7 @@ fn parse_map_literal(inner: &[Tok], stmt: usize, ctx: &ParseCtx) -> Result<Expr,
     {
         return Ok(Expr::Map(vec![]));
     }
-    for part in split_top_commas(inner) {
+    for part in split_top_commas(inner, FinalTrivia::GapNl) {
         let mut sub = Cursor::expr(part, stmt);
         sub.skip_gap_nl();
         let (key, val) = parse_map_entry(&mut sub, ctx, stmt)?;
@@ -11834,7 +11846,6 @@ mod tests {
             "WITH_IO [cols=0] RUN echo hi",
             "WITH_IO [cols=65536] RUN echo hi",
             "WITH_IO [] ECHO hi",
-            "WITH_IO [stdin=$p,] ECHO hi",
             "WITH_IO stdin=$p ECHO hi",
             "WITH_IO [STDIN=$p] ECHO hi",
             "WITH_IO [rows] RUN echo hi",
@@ -11923,6 +11934,460 @@ mod tests {
         }
         // No deferred shapes remain: every statement-level block and
         // inline-block expression parses natively.
+    }
+
+    #[test]
+    fn trailing_comma_parses_exactly_like_comma_free_in_every_list_position() {
+        // One rule, owned by `split_top_commas`: a trailing comma
+        // (same-line or multi-line) parses exactly like the
+        // comma-free spelling at every bracket/paren list position.
+        // Pairs keep identical line layouts, so full step equality
+        // (kinds plus line/col) must hold, and the parity oracle
+        // pins string/token agreement (plus the proc-macro token
+        // stream when that feature is on).
+        let pairs: [(&str, &str); 12] = [
+            (
+                indoc! {r#"
+                    INHERIT_ENV [
+                    HOME,
+                    PATH
+                    ]
+                    ECHO ok"#},
+                indoc! {r#"
+                    INHERIT_ENV [
+                    HOME,
+                    PATH,
+                    ]
+                    ECHO ok"#},
+            ),
+            (
+                "INHERIT_ENV [HOME, PATH]\nECHO ok\n",
+                "INHERIT_ENV [HOME, PATH,]\nECHO ok\n",
+            ),
+            (
+                indoc! {r#"
+                    ISOLATED {
+                    INHERIT_ENV [
+                    HOME
+                    ]
+                    ECHO ok
+                    }"#},
+                indoc! {r#"
+                    ISOLATED {
+                    INHERIT_ENV [
+                    HOME,
+                    ]
+                    ECHO ok
+                    }"#},
+            ),
+            (
+                indoc! {r#"
+                    LET $l: LIST<STRING> = [
+                    "a",
+                    "b"
+                    ]
+                    ECHO ok"#},
+                indoc! {r#"
+                    LET $l: LIST<STRING> = [
+                    "a",
+                    "b",
+                    ]
+                    ECHO ok"#},
+            ),
+            (
+                "LET $l: LIST<STRING> = [\"a\", \"b\"]\nECHO ok\n",
+                "LET $l: LIST<STRING> = [\"a\", \"b\",]\nECHO ok\n",
+            ),
+            (
+                indoc! {r#"
+                    LET $m: MAP = {
+                    "k": "v"
+                    }
+                    ECHO ok"#},
+                indoc! {r#"
+                    LET $m: MAP = {
+                    "k": "v",
+                    }
+                    ECHO ok"#},
+            ),
+            (
+                "LET $m: MAP = {\"k\": \"v\"}\nECHO ok\n",
+                "LET $m: MAP = {\"k\": \"v\",}\nECHO ok\n",
+            ),
+            (
+                indoc! {r#"
+                    RUN [
+                    "echo",
+                    "hi"
+                    ]"#},
+                indoc! {r#"
+                    RUN [
+                    "echo",
+                    "hi",
+                    ]"#},
+            ),
+            ("RUN [\"echo\", \"hi\"]\n", "RUN [\"echo\", \"hi\",]\n"),
+            (
+                indoc! {r#"
+                    WITH_IO [
+                    stdout=$p
+                    ] ECHO hi"#},
+                indoc! {r#"
+                    WITH_IO [
+                    stdout=$p,
+                    ] ECHO hi"#},
+            ),
+            (
+                "WITH_IO [stdout=$p] ECHO hi\n",
+                "WITH_IO [stdout=$p,] ECHO hi\n",
+            ),
+            (
+                "REMOTE host [$x] {\nECHO hi\n}\n",
+                "REMOTE host [$x,] {\nECHO hi\n}\n",
+            ),
+        ];
+        for (control, trailing) in pairs {
+            assert_parity(control);
+            assert_parity(trailing);
+            let want = crate::parse_script(control, lower)
+                .unwrap_or_else(|e| panic!("comma-free script must parse {control:?}: {e}"));
+            let got = crate::parse_script(trailing, lower)
+                .unwrap_or_else(|e| panic!("trailing-comma script must parse {trailing:?}: {e}"));
+            assert_eq!(
+                got, want,
+                "trailing comma must parse exactly like comma-free: {trailing:?}"
+            );
+        }
+        // Module-resolving positions ride the STD table (the default
+        // table is empty): `IMPORT [STD,]` and call arguments, both
+        // frontends plus the proc-macro token stream when on.
+        use crate::ast::{ModuleFuncs, ModuleTable};
+        use std::collections::{HashMap, HashSet};
+        let std_table = || ModuleTable {
+            modules: HashMap::from([(
+                crate::constants::STD_MODULE_NAME.to_string(),
+                Some(ModuleFuncs {
+                    func_names: HashSet::from(["LEN".to_string()]),
+                }),
+            )]),
+        };
+        let module_pairs: [(&str, &str); 4] = [
+            (
+                indoc! {r#"
+                    IMPORT [
+                    STD
+                    ]
+                    ECHO ok"#},
+                indoc! {r#"
+                    IMPORT [
+                    STD,
+                    ]
+                    ECHO ok"#},
+            ),
+            ("IMPORT [STD]\nECHO ok\n", "IMPORT [STD,]\nECHO ok\n"),
+            (
+                indoc! {r#"
+                    LET $n: INT = STD::LEN(
+                    "hi"
+                    )"#},
+                indoc! {r#"
+                    LET $n: INT = STD::LEN(
+                    "hi",
+                    )"#},
+            ),
+            (
+                "LET $n: INT = STD::LEN(\"hi\")\n",
+                "LET $n: INT = STD::LEN(\"hi\",)\n",
+            ),
+        ];
+        for (control, trailing) in module_pairs {
+            for text in [control, trailing] {
+                let table = std_table();
+                let old =
+                    crate::parse_script_with_modules(text, lower, HashSet::new(), table.clone())
+                        .unwrap_or_else(|e| {
+                            panic!("backend must parse module script {text:?}: {e}")
+                        });
+                let reserved = HashSet::new();
+                let ctx = ParseCtx::empty(&lower, &table, &reserved);
+                let toks = crate::tok::lex_str(text).expect("string lex must succeed");
+                let new = parse_tokens_with_ctx(&toks, &ctx).unwrap_or_else(|e| {
+                    panic!("token path must parse module script {text:?}: {e}")
+                });
+                assert_eq!(new, old, "token/string-lex mismatch for {text:?}");
+                #[cfg(feature = "proc-macro-api")]
+                {
+                    let ts: proc_macro2::TokenStream = text.parse().expect("must tokenize");
+                    let toks = crate::tok::lex_tokens(&ts).expect("token lex must succeed");
+                    let new = parse_tokens_with_ctx(&toks, &ctx).unwrap_or_else(|e| {
+                        panic!("token path must parse module script {text:?}: {e}")
+                    });
+                    assert_eq!(new, old, "v2/token-lex mismatch for {text:?}");
+                }
+            }
+            let table = std_table();
+            let want = crate::parse_script_with_modules(control, lower, HashSet::new(), table)
+                .expect("comma-free module script must parse");
+            let table = std_table();
+            let got = crate::parse_script_with_modules(trailing, lower, HashSet::new(), table)
+                .unwrap_or_else(|e| {
+                    panic!("trailing-comma module script must parse {trailing:?}: {e}")
+                });
+            assert_eq!(
+                got, want,
+                "trailing comma must parse exactly like comma-free: {trailing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_comma_rule_rejects_empty_items_elsewhere() {
+        // Only the final segment drops: leading, doubled, and
+        // comma-only lists still fail loudly instead of swallowing
+        // an empty item.
+        for text in [
+            // List literals: doubled, leading, comma-only.
+            "LET $l: LIST<STRING> = [\"a\",, \"b\"]",
+            "LET $l: LIST<STRING> = [, \"a\"]",
+            "LET $l: LIST<STRING> = [,]",
+            // Map literals: doubled, comma-only.
+            "LET $m: MAP = {\"k\": \"v\",, \"k2\": \"v2\"}",
+            "LET $m: MAP = {,}",
+            // `WITH_IO` bindings: doubled, comma-only.
+            "WITH_IO [stdout=$p,,] ECHO hi",
+            "WITH_IO [,] ECHO hi",
+            // `REMOTE` bindings: doubled, comma-only.
+            "REMOTE host [$x,,] {\nECHO hi\n}",
+            "REMOTE host [,] {\nECHO hi\n}",
+            // `EXPORT` names: comma-only, doubled, explicit-kind comma-only.
+            "EXPORT [,]",
+            "EXPORT [FOO,, BAR]",
+            "EXPORT FUNC [,]",
+        ] {
+            assert!(
+                crate::parse_script(text, lower).is_err(),
+                "empty item must fail: {text}"
+            );
+        }
+        // Module-resolving positions ride the STD table (the default
+        // table above is empty): the comma-free control parses, so
+        // rejection below names the comma, never module resolution.
+        use crate::ast::{ModuleFuncs, ModuleTable};
+        use std::collections::{HashMap, HashSet};
+        let std_table = || ModuleTable {
+            modules: HashMap::from([(
+                crate::constants::STD_MODULE_NAME.to_string(),
+                Some(ModuleFuncs {
+                    func_names: HashSet::from(["LEN".to_string()]),
+                }),
+            )]),
+        };
+        crate::parse_script_with_modules(
+            "LET $n: INT = STD::LEN(\"hi\")",
+            lower,
+            HashSet::new(),
+            std_table(),
+        )
+        .expect("comma-free call must parse under the STD table");
+        for text in [
+            "LET $n: INT = STD::LEN(\"hi\",,)",
+            "LET $n: INT = STD::LEN(,)",
+            "LET $n: INT = STD::LEN(,\"hi\")",
+            "IMPORT [,]\nECHO ok\n",
+            "IMPORT [STD,,]\nECHO ok\n",
+        ] {
+            let err = crate::parse_script_with_modules(text, lower, HashSet::new(), std_table())
+                .expect_err(&format!("empty item must fail: {text}"));
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("unknown module") && !rendered.contains("unknown function"),
+                "rejection must name the comma shape, not resolution: {text}: {rendered}"
+            );
+        }
+        for text in [
+            "LET $n: INT = STD::LEN(\"hi\",,)",
+            "LET $n: INT = STD::LEN(,)",
+        ] {
+            let err = crate::parse_script_with_modules(text, lower, HashSet::new(), std_table())
+                .expect_err(&format!("empty arg must fail: {text}"));
+            assert!(
+                err.to_string().contains("missing expression operand"),
+                "call-arg rejection must name the missing operand: {text}: {err}"
+            );
+        }
+        // A comment line after the comma in `IMPORT` hits the keyed
+        // bracket-comment diagnostic, never a silent parse.
+        let err = crate::parse_script_with_modules(
+            indoc! {r#"
+                IMPORT [
+                STD,
+                // trailing comment
+                ]
+                ECHO ok"#},
+            lower,
+            HashSet::new(),
+            std_table(),
+        )
+        .expect_err("comment inside IMPORT brackets must fail");
+        assert!(
+            err.to_string().contains("do not allow comments"),
+            "IMPORT comment rejection must name the comment rule: {err}"
+        );
+    }
+
+    #[test]
+    fn split_top_commas_final_trivia_is_caller_declared() {
+        // The splitter drops the final segment only when it holds
+        // nothing but the caller's declared trivia: newline-only
+        // callers keep comment segments as content, gap positions
+        // drop them, and empty middle segments always survive.
+        fn inner_of(text: &str) -> Vec<Tok> {
+            let toks = crate::tok::lex_str(text).expect("must lex");
+            match &toks[0].kind {
+                TokKind::Group { inner, .. } => inner.clone(),
+                other => panic!("expected bracket group, got {other:?}"),
+            }
+        }
+        for trivia in [
+            FinalTrivia::NewlinesOnly,
+            FinalTrivia::NewlinesAndComments,
+            FinalTrivia::GapNl,
+        ] {
+            let inner = inner_of("[a,]");
+            assert_eq!(
+                split_top_commas(&inner, trivia).len(),
+                1,
+                "same-line trailing comma drops in every mode: {trivia:?}"
+            );
+            let inner = inner_of("[a,\n]");
+            assert_eq!(
+                split_top_commas(&inner, trivia).len(),
+                1,
+                "multi-line trailing comma drops in every mode: {trivia:?}"
+            );
+            let inner = inner_of("[a,,]");
+            let parts = split_top_commas(&inner, trivia);
+            assert_eq!(
+                parts.len(),
+                2,
+                "doubled comma keeps its empty item: {trivia:?}"
+            );
+            assert!(
+                parts[1].is_empty(),
+                "empty middle segment survives: {trivia:?}"
+            );
+            let inner = inner_of("[,]");
+            let parts = split_top_commas(&inner, trivia);
+            assert_eq!(
+                parts.len(),
+                1,
+                "comma-only list keeps one empty segment: {trivia:?}"
+            );
+            assert!(
+                parts[0].is_empty(),
+                "comma-only segment is empty: {trivia:?}"
+            );
+        }
+        // Whole-line `//` comments lex as comment tokens.
+        let inner = inner_of("[a, // trailing\n]");
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::NewlinesOnly).len(),
+            2,
+            "newline-only callers keep the comment segment"
+        );
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::NewlinesAndComments).len(),
+            1,
+            "comment-token callers drop the comment segment"
+        );
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::GapNl).len(),
+            1,
+            "gap callers drop the comment segment"
+        );
+        // Mid-line `/* */` lexes as punctuation: only `gap_nl`
+        // skipping (the expression positions) treats it as trivia.
+        let inner = inner_of("[a, /* trailing */]");
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::NewlinesOnly).len(),
+            2,
+            "newline-only callers keep the punct comment segment"
+        );
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::NewlinesAndComments).len(),
+            2,
+            "comment-token callers keep the punct comment segment"
+        );
+        assert_eq!(
+            split_top_commas(&inner, FinalTrivia::GapNl).len(),
+            1,
+            "gap callers drop the punct comment segment"
+        );
+    }
+
+    #[test]
+    fn trailing_comment_after_comma_keeps_caller_policy() {
+        // Gap positions (list/map literals): a comment after the
+        // trailing comma is gap trivia, exactly like the same
+        // comment before the closing delimiter without a comma.
+        for (control, trailing) in [
+            (
+                "LET $l: LIST<STRING> = [\"a\"]\n",
+                "LET $l: LIST<STRING> = [\"a\", /* trailing */]\n",
+            ),
+            (
+                "LET $m: MAP = {\"k\": \"v\"}\n",
+                "LET $m: MAP = {\"k\": \"v\", /* trailing */}\n",
+            ),
+        ] {
+            let want = crate::parse_script(control, lower)
+                .unwrap_or_else(|e| panic!("comma-free script must parse {control:?}: {e}"));
+            let got = crate::parse_script(trailing, lower)
+                .unwrap_or_else(|e| panic!("trailing-comment script must parse {trailing:?}: {e}"));
+            assert_eq!(
+                got, want,
+                "trailing comment must not change the parse: {trailing:?}"
+            );
+        }
+        // Newline-only caller (`WITH_IO`): the same trailing comment
+        // fails with and without the comma (strict miss, generic
+        // lowering rejects it in the mock).
+        for text in [
+            indoc! {r#"
+                WITH_IO [stdout=$p, # trailing
+                ] ECHO hi"#},
+            indoc! {r#"
+                WITH_IO [stdout=$p # trailing
+                ] ECHO hi"#},
+        ] {
+            assert!(
+                crate::parse_script(text, lower).is_err(),
+                "WITH_IO trailing comment must fail like the comma-free shape: {text:?}"
+            );
+        }
+        // Comment-token caller (`REMOTE` bindings): a trailing
+        // comment line after the comma parses, bindings unchanged.
+        let steps = crate::parse_script(
+            indoc! {r#"
+                REMOTE host [
+                $x,
+                // trailing
+                ] {
+                ECHO hi
+                }"#},
+            lower,
+        )
+        .expect("REMOTE trailing comment line parses");
+        match &steps[0].kind {
+            StepKind::RemoteBlock { vars, .. } => {
+                assert_eq!(
+                    vars,
+                    &vec!["x".to_string()],
+                    "bindings unchanged: {steps:?}"
+                )
+            }
+            other => panic!("expected RemoteBlock, got {other:?}"),
+        }
     }
 
     #[test]

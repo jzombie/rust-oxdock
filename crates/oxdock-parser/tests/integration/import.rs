@@ -85,6 +85,26 @@ fn import_bare_module_form_works() {
 }
 
 #[test]
+fn import_accepts_trailing_comma_same_line_and_multi_line() {
+    // The shared trailing-comma rule: the module imports exactly
+    // like the comma-free spelling, so bare calls resolve.
+    for script in [
+        indoc! {r#"
+            IMPORT [ALPHA,]
+            GLOB("*.txt")"#},
+        indoc! {r#"
+            IMPORT [
+            ALPHA,
+            ]
+            GLOB("*.txt")"#},
+    ] {
+        let steps = meaningful(parse(script).expect("trailing-comma import parses"));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(call_name(&steps, 0), "ALPHA::GLOB");
+    }
+}
+
+#[test]
 fn import_in_let_rhs_resolves() {
     let steps = meaningful(
         parse(indoc! {r#"
@@ -658,6 +678,91 @@ fn export_lists_span_lines() {
         parsed.exports.funcs,
         vec!["FOO".to_string(), "BAR".to_string()]
     );
+}
+
+#[test]
+fn export_trailing_comma_covers_both_list_loops_and_rejects_empty_items() {
+    use oxdock_parser::parse_script_with_modules_and_exports;
+    // Explicit-kind loop (`EXPORT FUNC [...]` / `EXPORT TYPE [...]`),
+    // same-line trailing comma.
+    let parsed = parse_script_with_modules_and_exports(
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "x"
+            }
+            FUNC BAR(): STRING {
+                RETURN "y"
+            }
+            EXPORT FUNC [FOO, BAR,]
+        "#},
+        mock_lower,
+        HashSet::new(),
+        table(),
+    )
+    .expect("same-line trailing comma in explicit FUNC list parses");
+    assert_eq!(
+        parsed.exports.funcs,
+        vec!["FOO".to_string(), "BAR".to_string()]
+    );
+    let parsed = parse_script_with_modules_and_exports(
+        indoc! {r#"
+            TYPE PERSON = MAP<name: STRING>
+            EXPORT TYPE [
+                PERSON,
+            ]
+        "#},
+        mock_lower,
+        HashSet::new(),
+        table(),
+    )
+    .expect("multi-line trailing comma in explicit TYPE list parses");
+    assert_eq!(parsed.exports.types, vec!["PERSON".to_string()]);
+    // Mixed loop, same-line trailing comma.
+    let parsed = parse_script_with_modules_and_exports(
+        indoc! {r#"
+            TYPE PERSON = MAP<name: STRING>
+            FUNC MAKE(): STRING {
+                RETURN "x"
+            }
+            EXPORT [TYPE PERSON, MAKE,]
+        "#},
+        mock_lower,
+        HashSet::new(),
+        table(),
+    )
+    .expect("same-line trailing comma in mixed list parses");
+    assert_eq!(parsed.exports.funcs, vec!["MAKE".to_string()]);
+    assert_eq!(parsed.exports.types, vec!["PERSON".to_string()]);
+    // Empty items still fail in both loops: comma-only and doubled.
+    for script in [
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "x"
+            }
+            EXPORT [,]
+        "#},
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "x"
+            }
+            FUNC BAR(): STRING {
+                RETURN "y"
+            }
+            EXPORT [FOO,, BAR]
+        "#},
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "x"
+            }
+            EXPORT FUNC [,]
+        "#},
+    ] {
+        assert!(
+            parse_script_with_modules_and_exports(script, mock_lower, HashSet::new(), table())
+                .is_err(),
+            "empty EXPORT item must fail: {script:?}"
+        );
+    }
 }
 
 #[test]
